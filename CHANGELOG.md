@@ -16,6 +16,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-wayland`: Sealed `MemFd` `wl_shm` multi-buffered pool, `zwp_linux_dmabuf_v1` v6 helpers, and `wp_linux_drm_syncobj_v1` helpers.
 - `stria-wayland`: Pure-Stria XKB v1 keymap parser and Linux `evdev` gamepad manager with `inotify` hotplug and rumble.
 - `stria-wayland`: Standalone `hello_window` native ELF64 example.
+- `stria-vulkan`: Pure-Stria Vulkan 1.2/1.3 dynamic `libvulkan.so.1` loader, `CFn` dispatch tables, layered GPU runtime (devices, memory, buffers, images, samplers, SPIR-V pipelines, linear command recording, sync2 barriers, dynamic rendering), WSI/DMA-BUF export helpers, and headless offscreen rendering.
+- `stria-vulkan`: Pure-Stria Khronos `vk.xml` registry scanner (`stria-vulkan/tools/vk_scanner`) built on `stria-xml`, with `--check` drift detection.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

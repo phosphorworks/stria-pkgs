@@ -14,7 +14,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_xml` | `stria-xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
 | `stria_wayland` | `stria-wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
 | `stria_codecs` | `stria-codecs/` | Placeholder | Reserves a package slot for pure-Stria image and audio codecs. |
-| `stria_vulkan` | `stria-vulkan/` | Placeholder | Reserves a package slot for a pure-Stria Vulkan loader and rendering helpers. |
+| `stria_vulkan` | `stria-vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless rendering. |
 | `stria_audio` | `stria-audio/` | Placeholder | Reserves a package slot for a lock-free real-time PCM mixer and Linux audio backend. |
 
 ## Build
@@ -34,6 +34,14 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/tools
 /tmp/stria_wayland_scanner --check --out-dir stria-wayland/src/protocol
 ```
 
+Build the pure-Stria Vulkan registry scanner (`stria-vulkan/tools/vk_scanner`, built on `stria-xml`) and verify generated
+bindings:
+
+```sh
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/tools/vk_scanner -o /tmp/stria_vk_scanner
+/tmp/stria_vk_scanner --check --out-dir stria-vulkan/src/raw
+```
+
 Build the standalone Wayland example binary:
 
 ```sh
@@ -47,8 +55,12 @@ Add a package from this repository to your `stria.toml` with a pinned `git` comm
 ```toml
 [dependencies]
 wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-wayland" }
+vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-vulkan" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
 ```
+
+Packages that import `stria_vulkan` also declare `allow_ffi_deps = ["vulkan"]` in `[package]` because `stria_vulkan`
+loads `libvulkan.so.1` through its quarantined FFI dispatch modules.
 
 To test against a local sibling checkout, pass `--override` on the command line or use a `path` dependency:
 
@@ -67,6 +79,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, commit sign-off, 
 
 ## License
 
-Library packages, their tests, and the protocol scanner use LGPL-2.1-or-later. Generated Wayland protocol bindings also
-include MIT or HPND-sell-variant terms from upstream Wayland XML files. Example programs use GPL-3.0-or-later.
-Configuration files use CC0-1.0. Full license texts are in `LICENSES/`.
+Library packages, their tests, and the protocol and registry scanners use LGPL-2.1-or-later. Generated Wayland protocol
+bindings also include MIT or HPND-sell-variant terms from upstream Wayland XML files. Generated Vulkan bindings also
+include MIT terms from the upstream Khronos `vk.xml` registry. Example programs use GPL-3.0-or-later. Configuration
+files use CC0-1.0. Full license texts are in `LICENSES/`.

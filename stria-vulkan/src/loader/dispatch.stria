@@ -1,0 +1,2657 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Quarantined dynamic Vulkan loader and typed C-ABI dispatch wrappers.
+// This module holds all FFI calls and raw pointer marshaling for stria-vulkan.
+
+module loader/dispatch
+
+import loader/error as vk_err
+import raw/commands as raw_cmd
+import raw/constants as raw_const
+import raw/enums as raw_en
+import raw/handles as raw_h
+import raw/structs as raw_st
+import std/core as core
+import std/os/dl as dl
+
+@extern("C", symbol = "calloc")
+fn c_calloc(n: usize, sz: usize) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "free")
+fn c_free(p: CPtr[mut ()]) needs Ffi
+
+fn alloc_raw(n: usize, sz: usize) -> CPtr[mut ()] fails vk_err.VkError {
+    if (n == 0usize) or (sz == 0usize) {
+        return CPtr.null.[mut ()]()
+    }
+    let p = trust("calloc allocates zero-initialized C-aligned buffer") {
+        c_calloc(n, sz)
+    }
+    if CPtr.is_null(p) {
+        fail vk_err.VkError.OutOfHostMemory
+    }
+    p
+}
+
+fn free_raw(p: CPtr[mut ()]) {
+    if !CPtr.is_null(p) {
+        trust("free releases buffer allocated by calloc") {
+            c_free(p)
+        }
+    }
+}
+
+fn alloc_one[T: Plain](val: T) -> CPtr[mut T] fails vk_err.VkError {
+    let raw = alloc_raw(1usize, size_of.[T]())?
+    let typed = CPtr.cast_mut.[T](raw)
+    trust("write single struct value into calloc slot") {
+        CPtr.write(typed, val)
+    }
+    typed
+}
+
+fn alloc_zeroed[T: Plain](count: usize) -> CPtr[mut T] fails vk_err.VkError {
+    if count == 0usize {
+        return CPtr.null.[mut T]()
+    }
+    let raw = alloc_raw(count, size_of.[T]())?
+    CPtr.cast_mut.[T](raw)
+}
+
+fn copy_slice_to_c[T: Plain](items: view [T]) -> CPtr[mut T] fails vk_err.VkError {
+    let n = Slice.len(items)
+    if n == 0usize {
+        return CPtr.null.[mut T]()
+    }
+    let typed = alloc_zeroed.[T](n)?
+    for i in 0usize..n {
+        trust("write slice element into calloc array") {
+            CPtr.write(CPtr.add(typed, i), items[i])
+        }
+    }
+    typed
+}
+
+fn read_slice_from_c[T: Plain](p: CPtr[mut T], count: usize) -> Vec[T] needs Alloc {
+    var out = Vec.[T].with_capacity(count)
+    if CPtr.is_null(p) or (count == 0usize) {
+        return move out
+    }
+    let rp = CPtr.from_addr.[T](CPtr.to_addr(p))
+    for i in 0usize..count {
+        let v = trust("read element from valid calloc array") {
+            CPtr.read(CPtr.add(rp, i))
+        }
+        Vec.push(inout out, v)
+    }
+    move out
+}
+
+fn free_addr(addr: u64) {
+    if addr != 0u64 {
+        free_raw(CPtr.from_addr_mut.[()](addr))
+    }
+}
+
+fn make_cstr_alloc(s: Str) -> CPtr[mut u8] fails vk_err.VkError {
+    let n = Slice.len(s)
+    let raw = alloc_raw(n + 1usize, 1usize)?
+    let addr = CPtr.to_addr(raw)
+    if n > 0usize {
+        let _ = Sys.raw_copy_to(addr, s, n)
+    }
+    CPtr.cast_mut.[u8](raw)
+}
+
+// Packs a list of strings into one NUL-terminated byte slab and an array of char* pointers.
+struct CStrArray {
+    slab: CPtr[mut ()],
+    ptrs: CPtr[mut u64],
+    count: u32,
+}
+
+impl CStrArray {
+    fn from_slice(items: view [Str]) -> CStrArray fails vk_err.VkError {
+        let n = Slice.len(items)
+        if n == 0usize {
+            return CStrArray.{
+                slab: CPtr.null.[mut ()](),
+                ptrs: CPtr.null.[mut u64](),
+                count: 0u32,
+            }
+        }
+        var total_bytes: usize = 0usize
+        for i in 0usize..n {
+            total_bytes = total_bytes + Slice.len(items[i]) + 1usize
+        }
+        let slab = alloc_raw(total_bytes, 1usize)?
+        let ptrs = alloc_zeroed.[u64](n) catch |e| {
+            free_raw(slab)
+            fail e
+        }
+        let base = CPtr.to_addr(slab)
+        var off: usize = 0usize
+        for i in 0usize..n {
+            let s = items[i]
+            let slen = Slice.len(s)
+            let addr = base + u64.from(off)
+            if slen > 0usize {
+                let _ = Sys.raw_copy_to(addr, s, slen)
+            }
+            trust("write C string pointer into pointer table") {
+                CPtr.write(CPtr.add(ptrs, i), addr)
+            }
+            off = off + slen + 1usize
+        }
+        CStrArray.{
+            slab: slab,
+            ptrs: ptrs,
+            count: u32.trunc(n),
+        }
+    }
+
+    fn ptr_addr(in arr: CStrArray) -> u64 {
+        CPtr.to_addr(arr.ptrs)
+    }
+
+    fn free(inout arr: CStrArray) {
+        free_addr(CPtr.to_addr(arr.ptrs))
+        free_raw(arr.slab)
+        arr.ptrs = CPtr.null.[mut u64]()
+        arr.slab = CPtr.null.[mut ()]()
+        arr.count = 0u32
+    }
+}
+
+// Extracts a UTF-8 String from a fixed-size NUL-terminated byte slice.
+pub fn cstr_bytes_to_string(buf: view [u8]) -> String needs Alloc {
+    var n = Slice.len(buf)
+    for i in 0usize..n {
+        if buf[i] == 0u8 {
+            n = i
+            break
+        }
+    }
+    String.from_str(Slice.sub(buf, 0usize, n))
+}
+
+fn load_inst_sym(
+    gipa: raw_cmd.PfnVkGetInstanceProcAddr,
+    inst: raw_h.VkInstance,
+    name: CStr,
+) -> CPtr[mut ()] {
+    trust("vkGetInstanceProcAddr looks up a Vulkan command symbol") {
+        gipa(inst, name)
+    }
+}
+
+fn load_dev_sym(
+    gdpa: raw_cmd.PfnVkGetDeviceProcAddr,
+    dev: raw_h.VkDevice,
+    name: CStr,
+) -> CPtr[mut ()] {
+    trust("vkGetDeviceProcAddr looks up a Vulkan device command symbol") {
+        gdpa(dev, name)
+    }
+}
+
+fn require_sym(p: CPtr[mut ()], name: Str) -> CPtr[mut ()] needs Alloc fails vk_err.VkError {
+    if CPtr.is_null(p) {
+        fail vk_err.VkError.MissingSymbol(String.from_str(name))
+    }
+    p
+}
+
+// Owns the dynamically loaded libvulkan shared library and global entry points.
+pub struct VulkanLoader {
+    lib: dl.Library,
+    global: raw_cmd.GlobalTable,
+}
+
+impl VulkanLoader {
+    pub fn empty() -> VulkanLoader {
+        VulkanLoader.{
+            lib: dl.Library.empty(),
+            global: raw_cmd.GlobalTable.{ ..zeroed },
+        }
+    }
+
+    pub fn open() -> VulkanLoader needs Alloc fails vk_err.VkError {
+        var lib = dl.Library.open("libvulkan.so.1") catch |_| {
+            dl.Library.open("libvulkan.so") catch |e2| {
+                fail vk_err.VkError.LoaderUnavailable(String.from_str(dl.DlError.message(in e2)))
+            }
+        }
+        let gipa_ptr = dl.Library.symbol(in lib, "vkGetInstanceProcAddr") catch |e| {
+            dl.Library.drop(move lib)
+            fail vk_err.VkError.LoaderUnavailable(String.from_str(dl.DlError.message(in e)))
+        }
+        if CPtr.is_null(gipa_ptr) {
+            dl.Library.drop(move lib)
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetInstanceProcAddr"))
+        }
+        let gipa = CFn.from_ptr.[fn(u64, CStr) -> CPtr[mut ()]](gipa_ptr)
+        let create_p = load_inst_sym(gipa, 0u64, "vkCreateInstance")
+        if CPtr.is_null(create_p) {
+            dl.Library.drop(move lib)
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCreateInstance"))
+        }
+        var gt = raw_cmd.GlobalTable.{ ..zeroed }
+        gt.vkGetInstanceProcAddr = gipa
+        gt.vkCreateInstance = CFn.from_ptr.[fn(CPtr[raw_st.VkInstanceCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](create_p)
+        gt.vkEnumerateInstanceVersion = CFn.from_ptr.[fn(CPtr[mut u32]) -> i32](load_inst_sym(gipa, 0u64, "vkEnumerateInstanceVersion"))
+        gt.vkEnumerateInstanceExtensionProperties = CFn.from_ptr.[fn(CStr, CPtr[mut u32], CPtr[mut raw_st.VkExtensionProperties]) -> i32](
+            load_inst_sym(gipa, 0u64, "vkEnumerateInstanceExtensionProperties"),
+        )
+        gt.vkEnumerateInstanceLayerProperties = CFn.from_ptr.[fn(CPtr[mut u32], CPtr[mut raw_st.VkLayerProperties]) -> i32](
+            load_inst_sym(gipa, 0u64, "vkEnumerateInstanceLayerProperties"),
+        )
+        VulkanLoader.{
+            lib: move lib,
+            global: gt,
+        }
+    }
+
+    pub fn close(inout loader: VulkanLoader) {
+        let prev = core.replace(inout loader.lib, dl.Library.empty())
+        dl.Library.drop(move prev)
+        loader.global = raw_cmd.GlobalTable.{ ..zeroed }
+    }
+
+    pub fn enumerate_instance_version(in loader: VulkanLoader) -> u32 fails vk_err.VkError {
+        if CFn.is_null(loader.global.vkEnumerateInstanceVersion) {
+            return raw_const.VK_API_VERSION_1_0
+        }
+        let out_v = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(out_v))
+        let res = trust("vkEnumerateInstanceVersion writes API version to out pointer") {
+            loader.global.vkEnumerateInstanceVersion(out_v)
+        }
+        vk_err.VkError.check(res)?
+        trust("read out value from calloc slot") { CPtr.read(out_v) }
+    }
+
+    pub fn enumerate_instance_extensions(in loader: VulkanLoader) -> Vec[raw_st.VkExtensionProperties] needs Alloc fails vk_err.VkError {
+        if CFn.is_null(loader.global.vkEnumerateInstanceExtensionProperties) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkEnumerateInstanceExtensionProperties"))
+        }
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let null_layer = CPtr.as_cstr(CPtr.null.[()]())
+        let r0 = trust("vkEnumerateInstanceExtensionProperties count query") {
+            loader.global.vkEnumerateInstanceExtensionProperties(null_layer, count_p, CPtr.null.[mut raw_st.VkExtensionProperties]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[raw_st.VkExtensionProperties].new()
+        }
+        let buf = alloc_zeroed.[raw_st.VkExtensionProperties](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkEnumerateInstanceExtensionProperties fill query") {
+            loader.global.vkEnumerateInstanceExtensionProperties(null_layer, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[raw_st.VkExtensionProperties](buf, if got < count { got } else { count })
+    }
+
+    pub fn enumerate_instance_layers(in loader: VulkanLoader) -> Vec[raw_st.VkLayerProperties] needs Alloc fails vk_err.VkError {
+        if CFn.is_null(loader.global.vkEnumerateInstanceLayerProperties) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkEnumerateInstanceLayerProperties"))
+        }
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let r0 = trust("vkEnumerateInstanceLayerProperties count query") {
+            loader.global.vkEnumerateInstanceLayerProperties(count_p, CPtr.null.[mut raw_st.VkLayerProperties]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[raw_st.VkLayerProperties].new()
+        }
+        let buf = alloc_zeroed.[raw_st.VkLayerProperties](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkEnumerateInstanceLayerProperties fill query") {
+            loader.global.vkEnumerateInstanceLayerProperties(count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[raw_st.VkLayerProperties](buf, if got < count { got } else { count })
+    }
+
+    pub fn create_instance(
+        in loader: VulkanLoader,
+        app_name: Str,
+        app_version: u32,
+        engine_name: Str,
+        engine_version: u32,
+        api_version: u32,
+        layers: view [Str],
+        extensions: view [Str],
+    ) -> (raw_h.VkInstance, InstanceDispatch) needs Alloc fails vk_err.VkError {
+        if CFn.is_null(loader.global.vkCreateInstance) or CFn.is_null(loader.global.vkGetInstanceProcAddr) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCreateInstance"))
+        }
+        let app_c = make_cstr_alloc(app_name)?
+        defer free_addr(CPtr.to_addr(app_c))
+        let eng_c = make_cstr_alloc(engine_name)?
+        defer free_addr(CPtr.to_addr(eng_c))
+        var layer_arr = CStrArray.from_slice(layers)?
+        defer CStrArray.free(inout layer_arr)
+        var ext_arr = CStrArray.from_slice(extensions)?
+        defer CStrArray.free(inout ext_arr)
+
+        let app_info = raw_st.VkApplicationInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            pNext: 0u64,
+            pApplicationName: CPtr.to_addr(app_c),
+            applicationVersion: app_version,
+            pEngineName: CPtr.to_addr(eng_c),
+            engineVersion: engine_version,
+            apiVersion: api_version,
+        }
+        let app_ptr = alloc_one(app_info)?
+        defer free_addr(CPtr.to_addr(app_ptr))
+
+        let ci = raw_st.VkInstanceCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            pApplicationInfo: CPtr.to_addr(app_ptr),
+            enabledLayerCount: layer_arr.count,
+            ppEnabledLayerNames: CStrArray.ptr_addr(in layer_arr),
+            enabledExtensionCount: ext_arr.count,
+            ppEnabledExtensionNames: CStrArray.ptr_addr(in ext_arr),
+        }
+        let ci_ptr = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_ptr))
+        let out_inst = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_inst))
+
+        let res = trust("vkCreateInstance creates a Vulkan instance") {
+            loader.global.vkCreateInstance(
+                CPtr.from_addr.[raw_st.VkInstanceCreateInfo](CPtr.to_addr(ci_ptr)),
+                CPtr.null.[()](),
+                out_inst,
+            )
+        }
+        vk_err.VkError.check(res)?
+        let handle = trust("read out value from calloc slot") { CPtr.read(out_inst) }
+        let disp = InstanceDispatch.load(loader.global.vkGetInstanceProcAddr, handle) catch |e| {
+            let dp = load_inst_sym(loader.global.vkGetInstanceProcAddr, handle, "vkDestroyInstance")
+            if !CPtr.is_null(dp) {
+                let destroy_fn = CFn.from_ptr.[fn(u64, CPtr[()])](dp)
+                trust("vkDestroyInstance cleans up instance after dispatch load failure") {
+                    destroy_fn(handle, CPtr.null.[()]())
+                }
+            }
+            fail e
+        }
+        (handle, disp)
+    }
+}
+
+// Holds resolved Vulkan instance-level function pointers.
+@flat
+pub struct InstanceDispatch {
+    fns: raw_cmd.InstanceTable,
+}
+
+impl InstanceDispatch {
+    pub fn empty() -> InstanceDispatch {
+        InstanceDispatch.{ fns: raw_cmd.InstanceTable.{ ..zeroed } }
+    }
+
+    pub fn load(gipa: raw_cmd.PfnVkGetInstanceProcAddr, inst: raw_h.VkInstance) -> InstanceDispatch needs Alloc fails vk_err.VkError {
+        var t = raw_cmd.InstanceTable.{ ..zeroed }
+        t.vkDestroyInstance = CFn.from_ptr.[fn(u64, CPtr[()])](
+            require_sym(load_inst_sym(gipa, inst, "vkDestroyInstance"), "vkDestroyInstance")?,
+        )
+        t.vkEnumeratePhysicalDevices = CFn.from_ptr.[fn(u64, CPtr[mut u32], CPtr[mut u64]) -> i32](
+            require_sym(load_inst_sym(gipa, inst, "vkEnumeratePhysicalDevices"), "vkEnumeratePhysicalDevices")?,
+        )
+        t.vkGetPhysicalDeviceProperties = CFn.from_ptr.[fn(u64, CPtr[mut raw_st.VkPhysicalDeviceProperties])](
+            require_sym(load_inst_sym(gipa, inst, "vkGetPhysicalDeviceProperties"), "vkGetPhysicalDeviceProperties")?,
+        )
+        t.vkGetPhysicalDeviceFeatures = CFn.from_ptr.[fn(u64, CPtr[mut raw_st.VkPhysicalDeviceFeatures])](
+            require_sym(load_inst_sym(gipa, inst, "vkGetPhysicalDeviceFeatures"), "vkGetPhysicalDeviceFeatures")?,
+        )
+        t.vkGetPhysicalDeviceFeatures2 = CFn.from_ptr.[fn(u64, CPtr[mut raw_st.VkPhysicalDeviceFeatures2])](
+            load_inst_sym(gipa, inst, "vkGetPhysicalDeviceFeatures2"),
+        )
+        t.vkGetPhysicalDeviceMemoryProperties = CFn.from_ptr.[fn(u64, CPtr[mut raw_st.VkPhysicalDeviceMemoryProperties])](
+            require_sym(load_inst_sym(gipa, inst, "vkGetPhysicalDeviceMemoryProperties"), "vkGetPhysicalDeviceMemoryProperties")?,
+        )
+        t.vkGetPhysicalDeviceQueueFamilyProperties = CFn.from_ptr.[fn(u64, CPtr[mut u32], CPtr[mut raw_st.VkQueueFamilyProperties])](
+            require_sym(load_inst_sym(gipa, inst, "vkGetPhysicalDeviceQueueFamilyProperties"), "vkGetPhysicalDeviceQueueFamilyProperties")?,
+        )
+        t.vkEnumerateDeviceExtensionProperties = CFn.from_ptr.[fn(u64, CStr, CPtr[mut u32], CPtr[mut raw_st.VkExtensionProperties]) -> i32](
+            require_sym(load_inst_sym(gipa, inst, "vkEnumerateDeviceExtensionProperties"), "vkEnumerateDeviceExtensionProperties")?,
+        )
+        t.vkCreateDevice = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDeviceCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](
+            require_sym(load_inst_sym(gipa, inst, "vkCreateDevice"), "vkCreateDevice")?,
+        )
+        t.vkGetDeviceProcAddr = CFn.from_ptr.[fn(u64, CStr) -> CPtr[mut ()]](
+            require_sym(load_inst_sym(gipa, inst, "vkGetDeviceProcAddr"), "vkGetDeviceProcAddr")?,
+        )
+        // Optional WSI and debug extension functions.
+        t.vkDestroySurfaceKHR = CFn.from_ptr.[fn(u64, u64, CPtr[()])](load_inst_sym(gipa, inst, "vkDestroySurfaceKHR"))
+        t.vkGetPhysicalDeviceSurfaceSupportKHR = CFn.from_ptr.[fn(u64, u32, u64, CPtr[mut u32]) -> i32](
+            load_inst_sym(gipa, inst, "vkGetPhysicalDeviceSurfaceSupportKHR"),
+        )
+        t.vkGetPhysicalDeviceSurfaceCapabilitiesKHR = CFn.from_ptr.[fn(u64, u64, CPtr[mut raw_st.VkSurfaceCapabilitiesKHR]) -> i32](
+            load_inst_sym(gipa, inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"),
+        )
+        t.vkGetPhysicalDeviceSurfaceFormatsKHR = CFn.from_ptr.[fn(u64, u64, CPtr[mut u32], CPtr[mut raw_st.VkSurfaceFormatKHR]) -> i32](
+            load_inst_sym(gipa, inst, "vkGetPhysicalDeviceSurfaceFormatsKHR"),
+        )
+        t.vkGetPhysicalDeviceSurfacePresentModesKHR = CFn.from_ptr.[fn(u64, u64, CPtr[mut u32], CPtr[mut i32]) -> i32](
+            load_inst_sym(gipa, inst, "vkGetPhysicalDeviceSurfacePresentModesKHR"),
+        )
+        t.vkCreateWaylandSurfaceKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkWaylandSurfaceCreateInfoKHR], CPtr[()], CPtr[mut u64]) -> i32](
+            load_inst_sym(gipa, inst, "vkCreateWaylandSurfaceKHR"),
+        )
+        t.vkCreateHeadlessSurfaceEXT = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkHeadlessSurfaceCreateInfoEXT], CPtr[()], CPtr[mut u64]) -> i32](
+            load_inst_sym(gipa, inst, "vkCreateHeadlessSurfaceEXT"),
+        )
+        t.vkCreateDebugUtilsMessengerEXT = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDebugUtilsMessengerCreateInfoEXT], CPtr[()], CPtr[mut u64]) -> i32](
+            load_inst_sym(gipa, inst, "vkCreateDebugUtilsMessengerEXT"),
+        )
+        t.vkDestroyDebugUtilsMessengerEXT = CFn.from_ptr.[fn(u64, u64, CPtr[()])](
+            load_inst_sym(gipa, inst, "vkDestroyDebugUtilsMessengerEXT"),
+        )
+        InstanceDispatch.{ fns: t }
+    }
+
+    pub fn destroy_instance(in d: InstanceDispatch, inst: raw_h.VkInstance) {
+        if (inst != 0u64) and (!CFn.is_null(d.fns.vkDestroyInstance)) {
+            trust("vkDestroyInstance destroys a live Vulkan instance") {
+                d.fns.vkDestroyInstance(inst, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn enumerate_physical_devices(in d: InstanceDispatch, inst: raw_h.VkInstance) -> Vec[raw_h.VkPhysicalDevice] needs Alloc fails vk_err.VkError {
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let r0 = trust("vkEnumeratePhysicalDevices count query") {
+            d.fns.vkEnumeratePhysicalDevices(inst, count_p, CPtr.null.[mut u64]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[u64].new()
+        }
+        let buf = alloc_zeroed.[u64](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkEnumeratePhysicalDevices fill query") {
+            d.fns.vkEnumeratePhysicalDevices(inst, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[u64](buf, if got < count { got } else { count })
+    }
+
+    pub fn get_physical_device_properties(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> raw_st.VkPhysicalDeviceProperties fails vk_err.VkError {
+        let out_p = alloc_zeroed.[raw_st.VkPhysicalDeviceProperties](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        trust("vkGetPhysicalDeviceProperties writes properties struct") {
+            d.fns.vkGetPhysicalDeviceProperties(pdev, out_p)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn get_physical_device_features(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> raw_st.VkPhysicalDeviceFeatures fails vk_err.VkError {
+        let out_p = alloc_zeroed.[raw_st.VkPhysicalDeviceFeatures](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        trust("vkGetPhysicalDeviceFeatures writes features struct") {
+            d.fns.vkGetPhysicalDeviceFeatures(pdev, out_p)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    // Probes dynamic rendering and synchronization2 feature support using VkPhysicalDeviceFeatures2.
+    pub fn probe_dynamic_rendering_and_sync2(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> (bool, bool) fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetPhysicalDeviceFeatures2) {
+            return (false, false)
+        }
+        let sync2 = raw_st.VkPhysicalDeviceSynchronization2Features.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            pNext: 0u64,
+            synchronization2: 0u32,
+        }
+        let sync2_p = alloc_one(sync2)?
+        defer free_addr(CPtr.to_addr(sync2_p))
+
+        let dyn_ren = raw_st.VkPhysicalDeviceDynamicRenderingFeatures.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+            pNext: CPtr.to_addr(sync2_p),
+            dynamicRendering: 0u32,
+        }
+        let dyn_p = alloc_one(dyn_ren)?
+        defer free_addr(CPtr.to_addr(dyn_p))
+
+        var f2 = raw_st.VkPhysicalDeviceFeatures2.{ ..zeroed }
+        f2.sType = raw_en.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+        f2.pNext = CPtr.to_addr(dyn_p)
+        let f2_p = alloc_one(f2)?
+        defer free_addr(CPtr.to_addr(f2_p))
+
+        trust("vkGetPhysicalDeviceFeatures2 queries chained feature structs") {
+            d.fns.vkGetPhysicalDeviceFeatures2(pdev, f2_p)
+        }
+        let got_dyn = trust("read out value from calloc slot") { CPtr.read(dyn_p) }
+        let got_sync2 = trust("read out value from calloc slot") { CPtr.read(sync2_p) }
+        (got_dyn.dynamicRendering != 0u32, got_sync2.synchronization2 != 0u32)
+    }
+
+    pub fn get_physical_device_memory_properties(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> raw_st.VkPhysicalDeviceMemoryProperties fails vk_err.VkError {
+        let out_p = alloc_zeroed.[raw_st.VkPhysicalDeviceMemoryProperties](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        trust("vkGetPhysicalDeviceMemoryProperties writes memory properties") {
+            d.fns.vkGetPhysicalDeviceMemoryProperties(pdev, out_p)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn get_physical_device_queue_family_properties(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> Vec[raw_st.VkQueueFamilyProperties] needs Alloc fails vk_err.VkError {
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        trust("vkGetPhysicalDeviceQueueFamilyProperties count query") {
+            d.fns.vkGetPhysicalDeviceQueueFamilyProperties(pdev, count_p, CPtr.null.[mut raw_st.VkQueueFamilyProperties]())
+        }
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[raw_st.VkQueueFamilyProperties].new()
+        }
+        let buf = alloc_zeroed.[raw_st.VkQueueFamilyProperties](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        trust("vkGetPhysicalDeviceQueueFamilyProperties fill query") {
+            d.fns.vkGetPhysicalDeviceQueueFamilyProperties(pdev, count_p, buf)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[raw_st.VkQueueFamilyProperties](buf, if got < count { got } else { count })
+    }
+
+    pub fn enumerate_device_extensions(in d: InstanceDispatch, pdev: raw_h.VkPhysicalDevice) -> Vec[raw_st.VkExtensionProperties] needs Alloc fails vk_err.VkError {
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let null_layer = CPtr.as_cstr(CPtr.null.[()]())
+        let r0 = trust("vkEnumerateDeviceExtensionProperties count query") {
+            d.fns.vkEnumerateDeviceExtensionProperties(pdev, null_layer, count_p, CPtr.null.[mut raw_st.VkExtensionProperties]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[raw_st.VkExtensionProperties].new()
+        }
+        let buf = alloc_zeroed.[raw_st.VkExtensionProperties](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkEnumerateDeviceExtensionProperties fill query") {
+            d.fns.vkEnumerateDeviceExtensionProperties(pdev, null_layer, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[raw_st.VkExtensionProperties](buf, if got < count { got } else { count })
+    }
+
+    pub fn create_device(
+        in d: InstanceDispatch,
+        pdev: raw_h.VkPhysicalDevice,
+        queue_families: view [u32],
+        extensions: view [Str],
+        enable_dynamic_rendering: bool,
+        enable_synchronization2: bool,
+    ) -> (raw_h.VkDevice, DeviceDispatch) needs Alloc fails vk_err.VkError {
+        let qcount = Slice.len(queue_families)
+        if qcount == 0usize {
+            fail vk_err.VkError.InvalidArgument(String.from_str("at least one queue family is required"))
+        }
+        let prio_p = alloc_one(1.0f32)?
+        defer free_addr(CPtr.to_addr(prio_p))
+
+        let qcis = alloc_zeroed.[raw_st.VkDeviceQueueCreateInfo](qcount)?
+        defer free_addr(CPtr.to_addr(qcis))
+        for i in 0usize..qcount {
+            let qci = raw_st.VkDeviceQueueCreateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                pNext: 0u64,
+                flags: 0u32,
+                queueFamilyIndex: queue_families[i],
+                queueCount: 1u32,
+                pQueuePriorities: CPtr.to_addr(prio_p),
+            }
+            trust("write VkDeviceQueueCreateInfo into array") {
+                CPtr.write(CPtr.add(qcis, i), qci)
+            }
+        }
+
+        var ext_arr = CStrArray.from_slice(extensions)?
+        defer CStrArray.free(inout ext_arr)
+
+        let sync2_feat = raw_st.VkPhysicalDeviceSynchronization2Features.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            pNext: 0u64,
+            synchronization2: if enable_synchronization2 { raw_const.VK_TRUE } else { raw_const.VK_FALSE },
+        }
+        let sync2_p = alloc_one(sync2_feat)?
+        defer free_addr(CPtr.to_addr(sync2_p))
+
+        let dyn_feat = raw_st.VkPhysicalDeviceDynamicRenderingFeatures.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+            pNext: if enable_synchronization2 { CPtr.to_addr(sync2_p) } else { 0u64 },
+            dynamicRendering: if enable_dynamic_rendering { raw_const.VK_TRUE } else { raw_const.VK_FALSE },
+        }
+        let dyn_p = alloc_one(dyn_feat)?
+        defer free_addr(CPtr.to_addr(dyn_p))
+
+        var pnext_addr: u64 = 0u64
+        if enable_dynamic_rendering {
+            pnext_addr = CPtr.to_addr(dyn_p)
+        } else if enable_synchronization2 {
+            pnext_addr = CPtr.to_addr(sync2_p)
+        }
+
+        let dci = raw_st.VkDeviceCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: pnext_addr,
+            flags: 0u32,
+            queueCreateInfoCount: u32.trunc(qcount),
+            pQueueCreateInfos: CPtr.to_addr(qcis),
+            enabledLayerCount: 0u32,
+            ppEnabledLayerNames: 0u64,
+            enabledExtensionCount: ext_arr.count,
+            ppEnabledExtensionNames: CStrArray.ptr_addr(in ext_arr),
+            pEnabledFeatures: 0u64,
+        }
+        let dci_p = alloc_one(dci)?
+        defer free_addr(CPtr.to_addr(dci_p))
+        let out_dev = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_dev))
+
+        let res = trust("vkCreateDevice creates logical device") {
+            d.fns.vkCreateDevice(
+                pdev,
+                CPtr.from_addr.[raw_st.VkDeviceCreateInfo](CPtr.to_addr(dci_p)),
+                CPtr.null.[()](),
+                out_dev,
+            )
+        }
+        vk_err.VkError.check(res)?
+        let dev_h = trust("read out value from calloc slot") { CPtr.read(out_dev) }
+        let dev_disp = DeviceDispatch.load(
+            d.fns.vkGetDeviceProcAddr,
+            dev_h,
+            enable_dynamic_rendering,
+            enable_synchronization2,
+        ) catch |e| {
+            let dp = load_dev_sym(d.fns.vkGetDeviceProcAddr, dev_h, "vkDestroyDevice")
+            if !CPtr.is_null(dp) {
+                let destroy_fn = CFn.from_ptr.[fn(u64, CPtr[()])](dp)
+                trust("vkDestroyDevice cleans up device after dispatch load failure") {
+                    destroy_fn(dev_h, CPtr.null.[()]())
+                }
+            }
+            fail e
+        }
+        (dev_h, dev_disp)
+    }
+
+    pub fn create_wayland_surface(
+        in d: InstanceDispatch,
+        inst: raw_h.VkInstance,
+        wl_display_ptr: u64,
+        wl_surface_ptr: u64,
+    ) -> raw_h.VkSurfaceKHR needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkCreateWaylandSurfaceKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCreateWaylandSurfaceKHR"))
+        }
+        let ci = raw_st.VkWaylandSurfaceCreateInfoKHR.{
+            sType: raw_en.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+            pNext: 0u64,
+            flags: 0u32,
+            display: wl_display_ptr,
+            surface: wl_surface_ptr,
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_s = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_s))
+        let res = trust("vkCreateWaylandSurfaceKHR creates Wayland surface") {
+            d.fns.vkCreateWaylandSurfaceKHR(
+                inst,
+                CPtr.from_addr.[raw_st.VkWaylandSurfaceCreateInfoKHR](CPtr.to_addr(ci_p)),
+                CPtr.null.[()](),
+                out_s,
+            )
+        }
+        vk_err.VkError.check(res)?
+        trust("read out value from calloc slot") { CPtr.read(out_s) }
+    }
+
+    pub fn create_headless_surface(in d: InstanceDispatch, inst: raw_h.VkInstance) -> raw_h.VkSurfaceKHR needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkCreateHeadlessSurfaceEXT) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCreateHeadlessSurfaceEXT"))
+        }
+        let ci = raw_st.VkHeadlessSurfaceCreateInfoEXT.{
+            sType: raw_en.VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT,
+            pNext: 0u64,
+            flags: 0u32,
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_s = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_s))
+        let res = trust("vkCreateHeadlessSurfaceEXT creates headless surface") {
+            d.fns.vkCreateHeadlessSurfaceEXT(
+                inst,
+                CPtr.from_addr.[raw_st.VkHeadlessSurfaceCreateInfoEXT](CPtr.to_addr(ci_p)),
+                CPtr.null.[()](),
+                out_s,
+            )
+        }
+        vk_err.VkError.check(res)?
+        trust("read out value from calloc slot") { CPtr.read(out_s) }
+    }
+
+    pub fn destroy_surface(in d: InstanceDispatch, inst: raw_h.VkInstance, surf: raw_h.VkSurfaceKHR) {
+        if (surf != 0u64) and (!CFn.is_null(d.fns.vkDestroySurfaceKHR)) {
+            trust("vkDestroySurfaceKHR destroys surface") {
+                d.fns.vkDestroySurfaceKHR(inst, surf, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_surface_support(
+        in d: InstanceDispatch,
+        pdev: raw_h.VkPhysicalDevice,
+        queue_family: u32,
+        surf: raw_h.VkSurfaceKHR,
+    ) -> bool needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetPhysicalDeviceSurfaceSupportKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetPhysicalDeviceSurfaceSupportKHR"))
+        }
+        let out_b = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(out_b))
+        let res = trust("vkGetPhysicalDeviceSurfaceSupportKHR queries presentation support") {
+            d.fns.vkGetPhysicalDeviceSurfaceSupportKHR(pdev, queue_family, surf, out_b)
+        }
+        vk_err.VkError.check(res)?
+        trust("read out value from calloc slot") { CPtr.read(out_b) } != 0u32
+    }
+
+    pub fn get_surface_capabilities(
+        in d: InstanceDispatch,
+        pdev: raw_h.VkPhysicalDevice,
+        surf: raw_h.VkSurfaceKHR,
+    ) -> raw_st.VkSurfaceCapabilitiesKHR needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))
+        }
+        let out_c = alloc_zeroed.[raw_st.VkSurfaceCapabilitiesKHR](1usize)?
+        defer free_addr(CPtr.to_addr(out_c))
+        let res = trust("vkGetPhysicalDeviceSurfaceCapabilitiesKHR queries surface capabilities") {
+            d.fns.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pdev, surf, out_c)
+        }
+        vk_err.VkError.check(res)?
+        trust("read out value from calloc slot") { CPtr.read(out_c) }
+    }
+
+    pub fn get_surface_formats(
+        in d: InstanceDispatch,
+        pdev: raw_h.VkPhysicalDevice,
+        surf: raw_h.VkSurfaceKHR,
+    ) -> Vec[raw_st.VkSurfaceFormatKHR] needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetPhysicalDeviceSurfaceFormatsKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetPhysicalDeviceSurfaceFormatsKHR"))
+        }
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let r0 = trust("vkGetPhysicalDeviceSurfaceFormatsKHR count query") {
+            d.fns.vkGetPhysicalDeviceSurfaceFormatsKHR(pdev, surf, count_p, CPtr.null.[mut raw_st.VkSurfaceFormatKHR]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[raw_st.VkSurfaceFormatKHR].new()
+        }
+        let buf = alloc_zeroed.[raw_st.VkSurfaceFormatKHR](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkGetPhysicalDeviceSurfaceFormatsKHR fill query") {
+            d.fns.vkGetPhysicalDeviceSurfaceFormatsKHR(pdev, surf, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[raw_st.VkSurfaceFormatKHR](buf, if got < count { got } else { count })
+    }
+
+    pub fn get_surface_present_modes(
+        in d: InstanceDispatch,
+        pdev: raw_h.VkPhysicalDevice,
+        surf: raw_h.VkSurfaceKHR,
+    ) -> Vec[i32] needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetPhysicalDeviceSurfacePresentModesKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetPhysicalDeviceSurfacePresentModesKHR"))
+        }
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let r0 = trust("vkGetPhysicalDeviceSurfacePresentModesKHR count query") {
+            d.fns.vkGetPhysicalDeviceSurfacePresentModesKHR(pdev, surf, count_p, CPtr.null.[mut i32]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[i32].new()
+        }
+        let buf = alloc_zeroed.[i32](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkGetPhysicalDeviceSurfacePresentModesKHR fill query") {
+            d.fns.vkGetPhysicalDeviceSurfacePresentModesKHR(pdev, surf, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[i32](buf, if got < count { got } else { count })
+    }
+}
+
+// Holds resolved Vulkan device-level function pointers.
+@flat
+pub struct DeviceDispatch {
+    fns: raw_cmd.DeviceTable,
+}
+
+impl DeviceDispatch {
+    pub fn empty() -> DeviceDispatch {
+        DeviceDispatch.{ fns: raw_cmd.DeviceTable.{ ..zeroed } }
+    }
+
+    pub fn load(
+        gdpa: raw_cmd.PfnVkGetDeviceProcAddr,
+        dev: raw_h.VkDevice,
+        enable_dynamic_rendering: bool,
+        enable_synchronization2: bool,
+    ) -> DeviceDispatch needs Alloc fails vk_err.VkError {
+        var t = raw_cmd.DeviceTable.{ ..zeroed }
+        t.vkDestroyDevice = CFn.from_ptr.[fn(u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyDevice"), "vkDestroyDevice")?)
+        t.vkGetDeviceQueue = CFn.from_ptr.[fn(u64, u32, u32, CPtr[mut u64])](require_sym(load_dev_sym(gdpa, dev, "vkGetDeviceQueue"), "vkGetDeviceQueue")?)
+        t.vkDeviceWaitIdle = CFn.from_ptr.[fn(u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkDeviceWaitIdle"), "vkDeviceWaitIdle")?)
+        t.vkQueueWaitIdle = CFn.from_ptr.[fn(u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkQueueWaitIdle"), "vkQueueWaitIdle")?)
+        t.vkQueueSubmit = CFn.from_ptr.[fn(u64, u32, CPtr[raw_st.VkSubmitInfo], u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkQueueSubmit"), "vkQueueSubmit")?)
+        t.vkAllocateMemory = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkMemoryAllocateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkAllocateMemory"), "vkAllocateMemory")?)
+        t.vkFreeMemory = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkFreeMemory"), "vkFreeMemory")?)
+        t.vkMapMemory = CFn.from_ptr.[fn(u64, u64, u64, u64, u32, CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkMapMemory"), "vkMapMemory")?)
+        t.vkUnmapMemory = CFn.from_ptr.[fn(u64, u64)](require_sym(load_dev_sym(gdpa, dev, "vkUnmapMemory"), "vkUnmapMemory")?)
+        t.vkCreateBuffer = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkBufferCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateBuffer"), "vkCreateBuffer")?)
+        t.vkDestroyBuffer = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyBuffer"), "vkDestroyBuffer")?)
+        t.vkGetBufferMemoryRequirements = CFn.from_ptr.[fn(u64, u64, CPtr[mut raw_st.VkMemoryRequirements])](require_sym(load_dev_sym(gdpa, dev, "vkGetBufferMemoryRequirements"), "vkGetBufferMemoryRequirements")?)
+        t.vkBindBufferMemory = CFn.from_ptr.[fn(u64, u64, u64, u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkBindBufferMemory"), "vkBindBufferMemory")?)
+        t.vkCreateImage = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkImageCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateImage"), "vkCreateImage")?)
+        t.vkDestroyImage = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyImage"), "vkDestroyImage")?)
+        t.vkGetImageMemoryRequirements = CFn.from_ptr.[fn(u64, u64, CPtr[mut raw_st.VkMemoryRequirements])](require_sym(load_dev_sym(gdpa, dev, "vkGetImageMemoryRequirements"), "vkGetImageMemoryRequirements")?)
+        t.vkBindImageMemory = CFn.from_ptr.[fn(u64, u64, u64, u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkBindImageMemory"), "vkBindImageMemory")?)
+        t.vkGetImageSubresourceLayout = CFn.from_ptr.[fn(u64, u64, CPtr[raw_st.VkImageSubresource], CPtr[mut raw_st.VkSubresourceLayout])](require_sym(load_dev_sym(gdpa, dev, "vkGetImageSubresourceLayout"), "vkGetImageSubresourceLayout")?)
+        t.vkCreateImageView = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkImageViewCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateImageView"), "vkCreateImageView")?)
+        t.vkDestroyImageView = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyImageView"), "vkDestroyImageView")?)
+        t.vkCreateSampler = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkSamplerCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateSampler"), "vkCreateSampler")?)
+        t.vkDestroySampler = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroySampler"), "vkDestroySampler")?)
+        t.vkCreateShaderModule = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkShaderModuleCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateShaderModule"), "vkCreateShaderModule")?)
+        t.vkDestroyShaderModule = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyShaderModule"), "vkDestroyShaderModule")?)
+        t.vkCreateDescriptorSetLayout = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDescriptorSetLayoutCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateDescriptorSetLayout"), "vkCreateDescriptorSetLayout")?)
+        t.vkDestroyDescriptorSetLayout = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyDescriptorSetLayout"), "vkDestroyDescriptorSetLayout")?)
+        t.vkCreateDescriptorPool = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDescriptorPoolCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateDescriptorPool"), "vkCreateDescriptorPool")?)
+        t.vkDestroyDescriptorPool = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyDescriptorPool"), "vkDestroyDescriptorPool")?)
+        t.vkResetDescriptorPool = CFn.from_ptr.[fn(u64, u64, u32) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkResetDescriptorPool"), "vkResetDescriptorPool")?)
+        t.vkAllocateDescriptorSets = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDescriptorSetAllocateInfo], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkAllocateDescriptorSets"), "vkAllocateDescriptorSets")?)
+        t.vkFreeDescriptorSets = CFn.from_ptr.[fn(u64, u64, u32, CPtr[u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkFreeDescriptorSets"), "vkFreeDescriptorSets")?)
+        t.vkUpdateDescriptorSets = CFn.from_ptr.[fn(u64, u32, CPtr[raw_st.VkWriteDescriptorSet], u32, CPtr[raw_st.VkCopyDescriptorSet])](require_sym(load_dev_sym(gdpa, dev, "vkUpdateDescriptorSets"), "vkUpdateDescriptorSets")?)
+        t.vkCreatePipelineLayout = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkPipelineLayoutCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreatePipelineLayout"), "vkCreatePipelineLayout")?)
+        t.vkDestroyPipelineLayout = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyPipelineLayout"), "vkDestroyPipelineLayout")?)
+        t.vkCreateGraphicsPipelines = CFn.from_ptr.[fn(u64, u64, u32, CPtr[raw_st.VkGraphicsPipelineCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateGraphicsPipelines"), "vkCreateGraphicsPipelines")?)
+        t.vkCreateComputePipelines = CFn.from_ptr.[fn(u64, u64, u32, CPtr[raw_st.VkComputePipelineCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateComputePipelines"), "vkCreateComputePipelines")?)
+        t.vkDestroyPipeline = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyPipeline"), "vkDestroyPipeline")?)
+        t.vkCreateCommandPool = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkCommandPoolCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateCommandPool"), "vkCreateCommandPool")?)
+        t.vkDestroyCommandPool = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyCommandPool"), "vkDestroyCommandPool")?)
+        t.vkResetCommandPool = CFn.from_ptr.[fn(u64, u64, u32) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkResetCommandPool"), "vkResetCommandPool")?)
+        t.vkAllocateCommandBuffers = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkCommandBufferAllocateInfo], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkAllocateCommandBuffers"), "vkAllocateCommandBuffers")?)
+        t.vkFreeCommandBuffers = CFn.from_ptr.[fn(u64, u64, u32, CPtr[u64])](require_sym(load_dev_sym(gdpa, dev, "vkFreeCommandBuffers"), "vkFreeCommandBuffers")?)
+        t.vkBeginCommandBuffer = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkCommandBufferBeginInfo]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkBeginCommandBuffer"), "vkBeginCommandBuffer")?)
+        t.vkEndCommandBuffer = CFn.from_ptr.[fn(u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkEndCommandBuffer"), "vkEndCommandBuffer")?)
+        t.vkResetCommandBuffer = CFn.from_ptr.[fn(u64, u32) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkResetCommandBuffer"), "vkResetCommandBuffer")?)
+        t.vkCmdPipelineBarrier = CFn.from_ptr.[fn(u64, u32, u32, u32, u32, CPtr[raw_st.VkMemoryBarrier], u32, CPtr[raw_st.VkBufferMemoryBarrier], u32, CPtr[raw_st.VkImageMemoryBarrier])](require_sym(load_dev_sym(gdpa, dev, "vkCmdPipelineBarrier"), "vkCmdPipelineBarrier")?)
+        t.vkCmdBindPipeline = CFn.from_ptr.[fn(u64, i32, u64)](require_sym(load_dev_sym(gdpa, dev, "vkCmdBindPipeline"), "vkCmdBindPipeline")?)
+        t.vkCmdBindDescriptorSets = CFn.from_ptr.[fn(u64, i32, u64, u32, u32, CPtr[u64], u32, CPtr[u32])](require_sym(load_dev_sym(gdpa, dev, "vkCmdBindDescriptorSets"), "vkCmdBindDescriptorSets")?)
+        t.vkCmdBindVertexBuffers = CFn.from_ptr.[fn(u64, u32, u32, CPtr[u64], CPtr[u64])](require_sym(load_dev_sym(gdpa, dev, "vkCmdBindVertexBuffers"), "vkCmdBindVertexBuffers")?)
+        t.vkCmdBindIndexBuffer = CFn.from_ptr.[fn(u64, u64, u64, i32)](require_sym(load_dev_sym(gdpa, dev, "vkCmdBindIndexBuffer"), "vkCmdBindIndexBuffer")?)
+        t.vkCmdPushConstants = CFn.from_ptr.[fn(u64, u64, u32, u32, u32, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkCmdPushConstants"), "vkCmdPushConstants")?)
+        t.vkCmdSetViewport = CFn.from_ptr.[fn(u64, u32, u32, CPtr[raw_st.VkViewport])](require_sym(load_dev_sym(gdpa, dev, "vkCmdSetViewport"), "vkCmdSetViewport")?)
+        t.vkCmdSetScissor = CFn.from_ptr.[fn(u64, u32, u32, CPtr[raw_st.VkRect2D])](require_sym(load_dev_sym(gdpa, dev, "vkCmdSetScissor"), "vkCmdSetScissor")?)
+        t.vkCmdDraw = CFn.from_ptr.[fn(u64, u32, u32, u32, u32)](require_sym(load_dev_sym(gdpa, dev, "vkCmdDraw"), "vkCmdDraw")?)
+        t.vkCmdDrawIndexed = CFn.from_ptr.[fn(u64, u32, u32, u32, i32, u32)](require_sym(load_dev_sym(gdpa, dev, "vkCmdDrawIndexed"), "vkCmdDrawIndexed")?)
+        t.vkCmdDispatch = CFn.from_ptr.[fn(u64, u32, u32, u32)](require_sym(load_dev_sym(gdpa, dev, "vkCmdDispatch"), "vkCmdDispatch")?)
+        t.vkCmdCopyBuffer = CFn.from_ptr.[fn(u64, u64, u64, u32, CPtr[raw_st.VkBufferCopy])](require_sym(load_dev_sym(gdpa, dev, "vkCmdCopyBuffer"), "vkCmdCopyBuffer")?)
+        t.vkCmdCopyBufferToImage = CFn.from_ptr.[fn(u64, u64, u64, i32, u32, CPtr[raw_st.VkBufferImageCopy])](require_sym(load_dev_sym(gdpa, dev, "vkCmdCopyBufferToImage"), "vkCmdCopyBufferToImage")?)
+        t.vkCmdCopyImageToBuffer = CFn.from_ptr.[fn(u64, u64, i32, u64, u32, CPtr[raw_st.VkBufferImageCopy])](require_sym(load_dev_sym(gdpa, dev, "vkCmdCopyImageToBuffer"), "vkCmdCopyImageToBuffer")?)
+        t.vkCmdCopyImage = CFn.from_ptr.[fn(u64, u64, i32, u64, i32, u32, CPtr[raw_st.VkImageCopy])](require_sym(load_dev_sym(gdpa, dev, "vkCmdCopyImage"), "vkCmdCopyImage")?)
+        t.vkCreateFence = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkFenceCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateFence"), "vkCreateFence")?)
+        t.vkDestroyFence = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroyFence"), "vkDestroyFence")?)
+        t.vkResetFences = CFn.from_ptr.[fn(u64, u32, CPtr[u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkResetFences"), "vkResetFences")?)
+        t.vkWaitForFences = CFn.from_ptr.[fn(u64, u32, CPtr[u64], u32, u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkWaitForFences"), "vkWaitForFences")?)
+        t.vkGetFenceStatus = CFn.from_ptr.[fn(u64, u64) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkGetFenceStatus"), "vkGetFenceStatus")?)
+        t.vkCreateSemaphore = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkSemaphoreCreateInfo], CPtr[()], CPtr[mut u64]) -> i32](require_sym(load_dev_sym(gdpa, dev, "vkCreateSemaphore"), "vkCreateSemaphore")?)
+        t.vkDestroySemaphore = CFn.from_ptr.[fn(u64, u64, CPtr[()])](require_sym(load_dev_sym(gdpa, dev, "vkDestroySemaphore"), "vkDestroySemaphore")?)
+
+        // Optional Vulkan 1.3 core or KHR extension commands, gated by enabled device features.
+        if enable_synchronization2 {
+            let bp2 = load_dev_sym(gdpa, dev, "vkCmdPipelineBarrier2")
+            let bp2_khr = load_dev_sym(gdpa, dev, "vkCmdPipelineBarrier2KHR")
+            t.vkCmdPipelineBarrier2 = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDependencyInfo])](if !CPtr.is_null(bp2) { bp2 } else { bp2_khr })
+            t.vkCmdPipelineBarrier2KHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkDependencyInfo])](bp2_khr)
+
+            let qs2 = load_dev_sym(gdpa, dev, "vkQueueSubmit2")
+            let qs2_khr = load_dev_sym(gdpa, dev, "vkQueueSubmit2KHR")
+            t.vkQueueSubmit2 = CFn.from_ptr.[fn(u64, u32, CPtr[raw_st.VkSubmitInfo2], u64) -> i32](if !CPtr.is_null(qs2) { qs2 } else { qs2_khr })
+            t.vkQueueSubmit2KHR = CFn.from_ptr.[fn(u64, u32, CPtr[raw_st.VkSubmitInfo2], u64) -> i32](qs2_khr)
+        }
+
+        if enable_dynamic_rendering {
+            let br = load_dev_sym(gdpa, dev, "vkCmdBeginRendering")
+            let br_khr = load_dev_sym(gdpa, dev, "vkCmdBeginRenderingKHR")
+            t.vkCmdBeginRendering = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkRenderingInfo])](if !CPtr.is_null(br) { br } else { br_khr })
+            t.vkCmdBeginRenderingKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkRenderingInfo])](br_khr)
+
+            let er = load_dev_sym(gdpa, dev, "vkCmdEndRendering")
+            let er_khr = load_dev_sym(gdpa, dev, "vkCmdEndRenderingKHR")
+            t.vkCmdEndRendering = CFn.from_ptr.[fn(u64)](if !CPtr.is_null(er) { er } else { er_khr })
+            t.vkCmdEndRenderingKHR = CFn.from_ptr.[fn(u64)](er_khr)
+        }
+
+        t.vkGetMemoryFdKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkMemoryGetFdInfoKHR], CPtr[mut i32]) -> i32](load_dev_sym(gdpa, dev, "vkGetMemoryFdKHR"))
+        t.vkGetSemaphoreFdKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkSemaphoreGetFdInfoKHR], CPtr[mut i32]) -> i32](load_dev_sym(gdpa, dev, "vkGetSemaphoreFdKHR"))
+        t.vkGetImageDrmFormatModifierPropertiesEXT = CFn.from_ptr.[fn(u64, u64, CPtr[mut raw_st.VkImageDrmFormatModifierPropertiesEXT]) -> i32](
+            load_dev_sym(gdpa, dev, "vkGetImageDrmFormatModifierPropertiesEXT"),
+        )
+        t.vkCreateSwapchainKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkSwapchainCreateInfoKHR], CPtr[()], CPtr[mut u64]) -> i32](load_dev_sym(gdpa, dev, "vkCreateSwapchainKHR"))
+        t.vkDestroySwapchainKHR = CFn.from_ptr.[fn(u64, u64, CPtr[()])](load_dev_sym(gdpa, dev, "vkDestroySwapchainKHR"))
+        t.vkGetSwapchainImagesKHR = CFn.from_ptr.[fn(u64, u64, CPtr[mut u32], CPtr[mut u64]) -> i32](load_dev_sym(gdpa, dev, "vkGetSwapchainImagesKHR"))
+        t.vkAcquireNextImageKHR = CFn.from_ptr.[fn(u64, u64, u64, u64, u64, CPtr[mut u32]) -> i32](load_dev_sym(gdpa, dev, "vkAcquireNextImageKHR"))
+        t.vkQueuePresentKHR = CFn.from_ptr.[fn(u64, CPtr[raw_st.VkPresentInfoKHR]) -> i32](load_dev_sym(gdpa, dev, "vkQueuePresentKHR"))
+        DeviceDispatch.{ fns: t }
+    }
+
+    pub fn has_sync2(in d: DeviceDispatch) -> bool {
+        !CFn.is_null(d.fns.vkCmdPipelineBarrier2)
+    }
+
+    pub fn has_dynamic_rendering(in d: DeviceDispatch) -> bool {
+        (!CFn.is_null(d.fns.vkCmdBeginRendering)) and (!CFn.is_null(d.fns.vkCmdEndRendering))
+    }
+
+    pub fn destroy_device(in d: DeviceDispatch, dev: raw_h.VkDevice) {
+        if (dev != 0u64) and (!CFn.is_null(d.fns.vkDestroyDevice)) {
+            trust("vkDestroyDevice destroys logical device") {
+                d.fns.vkDestroyDevice(dev, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_device_queue(in d: DeviceDispatch, dev: raw_h.VkDevice, family: u32, idx: u32) -> raw_h.VkQueue fails vk_err.VkError {
+        let out_q = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_q))
+        trust("vkGetDeviceQueue retrieves device queue handle") {
+            d.fns.vkGetDeviceQueue(dev, family, idx, out_q)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_q) }
+    }
+
+    pub fn device_wait_idle(in d: DeviceDispatch, dev: raw_h.VkDevice) fails vk_err.VkError {
+        let r = trust("vkDeviceWaitIdle waits for device") {
+            d.fns.vkDeviceWaitIdle(dev)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn queue_wait_idle(in d: DeviceDispatch, queue: raw_h.VkQueue) fails vk_err.VkError {
+        let r = trust("vkQueueWaitIdle waits for queue") {
+            d.fns.vkQueueWaitIdle(queue)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn allocate_memory(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        size: u64,
+        memory_type_index: u32,
+        export_handle_types: u32,
+        dedicated_image: raw_h.VkImage,
+    ) -> raw_h.VkDeviceMemory fails vk_err.VkError {
+        let ded_p = if dedicated_image != 0u64 {
+            alloc_one(raw_st.VkMemoryDedicatedAllocateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                pNext: 0u64,
+                image: dedicated_image,
+                buffer: 0u64,
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkMemoryDedicatedAllocateInfo]()
+        }
+        defer free_addr(CPtr.to_addr(ded_p))
+
+        let exp_p = if export_handle_types != 0u32 {
+            alloc_one(raw_st.VkExportMemoryAllocateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                pNext: CPtr.to_addr(ded_p),
+                handleTypes: export_handle_types,
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkExportMemoryAllocateInfo]()
+        }
+        defer free_addr(CPtr.to_addr(exp_p))
+
+        let pnext = if !CPtr.is_null(exp_p) {
+            CPtr.to_addr(exp_p)
+        } else {
+            CPtr.to_addr(ded_p)
+        }
+        let ai = raw_st.VkMemoryAllocateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: pnext,
+            allocationSize: size,
+            memoryTypeIndex: memory_type_index,
+        }
+        let ai_p = alloc_one(ai)?
+        defer free_addr(CPtr.to_addr(ai_p))
+        let out_mem = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_mem))
+
+        let r = trust("vkAllocateMemory allocates device memory") {
+            d.fns.vkAllocateMemory(
+                dev,
+                CPtr.from_addr.[raw_st.VkMemoryAllocateInfo](CPtr.to_addr(ai_p)),
+                CPtr.null.[()](),
+                out_mem,
+            )
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_mem) }
+    }
+
+    pub fn free_memory(in d: DeviceDispatch, dev: raw_h.VkDevice, mem: raw_h.VkDeviceMemory) {
+        if (mem != 0u64) and (!CFn.is_null(d.fns.vkFreeMemory)) {
+            trust("vkFreeMemory frees device memory") {
+                d.fns.vkFreeMemory(dev, mem, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn map_memory(in d: DeviceDispatch, dev: raw_h.VkDevice, mem: raw_h.VkDeviceMemory, offset: u64, size: u64) -> u64 fails vk_err.VkError {
+        let out_p = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        let r = trust("vkMapMemory maps host-visible device memory") {
+            d.fns.vkMapMemory(dev, mem, offset, size, 0u32, out_p)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn unmap_memory(in d: DeviceDispatch, dev: raw_h.VkDevice, mem: raw_h.VkDeviceMemory) {
+        if (mem != 0u64) and (!CFn.is_null(d.fns.vkUnmapMemory)) {
+            trust("vkUnmapMemory unmaps device memory") {
+                d.fns.vkUnmapMemory(dev, mem)
+            }
+        }
+    }
+
+    // Copies bytes from a Stria slice into a mapped device memory address.
+    pub fn write_mapped_bytes(mapped_addr: u64, dst_offset: u64, src: view [u8]) fails vk_err.VkError {
+        if mapped_addr == 0u64 {
+            fail vk_err.VkError.MemoryMapFailed
+        }
+        let n = Slice.len(src)
+        if n > 0usize {
+            let _ = Sys.raw_copy_to(mapped_addr + dst_offset, src, n)
+        }
+    }
+
+    // Copies bytes from a mapped device memory address into a Stria mutable slice.
+    pub fn read_mapped_bytes(mapped_addr: u64, src_offset: u64, inout dst: view mut [u8]) fails vk_err.VkError {
+        if mapped_addr == 0u64 {
+            fail vk_err.VkError.MemoryMapFailed
+        }
+        let n = Slice.len(dst)
+        if n > 0usize {
+            let _ = Sys.raw_copy_from(inout dst, mapped_addr + src_offset, n)
+        }
+    }
+
+    pub fn get_memory_fd(in d: DeviceDispatch, dev: raw_h.VkDevice, mem: raw_h.VkDeviceMemory, handle_type: u32) -> i32 needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetMemoryFdKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetMemoryFdKHR"))
+        }
+        let gi = raw_st.VkMemoryGetFdInfoKHR.{
+            sType: raw_en.VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            pNext: 0u64,
+            memory: mem,
+            handleType: handle_type,
+        }
+        let gi_p = alloc_one(gi)?
+        defer free_addr(CPtr.to_addr(gi_p))
+        let out_fd = alloc_zeroed.[i32](1usize)?
+        defer free_addr(CPtr.to_addr(out_fd))
+        let r = trust("vkGetMemoryFdKHR exports memory FD") {
+            d.fns.vkGetMemoryFdKHR(dev, CPtr.from_addr.[raw_st.VkMemoryGetFdInfoKHR](CPtr.to_addr(gi_p)), out_fd)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_fd) }
+    }
+
+    pub fn create_buffer(in d: DeviceDispatch, dev: raw_h.VkDevice, ci: raw_st.VkBufferCreateInfo) -> raw_h.VkBuffer fails vk_err.VkError {
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_b = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_b))
+        let r = trust("vkCreateBuffer creates buffer") {
+            d.fns.vkCreateBuffer(dev, CPtr.from_addr.[raw_st.VkBufferCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_b)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_b) }
+    }
+
+    pub fn destroy_buffer(in d: DeviceDispatch, dev: raw_h.VkDevice, buf: raw_h.VkBuffer) {
+        if (buf != 0u64) and (!CFn.is_null(d.fns.vkDestroyBuffer)) {
+            trust("vkDestroyBuffer destroys buffer") {
+                d.fns.vkDestroyBuffer(dev, buf, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_buffer_memory_requirements(in d: DeviceDispatch, dev: raw_h.VkDevice, buf: raw_h.VkBuffer) -> raw_st.VkMemoryRequirements fails vk_err.VkError {
+        let out_r = alloc_zeroed.[raw_st.VkMemoryRequirements](1usize)?
+        defer free_addr(CPtr.to_addr(out_r))
+        trust("vkGetBufferMemoryRequirements queries buffer requirements") {
+            d.fns.vkGetBufferMemoryRequirements(dev, buf, out_r)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_r) }
+    }
+
+    pub fn bind_buffer_memory(in d: DeviceDispatch, dev: raw_h.VkDevice, buf: raw_h.VkBuffer, mem: raw_h.VkDeviceMemory, offset: u64) fails vk_err.VkError {
+        let r = trust("vkBindBufferMemory binds memory to buffer") {
+            d.fns.vkBindBufferMemory(dev, buf, mem, offset)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn create_image(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        ci: raw_st.VkImageCreateInfo,
+        external_handle_types: u32,
+        drm_modifiers: view [u64],
+    ) -> raw_h.VkImage fails vk_err.VkError {
+        let mod_arr = copy_slice_to_c(drm_modifiers)?
+        defer free_addr(CPtr.to_addr(mod_arr))
+        let mod_ci_p = if Slice.len(drm_modifiers) > 0usize {
+            alloc_one(raw_st.VkImageDrmFormatModifierListCreateInfoEXT.{
+                sType: raw_en.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+                pNext: 0u64,
+                drmFormatModifierCount: u32.trunc(Slice.len(drm_modifiers)),
+                pDrmFormatModifiers: CPtr.to_addr(mod_arr),
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkImageDrmFormatModifierListCreateInfoEXT]()
+        }
+        defer free_addr(CPtr.to_addr(mod_ci_p))
+
+        let ext_ci_p = if external_handle_types != 0u32 {
+            alloc_one(raw_st.VkExternalMemoryImageCreateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                pNext: CPtr.to_addr(mod_ci_p),
+                handleTypes: external_handle_types,
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkExternalMemoryImageCreateInfo]()
+        }
+        defer free_addr(CPtr.to_addr(ext_ci_p))
+
+        var ci_mut = ci
+        if !CPtr.is_null(ext_ci_p) {
+            ci_mut.pNext = CPtr.to_addr(ext_ci_p)
+        } else if !CPtr.is_null(mod_ci_p) {
+            ci_mut.pNext = CPtr.to_addr(mod_ci_p)
+        }
+        let ci_p = alloc_one(ci_mut)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_i = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_i))
+        let r = trust("vkCreateImage creates image") {
+            d.fns.vkCreateImage(dev, CPtr.from_addr.[raw_st.VkImageCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_i)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_i) }
+    }
+
+    pub fn destroy_image(in d: DeviceDispatch, dev: raw_h.VkDevice, img: raw_h.VkImage) {
+        if (img != 0u64) and (!CFn.is_null(d.fns.vkDestroyImage)) {
+            trust("vkDestroyImage destroys image") {
+                d.fns.vkDestroyImage(dev, img, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_image_memory_requirements(in d: DeviceDispatch, dev: raw_h.VkDevice, img: raw_h.VkImage) -> raw_st.VkMemoryRequirements fails vk_err.VkError {
+        let out_r = alloc_zeroed.[raw_st.VkMemoryRequirements](1usize)?
+        defer free_addr(CPtr.to_addr(out_r))
+        trust("vkGetImageMemoryRequirements queries image requirements") {
+            d.fns.vkGetImageMemoryRequirements(dev, img, out_r)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_r) }
+    }
+
+    pub fn bind_image_memory(in d: DeviceDispatch, dev: raw_h.VkDevice, img: raw_h.VkImage, mem: raw_h.VkDeviceMemory, offset: u64) fails vk_err.VkError {
+        let r = trust("vkBindImageMemory binds memory to image") {
+            d.fns.vkBindImageMemory(dev, img, mem, offset)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn get_image_subresource_layout(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        img: raw_h.VkImage,
+        sub: raw_st.VkImageSubresource,
+    ) -> raw_st.VkSubresourceLayout fails vk_err.VkError {
+        let sub_p = alloc_one(sub)?
+        defer free_addr(CPtr.to_addr(sub_p))
+        let out_l = alloc_zeroed.[raw_st.VkSubresourceLayout](1usize)?
+        defer free_addr(CPtr.to_addr(out_l))
+        trust("vkGetImageSubresourceLayout queries subresource layout") {
+            d.fns.vkGetImageSubresourceLayout(dev, img, CPtr.from_addr.[raw_st.VkImageSubresource](CPtr.to_addr(sub_p)), out_l)
+        }
+        trust("read out value from calloc slot") { CPtr.read(out_l) }
+    }
+
+    pub fn get_image_drm_format_modifier(in d: DeviceDispatch, dev: raw_h.VkDevice, img: raw_h.VkImage) -> u64 needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetImageDrmFormatModifierPropertiesEXT) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetImageDrmFormatModifierPropertiesEXT"))
+        }
+        let props = raw_st.VkImageDrmFormatModifierPropertiesEXT.{
+            sType: raw_en.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+            pNext: 0u64,
+            drmFormatModifier: 0u64,
+        }
+        let p = alloc_one(props)?
+        defer free_addr(CPtr.to_addr(p))
+        let r = trust("vkGetImageDrmFormatModifierPropertiesEXT queries DRM format modifier") {
+            d.fns.vkGetImageDrmFormatModifierPropertiesEXT(dev, img, p)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(p) }.drmFormatModifier
+    }
+
+    pub fn create_image_view(in d: DeviceDispatch, dev: raw_h.VkDevice, ci: raw_st.VkImageViewCreateInfo) -> raw_h.VkImageView fails vk_err.VkError {
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_v = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_v))
+        let r = trust("vkCreateImageView creates image view") {
+            d.fns.vkCreateImageView(dev, CPtr.from_addr.[raw_st.VkImageViewCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_v)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_v) }
+    }
+
+    pub fn destroy_image_view(in d: DeviceDispatch, dev: raw_h.VkDevice, view_h: raw_h.VkImageView) {
+        if (view_h != 0u64) and (!CFn.is_null(d.fns.vkDestroyImageView)) {
+            trust("vkDestroyImageView destroys image view") {
+                d.fns.vkDestroyImageView(dev, view_h, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_sampler(in d: DeviceDispatch, dev: raw_h.VkDevice, ci: raw_st.VkSamplerCreateInfo) -> raw_h.VkSampler fails vk_err.VkError {
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_s = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_s))
+        let r = trust("vkCreateSampler creates sampler") {
+            d.fns.vkCreateSampler(dev, CPtr.from_addr.[raw_st.VkSamplerCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_s)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_s) }
+    }
+
+    pub fn destroy_sampler(in d: DeviceDispatch, dev: raw_h.VkDevice, sampler: raw_h.VkSampler) {
+        if (sampler != 0u64) and (!CFn.is_null(d.fns.vkDestroySampler)) {
+            trust("vkDestroySampler destroys sampler") {
+                d.fns.vkDestroySampler(dev, sampler, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_shader_module(in d: DeviceDispatch, dev: raw_h.VkDevice, words: view [u32]) -> raw_h.VkShaderModule needs Alloc fails vk_err.VkError {
+        let n = Slice.len(words)
+        if n == 0usize {
+            fail vk_err.VkError.InvalidArgument(String.from_str("SPIR-V word slice is empty"))
+        }
+        let code_p = copy_slice_to_c(words)?
+        defer free_addr(CPtr.to_addr(code_p))
+        let ci = raw_st.VkShaderModuleCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            codeSize: n * 4usize,
+            pCode: CPtr.to_addr(code_p),
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_m = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_m))
+        let r = trust("vkCreateShaderModule creates shader module from SPIR-V words") {
+            d.fns.vkCreateShaderModule(dev, CPtr.from_addr.[raw_st.VkShaderModuleCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_m)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_m) }
+    }
+
+    pub fn destroy_shader_module(in d: DeviceDispatch, dev: raw_h.VkDevice, mod_h: raw_h.VkShaderModule) {
+        if (mod_h != 0u64) and (!CFn.is_null(d.fns.vkDestroyShaderModule)) {
+            trust("vkDestroyShaderModule destroys shader module") {
+                d.fns.vkDestroyShaderModule(dev, mod_h, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_descriptor_set_layout(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        bindings: view [raw_st.VkDescriptorSetLayoutBinding],
+    ) -> raw_h.VkDescriptorSetLayout fails vk_err.VkError {
+        let b_p = copy_slice_to_c(bindings)?
+        defer free_addr(CPtr.to_addr(b_p))
+        let ci = raw_st.VkDescriptorSetLayoutCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            bindingCount: u32.trunc(Slice.len(bindings)),
+            pBindings: CPtr.to_addr(b_p),
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_l = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_l))
+        let r = trust("vkCreateDescriptorSetLayout creates descriptor set layout") {
+            d.fns.vkCreateDescriptorSetLayout(dev, CPtr.from_addr.[raw_st.VkDescriptorSetLayoutCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_l)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_l) }
+    }
+
+    pub fn destroy_descriptor_set_layout(in d: DeviceDispatch, dev: raw_h.VkDevice, layout: raw_h.VkDescriptorSetLayout) {
+        if (layout != 0u64) and (!CFn.is_null(d.fns.vkDestroyDescriptorSetLayout)) {
+            trust("vkDestroyDescriptorSetLayout destroys descriptor set layout") {
+                d.fns.vkDestroyDescriptorSetLayout(dev, layout, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_descriptor_pool(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        flags: u32,
+        max_sets: u32,
+        sizes: view [raw_st.VkDescriptorPoolSize],
+    ) -> raw_h.VkDescriptorPool fails vk_err.VkError {
+        let s_p = copy_slice_to_c(sizes)?
+        defer free_addr(CPtr.to_addr(s_p))
+        let ci = raw_st.VkDescriptorPoolCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            pNext: 0u64,
+            flags: flags,
+            maxSets: max_sets,
+            poolSizeCount: u32.trunc(Slice.len(sizes)),
+            pPoolSizes: CPtr.to_addr(s_p),
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_p = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        let r = trust("vkCreateDescriptorPool creates descriptor pool") {
+            d.fns.vkCreateDescriptorPool(dev, CPtr.from_addr.[raw_st.VkDescriptorPoolCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_p)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn destroy_descriptor_pool(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkDescriptorPool) {
+        if (pool != 0u64) and (!CFn.is_null(d.fns.vkDestroyDescriptorPool)) {
+            trust("vkDestroyDescriptorPool destroys descriptor pool") {
+                d.fns.vkDestroyDescriptorPool(dev, pool, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn reset_descriptor_pool(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkDescriptorPool) fails vk_err.VkError {
+        let r = trust("vkResetDescriptorPool resets descriptor pool") {
+            d.fns.vkResetDescriptorPool(dev, pool, 0u32)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn allocate_descriptor_set(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        pool: raw_h.VkDescriptorPool,
+        layout: raw_h.VkDescriptorSetLayout,
+    ) -> raw_h.VkDescriptorSet fails vk_err.VkError {
+        let lay_p = alloc_one(layout)?
+        defer free_addr(CPtr.to_addr(lay_p))
+        let ai = raw_st.VkDescriptorSetAllocateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: 0u64,
+            descriptorPool: pool,
+            descriptorSetCount: 1u32,
+            pSetLayouts: CPtr.to_addr(lay_p),
+        }
+        let ai_p = alloc_one(ai)?
+        defer free_addr(CPtr.to_addr(ai_p))
+        let out_s = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_s))
+        let r = trust("vkAllocateDescriptorSets allocates descriptor set") {
+            d.fns.vkAllocateDescriptorSets(dev, CPtr.from_addr.[raw_st.VkDescriptorSetAllocateInfo](CPtr.to_addr(ai_p)), out_s)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_s) }
+    }
+
+    pub fn update_descriptor_buffer(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        set_h: raw_h.VkDescriptorSet,
+        binding: u32,
+        desc_type: i32,
+        buf_info: raw_st.VkDescriptorBufferInfo,
+    ) fails vk_err.VkError {
+        let bi_p = alloc_one(buf_info)?
+        defer free_addr(CPtr.to_addr(bi_p))
+        let w = raw_st.VkWriteDescriptorSet.{
+            sType: raw_en.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            pNext: 0u64,
+            dstSet: set_h,
+            dstBinding: binding,
+            dstArrayElement: 0u32,
+            descriptorCount: 1u32,
+            descriptorType: desc_type,
+            pImageInfo: 0u64,
+            pBufferInfo: CPtr.to_addr(bi_p),
+            pTexelBufferView: 0u64,
+        }
+        let w_p = alloc_one(w)?
+        defer free_addr(CPtr.to_addr(w_p))
+        trust("vkUpdateDescriptorSets writes buffer descriptor") {
+            d.fns.vkUpdateDescriptorSets(
+                dev,
+                1u32,
+                CPtr.from_addr.[raw_st.VkWriteDescriptorSet](CPtr.to_addr(w_p)),
+                0u32,
+                CPtr.null.[raw_st.VkCopyDescriptorSet](),
+            )
+        }
+    }
+
+    pub fn update_descriptor_image(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        set_h: raw_h.VkDescriptorSet,
+        binding: u32,
+        desc_type: i32,
+        img_info: raw_st.VkDescriptorImageInfo,
+    ) fails vk_err.VkError {
+        let ii_p = alloc_one(img_info)?
+        defer free_addr(CPtr.to_addr(ii_p))
+        let w = raw_st.VkWriteDescriptorSet.{
+            sType: raw_en.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            pNext: 0u64,
+            dstSet: set_h,
+            dstBinding: binding,
+            dstArrayElement: 0u32,
+            descriptorCount: 1u32,
+            descriptorType: desc_type,
+            pImageInfo: CPtr.to_addr(ii_p),
+            pBufferInfo: 0u64,
+            pTexelBufferView: 0u64,
+        }
+        let w_p = alloc_one(w)?
+        defer free_addr(CPtr.to_addr(w_p))
+        trust("vkUpdateDescriptorSets writes image descriptor") {
+            d.fns.vkUpdateDescriptorSets(
+                dev,
+                1u32,
+                CPtr.from_addr.[raw_st.VkWriteDescriptorSet](CPtr.to_addr(w_p)),
+                0u32,
+                CPtr.null.[raw_st.VkCopyDescriptorSet](),
+            )
+        }
+    }
+
+    pub fn create_pipeline_layout(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        set_layouts: view [u64],
+        push_ranges: view [raw_st.VkPushConstantRange],
+    ) -> raw_h.VkPipelineLayout fails vk_err.VkError {
+        let sl_p = copy_slice_to_c(set_layouts)?
+        defer free_addr(CPtr.to_addr(sl_p))
+        let pr_p = copy_slice_to_c(push_ranges)?
+        defer free_addr(CPtr.to_addr(pr_p))
+        let ci = raw_st.VkPipelineLayoutCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            setLayoutCount: u32.trunc(Slice.len(set_layouts)),
+            pSetLayouts: CPtr.to_addr(sl_p),
+            pushConstantRangeCount: u32.trunc(Slice.len(push_ranges)),
+            pPushConstantRanges: CPtr.to_addr(pr_p),
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_l = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_l))
+        let r = trust("vkCreatePipelineLayout creates pipeline layout") {
+            d.fns.vkCreatePipelineLayout(dev, CPtr.from_addr.[raw_st.VkPipelineLayoutCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_l)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_l) }
+    }
+
+    pub fn destroy_pipeline_layout(in d: DeviceDispatch, dev: raw_h.VkDevice, layout: raw_h.VkPipelineLayout) {
+        if (layout != 0u64) and (!CFn.is_null(d.fns.vkDestroyPipelineLayout)) {
+            trust("vkDestroyPipelineLayout destroys pipeline layout") {
+                d.fns.vkDestroyPipelineLayout(dev, layout, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_compute_pipeline(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        layout: raw_h.VkPipelineLayout,
+        shader_mod: raw_h.VkShaderModule,
+        entry_point: Str,
+    ) -> raw_h.VkPipeline fails vk_err.VkError {
+        let entry_c = make_cstr_alloc(entry_point)?
+        defer free_addr(CPtr.to_addr(entry_c))
+        let stage = raw_st.VkPipelineShaderStageCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            stage: raw_en.VK_SHADER_STAGE_COMPUTE_BIT,
+            vk_module: shader_mod,
+            pName: CPtr.to_addr(entry_c),
+            pSpecializationInfo: 0u64,
+        }
+        let ci = raw_st.VkComputePipelineCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            stage: stage,
+            layout: layout,
+            basePipelineHandle: 0u64,
+            basePipelineIndex: -1,
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_p = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        let r = trust("vkCreateComputePipelines creates compute pipeline") {
+            d.fns.vkCreateComputePipelines(
+                dev,
+                0u64,
+                1u32,
+                CPtr.from_addr.[raw_st.VkComputePipelineCreateInfo](CPtr.to_addr(ci_p)),
+                CPtr.null.[()](),
+                out_p,
+            )
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn create_graphics_pipeline(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        layout: raw_h.VkPipelineLayout,
+        vert_mod: raw_h.VkShaderModule,
+        vert_entry: Str,
+        frag_mod: raw_h.VkShaderModule,
+        frag_entry: Str,
+        color_formats: view [i32],
+        depth_format: i32,
+        vertex_bindings: view [raw_st.VkVertexInputBindingDescription],
+        vertex_attrs: view [raw_st.VkVertexInputAttributeDescription],
+        topology: i32,
+        polygon_mode: i32,
+        cull_mode: u32,
+        front_face: i32,
+        depth_test: bool,
+        depth_write: bool,
+        depth_compare_op: i32,
+        blend_attachments: view [raw_st.VkPipelineColorBlendAttachmentState],
+    ) -> raw_h.VkPipeline fails vk_err.VkError {
+        let ventry_c = make_cstr_alloc(vert_entry)?
+        defer free_addr(CPtr.to_addr(ventry_c))
+        let fentry_c = make_cstr_alloc(frag_entry)?
+        defer free_addr(CPtr.to_addr(fentry_c))
+
+        let stages_arr = alloc_zeroed.[raw_st.VkPipelineShaderStageCreateInfo](2usize)?
+        defer free_addr(CPtr.to_addr(stages_arr))
+        let vstage = raw_st.VkPipelineShaderStageCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            stage: raw_en.VK_SHADER_STAGE_VERTEX_BIT,
+            vk_module: vert_mod,
+            pName: CPtr.to_addr(ventry_c),
+            pSpecializationInfo: 0u64,
+        }
+        let fstage = raw_st.VkPipelineShaderStageCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            stage: raw_en.VK_SHADER_STAGE_FRAGMENT_BIT,
+            vk_module: frag_mod,
+            pName: CPtr.to_addr(fentry_c),
+            pSpecializationInfo: 0u64,
+        }
+        trust("write shader stage create infos") {
+            CPtr.write(stages_arr, vstage)
+            CPtr.write(CPtr.add(stages_arr, 1usize), fstage)
+        }
+
+        let vb_p = copy_slice_to_c(vertex_bindings)?
+        defer free_addr(CPtr.to_addr(vb_p))
+        let va_p = copy_slice_to_c(vertex_attrs)?
+        defer free_addr(CPtr.to_addr(va_p))
+        let vi_p = alloc_one(raw_st.VkPipelineVertexInputStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            vertexBindingDescriptionCount: u32.trunc(Slice.len(vertex_bindings)),
+            pVertexBindingDescriptions: CPtr.to_addr(vb_p),
+            vertexAttributeDescriptionCount: u32.trunc(Slice.len(vertex_attrs)),
+            pVertexAttributeDescriptions: CPtr.to_addr(va_p),
+        })?
+        defer free_addr(CPtr.to_addr(vi_p))
+
+        let ia_p = alloc_one(raw_st.VkPipelineInputAssemblyStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            topology: topology,
+            primitiveRestartEnable: raw_const.VK_FALSE,
+        })?
+        defer free_addr(CPtr.to_addr(ia_p))
+
+        let vp_p = alloc_one(raw_st.VkPipelineViewportStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            viewportCount: 1u32,
+            pViewports: 0u64,
+            scissorCount: 1u32,
+            pScissors: 0u64,
+        })?
+        defer free_addr(CPtr.to_addr(vp_p))
+
+        let rs_p = alloc_one(raw_st.VkPipelineRasterizationStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            depthClampEnable: raw_const.VK_FALSE,
+            rasterizerDiscardEnable: raw_const.VK_FALSE,
+            polygonMode: polygon_mode,
+            cullMode: cull_mode,
+            frontFace: front_face,
+            depthBiasEnable: raw_const.VK_FALSE,
+            depthBiasConstantFactor: 0.0f32,
+            depthBiasClamp: 0.0f32,
+            depthBiasSlopeFactor: 0.0f32,
+            lineWidth: 1.0f32,
+        })?
+        defer free_addr(CPtr.to_addr(rs_p))
+
+        let ms_p = alloc_one(raw_st.VkPipelineMultisampleStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            rasterizationSamples: raw_en.VK_SAMPLE_COUNT_1_BIT,
+            sampleShadingEnable: raw_const.VK_FALSE,
+            minSampleShading: 1.0f32,
+            pSampleMask: 0u64,
+            alphaToCoverageEnable: raw_const.VK_FALSE,
+            alphaToOneEnable: raw_const.VK_FALSE,
+        })?
+        defer free_addr(CPtr.to_addr(ms_p))
+
+        let ds_p = alloc_one(raw_st.VkPipelineDepthStencilStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            depthTestEnable: if depth_test { raw_const.VK_TRUE } else { raw_const.VK_FALSE },
+            depthWriteEnable: if depth_write { raw_const.VK_TRUE } else { raw_const.VK_FALSE },
+            depthCompareOp: depth_compare_op,
+            depthBoundsTestEnable: raw_const.VK_FALSE,
+            stencilTestEnable: raw_const.VK_FALSE,
+            front: raw_st.VkStencilOpState.{ ..zeroed },
+            back: raw_st.VkStencilOpState.{ ..zeroed },
+            minDepthBounds: 0.0f32,
+            maxDepthBounds: 1.0f32,
+        })?
+        defer free_addr(CPtr.to_addr(ds_p))
+
+        let ba_p = copy_slice_to_c(blend_attachments)?
+        defer free_addr(CPtr.to_addr(ba_p))
+        let cb_p = alloc_one(raw_st.VkPipelineColorBlendStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            logicOpEnable: raw_const.VK_FALSE,
+            logicOp: raw_en.VK_LOGIC_OP_COPY,
+            attachmentCount: u32.trunc(Slice.len(blend_attachments)),
+            pAttachments: CPtr.to_addr(ba_p),
+            blendConstants: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        })?
+        defer free_addr(CPtr.to_addr(cb_p))
+
+        let dyn_states: [i32; 2] = [raw_en.VK_DYNAMIC_STATE_VIEWPORT, raw_en.VK_DYNAMIC_STATE_SCISSOR]
+        let dyn_st_p = copy_slice_to_c(Slice.as_view(dyn_states))?
+        defer free_addr(CPtr.to_addr(dyn_st_p))
+        let dyn_p = alloc_one(raw_st.VkPipelineDynamicStateCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            dynamicStateCount: 2u32,
+            pDynamicStates: CPtr.to_addr(dyn_st_p),
+        })?
+        defer free_addr(CPtr.to_addr(dyn_p))
+
+        let cf_p = copy_slice_to_c(color_formats)?
+        defer free_addr(CPtr.to_addr(cf_p))
+        let ren_p = alloc_one(raw_st.VkPipelineRenderingCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            pNext: 0u64,
+            viewMask: 0u32,
+            colorAttachmentCount: u32.trunc(Slice.len(color_formats)),
+            pColorAttachmentFormats: CPtr.to_addr(cf_p),
+            depthAttachmentFormat: depth_format,
+            stencilAttachmentFormat: raw_en.VK_FORMAT_UNDEFINED,
+        })?
+        defer free_addr(CPtr.to_addr(ren_p))
+
+        let gpci = raw_st.VkGraphicsPipelineCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            pNext: CPtr.to_addr(ren_p),
+            flags: 0u32,
+            stageCount: 2u32,
+            pStages: CPtr.to_addr(stages_arr),
+            pVertexInputState: CPtr.to_addr(vi_p),
+            pInputAssemblyState: CPtr.to_addr(ia_p),
+            pTessellationState: 0u64,
+            pViewportState: CPtr.to_addr(vp_p),
+            pRasterizationState: CPtr.to_addr(rs_p),
+            pMultisampleState: CPtr.to_addr(ms_p),
+            pDepthStencilState: CPtr.to_addr(ds_p),
+            pColorBlendState: CPtr.to_addr(cb_p),
+            pDynamicState: CPtr.to_addr(dyn_p),
+            layout: layout,
+            renderPass: 0u64,
+            subpass: 0u32,
+            basePipelineHandle: 0u64,
+            basePipelineIndex: -1,
+        }
+        let gpci_p = alloc_one(gpci)?
+        defer free_addr(CPtr.to_addr(gpci_p))
+        let out_p = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        let r = trust("vkCreateGraphicsPipelines creates dynamic-rendering graphics pipeline") {
+            d.fns.vkCreateGraphicsPipelines(
+                dev,
+                0u64,
+                1u32,
+                CPtr.from_addr.[raw_st.VkGraphicsPipelineCreateInfo](CPtr.to_addr(gpci_p)),
+                CPtr.null.[()](),
+                out_p,
+            )
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn destroy_pipeline(in d: DeviceDispatch, dev: raw_h.VkDevice, pipe: raw_h.VkPipeline) {
+        if (pipe != 0u64) and (!CFn.is_null(d.fns.vkDestroyPipeline)) {
+            trust("vkDestroyPipeline destroys pipeline") {
+                d.fns.vkDestroyPipeline(dev, pipe, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn create_fence(in d: DeviceDispatch, dev: raw_h.VkDevice, signaled: bool) -> raw_h.VkFence fails vk_err.VkError {
+        let ci = raw_st.VkFenceCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            pNext: 0u64,
+            flags: if signaled { raw_en.VK_FENCE_CREATE_SIGNALED_BIT } else { 0u32 },
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_f = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_f))
+        let r = trust("vkCreateFence creates fence") {
+            d.fns.vkCreateFence(dev, CPtr.from_addr.[raw_st.VkFenceCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_f)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_f) }
+    }
+
+    pub fn destroy_fence(in d: DeviceDispatch, dev: raw_h.VkDevice, fence: raw_h.VkFence) {
+        if (fence != 0u64) and (!CFn.is_null(d.fns.vkDestroyFence)) {
+            trust("vkDestroyFence destroys fence") {
+                d.fns.vkDestroyFence(dev, fence, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn wait_for_fence(in d: DeviceDispatch, dev: raw_h.VkDevice, fence: raw_h.VkFence, timeout_ns: u64) fails vk_err.VkError {
+        let f_p = alloc_one(fence)?
+        defer free_addr(CPtr.to_addr(f_p))
+        let r = trust("vkWaitForFences waits on fence") {
+            d.fns.vkWaitForFences(dev, 1u32, CPtr.from_addr.[u64](CPtr.to_addr(f_p)), raw_const.VK_TRUE, timeout_ns)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn reset_fence(in d: DeviceDispatch, dev: raw_h.VkDevice, fence: raw_h.VkFence) fails vk_err.VkError {
+        let f_p = alloc_one(fence)?
+        defer free_addr(CPtr.to_addr(f_p))
+        let r = trust("vkResetFences resets fence") {
+            d.fns.vkResetFences(dev, 1u32, CPtr.from_addr.[u64](CPtr.to_addr(f_p)))
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn get_fence_status(in d: DeviceDispatch, dev: raw_h.VkDevice, fence: raw_h.VkFence) -> bool fails vk_err.VkError {
+        let r = trust("vkGetFenceStatus polls fence status") {
+            d.fns.vkGetFenceStatus(dev, fence)
+        }
+        if r == raw_en.VK_SUCCESS {
+            return true
+        }
+        if r == raw_en.VK_NOT_READY {
+            return false
+        }
+        fail vk_err.VkError.from_result(r)
+    }
+
+    pub fn create_semaphore(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        is_timeline: bool,
+        initial_value: u64,
+        export_handle_types: u32,
+    ) -> raw_h.VkSemaphore fails vk_err.VkError {
+        let exp_p = if export_handle_types != 0u32 {
+            alloc_one(raw_st.VkExportSemaphoreCreateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                pNext: 0u64,
+                handleTypes: export_handle_types,
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkExportSemaphoreCreateInfo]()
+        }
+        defer free_addr(CPtr.to_addr(exp_p))
+
+        let tl_p = if is_timeline {
+            alloc_one(raw_st.VkSemaphoreTypeCreateInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                pNext: CPtr.to_addr(exp_p),
+                semaphoreType: raw_en.VK_SEMAPHORE_TYPE_TIMELINE,
+                initialValue: initial_value,
+            })?
+        } else {
+            CPtr.null.[mut raw_st.VkSemaphoreTypeCreateInfo]()
+        }
+        defer free_addr(CPtr.to_addr(tl_p))
+
+        let pnext = if !CPtr.is_null(tl_p) { CPtr.to_addr(tl_p) } else { CPtr.to_addr(exp_p) }
+        let ci = raw_st.VkSemaphoreCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            pNext: pnext,
+            flags: 0u32,
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_s = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_s))
+        let r = trust("vkCreateSemaphore creates semaphore") {
+            d.fns.vkCreateSemaphore(dev, CPtr.from_addr.[raw_st.VkSemaphoreCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_s)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_s) }
+    }
+
+    pub fn destroy_semaphore(in d: DeviceDispatch, dev: raw_h.VkDevice, sem: raw_h.VkSemaphore) {
+        if (sem != 0u64) and (!CFn.is_null(d.fns.vkDestroySemaphore)) {
+            trust("vkDestroySemaphore destroys semaphore") {
+                d.fns.vkDestroySemaphore(dev, sem, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_semaphore_fd(in d: DeviceDispatch, dev: raw_h.VkDevice, sem: raw_h.VkSemaphore, handle_type: u32) -> i32 needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetSemaphoreFdKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetSemaphoreFdKHR"))
+        }
+        let gi = raw_st.VkSemaphoreGetFdInfoKHR.{
+            sType: raw_en.VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            pNext: 0u64,
+            semaphore: sem,
+            handleType: handle_type,
+        }
+        let gi_p = alloc_one(gi)?
+        defer free_addr(CPtr.to_addr(gi_p))
+        let out_fd = alloc_zeroed.[i32](1usize)?
+        defer free_addr(CPtr.to_addr(out_fd))
+        let r = trust("vkGetSemaphoreFdKHR exports semaphore FD") {
+            d.fns.vkGetSemaphoreFdKHR(dev, CPtr.from_addr.[raw_st.VkSemaphoreGetFdInfoKHR](CPtr.to_addr(gi_p)), out_fd)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_fd) }
+    }
+
+    pub fn create_command_pool(in d: DeviceDispatch, dev: raw_h.VkDevice, queue_family: u32, flags: u32) -> raw_h.VkCommandPool fails vk_err.VkError {
+        let ci = raw_st.VkCommandPoolCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            pNext: 0u64,
+            flags: flags,
+            queueFamilyIndex: queue_family,
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_p = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_p))
+        let r = trust("vkCreateCommandPool creates command pool") {
+            d.fns.vkCreateCommandPool(dev, CPtr.from_addr.[raw_st.VkCommandPoolCreateInfo](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_p)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_p) }
+    }
+
+    pub fn destroy_command_pool(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkCommandPool) {
+        if (pool != 0u64) and (!CFn.is_null(d.fns.vkDestroyCommandPool)) {
+            trust("vkDestroyCommandPool destroys command pool") {
+                d.fns.vkDestroyCommandPool(dev, pool, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn reset_command_pool(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkCommandPool, flags: u32) fails vk_err.VkError {
+        let r = trust("vkResetCommandPool resets command pool") {
+            d.fns.vkResetCommandPool(dev, pool, flags)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn allocate_command_buffer(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkCommandPool) -> raw_h.VkCommandBuffer fails vk_err.VkError {
+        let ai = raw_st.VkCommandBufferAllocateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            pNext: 0u64,
+            commandPool: pool,
+            level: raw_en.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            commandBufferCount: 1u32,
+        }
+        let ai_p = alloc_one(ai)?
+        defer free_addr(CPtr.to_addr(ai_p))
+        let out_c = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_c))
+        let r = trust("vkAllocateCommandBuffers allocates primary command buffer") {
+            d.fns.vkAllocateCommandBuffers(dev, CPtr.from_addr.[raw_st.VkCommandBufferAllocateInfo](CPtr.to_addr(ai_p)), out_c)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_c) }
+    }
+
+    pub fn free_command_buffer(in d: DeviceDispatch, dev: raw_h.VkDevice, pool: raw_h.VkCommandPool, cmd: raw_h.VkCommandBuffer) {
+        if (cmd != 0u64) and (!CFn.is_null(d.fns.vkFreeCommandBuffers)) {
+            let p = alloc_one(cmd) catch |_| {
+                return
+            }
+            defer free_addr(CPtr.to_addr(p))
+            trust("vkFreeCommandBuffers frees command buffer") {
+                d.fns.vkFreeCommandBuffers(dev, pool, 1u32, CPtr.from_addr.[u64](CPtr.to_addr(p)))
+            }
+        }
+    }
+
+    pub fn reset_command_buffer(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, flags: u32) fails vk_err.VkError {
+        let r = trust("vkResetCommandBuffer resets command buffer") {
+            d.fns.vkResetCommandBuffer(cmd, flags)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn begin_command_buffer(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, flags: u32) fails vk_err.VkError {
+        let bi = raw_st.VkCommandBufferBeginInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            pNext: 0u64,
+            flags: flags,
+            pInheritanceInfo: 0u64,
+        }
+        let bi_p = alloc_one(bi)?
+        defer free_addr(CPtr.to_addr(bi_p))
+        let r = trust("vkBeginCommandBuffer begins command recording") {
+            d.fns.vkBeginCommandBuffer(cmd, CPtr.from_addr.[raw_st.VkCommandBufferBeginInfo](CPtr.to_addr(bi_p)))
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn end_command_buffer(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer) fails vk_err.VkError {
+        let r = trust("vkEndCommandBuffer ends command recording") {
+            d.fns.vkEndCommandBuffer(cmd)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn cmd_pipeline_barrier2_image(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        barrier: raw_st.VkImageMemoryBarrier2,
+    ) fails vk_err.VkError {
+        if !CFn.is_null(d.fns.vkCmdPipelineBarrier2) {
+            let b_p = alloc_one(barrier)?
+            defer free_addr(CPtr.to_addr(b_p))
+            let dep = raw_st.VkDependencyInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                pNext: 0u64,
+                dependencyFlags: 0u32,
+                memoryBarrierCount: 0u32,
+                pMemoryBarriers: 0u64,
+                bufferMemoryBarrierCount: 0u32,
+                pBufferMemoryBarriers: 0u64,
+                imageMemoryBarrierCount: 1u32,
+                pImageMemoryBarriers: CPtr.to_addr(b_p),
+            }
+            let dep_p = alloc_one(dep)?
+            defer free_addr(CPtr.to_addr(dep_p))
+            trust("vkCmdPipelineBarrier2 records sync2 image barrier") {
+                d.fns.vkCmdPipelineBarrier2(cmd, CPtr.from_addr.[raw_st.VkDependencyInfo](CPtr.to_addr(dep_p)))
+            }
+            return
+        }
+        // Fallback to Vulkan 1.0 vkCmdPipelineBarrier with sync2 mask translation.
+        let legacy = raw_st.VkImageMemoryBarrier.{
+            sType: raw_en.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            pNext: 0u64,
+            srcAccessMask: sync2_access_to_legacy(barrier.srcAccessMask),
+            dstAccessMask: sync2_access_to_legacy(barrier.dstAccessMask),
+            oldLayout: barrier.oldLayout,
+            newLayout: barrier.newLayout,
+            srcQueueFamilyIndex: barrier.srcQueueFamilyIndex,
+            dstQueueFamilyIndex: barrier.dstQueueFamilyIndex,
+            image: barrier.image,
+            subresourceRange: barrier.subresourceRange,
+        }
+        let leg_p = alloc_one(legacy)?
+        defer free_addr(CPtr.to_addr(leg_p))
+        let src_st = sync2_stage_to_legacy(barrier.srcStageMask, true)
+        let dst_st = sync2_stage_to_legacy(barrier.dstStageMask, false)
+        trust("vkCmdPipelineBarrier records legacy image barrier") {
+            d.fns.vkCmdPipelineBarrier(
+                cmd,
+                src_st,
+                dst_st,
+                0u32,
+                0u32,
+                CPtr.null.[raw_st.VkMemoryBarrier](),
+                0u32,
+                CPtr.null.[raw_st.VkBufferMemoryBarrier](),
+                1u32,
+                CPtr.from_addr.[raw_st.VkImageMemoryBarrier](CPtr.to_addr(leg_p)),
+            )
+        }
+    }
+
+    pub fn cmd_pipeline_barrier2_buffer(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        barrier: raw_st.VkBufferMemoryBarrier2,
+    ) fails vk_err.VkError {
+        if !CFn.is_null(d.fns.vkCmdPipelineBarrier2) {
+            let b_p = alloc_one(barrier)?
+            defer free_addr(CPtr.to_addr(b_p))
+            let dep = raw_st.VkDependencyInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                pNext: 0u64,
+                dependencyFlags: 0u32,
+                memoryBarrierCount: 0u32,
+                pMemoryBarriers: 0u64,
+                bufferMemoryBarrierCount: 1u32,
+                pBufferMemoryBarriers: CPtr.to_addr(b_p),
+                imageMemoryBarrierCount: 0u32,
+                pImageMemoryBarriers: 0u64,
+            }
+            let dep_p = alloc_one(dep)?
+            defer free_addr(CPtr.to_addr(dep_p))
+            trust("vkCmdPipelineBarrier2 records sync2 buffer barrier") {
+                d.fns.vkCmdPipelineBarrier2(cmd, CPtr.from_addr.[raw_st.VkDependencyInfo](CPtr.to_addr(dep_p)))
+            }
+            return
+        }
+        let legacy = raw_st.VkBufferMemoryBarrier.{
+            sType: raw_en.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            pNext: 0u64,
+            srcAccessMask: sync2_access_to_legacy(barrier.srcAccessMask),
+            dstAccessMask: sync2_access_to_legacy(barrier.dstAccessMask),
+            srcQueueFamilyIndex: barrier.srcQueueFamilyIndex,
+            dstQueueFamilyIndex: barrier.dstQueueFamilyIndex,
+            buffer: barrier.buffer,
+            offset: barrier.offset,
+            size: barrier.size,
+        }
+        let leg_p = alloc_one(legacy)?
+        defer free_addr(CPtr.to_addr(leg_p))
+        let src_st = sync2_stage_to_legacy(barrier.srcStageMask, true)
+        let dst_st = sync2_stage_to_legacy(barrier.dstStageMask, false)
+        trust("vkCmdPipelineBarrier records legacy buffer barrier") {
+            d.fns.vkCmdPipelineBarrier(
+                cmd,
+                src_st,
+                dst_st,
+                0u32,
+                0u32,
+                CPtr.null.[raw_st.VkMemoryBarrier](),
+                1u32,
+                CPtr.from_addr.[raw_st.VkBufferMemoryBarrier](CPtr.to_addr(leg_p)),
+                0u32,
+                CPtr.null.[raw_st.VkImageMemoryBarrier](),
+            )
+        }
+    }
+
+    pub fn cmd_begin_rendering(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        render_area: raw_st.VkRect2D,
+        layer_count: u32,
+        color_attachments: view [raw_st.VkRenderingAttachmentInfo],
+        has_depth: bool,
+        depth_attachment: raw_st.VkRenderingAttachmentInfo,
+    ) needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkCmdBeginRendering) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCmdBeginRendering"))
+        }
+        let ca_p = copy_slice_to_c(color_attachments)?
+        defer free_addr(CPtr.to_addr(ca_p))
+        let da_p = if has_depth {
+            alloc_one(depth_attachment)?
+        } else {
+            CPtr.null.[mut raw_st.VkRenderingAttachmentInfo]()
+        }
+        defer free_addr(CPtr.to_addr(da_p))
+        let ri = raw_st.VkRenderingInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_RENDERING_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            renderArea: render_area,
+            layerCount: layer_count,
+            viewMask: 0u32,
+            colorAttachmentCount: u32.trunc(Slice.len(color_attachments)),
+            pColorAttachments: CPtr.to_addr(ca_p),
+            pDepthAttachment: CPtr.to_addr(da_p),
+            pStencilAttachment: 0u64,
+        }
+        let ri_p = alloc_one(ri)?
+        defer free_addr(CPtr.to_addr(ri_p))
+        trust("vkCmdBeginRendering begins dynamic rendering pass") {
+            d.fns.vkCmdBeginRendering(cmd, CPtr.from_addr.[raw_st.VkRenderingInfo](CPtr.to_addr(ri_p)))
+        }
+    }
+
+    pub fn cmd_end_rendering(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer) needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkCmdEndRendering) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCmdEndRendering"))
+        }
+        trust("vkCmdEndRendering ends dynamic rendering pass") {
+            d.fns.vkCmdEndRendering(cmd)
+        }
+    }
+
+    pub fn cmd_bind_pipeline(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, bind_point: i32, pipe: raw_h.VkPipeline) {
+        trust("vkCmdBindPipeline binds pipeline") {
+            d.fns.vkCmdBindPipeline(cmd, bind_point, pipe)
+        }
+    }
+
+    pub fn cmd_bind_descriptor_sets(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        bind_point: i32,
+        layout: raw_h.VkPipelineLayout,
+        first_set: u32,
+        sets: view [u64],
+    ) fails vk_err.VkError {
+        if Slice.len(sets) == 0usize {
+            return
+        }
+        let s_p = copy_slice_to_c(sets)?
+        defer free_addr(CPtr.to_addr(s_p))
+        trust("vkCmdBindDescriptorSets binds descriptor sets") {
+            d.fns.vkCmdBindDescriptorSets(
+                cmd,
+                bind_point,
+                layout,
+                first_set,
+                u32.trunc(Slice.len(sets)),
+                CPtr.from_addr.[u64](CPtr.to_addr(s_p)),
+                0u32,
+                CPtr.null.[u32](),
+            )
+        }
+    }
+
+    pub fn cmd_bind_vertex_buffers(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        first_binding: u32,
+        buffers: view [u64],
+        offsets: view [u64],
+    ) needs Alloc fails vk_err.VkError {
+        if Slice.len(buffers) != Slice.len(offsets) {
+            fail vk_err.VkError.InvalidArgument(String.from_str("vertex buffer and offset slices must have equal length"))
+        }
+        if Slice.len(buffers) == 0usize {
+            return
+        }
+        let b_p = copy_slice_to_c(buffers)?
+        defer free_addr(CPtr.to_addr(b_p))
+        let o_p = copy_slice_to_c(offsets)?
+        defer free_addr(CPtr.to_addr(o_p))
+        trust("vkCmdBindVertexBuffers binds vertex buffers") {
+            d.fns.vkCmdBindVertexBuffers(
+                cmd,
+                first_binding,
+                u32.trunc(Slice.len(buffers)),
+                CPtr.from_addr.[u64](CPtr.to_addr(b_p)),
+                CPtr.from_addr.[u64](CPtr.to_addr(o_p)),
+            )
+        }
+    }
+
+    pub fn cmd_bind_index_buffer(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, buffer: raw_h.VkBuffer, offset: u64, index_type: i32) {
+        trust("vkCmdBindIndexBuffer binds index buffer") {
+            d.fns.vkCmdBindIndexBuffer(cmd, buffer, offset, index_type)
+        }
+    }
+
+    pub fn cmd_push_constants(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        layout: raw_h.VkPipelineLayout,
+        stages: u32,
+        offset: u32,
+        data: view [u8],
+    ) fails vk_err.VkError {
+        let n = Slice.len(data)
+        if n == 0usize {
+            return
+        }
+        let raw = alloc_raw(n, 1usize)?
+        defer free_raw(raw)
+        let _ = Sys.raw_copy_to(CPtr.to_addr(raw), data, n)
+        trust("vkCmdPushConstants uploads push constants") {
+            d.fns.vkCmdPushConstants(cmd, layout, stages, offset, u32.trunc(n), CPtr.from_addr.[()](CPtr.to_addr(raw)))
+        }
+    }
+
+    pub fn cmd_set_viewport(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, vp: raw_st.VkViewport) fails vk_err.VkError {
+        let p = alloc_one(vp)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdSetViewport sets dynamic viewport") {
+            d.fns.vkCmdSetViewport(cmd, 0u32, 1u32, CPtr.from_addr.[raw_st.VkViewport](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn cmd_set_scissor(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, rect: raw_st.VkRect2D) fails vk_err.VkError {
+        let p = alloc_one(rect)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdSetScissor sets dynamic scissor") {
+            d.fns.vkCmdSetScissor(cmd, 0u32, 1u32, CPtr.from_addr.[raw_st.VkRect2D](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn cmd_draw(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        trust("vkCmdDraw issues non-indexed draw call") {
+            d.fns.vkCmdDraw(cmd, vertex_count, instance_count, first_vertex, first_instance)
+        }
+    }
+
+    pub fn cmd_draw_indexed(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        trust("vkCmdDrawIndexed issues indexed draw call") {
+            d.fns.vkCmdDrawIndexed(cmd, index_count, instance_count, first_index, vertex_offset, first_instance)
+        }
+    }
+
+    pub fn cmd_dispatch(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, x: u32, y: u32, z: u32) {
+        trust("vkCmdDispatch dispatches compute workgroups") {
+            d.fns.vkCmdDispatch(cmd, x, y, z)
+        }
+    }
+
+    pub fn cmd_copy_buffer(in d: DeviceDispatch, cmd: raw_h.VkCommandBuffer, src: raw_h.VkBuffer, dst: raw_h.VkBuffer, region: raw_st.VkBufferCopy) fails vk_err.VkError {
+        let p = alloc_one(region)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdCopyBuffer copies buffer region") {
+            d.fns.vkCmdCopyBuffer(cmd, src, dst, 1u32, CPtr.from_addr.[raw_st.VkBufferCopy](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn cmd_copy_buffer_to_image(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        src_buf: raw_h.VkBuffer,
+        dst_img: raw_h.VkImage,
+        dst_layout: i32,
+        region: raw_st.VkBufferImageCopy,
+    ) fails vk_err.VkError {
+        let p = alloc_one(region)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdCopyBufferToImage copies buffer to image") {
+            d.fns.vkCmdCopyBufferToImage(cmd, src_buf, dst_img, dst_layout, 1u32, CPtr.from_addr.[raw_st.VkBufferImageCopy](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn cmd_copy_image_to_buffer(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        src_img: raw_h.VkImage,
+        src_layout: i32,
+        dst_buf: raw_h.VkBuffer,
+        region: raw_st.VkBufferImageCopy,
+    ) fails vk_err.VkError {
+        let p = alloc_one(region)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdCopyImageToBuffer copies image to buffer") {
+            d.fns.vkCmdCopyImageToBuffer(cmd, src_img, src_layout, dst_buf, 1u32, CPtr.from_addr.[raw_st.VkBufferImageCopy](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn cmd_copy_image(
+        in d: DeviceDispatch,
+        cmd: raw_h.VkCommandBuffer,
+        src_img: raw_h.VkImage,
+        src_layout: i32,
+        dst_img: raw_h.VkImage,
+        dst_layout: i32,
+        region: raw_st.VkImageCopy,
+    ) fails vk_err.VkError {
+        let p = alloc_one(region)?
+        defer free_addr(CPtr.to_addr(p))
+        trust("vkCmdCopyImage copies image to image") {
+            d.fns.vkCmdCopyImage(cmd, src_img, src_layout, dst_img, dst_layout, 1u32, CPtr.from_addr.[raw_st.VkImageCopy](CPtr.to_addr(p)))
+        }
+    }
+
+    pub fn queue_submit_single(
+        in d: DeviceDispatch,
+        queue: raw_h.VkQueue,
+        cmd: raw_h.VkCommandBuffer,
+        wait_sem: raw_h.VkSemaphore,
+        wait_stage: u32,
+        signal_sem: raw_h.VkSemaphore,
+        fence: raw_h.VkFence,
+    ) fails vk_err.VkError {
+        let cmd_p = alloc_one(cmd)?
+        defer free_addr(CPtr.to_addr(cmd_p))
+        let ws_p = if wait_sem != 0u64 { alloc_one(wait_sem)? } else { CPtr.null.[mut u64]() }
+        defer free_addr(CPtr.to_addr(ws_p))
+        let wst_p = if wait_sem != 0u64 { alloc_one(wait_stage)? } else { CPtr.null.[mut u32]() }
+        defer free_addr(CPtr.to_addr(wst_p))
+        let ss_p = if signal_sem != 0u64 { alloc_one(signal_sem)? } else { CPtr.null.[mut u64]() }
+        defer free_addr(CPtr.to_addr(ss_p))
+        let si = raw_st.VkSubmitInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            pNext: 0u64,
+            waitSemaphoreCount: if wait_sem != 0u64 { 1u32 } else { 0u32 },
+            pWaitSemaphores: CPtr.to_addr(ws_p),
+            pWaitDstStageMask: CPtr.to_addr(wst_p),
+            commandBufferCount: 1u32,
+            pCommandBuffers: CPtr.to_addr(cmd_p),
+            signalSemaphoreCount: if signal_sem != 0u64 { 1u32 } else { 0u32 },
+            pSignalSemaphores: CPtr.to_addr(ss_p),
+        }
+        let si_p = alloc_one(si)?
+        defer free_addr(CPtr.to_addr(si_p))
+        let r = trust("vkQueueSubmit submits command buffer") {
+            d.fns.vkQueueSubmit(queue, 1u32, CPtr.from_addr.[raw_st.VkSubmitInfo](CPtr.to_addr(si_p)), fence)
+        }
+        vk_err.VkError.check(r)?
+    }
+
+    pub fn create_swapchain(in d: DeviceDispatch, dev: raw_h.VkDevice, ci: raw_st.VkSwapchainCreateInfoKHR) -> raw_h.VkSwapchainKHR needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkCreateSwapchainKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkCreateSwapchainKHR"))
+        }
+        let ci_p = alloc_one(ci)?
+        defer free_addr(CPtr.to_addr(ci_p))
+        let out_sc = alloc_zeroed.[u64](1usize)?
+        defer free_addr(CPtr.to_addr(out_sc))
+        let r = trust("vkCreateSwapchainKHR creates swapchain") {
+            d.fns.vkCreateSwapchainKHR(dev, CPtr.from_addr.[raw_st.VkSwapchainCreateInfoKHR](CPtr.to_addr(ci_p)), CPtr.null.[()](), out_sc)
+        }
+        vk_err.VkError.check(r)?
+        trust("read out value from calloc slot") { CPtr.read(out_sc) }
+    }
+
+    pub fn destroy_swapchain(in d: DeviceDispatch, dev: raw_h.VkDevice, sc: raw_h.VkSwapchainKHR) {
+        if (sc != 0u64) and (!CFn.is_null(d.fns.vkDestroySwapchainKHR)) {
+            trust("vkDestroySwapchainKHR destroys swapchain") {
+                d.fns.vkDestroySwapchainKHR(dev, sc, CPtr.null.[()]())
+            }
+        }
+    }
+
+    pub fn get_swapchain_images(in d: DeviceDispatch, dev: raw_h.VkDevice, sc: raw_h.VkSwapchainKHR) -> Vec[raw_h.VkImage] needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkGetSwapchainImagesKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkGetSwapchainImagesKHR"))
+        }
+        let count_p = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(count_p))
+        let r0 = trust("vkGetSwapchainImagesKHR count query") {
+            d.fns.vkGetSwapchainImagesKHR(dev, sc, count_p, CPtr.null.[mut u64]())
+        }
+        vk_err.VkError.check(r0)?
+        let count = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        if count == 0usize {
+            return Vec.[u64].new()
+        }
+        let buf = alloc_zeroed.[u64](count)?
+        defer free_addr(CPtr.to_addr(buf))
+        let r1 = trust("vkGetSwapchainImagesKHR fill query") {
+            d.fns.vkGetSwapchainImagesKHR(dev, sc, count_p, buf)
+        }
+        if (r1 != raw_en.VK_SUCCESS) and (r1 != raw_en.VK_INCOMPLETE) {
+            fail vk_err.VkError.from_result(r1)
+        }
+        let got = usize.from(trust("read out value from calloc slot") { CPtr.read(count_p) })
+        read_slice_from_c.[u64](buf, if got < count { got } else { count })
+    }
+
+    pub fn acquire_next_image(
+        in d: DeviceDispatch,
+        dev: raw_h.VkDevice,
+        sc: raw_h.VkSwapchainKHR,
+        timeout_ns: u64,
+        sem: raw_h.VkSemaphore,
+        fence: raw_h.VkFence,
+    ) -> (u32, bool) needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkAcquireNextImageKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkAcquireNextImageKHR"))
+        }
+        let out_idx = alloc_zeroed.[u32](1usize)?
+        defer free_addr(CPtr.to_addr(out_idx))
+        let r = trust("vkAcquireNextImageKHR acquires swapchain image index") {
+            d.fns.vkAcquireNextImageKHR(dev, sc, timeout_ns, sem, fence, out_idx)
+        }
+        let suboptimal = vk_err.VkError.check_suboptimal(r)?
+        (trust("read out value from calloc slot") { CPtr.read(out_idx) }, suboptimal)
+    }
+
+    pub fn queue_present(
+        in d: DeviceDispatch,
+        queue: raw_h.VkQueue,
+        swapchain: raw_h.VkSwapchainKHR,
+        image_index: u32,
+        wait_sem: raw_h.VkSemaphore,
+    ) -> bool needs Alloc fails vk_err.VkError {
+        if CFn.is_null(d.fns.vkQueuePresentKHR) {
+            fail vk_err.VkError.MissingSymbol(String.from_str("vkQueuePresentKHR"))
+        }
+        let sc_p = alloc_one(swapchain)?
+        defer free_addr(CPtr.to_addr(sc_p))
+        let idx_p = alloc_one(image_index)?
+        defer free_addr(CPtr.to_addr(idx_p))
+        let ws_p = if wait_sem != 0u64 { alloc_one(wait_sem)? } else { CPtr.null.[mut u64]() }
+        defer free_addr(CPtr.to_addr(ws_p))
+        let pi = raw_st.VkPresentInfoKHR.{
+            sType: raw_en.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            pNext: 0u64,
+            waitSemaphoreCount: if wait_sem != 0u64 { 1u32 } else { 0u32 },
+            pWaitSemaphores: CPtr.to_addr(ws_p),
+            swapchainCount: 1u32,
+            pSwapchains: CPtr.to_addr(sc_p),
+            pImageIndices: CPtr.to_addr(idx_p),
+            pResults: 0u64,
+        }
+        let pi_p = alloc_one(pi)?
+        defer free_addr(CPtr.to_addr(pi_p))
+        let r = trust("vkQueuePresentKHR presents swapchain image") {
+            d.fns.vkQueuePresentKHR(queue, CPtr.from_addr.[raw_st.VkPresentInfoKHR](CPtr.to_addr(pi_p)))
+        }
+        vk_err.VkError.check_suboptimal(r)?
+    }
+}
+
+// Translates a Vulkan 1.3 synchronization2 stage mask into a valid Vulkan 1.0 stage mask.
+pub fn sync2_stage_to_legacy(stage2: u64, is_src: bool) -> u32 {
+    // Preserve core Vulkan 1.0 stage bits (bits 0..16: TOP_OF_PIPE through ALL_COMMANDS).
+    var out = u32.trunc(stage2 & 0x0001_FFFFu64)
+    let xfer_bits = raw_en.VK_PIPELINE_STAGE_2_COPY_BIT |
+    raw_en.VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+    raw_en.VK_PIPELINE_STAGE_2_BLIT_BIT |
+    raw_en.VK_PIPELINE_STAGE_2_CLEAR_BIT
+    if (stage2 & xfer_bits) != 0u64 {
+        out = out | raw_en.VK_PIPELINE_STAGE_TRANSFER_BIT
+    }
+    let vi_bits = raw_en.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+    raw_en.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT
+    if (stage2 & vi_bits) != 0u64 {
+        out = out | raw_en.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+    }
+    if (stage2 & raw_en.VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) != 0u64 {
+        out = out | raw_en.VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
+    }
+    if out == 0u32 {
+        return if is_src { raw_en.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT } else { raw_en.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT }
+    }
+    out
+}
+
+// Translates a Vulkan 1.3 synchronization2 access mask into a valid Vulkan 1.0 access mask.
+pub fn sync2_access_to_legacy(access2: u64) -> u32 {
+    // Preserve core Vulkan 1.0 access bits (bits 0..16: INDIRECT_COMMAND_READ through MEMORY_WRITE).
+    var out = u32.trunc(access2 & 0x0001_FFFFu64)
+    let sr_bits = raw_en.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+    raw_en.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+    if (access2 & sr_bits) != 0u64 {
+        out = out | raw_en.VK_ACCESS_SHADER_READ_BIT
+    }
+    if (access2 & raw_en.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) != 0u64 {
+        out = out | raw_en.VK_ACCESS_SHADER_WRITE_BIT
+    }
+    out
+}
+
+test "dispatch sync2 to legacy mask translation null guards and vertex buffer validation" {
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_NONE, true) == raw_en.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_NONE, false) == raw_en.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_COPY_BIT, true) == raw_en.VK_PIPELINE_STAGE_TRANSFER_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_BLIT_BIT | raw_en.VK_PIPELINE_STAGE_2_CLEAR_BIT, false) == raw_en.VK_PIPELINE_STAGE_TRANSFER_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, true) == raw_en.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, true) == raw_en.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, true) == raw_en.VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+    assert(sync2_stage_to_legacy(raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, false) == raw_en.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+    assert(sync2_access_to_legacy(raw_en.VK_ACCESS_2_NONE) == 0u32)
+    assert(sync2_access_to_legacy(raw_en.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) == raw_en.VK_ACCESS_SHADER_READ_BIT)
+    assert(sync2_access_to_legacy(raw_en.VK_ACCESS_2_SHADER_STORAGE_READ_BIT) == raw_en.VK_ACCESS_SHADER_READ_BIT)
+    assert(sync2_access_to_legacy(raw_en.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) == raw_en.VK_ACCESS_SHADER_WRITE_BIT)
+    assert(
+        sync2_access_to_legacy(raw_en.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) ==
+        (raw_en.VK_ACCESS_SHADER_READ_BIT | raw_en.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+    )
+
+    // Destructors on an empty dispatch must no-op safely without null CFn traps.
+    let empty_d = DeviceDispatch.empty()
+    DeviceDispatch.destroy_buffer(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_image(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_image_view(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_sampler(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_shader_module(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_pipeline(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_fence(in empty_d, 1u64, 2u64)
+    DeviceDispatch.destroy_semaphore(in empty_d, 1u64, 2u64)
+    DeviceDispatch.free_memory(in empty_d, 1u64, 2u64)
+    DeviceDispatch.unmap_memory(in empty_d, 1u64, 2u64)
+    DeviceDispatch.free_command_buffer(in empty_d, 1u64, 2u64, 3u64)
+
+    // Empty slices on cmd_bind_vertex_buffers and cmd_bind_descriptor_sets must no-op cleanly.
+    let empty_u64 = Vec.[u64].new()
+    DeviceDispatch.cmd_bind_descriptor_sets(in empty_d, 1u64, 0, 1u64, 0u32, Vec.as_slice(empty_u64)) catch |_| {
+        assert(false)
+    }
+    DeviceDispatch.cmd_bind_vertex_buffers(in empty_d, 1u64, 0u32, Vec.as_slice(empty_u64), Vec.as_slice(empty_u64)) catch |_| {
+        assert(false)
+    }
+
+    // Mismatched lengths on cmd_bind_vertex_buffers must fail with InvalidArgument.
+    let one_buf: [u64; 1] = [10u64]
+    var saw_mismatch = false
+    DeviceDispatch.cmd_bind_vertex_buffers(in empty_d, 1u64, 0u32, Slice.as_view(one_buf), Vec.as_slice(empty_u64)) catch |e| {
+        match e {
+            .InvalidArgument(_) => {
+                saw_mismatch = true
+            }
+            _ => {}
+        }
+    }
+    assert(saw_mismatch)
+}

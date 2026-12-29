@@ -34,7 +34,8 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-wayland/tools/scanner/` | Pure-Stria Wayland XML protocol scanner built on `stria-xml` |
 | `stria-wayland/examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
 | `stria-codecs/` | Placeholder package for pure-Stria codecs |
-| `stria-vulkan/` | Placeholder package for pure-Stria Vulkan loader and rendering helpers |
+| `stria-vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless offscreen rendering |
+| `stria-vulkan/tools/vk_scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `stria-xml` |
 | `stria-audio/` | Placeholder package for lock-free real-time PCM audio |
 | `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
 
@@ -50,17 +51,21 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-xml
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland/tools/scanner
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-vulkan
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-vulkan/tools/vk_scanner
 ```
 
-Build the pure-Stria Wayland protocol scanner and check generated protocol bindings against installed XML files:
+Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:
 
 ```sh
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/tools/scanner -o /tmp/stria_wayland_scanner
 /tmp/stria_wayland_scanner --check --out-dir stria-wayland/src/protocol
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/tools/vk_scanner -o /tmp/stria_vk_scanner
+/tmp/stria_vk_scanner --check --out-dir stria-vulkan/src/raw
 ```
 
 ## Rules
 
-- Do not edit files under `stria-wayland/src/protocol/` by hand. Update `stria-wayland/tools/scanner/` and run the
-  compiled scanner binary to regenerate them.
+- Do not edit files under `stria-wayland/src/protocol/` or `stria-vulkan/src/raw/` by hand. Update the scanner in
+  `stria-wayland/tools/scanner/` or `stria-vulkan/tools/vk_scanner/` and run the compiled binary to regenerate them.
 - Keep library packages free of Phosphor Works application names in code, tests, comments, and docs.

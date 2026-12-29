@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Vulkan WSI swapchain creation, recreation, image acquisition, and presentation.
+
+module wsi/swapchain
+
+import commands/sync as sync_mod
+import device/device as dev_mod
+import device/instance as inst_mod
+import loader/dispatch as disp
+import loader/error as vk_err
+import raw/constants as raw_const
+import raw/enums as raw_en
+import raw/handles as raw_h
+import raw/structs as raw_st
+import resources/image as img_mod
+import wsi/surface as surf_mod
+
+@flat
+pub struct SwapchainConfig {
+    width: u32,
+    height: u32,
+    preferred_format: i32,
+    preferred_color_space: i32,
+    preferred_present_mode: i32,
+    image_usage: u32,
+    min_image_count: u32,
+}
+
+impl SwapchainConfig {
+    pub fn default(width: u32, height: u32) -> SwapchainConfig {
+        SwapchainConfig.{
+            width: width,
+            height: height,
+            preferred_format: raw_en.VK_FORMAT_B8G8R8A8_SRGB,
+            preferred_color_space: raw_en.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            preferred_present_mode: raw_en.VK_PRESENT_MODE_FIFO_KHR,
+            image_usage: raw_en.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | raw_en.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            min_image_count: 2u32,
+        }
+    }
+}
+
+@flat
+pub struct AcquiredImage {
+    image_index: u32,
+    suboptimal: bool,
+}
+
+pub struct Swapchain {
+    handle: raw_h.VkSwapchainKHR,
+    format: i32,
+    color_space: i32,
+    width: u32,
+    height: u32,
+    images: Vec[raw_h.VkImage],
+    image_views: Vec[img_mod.ImageView],
+}
+
+fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+fn pick_surface_format(in fmts: Vec[raw_st.VkSurfaceFormatKHR], pref_fmt: i32, pref_cs: i32) -> (i32, i32) {
+    let n = Vec.len(fmts)
+    if n == 0usize {
+        return (pref_fmt, pref_cs)
+    }
+    for i in 0usize..n {
+        if (fmts[i].format == pref_fmt) and (fmts[i].colorSpace == pref_cs) {
+            return (fmts[i].format, fmts[i].colorSpace)
+        }
+    }
+    (fmts[0].format, fmts[0].colorSpace)
+}
+
+fn pick_present_mode(in modes: Vec[i32], preferred: i32) -> i32 {
+    for i in 0usize..Vec.len(modes) {
+        if modes[i] == preferred {
+            return preferred
+        }
+    }
+    raw_en.VK_PRESENT_MODE_FIFO_KHR
+}
+
+impl Swapchain {
+    pub fn create(
+        in inst: inst_mod.Instance,
+        in dev: dev_mod.Device,
+        in surf: surf_mod.Surface,
+        cfg: SwapchainConfig,
+    ) -> Swapchain needs Alloc fails vk_err.VkError {
+        Swapchain.create_inner(in inst, in dev, in surf, cfg, 0u64)?
+    }
+
+    pub fn recreate(
+        inout old_sc: Swapchain,
+        in inst: inst_mod.Instance,
+        in dev: dev_mod.Device,
+        in surf: surf_mod.Surface,
+        cfg: SwapchainConfig,
+    ) needs Alloc fails vk_err.VkError {
+        let old_handle = old_sc.handle
+        let next_sc = Swapchain.create_inner(in inst, in dev, in surf, cfg, old_handle) catch |e| {
+            // Once vkCreateSwapchainKHR is attempted with oldSwapchain, the old handle is retired.
+            Swapchain.destroy(inout old_sc, in dev)
+            fail e
+        }
+        Swapchain.destroy(inout old_sc, in dev)
+        old_sc = move next_sc
+    }
+
+    fn create_inner(
+        in inst: inst_mod.Instance,
+        in dev: dev_mod.Device,
+        in surf: surf_mod.Surface,
+        cfg: SwapchainConfig,
+        old_handle: raw_h.VkSwapchainKHR,
+    ) -> Swapchain needs Alloc fails vk_err.VkError {
+        let caps = surf_mod.Surface.capabilities(in surf, in inst, dev.physical)?
+        let fmts = surf_mod.Surface.formats(in surf, in inst, dev.physical)?
+        let modes = surf_mod.Surface.present_modes(in surf, in inst, dev.physical)?
+
+        let (fmt, cs) = pick_surface_format(in fmts, cfg.preferred_format, cfg.preferred_color_space)
+        let mode = pick_present_mode(in modes, cfg.preferred_present_mode)
+
+        let ext_w = if caps.currentExtent.width != 0xFFFF_FFFFu32 {
+            caps.currentExtent.width
+        } else {
+            clamp_u32(cfg.width, caps.minImageExtent.width, caps.maxImageExtent.width)
+        }
+        let ext_h = if caps.currentExtent.height != 0xFFFF_FFFFu32 {
+            caps.currentExtent.height
+        } else {
+            clamp_u32(cfg.height, caps.minImageExtent.height, caps.maxImageExtent.height)
+        }
+        if (ext_w == 0u32) or (ext_h == 0u32) {
+            fail vk_err.VkError.InvalidArgument(String.from_str("swapchain extent must be non-zero"))
+        }
+        if (cfg.image_usage & caps.supportedUsageFlags) != cfg.image_usage {
+            fail vk_err.VkError.FormatNotSupported
+        }
+
+        var img_count = if cfg.min_image_count > caps.minImageCount { cfg.min_image_count } else { caps.minImageCount }
+        if (caps.maxImageCount > 0u32) and (img_count > caps.maxImageCount) {
+            img_count = caps.maxImageCount
+        }
+
+        let composite_alpha = if (caps.supportedCompositeAlpha & raw_en.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0u32 {
+            raw_en.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        } else if (caps.supportedCompositeAlpha & raw_en.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u32 {
+            raw_en.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+        } else if (caps.supportedCompositeAlpha & raw_en.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0u32 {
+            raw_en.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+        } else if (caps.supportedCompositeAlpha & raw_en.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u32 {
+            raw_en.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+        } else {
+            fail vk_err.VkError.FormatNotSupported
+        }
+
+        let ci = raw_st.VkSwapchainCreateInfoKHR.{
+            sType: raw_en.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            pNext: 0u64,
+            flags: 0u32,
+            surface: surf.handle,
+            minImageCount: img_count,
+            imageFormat: fmt,
+            imageColorSpace: cs,
+            imageExtent: raw_st.VkExtent2D.{ width: ext_w, height: ext_h },
+            imageArrayLayers: 1u32,
+            imageUsage: cfg.image_usage,
+            imageSharingMode: raw_en.VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0u32,
+            pQueueFamilyIndices: 0u64,
+            preTransform: caps.currentTransform,
+            compositeAlpha: composite_alpha,
+            presentMode: mode,
+            clipped: raw_const.VK_TRUE,
+            oldSwapchain: old_handle,
+        }
+        let handle = disp.DeviceDispatch.create_swapchain(in dev.dispatch, dev.handle, ci)?
+        let images = disp.DeviceDispatch.get_swapchain_images(in dev.dispatch, dev.handle, handle) catch |e| {
+            disp.DeviceDispatch.destroy_swapchain(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        var views = Vec.[img_mod.ImageView].with_capacity(Vec.len(images))
+        for i in 0usize..Vec.len(images) {
+            let iv = img_mod.ImageView.create(in dev, images[i], img_mod.ImageViewDesc.color_2d(fmt)) catch |e| {
+                for j in 0usize..Vec.len(views) {
+                    img_mod.ImageView.destroy(inout views[j], in dev)
+                }
+                disp.DeviceDispatch.destroy_swapchain(in dev.dispatch, dev.handle, handle)
+                fail e
+            }
+            Vec.push(inout views, move iv)
+        }
+        Swapchain.{
+            handle: handle,
+            format: fmt,
+            color_space: cs,
+            width: ext_w,
+            height: ext_h,
+            images: move images,
+            image_views: move views,
+        }
+    }
+
+    pub fn acquire_next_image(
+        in sc: Swapchain,
+        in dev: dev_mod.Device,
+        timeout_ns: u64,
+        signal_semaphore: raw_h.VkSemaphore,
+        signal_fence: raw_h.VkFence,
+    ) -> AcquiredImage needs Alloc fails vk_err.VkError {
+        let (idx, subopt) = disp.DeviceDispatch.acquire_next_image(
+            in dev.dispatch,
+            dev.handle,
+            sc.handle,
+            timeout_ns,
+            signal_semaphore,
+            signal_fence,
+        )?
+        AcquiredImage.{
+            image_index: idx,
+            suboptimal: subopt,
+        }
+    }
+
+    pub fn present(
+        in sc: Swapchain,
+        in dev: dev_mod.Device,
+        queue: dev_mod.Queue,
+        image_index: u32,
+        in wait_sem: sync_mod.Semaphore,
+    ) -> bool needs Alloc fails vk_err.VkError {
+        disp.DeviceDispatch.queue_present(in dev.dispatch, queue.handle, sc.handle, image_index, wait_sem.handle)?
+    }
+
+    pub fn destroy(inout sc: Swapchain, in dev: dev_mod.Device) {
+        for i in 0usize..Vec.len(sc.image_views) {
+            img_mod.ImageView.destroy(inout sc.image_views[i], in dev)
+        }
+        Vec.clear(inout sc.image_views)
+        Vec.clear(inout sc.images)
+        if sc.handle != 0u64 {
+            disp.DeviceDispatch.destroy_swapchain(in dev.dispatch, dev.handle, sc.handle)
+            sc.handle = 0u64
+        }
+    }
+}

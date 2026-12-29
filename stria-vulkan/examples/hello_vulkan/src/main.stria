@@ -1,0 +1,1027 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Standalone pure-Stria Wayland and Vulkan example client.
+// Connects to a Wayland compositor through stria-wayland and opens a 640x480 xdg_toplevel window.
+// Compiles Stria @vertex and @fragment SPIR-V 1.5 shaders and renders a rotating gradient triangle
+// through Vulkan 1.3 dynamic rendering.
+// Presents zero-copy frames through zwp_linux_dmabuf_v1 when both the compositor and GPU support it.
+// Falls back to OffscreenTarget and sealed wl_shm otherwise.
+
+module main
+
+import std/encoding/bin as bin
+import std/env/vars as env_vars
+import vulkan/commands/pool as pool_mod
+import vulkan/commands/recorder as rec_mod
+import vulkan/device/device as dev_mod
+import vulkan/device/instance as inst_mod
+import vulkan/device/physical as phys_mod
+import vulkan/headless/target as target_mod
+import vulkan/loader/error as vk_err
+import vulkan/pipeline/pipeline as pipe_mod
+import vulkan/pipeline/shader as shader_mod
+import vulkan/raw/constants as raw_const
+import vulkan/raw/enums as raw_en
+import vulkan/resources/image as img_mod
+import vulkan/wsi/dmabuf as vk_dmabuf
+import wayland/client/client as wl_client
+import wayland/client/events as wl_events
+import wayland/input/keysyms as ks
+import wayland/net/connection as wl_conn
+import wayland/protocol/core as wl_core
+import wayland/surface/dmabuf as wl_dmabuf
+import wayland/surface/shm as shm
+
+// ---- Real Stria @vertex + @fragment SPIR-V 1.5 shaders ----
+
+@flat @layout(std430)
+struct TriPush {
+    angle: f32,
+    aspect: f32,
+    pad0: f32,
+    pad1: f32,
+}
+
+struct TriVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+    @location(0)
+    color: f32x4,
+}
+
+@vertex
+fn tri_vert(
+    @builtin(vertex_index) vid: u32,
+    in push: TriPush,
+) -> TriVertOut {
+    // Centered equilateral triangle in normalized coordinates.
+    let base = if vid == 0u32 {
+        f32x2.new(0.0f32, -0.72f32)
+    } else if vid == 1u32 {
+        f32x2.new(0.6235f32, 0.36f32)
+    } else {
+        f32x2.new(-0.6235f32, 0.36f32)
+    }
+    let c = gpu.cos(push.angle)
+    let s = gpu.sin(push.angle)
+    let rx = (base.x * c) - (base.y * s)
+    let ry = (base.x * s) + (base.y * c)
+    let safe_aspect = if push.aspect > 0.001f32 { push.aspect } else { 1.0f32 }
+    let px = if safe_aspect >= 1.0f32 { rx / safe_aspect } else { rx }
+    let py = if safe_aspect >= 1.0f32 { ry } else { ry * safe_aspect }
+    let col = if vid == 0u32 {
+        // Vibrant coral-magenta
+        f32x4.new(1.0f32, 0.24f32, 0.44f32, 1.0f32)
+    } else if vid == 1u32 {
+        // Vibrant electric cyan
+        f32x4.new(0.16f32, 0.94f32, 0.88f32, 1.0f32)
+    } else {
+        // Vibrant warm amber-gold
+        f32x4.new(1.0f32, 0.82f32, 0.18f32, 1.0f32)
+    }
+    return TriVertOut.{
+        clip_pos: f32x4.new(px, py, 0.0f32, 1.0f32),
+        color: col,
+    }
+}
+
+@fragment
+fn tri_frag(@location(0) color: f32x4) -> f32x4 {
+    return color
+}
+
+static_assert(size_of.[Shader.Push[tri_vert]]() == 16usize)
+
+// ---- CLI options ----
+
+enum CliError {
+    UnknownArg(String),
+}
+
+@flat
+struct CliOptions {
+    run_once: bool,
+    force_shm: bool,
+    show_help: bool,
+}
+
+fn parse_cli() -> CliOptions needs Alloc fails CliError {
+    var opts = CliOptions.{
+        run_once: false,
+        force_shm: false,
+        show_help: false,
+    }
+    let argv = env_vars.args() catch |_| {
+        return opts
+    }
+    for i in 1usize..Vec.len(argv) {
+        let arg = String.as_str(argv[i])
+        if arg == "--once" {
+            opts.run_once = true
+        } else if arg == "--shm" {
+            opts.force_shm = true
+        } else if (arg == "--help") or (arg == "-h") {
+            opts.show_help = true
+        } else {
+            fail CliError.UnknownArg(String.from_str(arg))
+        }
+    }
+    opts
+}
+
+fn print_usage() {
+    io.println("Usage: hello_vulkan [--once] [--shm] [--help]")
+    io.println("  --once      Render one frame, roundtrip with the compositor, print backend and GPU, and exit.")
+    io.println("  --shm       Force the OffscreenTarget -> wl_shm presentation path.")
+    io.println("  -h, --help  Show this help message and exit.")
+}
+
+fn print_usage_stderr() {
+    io.eprintln("Usage: hello_vulkan [--once] [--shm] [--help]")
+    io.eprintln("  --once      Render one frame, roundtrip with the compositor, print backend and GPU, and exit.")
+    io.eprintln("  --shm       Force the OffscreenTarget -> wl_shm presentation path.")
+    io.eprintln("  -h, --help  Show this help message and exit.")
+}
+
+// ---- Double-buffered zero-copy DMA-BUF swapchain ----
+
+struct DmaBufSlot {
+    export: vk_dmabuf.DmaBufExport,
+    buffer_id: u32,
+    busy: bool,
+}
+
+struct DmaBufSwapchain {
+    slots: Vec[DmaBufSlot],
+    width: i32,
+    height: i32,
+    vk_format: i32,
+}
+
+fn destroy_dmabuf_slots(
+    inout slots: Vec[DmaBufSlot],
+    in dev: dev_mod.Device,
+    inout conn: wl_conn.Connection,
+) needs Alloc {
+    loop {
+        match Vec.pop(inout slots) {
+            .None => {
+                break
+            }
+            .Some(slot) => {
+                var s = move slot
+                if s.buffer_id != 0u32 {
+                    let _ = wl_core.wl_buffer_destroy(inout conn, s.buffer_id) catch |_| {}
+                    s.buffer_id = 0u32
+                }
+                vk_dmabuf.DmaBufExport.destroy(inout s.export, in dev)
+            }
+        }
+    }
+}
+
+fn create_dmabuf_slots_for_format(
+    in dev: dev_mod.Device,
+    inout conn: wl_conn.Connection,
+    dmabuf_id: u32,
+    width: i32,
+    height: i32,
+    vk_format: i32,
+) -> Option[Vec[DmaBufSlot]] needs Alloc {
+    let w_u = u32.trunc(width)
+    let h_u = u32.trunc(height)
+    var slots = Vec.[DmaBufSlot].with_capacity(2usize)
+    for _ in 0usize..2usize {
+        var exp = vk_dmabuf.DmaBufExport.create_linear(
+            in dev,
+            w_u,
+            h_u,
+            vk_format,
+            raw_en.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        ) catch |_| {
+            destroy_dmabuf_slots(inout slots, in dev, inout conn)
+            return .None
+        }
+        var desc = wl_dmabuf.DmaBufDesc.new(width, height, exp.drm_format, 0u32)
+        wl_dmabuf.DmaBufDesc.add_plane(
+            inout desc,
+            exp.fd,
+            0u32,
+            exp.offset,
+            exp.stride,
+            exp.modifier,
+        ) catch |_| {
+            vk_dmabuf.DmaBufExport.destroy(inout exp, in dev)
+            destroy_dmabuf_slots(inout slots, in dev, inout conn)
+            return .None
+        }
+        let buf_id = wl_dmabuf.create_dmabuf_buffer_immed(inout conn, dmabuf_id, in desc) catch |_| {
+            vk_dmabuf.DmaBufExport.destroy(inout exp, in dev)
+            destroy_dmabuf_slots(inout slots, in dev, inout conn)
+            return .None
+        }
+        Vec.push(inout slots, DmaBufSlot.{
+            export: move exp,
+            buffer_id: buf_id,
+            busy: false,
+        })
+    }
+    .Some(move slots)
+}
+
+fn dmabuf_format_advertised(
+    advertised_formats: view [wl_dmabuf.FormatModifier],
+    vk_format: i32,
+) -> bool {
+    if Slice.len(advertised_formats) == 0usize {
+        return true
+    }
+    let drm_fmt = match vk_dmabuf.vk_format_to_drm_fourcc(vk_format) {
+        .Some(f) => f,
+        .None => {
+            return false
+        }
+    }
+    for i in 0usize..Slice.len(advertised_formats) {
+        let entry = advertised_formats[i]
+        if (entry.drm_format == drm_fmt) and
+            ((entry.modifier == wl_dmabuf.DRM_FORMAT_MOD_LINEAR) or
+                (entry.modifier == wl_dmabuf.DRM_FORMAT_MOD_INVALID)) {
+            return true
+        }
+    }
+    false
+}
+
+impl DmaBufSwapchain {
+    fn try_create(
+        in dev: dev_mod.Device,
+        inout conn: wl_conn.Connection,
+        dmabuf_id: u32,
+        advertised_formats: view [wl_dmabuf.FormatModifier],
+        width: i32,
+        height: i32,
+    ) -> Option[DmaBufSwapchain] needs Alloc {
+        if dmabuf_format_advertised(advertised_formats, raw_en.VK_FORMAT_B8G8R8A8_UNORM) {
+            match create_dmabuf_slots_for_format(
+                in dev,
+                inout conn,
+                dmabuf_id,
+                width,
+                height,
+                raw_en.VK_FORMAT_B8G8R8A8_UNORM,
+            ) {
+                .Some(slots) => {
+                    return .Some(DmaBufSwapchain.{
+                        slots: move slots,
+                        width: width,
+                        height: height,
+                        vk_format: raw_en.VK_FORMAT_B8G8R8A8_UNORM,
+                    })
+                }
+                .None => {}
+            }
+        }
+        if dmabuf_format_advertised(advertised_formats, raw_en.VK_FORMAT_R8G8B8A8_UNORM) {
+            match create_dmabuf_slots_for_format(
+                in dev,
+                inout conn,
+                dmabuf_id,
+                width,
+                height,
+                raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+            ) {
+                .Some(slots) => {
+                    return .Some(DmaBufSwapchain.{
+                        slots: move slots,
+                        width: width,
+                        height: height,
+                        vk_format: raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None
+    }
+
+    fn acquire_slot(inout sc: DmaBufSwapchain) -> Option[usize] {
+        for i in 0usize..Vec.len(sc.slots) {
+            if !sc.slots[i].busy {
+                sc.slots[i].busy = true
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    fn mark_released(inout sc: DmaBufSwapchain, buffer_id: u32) -> bool {
+        for i in 0usize..Vec.len(sc.slots) {
+            if sc.slots[i].buffer_id == buffer_id {
+                sc.slots[i].busy = false
+                return true
+            }
+        }
+        false
+    }
+
+    fn resize(
+        inout sc: DmaBufSwapchain,
+        in dev: dev_mod.Device,
+        inout conn: wl_conn.Connection,
+        dmabuf_id: u32,
+        new_w: i32,
+        new_h: i32,
+    ) -> bool needs Alloc {
+        let _ = dev_mod.Device.wait_idle(in dev) catch |_| {}
+        let fresh = match create_dmabuf_slots_for_format(in dev, inout conn, dmabuf_id, new_w, new_h, sc.vk_format) {
+            .Some(s) => move s,
+            .None => {
+                return false
+            }
+        }
+        destroy_dmabuf_slots(inout sc.slots, in dev, inout conn)
+        sc.slots = move fresh
+        sc.width = new_w
+        sc.height = new_h
+        true
+    }
+
+    fn destroy(
+        inout sc: DmaBufSwapchain,
+        in dev: dev_mod.Device,
+        inout conn: wl_conn.Connection,
+    ) needs Alloc {
+        destroy_dmabuf_slots(inout sc.slots, in dev, inout conn)
+    }
+}
+
+// ---- Shared Vulkan rendering and Wayland event helpers ----
+
+fn encode_push_constants(angle: f32, width: u32, height: u32) -> Vec[u8] needs Alloc {
+    let aspect = if height > 0u32 { f32.from(width) / f32.from(height) } else { 1.0f32 }
+    var bytes = Vec.[u8].with_capacity(16usize)
+    bin.push_f32_le(inout bytes, angle)
+    bin.push_f32_le(inout bytes, aspect)
+    bin.push_f32_le(inout bytes, 0.0f32)
+    bin.push_f32_le(inout bytes, 0.0f32)
+    move bytes
+}
+
+fn render_triangle_frame(
+    in dev: dev_mod.Device,
+    in cmd: pool_mod.CommandBuffer,
+    in gfx_pl: pipe_mod.PipelineLayout,
+    in gfx_pipe: pipe_mod.GraphicsPipeline,
+    img_handle: u64,
+    in color_view: img_mod.ImageView,
+    width: u32,
+    height: u32,
+    angle: f32,
+    transition_to_general: bool,
+) needs Alloc fails vk_err.VkError {
+    let push_bytes = encode_push_constants(angle, width, height)
+    let rec = rec_mod.begin_recording(in dev, in cmd, true)?
+
+    let to_color = rec_mod.ImageBarrierDesc.color_transition(
+        img_handle,
+        raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        raw_en.VK_PIPELINE_STAGE_2_NONE,
+        raw_en.VK_ACCESS_2_NONE,
+        raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    )
+    rec_mod.RecordingCmd.image_barrier(in rec, to_color) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+
+    let atts: [rec_mod.ColorAttachmentDesc; 1] = [
+        rec_mod.ColorAttachmentDesc.clear(in color_view, 0.06f32, 0.08f32, 0.14f32, 1.0f32),
+    ]
+    rec_mod.RecordingCmd.begin_rendering(in rec, width, height, Slice.as_view(atts)) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+    rec_mod.RecordingCmd.bind_graphics_pipeline(in rec, in gfx_pipe)
+    rec_mod.RecordingCmd.push_constants_bytes(
+        in rec,
+        in gfx_pl,
+        raw_en.VK_SHADER_STAGE_VERTEX_BIT,
+        0u32,
+        Vec.as_slice(push_bytes),
+    ) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+    rec_mod.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(width), f32.from(height)) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+    rec_mod.RecordingCmd.set_scissor(in rec, 0, 0, width, height) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+    rec_mod.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+    rec_mod.RecordingCmd.end_rendering(in rec) catch |e| {
+        rec_mod.discard_recording(move rec)
+        fail e
+    }
+
+    if transition_to_general {
+        let to_general = rec_mod.ImageBarrierDesc.color_transition(
+            img_handle,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            raw_en.VK_IMAGE_LAYOUT_GENERAL,
+            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            raw_en.VK_ACCESS_2_MEMORY_READ_BIT,
+        )
+        rec_mod.RecordingCmd.image_barrier(in rec, to_general) catch |e| {
+            rec_mod.discard_recording(move rec)
+            fail e
+        }
+    }
+
+    rec_mod.end_recording(move rec)?
+    rec_mod.submit_and_wait(in dev, dev.graphics_queue, in cmd)?
+}
+
+fn upload_rgba8_to_shm_xrgb(
+    inout pool: shm.ShmPool,
+    slot: usize,
+    w: i32,
+    h: i32,
+    pixels: view [u8],
+    inout row_buf: Vec[u8],
+) needs Alloc {
+    let wu = usize.from(u32.trunc(w))
+    let row_bytes = wu * 4usize
+    if Vec.len(row_buf) != row_bytes {
+        Vec.clear(inout row_buf)
+        for _ in 0usize..row_bytes {
+            Vec.push(inout row_buf, 0u8)
+        }
+    }
+    for y in 0..h {
+        let src_row_off = usize.from(u32.trunc(y)) * row_bytes
+        var rmut = Vec.as_mut_slice(inout row_buf)
+        for x in 0usize..wu {
+            let o = x * 4usize
+            let s = src_row_off + o
+            // RGBA8 -> XRGB8888 little-endian (B, G, R, 0xFF)
+            rmut[o] = pixels[s + 2usize]
+            rmut[o + 1usize] = pixels[s + 1usize]
+            rmut[o + 2usize] = pixels[s]
+            rmut[o + 3usize] = 0xFFu8
+        }
+        let _ = shm.ShmPool.write_row(inout pool, slot, y, Vec.as_slice(row_buf)) catch |_| {}
+    }
+}
+
+struct FrameLoopState {
+    running: bool,
+    need_draw: bool,
+    released_bufs: Vec[u32],
+}
+
+enum PollOutcome {
+    Continue,
+    PeerClosed,
+    Error(String),
+}
+
+fn describe_conn_error(move e: wl_conn.ConnError) -> String needs Alloc {
+    match e {
+        .Protocol(pe) => String.fmt("Wayland protocol error on object {} (code {}): {}", pe.object_id, pe.code, String.as_str(pe.message)),
+        .ProtocolFailed => String.from_str("Wayland connection entered protocol-failed state"),
+        .Transport(te) => match te {
+            .PeerClosed => String.from_str("Wayland compositor closed connection"),
+            .IoError(code) => String.fmt("Wayland transport I/O error (errno {})", code),
+            .ControlTruncated => String.from_str("Wayland control message truncated"),
+            .MalformedControl => String.from_str("Wayland control message malformed"),
+            .TooManyFds => String.from_str("Wayland transport received too many file descriptors"),
+            .BadFd => String.from_str("Wayland transport encountered invalid file descriptor"),
+            _ => String.from_str("Wayland transport error"),
+        },
+        .Wire(_) => String.from_str("Wayland wire decode error"),
+        .NoRegistry => String.from_str("Wayland registry unavailable"),
+        .GlobalNotFound => String.from_str("required Wayland global not found"),
+        .NotConfigured => String.from_str("Wayland surface not configured"),
+        .InvalidWindow => String.from_str("invalid Wayland window index"),
+    }
+}
+
+fn poll_frame_events(
+    inout cli: wl_client.Client,
+    win_idx: usize,
+    inout events: Vec[wl_events.WaylandEvent],
+    inout state: FrameLoopState,
+) -> PollOutcome needs Alloc {
+    Vec.clear(inout events)
+    Vec.clear(inout state.released_bufs)
+    wl_client.Client.poll_events(inout cli, 16, inout events) catch |e| {
+        match e {
+            .Transport(te) => match te {
+                .PeerClosed => {
+                    return PollOutcome.PeerClosed
+                }
+                other_te => {
+                    return PollOutcome.Error(describe_conn_error(wl_conn.ConnError.Transport(other_te)))
+                }
+            },
+            other => {
+                return PollOutcome.Error(describe_conn_error(move other))
+            }
+        }
+    }
+    loop {
+        match Vec.pop(inout events) {
+            .None => {
+                break
+            }
+            .Some(item) => {
+                match item {
+                    .WindowClose(_) => {
+                        state.running = false
+                    }
+                    .WindowConfigure(_) => {
+                        state.need_draw = true
+                    }
+                    .FrameDone(_, _) => {
+                        state.need_draw = true
+                    }
+                    .BufferReleased(bid) => {
+                        Vec.push(inout state.released_bufs, bid)
+                    }
+                    .Key(k) => {
+                        if k.pressed and ((k.keysym == ks.XKB_KEY_Escape) or (k.keysym == 113u32)) {
+                            state.running = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if cli.windows[win_idx].closed {
+        state.running = false
+    }
+    PollOutcome.Continue
+}
+
+fn run_dmabuf_loop(
+    inout cli: wl_client.Client,
+    win_idx: usize,
+    in dev: dev_mod.Device,
+    in cmd_pool: pool_mod.CommandPool,
+    in gfx_pl: pipe_mod.PipelineLayout,
+    in vert_mod: shader_mod.ShaderModule,
+    in frag_mod: shader_mod.ShaderModule,
+    move sc_in: DmaBufSwapchain,
+    gpu_name: Str,
+    run_once: bool,
+) -> i32 needs Alloc {
+    var sc = move sc_in
+    defer DmaBufSwapchain.destroy(inout sc, in dev, inout cli.conn)
+
+    let gp_desc = pipe_mod.GraphicsPipelineDesc.default(sc.vk_format)
+    var gfx_pipe = pipe_mod.GraphicsPipeline.create(in dev, in gfx_pl, in vert_mod, in frag_mod, in gp_desc) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: graphics pipeline failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 10
+    }
+    defer pipe_mod.GraphicsPipeline.destroy(inout gfx_pipe, in dev)
+
+    var cmd = pool_mod.CommandPool.allocate_primary(in cmd_pool, in dev) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: command buffer allocation failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 11
+    }
+    defer pool_mod.CommandBuffer.free(inout cmd, in dev)
+    defer {
+        let _ = dev_mod.Device.wait_idle(in dev) catch |_| {}
+    }
+
+    let init_w = sc.width
+    let init_h = sc.height
+    var events = Vec.[wl_events.WaylandEvent].new()
+    var state = FrameLoopState.{
+        running: true,
+        need_draw: true,
+        released_bufs: Vec.[u32].new(),
+    }
+    var tick: u32 = 0u32
+    let dmabuf_id = cli.globals.dmabuf_id
+
+    loop {
+        if state.need_draw {
+            let cur_w = if cli.windows[win_idx].width > 0 { cli.windows[win_idx].width } else { init_w }
+            let cur_h = if cli.windows[win_idx].height > 0 { cli.windows[win_idx].height } else { init_h }
+            if (cur_w != sc.width) or (cur_h != sc.height) {
+                if !DmaBufSwapchain.resize(inout sc, in dev, inout cli.conn, dmabuf_id, cur_w, cur_h) {
+                    io.eprintln("hello_vulkan: failed to resize DMA-BUF swapchain")
+                    return 12
+                }
+            }
+            match DmaBufSwapchain.acquire_slot(inout sc) {
+                .Some(slot_idx) => {
+                    let angle = f32.from(tick) * 0.035f32
+                    let img_h = sc.slots[slot_idx].export.image.handle
+                    let buf_id = sc.slots[slot_idx].buffer_id
+                    render_triangle_frame(
+                        in dev,
+                        in cmd,
+                        in gfx_pl,
+                        in gfx_pipe,
+                        img_h,
+                        in sc.slots[slot_idx].export.view_h,
+                        u32.trunc(cur_w),
+                        u32.trunc(cur_h),
+                        angle,
+                        true,
+                    ) catch |e| {
+                        io.eprintln(String.as_str(String.fmt("hello_vulkan: GPU render failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+                        return 13
+                    }
+                    if !run_once {
+                        let _ = wl_client.Client.request_frame_callback(inout cli, win_idx) catch |_| 0u32
+                    }
+                    wl_client.Client.attach_damage_commit(inout cli, win_idx, buf_id, cur_w, cur_h) catch |_| {
+                        io.eprintln("hello_vulkan: failed to commit DMA-BUF surface")
+                        return 14
+                    }
+                    wl_client.Client.flush(inout cli) catch |_| {
+                        io.eprintln("hello_vulkan: failed to flush Wayland connection")
+                        return 15
+                    }
+                    tick = tick + 1u32
+                    state.need_draw = false
+                }
+                .None => {}
+            }
+        }
+
+        if run_once {
+            let _ = wl_client.Client.roundtrip(inout cli) catch |_| {
+                io.eprintln("hello_vulkan: Wayland roundtrip failed after DMA-BUF commit")
+                return 16
+            }
+            io.println(String.as_str(String.fmt("hello_vulkan: backend=dmabuf gpu={}", gpu_name)))
+            return 0
+        }
+
+        match poll_frame_events(inout cli, win_idx, inout events, inout state) {
+            .Continue => {}
+            .PeerClosed => {
+                break
+            }
+            .Error(msg) => {
+                io.eprintln(String.as_str(String.fmt("hello_vulkan: {}", String.as_str(msg))))
+                return 17
+            }
+        }
+        for i in 0usize..Vec.len(state.released_bufs) {
+            let _ = DmaBufSwapchain.mark_released(inout sc, state.released_bufs[i])
+        }
+        if !state.running {
+            break
+        }
+    }
+
+    0
+}
+
+fn run_shm_loop(
+    inout cli: wl_client.Client,
+    win_idx: usize,
+    in dev: dev_mod.Device,
+    in cmd_pool: pool_mod.CommandPool,
+    in gfx_pl: pipe_mod.PipelineLayout,
+    in vert_mod: shader_mod.ShaderModule,
+    in frag_mod: shader_mod.ShaderModule,
+    init_w: i32,
+    init_h: i32,
+    gpu_name: Str,
+    run_once: bool,
+) -> i32 needs Alloc {
+    let shm_id = cli.globals.shm_id
+    if shm_id == 0u32 {
+        io.eprintln("hello_vulkan: compositor did not advertise wl_shm")
+        return 20
+    }
+
+    var pool = shm.ShmPool.create(
+        inout cli.conn,
+        shm_id,
+        init_w,
+        init_h,
+        wl_core.WL_SHM_FORMAT_XRGB8888,
+        2usize,
+    ) catch |_| {
+        io.eprintln("hello_vulkan: failed to create sealed wl_shm_pool")
+        return 21
+    }
+    defer shm.ShmPool.destroy(inout pool, inout cli.conn)
+
+    var target = target_mod.OffscreenTarget.create_rgba8(in dev, u32.trunc(init_w), u32.trunc(init_h)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: offscreen target failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 22
+    }
+    defer target_mod.OffscreenTarget.destroy(inout target, in dev)
+
+    let gp_desc = pipe_mod.GraphicsPipelineDesc.default(raw_en.VK_FORMAT_R8G8B8A8_UNORM)
+    var gfx_pipe = pipe_mod.GraphicsPipeline.create(in dev, in gfx_pl, in vert_mod, in frag_mod, in gp_desc) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: graphics pipeline failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 23
+    }
+    defer pipe_mod.GraphicsPipeline.destroy(inout gfx_pipe, in dev)
+
+    var cmd = pool_mod.CommandPool.allocate_primary(in cmd_pool, in dev) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: command buffer allocation failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 24
+    }
+    defer pool_mod.CommandBuffer.free(inout cmd, in dev)
+    defer {
+        let _ = dev_mod.Device.wait_idle(in dev) catch |_| {}
+    }
+
+    var row_buf = Vec.[u8].new()
+    var events = Vec.[wl_events.WaylandEvent].new()
+    var state = FrameLoopState.{
+        running: true,
+        need_draw: true,
+        released_bufs: Vec.[u32].new(),
+    }
+    var tick: u32 = 0u32
+
+    loop {
+        if state.need_draw {
+            let cur_w = if cli.windows[win_idx].width > 0 { cli.windows[win_idx].width } else { init_w }
+            let cur_h = if cli.windows[win_idx].height > 0 { cli.windows[win_idx].height } else { init_h }
+            if (cur_w != shm.ShmPool.width(in pool)) or (cur_h != shm.ShmPool.height(in pool)) {
+                let _ = dev_mod.Device.wait_idle(in dev) catch |_| {}
+                let fresh_target = target_mod.OffscreenTarget.create_rgba8(
+                    in dev,
+                    u32.trunc(cur_w),
+                    u32.trunc(cur_h),
+                ) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("hello_vulkan: offscreen resize failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+                    return 25
+                }
+                shm.ShmPool.resize(inout pool, inout cli.conn, cur_w, cur_h) catch |_| {
+                    var drop_t = move fresh_target
+                    target_mod.OffscreenTarget.destroy(inout drop_t, in dev)
+                    io.eprintln("hello_vulkan: wl_shm resize failed")
+                    return 26
+                }
+                target_mod.OffscreenTarget.destroy(inout target, in dev)
+                target = move fresh_target
+            }
+            match shm.ShmPool.acquire_slot(inout pool) {
+                .Some(slot) => {
+                    let angle = f32.from(tick) * 0.035f32
+                    render_triangle_frame(
+                        in dev,
+                        in cmd,
+                        in gfx_pl,
+                        in gfx_pipe,
+                        target.image.handle,
+                        in target.view_h,
+                        u32.trunc(cur_w),
+                        u32.trunc(cur_h),
+                        angle,
+                        false,
+                    ) catch |e| {
+                        io.eprintln(String.as_str(String.fmt("hello_vulkan: GPU render failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+                        return 27
+                    }
+                    let pixels = target_mod.OffscreenTarget.readback_rgba(
+                        inout target,
+                        in dev,
+                        in cmd_pool,
+                        raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    ) catch |e| {
+                        io.eprintln(String.as_str(String.fmt("hello_vulkan: GPU readback failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+                        return 28
+                    }
+                    upload_rgba8_to_shm_xrgb(inout pool, slot, cur_w, cur_h, Vec.as_slice(pixels), inout row_buf)
+                    let buf_id = shm.ShmPool.buffer_id(in pool, slot) catch |_| 0u32
+                    if !run_once {
+                        let _ = wl_client.Client.request_frame_callback(inout cli, win_idx) catch |_| 0u32
+                    }
+                    wl_client.Client.attach_damage_commit(inout cli, win_idx, buf_id, cur_w, cur_h) catch |_| {
+                        io.eprintln("hello_vulkan: failed to commit wl_shm surface")
+                        return 29
+                    }
+                    wl_client.Client.flush(inout cli) catch |_| {
+                        io.eprintln("hello_vulkan: failed to flush Wayland connection")
+                        return 30
+                    }
+                    tick = tick + 1u32
+                    state.need_draw = false
+                }
+                .None => {}
+            }
+        }
+
+        if run_once {
+            let _ = wl_client.Client.roundtrip(inout cli) catch |_| {
+                io.eprintln("hello_vulkan: Wayland roundtrip failed after SHM commit")
+                return 31
+            }
+            io.println(String.as_str(String.fmt("hello_vulkan: backend=shm gpu={}", gpu_name)))
+            return 0
+        }
+
+        match poll_frame_events(inout cli, win_idx, inout events, inout state) {
+            .Continue => {}
+            .PeerClosed => {
+                break
+            }
+            .Error(msg) => {
+                io.eprintln(String.as_str(String.fmt("hello_vulkan: {}", String.as_str(msg))))
+                return 32
+            }
+        }
+        for i in 0usize..Vec.len(state.released_bufs) {
+            let _ = shm.ShmPool.mark_released(inout pool, state.released_bufs[i])
+        }
+        if !state.running {
+            break
+        }
+    }
+
+    0
+}
+
+fn main() -> i32 needs Alloc {
+    let opts = parse_cli() catch |e| {
+        match e {
+            .UnknownArg(arg) => {
+                io.eprintln(String.as_str(String.fmt("hello_vulkan: unrecognized argument '{}'", String.as_str(arg))))
+            }
+        }
+        print_usage_stderr()
+        return 2
+    }
+    if opts.show_help {
+        print_usage()
+        return 0
+    }
+
+    var cli = wl_client.Client.connect(false) catch |_| {
+        io.eprintln("hello_vulkan: failed to connect to Wayland compositor")
+        return 1
+    }
+    defer wl_client.Client.close(inout cli)
+
+    let win_idx = wl_client.Client.create_window(
+        inout cli,
+        "stria-vulkan hello_vulkan",
+        "org.example.stria_vulkan_hello",
+        640,
+        480,
+    ) catch |_| {
+        io.eprintln("hello_vulkan: failed to create xdg_toplevel window")
+        return 2
+    }
+
+    var events = Vec.[wl_events.WaylandEvent].new()
+    var configured = false
+    for _ in 0..40 {
+        Vec.clear(inout events)
+        wl_client.Client.poll_events(inout cli, 100, inout events) catch |_| {
+            break
+        }
+        if cli.windows[win_idx].configured {
+            configured = true
+            break
+        }
+    }
+    if !configured {
+        io.eprintln("hello_vulkan: timed out waiting for xdg_surface.configure")
+        return 3
+    }
+
+    let init_w = if cli.windows[win_idx].width > 0 { cli.windows[win_idx].width } else { 640 }
+    let init_h = if cli.windows[win_idx].height > 0 { cli.windows[win_idx].height } else { 480 }
+
+    let icfg = inst_mod.InstanceConfig.default("hello_vulkan")
+    var inst = inst_mod.Instance.create(in icfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: Vulkan instance failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 4
+    }
+    defer inst_mod.Instance.destroy(inout inst)
+
+    let (pdev, pinfo) = phys_mod.PhysicalDevice.pick_best(in inst) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: no suitable GPU: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 5
+    }
+    let gpu_name = String.as_str(pinfo.name)
+
+    let has_ext_mem_fd = phys_mod.PhysicalDevice.has_extension(
+        in inst,
+        pdev,
+        raw_const.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+    ) catch |_| false
+    let has_ext_dmabuf = phys_mod.PhysicalDevice.has_extension(
+        in inst,
+        pdev,
+        raw_const.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    ) catch |_| false
+    let want_dmabuf = (!opts.force_shm) and
+        (cli.globals.dmabuf_id != 0u32) and
+        (cli.globals.dmabuf_ver >= 3u32) and
+        has_ext_mem_fd and
+        has_ext_dmabuf
+
+    var dcfg = dev_mod.DeviceConfig.default()
+    if want_dmabuf {
+        dev_mod.DeviceConfig.add_extension(inout dcfg, raw_const.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)
+        dev_mod.DeviceConfig.add_extension(inout dcfg, raw_const.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)
+    }
+
+    var dev = dev_mod.Device.create(in inst, pdev, in dcfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: logical device failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 6
+    }
+    defer dev_mod.Device.destroy(inout dev)
+
+    if !dev.dynamic_rendering_enabled {
+        io.eprintln("hello_vulkan: GPU device does not support Vulkan 1.3 dynamic rendering")
+        return 7
+    }
+
+    var cmd_pool = pool_mod.CommandPool.create(in dev, dev.graphics_queue.family_index, true) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: command pool failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 8
+    }
+    defer pool_mod.CommandPool.destroy(inout cmd_pool, in dev)
+
+    let empty_sets = Vec.[u64].new()
+    let push_ranges: [pipe_mod.PushConstantRange; 1] = [
+        pipe_mod.PushConstantRange.{
+            stage_flags: raw_en.VK_SHADER_STAGE_VERTEX_BIT,
+            offset: 0u32,
+            size: 16u32,
+        },
+    ]
+    var gfx_pl = pipe_mod.PipelineLayout.create(in dev, Vec.as_slice(empty_sets), Slice.as_view(push_ranges)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: pipeline layout failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 9
+    }
+    defer pipe_mod.PipelineLayout.destroy(inout gfx_pl, in dev)
+
+    var vert_mod = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(tri_vert)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: vertex shader module failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 9
+    }
+    defer shader_mod.ShaderModule.destroy(inout vert_mod, in dev)
+
+    var frag_mod = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(tri_frag)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_vulkan: fragment shader module failed: {}", String.as_str(vk_err.VkError.describe(move e)))))
+        return 9
+    }
+    defer shader_mod.ShaderModule.destroy(inout frag_mod, in dev)
+
+    if want_dmabuf {
+        let dmabuf_id = cli.globals.dmabuf_id
+        var advertised_dmabuf = Vec.[wl_dmabuf.FormatModifier].with_capacity(Vec.len(cli.dmabuf_formats))
+        for i in 0usize..Vec.len(cli.dmabuf_formats) {
+            Vec.push(inout advertised_dmabuf, cli.dmabuf_formats[i])
+        }
+        match DmaBufSwapchain.try_create(in dev, inout cli.conn, dmabuf_id, Vec.as_slice(advertised_dmabuf), init_w, init_h) {
+            .Some(sc) => {
+                return run_dmabuf_loop(
+                    inout cli,
+                    win_idx,
+                    in dev,
+                    in cmd_pool,
+                    in gfx_pl,
+                    in vert_mod,
+                    in frag_mod,
+                    move sc,
+                    gpu_name,
+                    opts.run_once,
+                )
+            }
+            .None => {}
+        }
+    }
+
+    run_shm_loop(
+        inout cli,
+        win_idx,
+        in dev,
+        in cmd_pool,
+        in gfx_pl,
+        in vert_mod,
+        in frag_mod,
+        init_w,
+        init_h,
+        gpu_name,
+        opts.run_once,
+    )
+}

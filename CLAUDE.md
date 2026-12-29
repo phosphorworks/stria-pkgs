@@ -36,6 +36,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-codecs/` | Placeholder package for pure-Stria codecs |
 | `stria-vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless offscreen rendering |
 | `stria-vulkan/tools/vk_scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `stria-xml` |
+| `stria-vulkan/examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
 | `stria-audio/` | Placeholder package for lock-free real-time PCM audio |
 | `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
 

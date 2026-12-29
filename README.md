@@ -42,10 +42,12 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/tools/
 /tmp/stria_vk_scanner --check --out-dir stria-vulkan/src/raw
 ```
 
-Build the standalone Wayland example binary:
+Build the standalone Wayland and Vulkan example binaries:
 
 ```sh
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/examples/hello_window -o /tmp/hello_window
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/examples/hello_vulkan -o /tmp/hello_vulkan
+/tmp/hello_vulkan --help
 ```
 
 ## Use from an app

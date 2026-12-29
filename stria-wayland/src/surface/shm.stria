@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Sealed MemFd-backed Wayland wl_shm buffer pool with multi-buffered
+// swapchain slots and wl_buffer.release tracking.
+
+module surface/shm
+
+import net/connection as conn_mod
+import net/transport as tr
+import protocol/core as wl_core
+import std/sys/mmap as mmap
+import wire/types as wt
+
+pub enum ShmError {
+    Os(i32),
+    Conn(conn_mod.ConnError),
+    InvalidDimensions,
+    InvalidSlot,
+    OutOfBounds,
+}
+
+@flat
+pub struct ShmSlot {
+    buffer_id: u32,
+    offset: usize,
+    byte_len: usize,
+    busy: bool,
+}
+
+pub struct ShmPool {
+    pool_id: u32,
+    memfd: mmap.MemFd,
+    mapping: mmap.Mapping,
+    capacity_bytes: usize,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+    bpp: usize,
+    slots: Vec[ShmSlot],
+}
+
+pub fn format_bpp(format: u32) -> usize {
+    if format == wl_core.WL_SHM_FORMAT_RGB565 {
+        2usize
+    } else if (format == wl_core.WL_SHM_FORMAT_RGB888) or (format == wl_core.WL_SHM_FORMAT_BGR888) {
+        3usize
+    } else if (format == wl_core.WL_SHM_FORMAT_ABGR16161616F) or (format == wl_core.WL_SHM_FORMAT_XBGR16161616F) {
+        8usize
+    } else {
+        4usize
+    }
+}
+
+fn create_pool_buffers(
+    inout conn: conn_mod.Connection,
+    pool_id: u32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+    slot_count: usize,
+) -> Vec[ShmSlot] needs Alloc fails ShmError {
+    let frame_bytes = usize.from(u32.trunc(stride)) * usize.from(u32.trunc(height))
+    var slots = Vec.[ShmSlot].with_capacity(slot_count)
+    for i in 0usize..slot_count {
+        let off = i * frame_bytes
+        let buf_id = wl_core.wl_shm_pool_create_buffer(
+            inout conn,
+            pool_id,
+            i32.trunc(off),
+            width,
+            height,
+            stride,
+            format,
+        ) catch |e| {
+            fail ShmError.Conn(e)
+        }
+        Vec.push(inout slots, ShmSlot.{
+            buffer_id: buf_id,
+            offset: off,
+            byte_len: frame_bytes,
+            busy: false,
+        })
+    }
+    move slots
+}
+
+impl ShmPool {
+    pub fn create(
+        inout conn: conn_mod.Connection,
+        shm_id: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        slot_count: usize,
+    ) -> ShmPool needs Alloc fails ShmError {
+        if (width <= 0) or (height <= 0) or (slot_count == 0usize) {
+            fail ShmError.InvalidDimensions
+        }
+        let bpp = format_bpp(format)
+        let stride_u = usize.from(u32.trunc(width)) * bpp
+        let frame_bytes = stride_u * usize.from(u32.trunc(height))
+        let total_bytes = frame_bytes * slot_count
+        if (stride_u > 0x7FFF_FFFFusize) or (total_bytes > 0x7FFF_FFFFusize) {
+            fail ShmError.InvalidDimensions
+        }
+        let stride = i32.trunc(stride_u)
+
+        var mfd = mmap.MemFd.create_with_flags(
+            "stria-wl-shm",
+            total_bytes,
+            mmap.MFD_CLOEXEC | mmap.MFD_ALLOW_SEALING,
+        ) catch |e| {
+            fail ShmError.Os(e)
+        }
+        mmap.MemFd.add_seals(in mfd, mmap.F_SEAL_SHRINK) catch |e| {
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Os(e)
+        }
+        let mapping = mmap.Mapping.map_file(
+            mfd.fd,
+            total_bytes,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            mmap.MAP_SHARED,
+            0i64,
+        ) catch |e| {
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Os(e)
+        }
+
+        let pool_id = wl_core.wl_shm_create_pool(
+            inout conn,
+            shm_id,
+            mfd.fd,
+            i32.trunc(total_bytes),
+        ) catch |e| {
+            var m_drop = mapping
+            let _ = mmap.Mapping.unmap(inout m_drop)
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Conn(e)
+        }
+
+        let slots = create_pool_buffers(
+            inout conn,
+            pool_id,
+            width,
+            height,
+            stride,
+            format,
+            slot_count,
+        )?
+
+        ShmPool.{
+            pool_id: pool_id,
+            memfd: mfd,
+            mapping: mapping,
+            capacity_bytes: total_bytes,
+            width: width,
+            height: height,
+            stride: stride,
+            format: format,
+            bpp: bpp,
+            slots: move slots,
+        }
+    }
+
+    pub fn width(in p: ShmPool) -> i32 {
+        p.width
+    }
+
+    pub fn height(in p: ShmPool) -> i32 {
+        p.height
+    }
+
+    pub fn stride(in p: ShmPool) -> i32 {
+        p.stride
+    }
+
+    pub fn slot_count(in p: ShmPool) -> usize {
+        Vec.len(p.slots)
+    }
+
+    pub fn buffer_id(in p: ShmPool, slot: usize) -> u32 fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        p.slots[slot].buffer_id
+    }
+
+    pub fn acquire_slot(inout p: ShmPool) -> Option[usize] {
+        for i in 0usize..Vec.len(p.slots) {
+            if !p.slots[i].busy {
+                p.slots[i].busy = true
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn mark_released(inout p: ShmPool, buffer_id: u32) -> bool {
+        for i in 0usize..Vec.len(p.slots) {
+            if p.slots[i].buffer_id == buffer_id {
+                p.slots[i].busy = false
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn write_pixel_u32(
+        inout p: ShmPool,
+        slot: usize,
+        x: i32,
+        y: i32,
+        pixel: u32,
+    ) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        if (x < 0) or (y < 0) or (x >= p.width) or (y >= p.height) {
+            fail ShmError.OutOfBounds
+        }
+        let row_off = usize.from(u32.trunc(y)) * usize.from(u32.trunc(p.stride))
+        let col_off = usize.from(u32.trunc(x)) * 4usize
+        let off = p.slots[slot].offset + row_off + col_off
+        mmap.Mapping.write_u32(inout p.mapping, off, pixel)
+    }
+
+    pub fn fill_u32(inout p: ShmPool, slot: usize, pixel: u32) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        let base = p.slots[slot].offset
+        let count = p.slots[slot].byte_len / 4usize
+        for i in 0usize..count {
+            mmap.Mapping.write_u32(inout p.mapping, base + (i * 4usize), pixel)
+        }
+    }
+
+    pub fn copy_frame(inout p: ShmPool, slot: usize, src: view [u8]) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        if Slice.len(src) != p.slots[slot].byte_len {
+            fail ShmError.OutOfBounds
+        }
+        let off = p.slots[slot].offset
+        mmap.Mapping.copy_in(inout p.mapping, off, src)
+    }
+
+    pub fn resize(
+        inout p: ShmPool,
+        inout conn: conn_mod.Connection,
+        new_width: i32,
+        new_height: i32,
+    ) needs Alloc fails ShmError {
+        if (new_width <= 0) or (new_height <= 0) {
+            fail ShmError.InvalidDimensions
+        }
+        let slot_count = Vec.len(p.slots)
+        let stride_u = usize.from(u32.trunc(new_width)) * p.bpp
+        let frame_bytes = stride_u * usize.from(u32.trunc(new_height))
+        let needed = frame_bytes * slot_count
+        if (stride_u > 0x7FFF_FFFFusize) or (needed > 0x7FFF_FFFFusize) {
+            fail ShmError.InvalidDimensions
+        }
+
+        for i in 0usize..slot_count {
+            let bid = p.slots[i].buffer_id
+            if bid != 0u32 {
+                wl_core.wl_buffer_destroy(inout conn, bid) catch |e| {
+                    fail ShmError.Conn(e)
+                }
+            }
+        }
+        Vec.clear(inout p.slots)
+
+        if needed > p.capacity_bytes {
+            let _ = mmap.Mapping.unmap(inout p.mapping)
+            mmap.MemFd.truncate(inout p.memfd, needed) catch |e| {
+                fail ShmError.Os(e)
+            }
+            p.mapping = mmap.Mapping.map_file(
+                p.memfd.fd,
+                needed,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+                mmap.MAP_SHARED,
+                0i64,
+            ) catch |e| {
+                fail ShmError.Os(e)
+            }
+            wl_core.wl_shm_pool_resize(inout conn, p.pool_id, i32.trunc(needed)) catch |e| {
+                fail ShmError.Conn(e)
+            }
+            p.capacity_bytes = needed
+        }
+
+        p.width = new_width
+        p.height = new_height
+        p.stride = i32.trunc(stride_u)
+        p.slots = create_pool_buffers(
+            inout conn,
+            p.pool_id,
+            p.width,
+            p.height,
+            p.stride,
+            p.format,
+            slot_count,
+        )?
+    }
+
+    pub fn destroy(inout p: ShmPool, inout conn: conn_mod.Connection) needs Alloc {
+        for i in 0usize..Vec.len(p.slots) {
+            let bid = p.slots[i].buffer_id
+            if bid != 0u32 {
+                let _ = wl_core.wl_buffer_destroy(inout conn, bid) catch |_| {}
+            }
+        }
+        Vec.clear(inout p.slots)
+        if p.pool_id != 0u32 {
+            let _ = wl_core.wl_shm_pool_destroy(inout conn, p.pool_id) catch |_| {}
+            p.pool_id = 0u32
+        }
+        let _ = mmap.Mapping.unmap(inout p.mapping)
+        let _ = mmap.MemFd.close(inout p.memfd)
+    }
+}
+
+test "surface shm pool create fill resize and release tracking" {
+    let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn = move c0
+    var server = move s0
+    defer conn_mod.Connection.close(inout conn)
+    defer tr.Transport.close(inout server)
+
+    let shm_id = conn_mod.Connection.alloc_id(inout conn, wt.IFACE_WL_SHM, 3u32) catch |_| 0u32
+    var pool = ShmPool.create(inout conn, shm_id, 4, 4, wl_core.WL_SHM_FORMAT_ARGB8888, 2usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ShmPool.slot_count(in pool) == 2usize)
+    let s1 = ShmPool.acquire_slot(inout pool)
+    let s2 = ShmPool.acquire_slot(inout pool)
+    let s3 = ShmPool.acquire_slot(inout pool)
+    assert(match s1 {
+        .Some(i) => i == 0usize,
+        .None => false,
+    })
+    assert(match s2 {
+        .Some(i) => i == 1usize,
+        .None => false,
+    })
+    assert(match s3 {
+        .Some(_) => false,
+        .None => true,
+    })
+
+    ShmPool.fill_u32(inout pool, 0usize, 0xFF11_2233u32) catch |_| {
+        assert(false)
+    }
+    ShmPool.write_pixel_u32(inout pool, 0usize, 2, 3, 0xFFAABBCCu32) catch |_| {
+        assert(false)
+    }
+    let bid0 = ShmPool.buffer_id(in pool, 0usize) catch |_| 0u32
+    assert(ShmPool.mark_released(inout pool, bid0))
+    ShmPool.resize(inout pool, inout conn, 8, 8) catch |_| {
+        assert(false)
+    }
+    assert((ShmPool.width(in pool) == 8) and (ShmPool.height(in pool) == 8))
+    ShmPool.destroy(inout pool, inout conn)
+}

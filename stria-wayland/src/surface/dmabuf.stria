@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria zero-copy GPU DMA-BUF (zwp_linux_dmabuf_v1 v6) and explicit DRM
+// synchronization (wp_linux_drm_syncobj_v1) surface presentation helpers.
+
+module surface/dmabuf
+
+import net/connection as conn_mod
+import protocol/wp/linux_drm_syncobj as wl_syncobj
+import protocol/zwp/linux_dmabuf as wl_dmabuf
+import std/collections/fixed_vec as fixed_vec
+import std/encoding/bin as bin
+import std/os/linux as linux
+import std/sys/mmap as mmap
+
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258u32
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241u32
+pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258u32
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241u32
+pub const DRM_FORMAT_XRGB2101010: u32 = 0x3033_5258u32
+pub const DRM_FORMAT_ARGB2101010: u32 = 0x3033_5241u32
+pub const DRM_FORMAT_XBGR2101010: u32 = 0x3033_4258u32
+pub const DRM_FORMAT_ABGR2101010: u32 = 0x3033_4241u32
+pub const DRM_FORMAT_ABGR16161616F: u32 = 0x4834_4241u32
+
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0u64
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+pub enum DmaBufError {
+    Conn(conn_mod.ConnError),
+    Os(i32),
+    InvalidPlanes,
+    InvalidFormatTable,
+}
+
+@flat
+pub struct DmaBufPlane {
+    fd: i32,
+    plane_idx: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+pub struct DmaBufDesc {
+    width: i32,
+    height: i32,
+    drm_format: u32,
+    flags: u32,
+    planes: fixed_vec.FixedVec[DmaBufPlane, 4],
+}
+
+impl DmaBufDesc {
+    pub fn new(width: i32, height: i32, drm_format: u32, flags: u32) -> DmaBufDesc {
+        DmaBufDesc.{
+            width: width,
+            height: height,
+            drm_format: drm_format,
+            flags: flags,
+            planes: fixed_vec.FixedVec.[DmaBufPlane, 4].new(),
+        }
+    }
+
+    pub fn add_plane(
+        inout d: DmaBufDesc,
+        fd: i32,
+        plane_idx: u32,
+        offset: u32,
+        stride: u32,
+        modifier: u64,
+    ) fails DmaBufError {
+        let ok = fixed_vec.FixedVec.try_push(inout d.planes, DmaBufPlane.{
+            fd: fd,
+            plane_idx: plane_idx,
+            offset: offset,
+            stride: stride,
+            modifier: modifier,
+        })
+        if !ok {
+            fail DmaBufError.InvalidPlanes
+        }
+    }
+}
+
+@flat
+pub struct FormatModifier {
+    drm_format: u32,
+    modifier: u64,
+}
+
+pub struct DmaBufTranche {
+    target_device: u64,
+    flags: u32,
+    formats: Vec[FormatModifier],
+}
+
+pub struct DmaBufFeedback {
+    main_device: u64,
+    format_table: Vec[FormatModifier],
+    tranches: Vec[DmaBufTranche],
+    cur_device: u64,
+    cur_flags: u32,
+    cur_indices: Vec[u16],
+    complete: bool,
+}
+
+impl DmaBufFeedback {
+    pub fn new() -> DmaBufFeedback needs Alloc {
+        DmaBufFeedback.{
+            main_device: 0u64,
+            format_table: Vec.[FormatModifier].new(),
+            tranches: Vec.[DmaBufTranche].new(),
+            cur_device: 0u64,
+            cur_flags: 0u32,
+            cur_indices: Vec.[u16].new(),
+            complete: false,
+        }
+    }
+
+    pub fn load_format_table_fd(
+        inout fb: DmaBufFeedback,
+        fd: i32,
+        size: u32,
+    ) needs Alloc fails DmaBufError {
+        defer {
+            if fd >= 0 {
+                let _ = linux.close(fd)
+            }
+        }
+        let nbytes = usize.from(size)
+        if (nbytes == 0usize) or ((nbytes % 16usize) != 0usize) {
+            fail DmaBufError.InvalidFormatTable
+        }
+        var mapping = mmap.Mapping.map_file(fd, nbytes, mmap.PROT_READ, mmap.MAP_PRIVATE, 0i64) catch |e| {
+            fail DmaBufError.Os(e)
+        }
+        defer {
+            let _ = mmap.Mapping.unmap(inout mapping)
+        }
+        Vec.clear(inout fb.format_table)
+        let count = nbytes / 16usize
+        for i in 0usize..count {
+            let off = i * 16usize
+            let fmt = mmap.Mapping.read_u32(in mapping, off)
+            let modifier = mmap.Mapping.read_u64(in mapping, off + 8usize)
+            Vec.push(inout fb.format_table, FormatModifier.{
+                drm_format: fmt,
+                modifier: modifier,
+            })
+        }
+    }
+
+    pub fn apply_event(
+        inout fb: DmaBufFeedback,
+        move ev: wl_dmabuf.ZwpLinuxDmabufFeedbackV1Event,
+    ) needs Alloc fails DmaBufError {
+        match ev {
+            .MainDevice(e) => {
+                if Vec.len(e.device) >= 8usize {
+                    fb.main_device = bin.read_u64_le(Vec.as_slice(e.device), 0usize)
+                }
+            }
+            .FormatTable(e) => {
+                DmaBufFeedback.load_format_table_fd(inout fb, e.fd, e.size)?
+            }
+            .TrancheTargetDevice(e) => {
+                if Vec.len(e.device) >= 8usize {
+                    fb.cur_device = bin.read_u64_le(Vec.as_slice(e.device), 0usize)
+                }
+            }
+            .TrancheFlags(e) => {
+                fb.cur_flags = e.flags
+            }
+            .TrancheFormats(e) => {
+                let raw = Vec.as_slice(e.indices)
+                let count = Slice.len(raw) / 2usize
+                for i in 0usize..count {
+                    Vec.push(inout fb.cur_indices, bin.read_u16_le(raw, i * 2usize))
+                }
+            }
+            .TrancheDone => {
+                var fmts = Vec.[FormatModifier].with_capacity(Vec.len(fb.cur_indices))
+                let table_len = Vec.len(fb.format_table)
+                for i in 0usize..Vec.len(fb.cur_indices) {
+                    let idx = usize.from(fb.cur_indices[i])
+                    if idx < table_len {
+                        Vec.push(inout fmts, fb.format_table[idx])
+                    }
+                }
+                Vec.push(inout fb.tranches, DmaBufTranche.{
+                    target_device: fb.cur_device,
+                    flags: fb.cur_flags,
+                    formats: move fmts,
+                })
+                fb.cur_device = 0u64
+                fb.cur_flags = 0u32
+                Vec.clear(inout fb.cur_indices)
+            }
+            .Done => {
+                fb.complete = true
+            }
+        }
+    }
+
+    pub fn supports(in fb: DmaBufFeedback, drm_format: u32, modifier: u64) -> bool {
+        for i in 0usize..Vec.len(fb.format_table) {
+            let entry = fb.format_table[i]
+            if (entry.drm_format == drm_format) and (entry.modifier == modifier) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn create_dmabuf_buffer_immed(
+    inout conn: conn_mod.Connection,
+    dmabuf_id: u32,
+    in desc: DmaBufDesc,
+) -> u32 needs Alloc fails DmaBufError {
+    let nplanes = fixed_vec.FixedVec.len(in desc.planes)
+    if (nplanes == 0usize) or (desc.width <= 0) or (desc.height <= 0) {
+        fail DmaBufError.InvalidPlanes
+    }
+    let params_id = wl_dmabuf.zwp_linux_dmabuf_v1_create_params(inout conn, dmabuf_id) catch |e| {
+        fail DmaBufError.Conn(e)
+    }
+    for i in 0usize..nplanes {
+        let p = match fixed_vec.FixedVec.get(in desc.planes, i) {
+            .Some(v) => v,
+            .None => fail DmaBufError.InvalidPlanes,
+        }
+        let mod_hi = u32.trunc(p.modifier >> 32u64)
+        let mod_lo = u32.trunc(p.modifier & 0xFFFF_FFFFu64)
+        wl_dmabuf.zwp_linux_buffer_params_v1_add(
+            inout conn,
+            params_id,
+            p.fd,
+            p.plane_idx,
+            p.offset,
+            p.stride,
+            mod_hi,
+            mod_lo,
+        ) catch |e| {
+            fail DmaBufError.Conn(e)
+        }
+    }
+    let buffer_id = wl_dmabuf.zwp_linux_buffer_params_v1_create_immed(
+        inout conn,
+        params_id,
+        desc.width,
+        desc.height,
+        desc.drm_format,
+        desc.flags,
+    ) catch |e| {
+        fail DmaBufError.Conn(e)
+    }
+    wl_dmabuf.zwp_linux_buffer_params_v1_destroy(inout conn, params_id) catch |e| {
+        fail DmaBufError.Conn(e)
+    }
+    buffer_id
+}
+
+@flat
+pub struct SyncobjSurface {
+    sync_surface_id: u32,
+}
+
+impl SyncobjSurface {
+    pub fn attach_to_surface(
+        inout conn: conn_mod.Connection,
+        syncobj_mgr_id: u32,
+        wl_surface_id: u32,
+    ) -> SyncobjSurface needs Alloc fails DmaBufError {
+        let sid = wl_syncobj.wp_linux_drm_syncobj_manager_v1_get_surface(
+            inout conn,
+            syncobj_mgr_id,
+            wl_surface_id,
+        ) catch |e| {
+            fail DmaBufError.Conn(e)
+        }
+        SyncobjSurface.{ sync_surface_id: sid }
+    }
+
+    pub fn import_timeline(
+        inout conn: conn_mod.Connection,
+        syncobj_mgr_id: u32,
+        drm_syncobj_fd: i32,
+    ) -> u32 needs Alloc fails DmaBufError {
+        wl_syncobj.wp_linux_drm_syncobj_manager_v1_import_timeline(
+            inout conn,
+            syncobj_mgr_id,
+            drm_syncobj_fd,
+        ) catch |e| {
+            fail DmaBufError.Conn(e)
+        }
+    }
+
+    pub fn set_acquire_point(
+        in s: SyncobjSurface,
+        inout conn: conn_mod.Connection,
+        timeline_id: u32,
+        point: u64,
+    ) needs Alloc fails DmaBufError {
+        let hi = u32.trunc(point >> 32u64)
+        let lo = u32.trunc(point & 0xFFFF_FFFFu64)
+        wl_syncobj.wp_linux_drm_syncobj_surface_v1_set_acquire_point(
+            inout conn,
+            s.sync_surface_id,
+            timeline_id,
+            hi,
+            lo,
+        ) catch |e| {
+            fail DmaBufError.Conn(e)
+        }
+    }
+
+    pub fn set_release_point(
+        in s: SyncobjSurface,
+        inout conn: conn_mod.Connection,
+        timeline_id: u32,
+        point: u64,
+    ) needs Alloc fails DmaBufError {
+        let hi = u32.trunc(point >> 32u64)
+        let lo = u32.trunc(point & 0xFFFF_FFFFu64)
+        wl_syncobj.wp_linux_drm_syncobj_surface_v1_set_release_point(
+            inout conn,
+            s.sync_surface_id,
+            timeline_id,
+            hi,
+            lo,
+        ) catch |e| {
+            fail DmaBufError.Conn(e)
+        }
+    }
+
+    pub fn destroy(inout s: SyncobjSurface, inout conn: conn_mod.Connection) needs Alloc {
+        if s.sync_surface_id != 0u32 {
+            let _ = wl_syncobj.wp_linux_drm_syncobj_surface_v1_destroy(inout conn, s.sync_surface_id) catch |_| {}
+            s.sync_surface_id = 0u32
+        }
+    }
+}
+
+test "surface dmabuf feedback format table parsing from memfd" {
+    var mfd = mmap.MemFd.create("dmabuf-fmt-table", 32usize) catch |_| {
+        assert(false)
+        return
+    }
+    var m = mmap.Mapping.map_file(mfd.fd, 32usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+        assert(false)
+        return
+    }
+    mmap.Mapping.write_u32(inout m, 0usize, DRM_FORMAT_ARGB8888)
+    mmap.Mapping.write_u64(inout m, 8usize, DRM_FORMAT_MOD_LINEAR)
+    mmap.Mapping.write_u32(inout m, 16usize, DRM_FORMAT_XBGR2101010)
+    mmap.Mapping.write_u64(inout m, 24usize, 0x0200_0000_0000_0001u64)
+    let _ = mmap.Mapping.unmap(inout m)
+
+    var fb = DmaBufFeedback.new()
+    DmaBufFeedback.load_format_table_fd(inout fb, mfd.fd, 32u32) catch |_| {
+        assert(false)
+    }
+    assert(DmaBufFeedback.supports(in fb, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR))
+    assert(DmaBufFeedback.supports(in fb, DRM_FORMAT_XBGR2101010, 0x0200_0000_0000_0001u64))
+    assert(!DmaBufFeedback.supports(in fb, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR))
+}

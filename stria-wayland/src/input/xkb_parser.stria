@@ -9,6 +9,9 @@ import input/keysyms as ks
 import input/xkb_state as xs
 import std/os/linux as linux
 import std/sys/mmap as mmap
+import std/text/utf8 as utf8
+
+const MAX_KEYMAP_BYTES: usize = 16usize * 1024usize * 1024usize
 
 pub enum XkbError {
     Os(i32),
@@ -55,6 +58,13 @@ fn is_ident_ch(ch: u8) -> bool {
         (ch == 95u8) or
         (ch == 43u8) or
         (ch == 45u8)
+}
+
+fn is_word_ch(ch: u8) -> bool {
+    ((ch >= 48u8) and (ch <= 57u8)) or
+        ((ch >= 65u8) and (ch <= 90u8)) or
+        ((ch >= 97u8) and (ch <= 122u8)) or
+        (ch == 95u8)
 }
 
 fn skip_ws_and_comments(src: Str, pos_in: usize) -> usize {
@@ -225,6 +235,87 @@ fn lookup_keycode(
     .None
 }
 
+// Skips the remainder of a non-symbols statement inside `key <NAME> { ... }`
+// (such as `type[1]= "FOUR_LEVEL"` or `actions[1]= [ SetMods(...) ]`) up to
+// the next top-level `,` or `;`.
+fn skip_key_stmt(block: Str, pos_in: usize) -> usize {
+    let n = Slice.len(block)
+    var p = pos_in
+    var bdepth: usize = 0usize
+    var pdepth: usize = 0usize
+    var in_str = false
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = block[p]
+        if in_str {
+            if (ch == 92u8) and ((p + 1usize) < n) {
+                p = p + 2usize
+                continue
+            }
+            if ch == 34u8 {
+                in_str = false
+            }
+            p = p + 1usize
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            p = p + 1usize
+            continue
+        }
+        if ch == 91u8 {
+            bdepth = bdepth + 1usize
+        } else if (ch == 93u8) and (bdepth > 0usize) {
+            bdepth = bdepth - 1usize
+        } else if ch == 40u8 {
+            pdepth = pdepth + 1usize
+        } else if (ch == 41u8) and (pdepth > 0usize) {
+            pdepth = pdepth - 1usize
+        } else if (bdepth == 0usize) and (pdepth == 0usize) and ((ch == 44u8) or (ch == 59u8)) {
+            return p + 1usize
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// Parses a bracketed group selector (`[1]` or `[Group1]`) and returns 0-based
+// group index and the position after `]`.
+fn parse_group_bracket(block: Str, open_pos: usize) -> Option[(usize, usize)] {
+    let n = Slice.len(block)
+    if (open_pos >= n) or (block[open_pos] != 91u8) {
+        return .None
+    }
+    var p = skip_ws_and_comments(block, open_pos + 1usize)
+    if ((p + 5usize) <= n) and
+        ((Slice.sub(block, p, p + 5usize) == "Group") or (Slice.sub(block, p, p + 5usize) == "group")) {
+        p = p + 5usize
+    }
+    let num_start = p
+    loop {
+        if (p >= n) or (block[p] < 48u8) or (block[p] > 57u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    let gnum = match parse_u32_decimal(Slice.sub(block, num_start, p)) {
+        .Some(v) => v,
+        .None => {
+            return .None
+        }
+    }
+    if gnum == 0u32 {
+        return .None
+    }
+    p = skip_ws_and_comments(block, p)
+    if (p >= n) or (block[p] != 93u8) {
+        return .None
+    }
+    .Some((usize.from(gnum - 1u32), p + 1usize))
+}
+
 fn parse_sym_list(
     src: Str,
     bracket_open: usize,
@@ -266,6 +357,88 @@ fn parse_sym_list(
         }
     }
     p
+}
+
+fn parse_key_block(
+    block: Str,
+    inout entry: xs.KeySymsEntry,
+    inout num_groups: u32,
+) {
+    let bn = Slice.len(block)
+    var bp: usize = 0usize
+    var cur_group: usize = 0usize
+    loop {
+        bp = skip_ws_and_comments(block, bp)
+        if bp >= bn {
+            break
+        }
+        let ch = block[bp]
+        if (ch == 44u8) or (ch == 59u8) {
+            bp = bp + 1usize
+            continue
+        }
+        // Shorthand bare `[ sym0, sym1, ... ]` list.
+        if ch == 91u8 {
+            if cur_group < xs.MAX_GROUPS {
+                let gnum = u32.trunc(cur_group + 1usize)
+                if gnum > num_groups {
+                    num_groups = gnum
+                }
+            }
+            bp = parse_sym_list(block, bp, inout entry, cur_group)
+            cur_group = cur_group + 1usize
+            continue
+        }
+        // Named key-block field: `symbols[1]= [ ... ]`, `symbols[Group1]= [ ... ]`,
+        // `type[1]= "..."`, `actions[1]= [ ... ]`, `virtualMods= ...`, etc.
+        let kw_start = bp
+        loop {
+            if (bp >= bn) or (!is_word_ch(block[bp])) {
+                break
+            }
+            bp = bp + 1usize
+        }
+        if bp == kw_start {
+            bp = bp + 1usize
+            continue
+        }
+        let kw = Slice.sub(block, kw_start, bp)
+        if kw == "symbols" {
+            bp = skip_ws_and_comments(block, bp)
+            var target_group = cur_group
+            if (bp < bn) and (block[bp] == 91u8) {
+                match parse_group_bracket(block, bp) {
+                    .Some((g, next_p)) => {
+                        target_group = g
+                        bp = next_p
+                    }
+                    .None => {
+                        bp = skip_key_stmt(block, bp)
+                        continue
+                    }
+                }
+            }
+            bp = skip_ws_and_comments(block, bp)
+            if (bp < bn) and (block[bp] == 61u8) {
+                bp = skip_ws_and_comments(block, bp + 1usize)
+                if (bp < bn) and (block[bp] == 91u8) {
+                    if target_group < xs.MAX_GROUPS {
+                        let gnum = u32.trunc(target_group + 1usize)
+                        if gnum > num_groups {
+                            num_groups = gnum
+                        }
+                    }
+                    bp = parse_sym_list(block, bp, inout entry, target_group)
+                    cur_group = target_group + 1usize
+                    continue
+                }
+            }
+            bp = skip_key_stmt(block, bp)
+            continue
+        }
+        // Any other key-block property (`type`, `actions`, `virtualMods`, `repeat`, etc.).
+        bp = skip_key_stmt(block, bp)
+    }
 }
 
 pub fn parse_keymap_str(src: Str) -> xs.XkbKeymap needs Alloc fails XkbError {
@@ -352,7 +525,8 @@ pub fn parse_keymap_str(src: Str) -> xs.XkbKeymap needs Alloc fails XkbError {
                 }
                 if ((p + 4usize) < n) and
                     (Slice.sub(sym_body, p, p + 3usize) == "key") and
-                    is_ws(sym_body[p + 3usize]) {
+                    is_ws(sym_body[p + 3usize]) and
+                    ((p == 0usize) or (!is_word_ch(sym_body[p - 1usize]))) {
                     match read_angle_name(sym_body, p + 3usize) {
                         .Some((kname, p1)) => {
                             let p2 = skip_ws_and_comments(sym_body, p1)
@@ -365,34 +539,10 @@ pub fn parse_keymap_str(src: Str) -> xs.XkbKeymap needs Alloc fails XkbError {
                                                 let kidx = usize.from(kc)
                                                 if kidx < xs.MAX_XKB_KEYCODE {
                                                     var entry = km.entries[kidx]
-                                                    var bp: usize = 0usize
-                                                    let bn = Slice.len(block)
-                                                    var cur_group: usize = 0usize
-                                                    loop {
-                                                        bp = skip_ws_and_comments(block, bp)
-                                                        if bp >= bn {
-                                                            break
-                                                        }
-                                                        if ((bp + 6usize) <= bn) and (Slice.sub(block, bp, bp + 5usize) == "Group") {
-                                                            let gch = block[bp + 5usize]
-                                                            if (gch >= 49u8) and (gch <= 52u8) {
-                                                                cur_group = usize.from(gch - 49u8)
-                                                                let gnum = u32.trunc(cur_group + 1usize)
-                                                                if gnum > km.num_groups {
-                                                                    km.num_groups = gnum
-                                                                }
-                                                                bp = bp + 6usize
-                                                                continue
-                                                            }
-                                                        }
-                                                        if block[bp] == 91u8 {
-                                                            bp = parse_sym_list(block, bp, inout entry, cur_group)
-                                                            cur_group = cur_group + 1usize
-                                                            continue
-                                                        }
-                                                        bp = bp + 1usize
-                                                    }
+                                                    var ng = km.num_groups
+                                                    parse_key_block(block, inout entry, inout ng)
                                                     km.entries[kidx] = entry
+                                                    km.num_groups = ng
                                                 }
                                             }
                                             .None => {}
@@ -422,8 +572,18 @@ pub fn parse_keymap_fd(fd: i32, size: u32) -> xs.XkbKeymap needs Alloc fails Xkb
             let _ = linux.close(fd)
         }
     }
+    if fd < 0 {
+        fail XkbError.InvalidKeymap
+    }
     let nbytes = usize.from(size)
-    if nbytes == 0usize {
+    if (nbytes == 0usize) or (nbytes > MAX_KEYMAP_BYTES) {
+        fail XkbError.InvalidKeymap
+    }
+    let (st_size, _) = linux.fstat_size_and_mode(fd)
+    if st_size < 0i64 {
+        fail XkbError.Os(i32.trunc(-st_size))
+    }
+    if st_size < i64.from(size) {
         fail XkbError.InvalidKeymap
     }
     var mapping = mmap.Mapping.map_file(fd, nbytes, mmap.PROT_READ, mmap.MAP_PRIVATE, 0i64) catch |e| {
@@ -440,18 +600,27 @@ pub fn parse_keymap_fd(fd: i32, size: u32) -> xs.XkbKeymap needs Alloc fails Xkb
         }
         Vec.push(inout raw, b)
     }
-    let src = String.from_str(Vec.as_slice(raw))
+    let raw_slice = Vec.as_slice(raw)
+    if !utf8.is_valid_utf8(raw_slice) {
+        fail XkbError.InvalidKeymap
+    }
+    let src = String.from_str(raw_slice)
     parse_keymap_str(String.as_str(src))?
 }
 
-test "input xkb parser handles modifiers caps inversion altgr and aliases" {
-    let sample = "xkb_keymap {\n  xkb_keycodes \"evdev\" {\n    <ESC> = 9;\n    <AE01> = 10;\n    <AC01> = 38;\n    <RTRN> = 36;\n    alias <RET> = <RTRN>;\n  };\n  xkb_symbols \"pc+us\" {\n    key <ESC> { [ Escape ] };\n    key <AE01> { [ 1, exclam, U00A1 ] };\n    key <AC01> { [ a, A, a, A ] };\n    key <RET> { [ Return ] };\n  };\n};\n"
+test "input xkb parser handles libxkbcommon symbols[N] actions type and multi-layout" {
+    let sample = "xkb_keymap {\n  xkb_keycodes \"evdev\" {\n    <ESC> = 9;\n    <AE01> = 10;\n    <AC01> = 38;\n    <FK01> = 67;\n    <RTRN> = 36;\n    alias <RET> = <RTRN>;\n  };\n  xkb_symbols \"pc+us+de:2\" {\n    key <ESC> { [ Escape ] };\n    key <FK01> {\n      type= \"CTRL+ALT\",\n      symbols[1]= [ F1, F1, F1, F1, XF86Switch_VT_1 ],\n      actions[1]= [ NoAction(), NoAction(), NoAction(), NoAction(), SwitchScreen(screen=1,!same) ]\n    };\n    key <AE01> {\n      type[1]= \"FOUR_LEVEL\",\n      symbols[Group1]= [ 1, exclam, U00A1 ],\n      symbols[2]= [ 1, exclam, onesuperior, exclamdown ]\n    };\n    key <AC01> {\n      symbols[1]= [ a, A ],\n      symbols[2]= [ b, B ]\n    };\n    key <RET> { [ Return ] };\n  };\n};\n"
     let km = parse_keymap_str(sample) catch |_| {
         assert(false)
         return
     }
-    var st = xs.XkbState.new()
+    assert(km.num_groups == 2u32)
 
+    var st = xs.XkbState.new()
+    // F1 (evdev 59 -> XKB 67) must resolve to F1, NOT '1' from symbols[1]!
+    assert(xs.XkbKeymap.lookup_keysym(in km, in st, 59u32) == ks.XKB_KEY_F1)
+
+    // Group 0: AC01 -> 'a', Shift -> 'A', Shift+Caps -> 'a', AltGr+AE01 -> U+00A1.
     assert(xs.XkbKeymap.lookup_keysym(in km, in st, 30u32) == 97u32)
     assert(String.as_str(xs.XkbKeymap.lookup_utf8(in km, in st, 30u32)) == "a")
 
@@ -468,6 +637,25 @@ test "input xkb parser handles modifiers caps inversion altgr and aliases" {
     let us = String.as_str(u)
     assert((Slice.len(us) == 2usize) and (us[0] == 0xC2u8) and (us[1] == 0xA1u8))
 
-    xs.XkbState.update_modifiers(inout st, 0u32, 0u32, 0u32, 0u32)
+    // Group 1 (second layout): AC01 -> 'b', Return falls back to Group 0.
+    xs.XkbState.update_modifiers(inout st, 0u32, 0u32, 0u32, 1u32)
+    assert(xs.XkbKeymap.lookup_keysym(in km, in st, 30u32) == 98u32)
     assert(xs.XkbKeymap.lookup_keysym(in km, in st, 28u32) == ks.XKB_KEY_Return)
+
+    // Truncated FD rejected before mmap.
+    var small = mmap.MemFd.create("xkb-small", 4usize) catch |_| {
+        assert(false)
+        return
+    }
+    var rejected = false
+    let _ = parse_keymap_fd(small.fd, 64u32) catch |e| {
+        match e {
+            .InvalidKeymap => {
+                rejected = true
+            }
+            _ => {}
+        }
+        xs.XkbKeymap.empty()
+    }
+    assert(rejected)
 }

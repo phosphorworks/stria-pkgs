@@ -35,6 +35,7 @@ pub struct RawMessage {
 }
 
 @flat
+@align(8)
 struct ScmBuf {
     bytes: [u8; 1024],
 }
@@ -116,7 +117,11 @@ impl Transport {
         let stream = unix.UnixStream.connect(path) catch |e| {
             fail TransportError.ConnectFailed(e)
         }
-        Transport.from_raw_fd(unix.UnixStream.raw_fd(in stream))?
+        let fd = unix.UnixStream.raw_fd(in stream)
+        Transport.from_raw_fd(fd) catch |e| {
+            let _ = linux.close(fd)
+            fail e
+        }
     }
 
     pub fn connect_default() -> Transport needs Alloc fails TransportError {
@@ -133,8 +138,18 @@ impl Transport {
         let (a, b) = unix.UnixStream.pair() catch |e| {
             fail TransportError.ConnectFailed(e)
         }
-        let ta = Transport.from_raw_fd(unix.UnixStream.raw_fd(in a))?
-        let tb = Transport.from_raw_fd(unix.UnixStream.raw_fd(in b))?
+        let fda = unix.UnixStream.raw_fd(in a)
+        let fdb = unix.UnixStream.raw_fd(in b)
+        let ta = Transport.from_raw_fd(fda) catch |e| {
+            let _ = linux.close(fda)
+            let _ = linux.close(fdb)
+            fail e
+        }
+        let tb = Transport.from_raw_fd(fdb) catch |e| {
+            let _ = linux.close(fda)
+            let _ = linux.close(fdb)
+            fail e
+        }
         (move ta, move tb)
     }
 
@@ -144,6 +159,10 @@ impl Transport {
 
     pub fn pending_out_bytes(in tr: Transport) -> usize {
         Vec.len(tr.out_bytes) - tr.out_pos
+    }
+
+    pub fn pending_out_fds(in tr: Transport) -> usize {
+        Vec.len(tr.out_fds) - tr.out_fd_pos
     }
 
     pub fn pending_in_bytes(in tr: Transport) -> usize {
@@ -190,18 +209,30 @@ impl Transport {
         }
         loop {
             let rem_bytes = Vec.len(tr.out_bytes) - tr.out_pos
+            let rem_fds = Vec.len(tr.out_fds) - tr.out_fd_pos
             if rem_bytes == 0usize {
                 Vec.clear(inout tr.out_bytes)
                 tr.out_pos = 0usize
-                if tr.out_fd_pos >= Vec.len(tr.out_fds) {
+                if rem_fds == 0usize {
                     Vec.clear(inout tr.out_fds)
                     tr.out_fd_pos = 0usize
+                    return true
                 }
-                return true
+                fail TransportError.TooManyFds
             }
 
-            let rem_fds = Vec.len(tr.out_fds) - tr.out_fd_pos
             let batch_fds = if rem_fds > MAX_BATCH_FDS { MAX_BATCH_FDS } else { rem_fds }
+            // Reserve at least one payload byte for each remaining FD batch so
+            // POSIX sendmsg never runs out of bytes while FDs are still queued.
+            let extra_fds = rem_fds - batch_fds
+            let extra_batches = (extra_fds + (MAX_BATCH_FDS - 1usize)) / MAX_BATCH_FDS
+            let send_len = if extra_batches == 0usize {
+                rem_bytes
+            } else if rem_bytes > extra_batches {
+                rem_bytes - extra_batches
+            } else {
+                1usize
+            }
 
             var cbuf = ScmBuf.{ ..zeroed }
             var ctrl_len: usize = 0usize
@@ -222,7 +253,7 @@ impl Transport {
                 ctrl_len = cspace
             }
 
-            let payload_slice = Slice.sub(Vec.as_slice(tr.out_bytes), tr.out_pos, Vec.len(tr.out_bytes))
+            let payload_slice = Slice.sub(Vec.as_slice(tr.out_bytes), tr.out_pos, tr.out_pos + send_len)
             let ctrl_slice = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
             let nw = linux.sendmsg(tr.fd, payload_slice, ctrl_slice, linux.MSG_NOSIGNAL)
             if nw < 0i64 {
@@ -378,8 +409,31 @@ impl Transport {
         }
         var total: usize = 0usize
         loop {
-            let n = Transport.read_nonblocking(inout tr)?
-            if n == 0usize {
+            var stop_after_eof = false
+            let n = Transport.read_nonblocking(inout tr) catch |e| {
+                // When the peer sends a final message (such as wl_display.error) and
+                // closes immediately, return the buffered bytes so callers decode the
+                // protocol error before observing PeerClosed.
+                if total > 0usize {
+                    match e {
+                        .PeerClosed => {
+                            stop_after_eof = true
+                        }
+                        .IoError(code) => {
+                            if code == linux.ECONNRESET {
+                                stop_after_eof = true
+                            } else {
+                                fail TransportError.IoError(code)
+                            }
+                        }
+                        _ => fail e,
+                    }
+                } else {
+                    fail e
+                }
+                0usize
+            }
+            if stop_after_eof or (n == 0usize) {
                 break
             }
             total = total + n
@@ -514,4 +568,104 @@ test "net transport pair sends framed messages and SCM_RIGHTS FDs" {
     let rx_fd = Transport.pop_fd(inout server) catch |_| -1
     assert((rx_fd >= 0) and (rx_fd != mfd))
     let _ = linux.close(rx_fd)
+}
+
+test "net transport flushes more than MAX_BATCH_FDS without stranding FDs" {
+    let (c0, s0) = Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = move c0
+    var server = move s0
+    defer Transport.close(inout client)
+    defer Transport.close(inout server)
+
+    let mfd = linux.memfd_create("stria_wl_batch30", linux.MFD_CLOEXEC)
+    assert(mfd >= 0)
+    defer {
+        let _ = linux.close(mfd)
+    }
+
+    var w = wc.MsgWriter.new()
+    for i in 0usize..30usize {
+        let st = wc.MsgWriter.begin(inout w, 4u32, 0u16)
+        wc.MsgWriter.put_u32(inout w, u32.trunc(i))
+        wc.MsgWriter.put_fd(inout w, mfd)
+        wc.MsgWriter.finish(inout w, st, 4u32, 0u16) catch |_| {
+            assert(false)
+        }
+    }
+
+    Transport.enqueue_writer(inout client, in w) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+    assert(Transport.pending_out_bytes(in client) == 0usize)
+    assert(Transport.pending_out_fds(in client) == 0usize)
+
+    var received_msgs: usize = 0usize
+    var received_fds: usize = 0usize
+    for _ in 0usize..10usize {
+        let _ = Transport.poll_and_read(inout server, 50) catch |_| 0usize
+        loop {
+            match Transport.pop_message(inout server) catch |_| .None {
+                .Some(_) => {
+                    received_msgs = received_msgs + 1usize
+                }
+                .None => {
+                    break
+                }
+            }
+        }
+        loop {
+            let rfd = Transport.pop_fd(inout server) catch |_| -1
+            if rfd < 0 {
+                break
+            }
+            let _ = linux.close(rfd)
+            received_fds = received_fds + 1usize
+        }
+        if (received_msgs == 30usize) and (received_fds == 30usize) {
+            break
+        }
+    }
+    assert(received_msgs == 30usize)
+    assert(received_fds == 30usize)
+}
+
+test "net transport poll_and_read preserves final message before PeerClosed" {
+    let (c0, s0) = Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = move c0
+    var server = move s0
+    defer Transport.close(inout client)
+
+    var w = wc.MsgWriter.new()
+    let st = wc.MsgWriter.begin(inout w, 1u32, 0u16)
+    wc.MsgWriter.put_object(inout w, 2u32)
+    wc.MsgWriter.put_u32(inout w, 1u32)
+    wc.MsgWriter.put_str(inout w, "fatal protocol error")
+    wc.MsgWriter.finish(inout w, st, 1u32, 0u16) catch |_| {
+        assert(false)
+    }
+    Transport.enqueue_writer(inout server, in w) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+    // Close server immediately after sending the final message.
+    Transport.close(inout server)
+
+    let got = Transport.poll_and_read(inout client, 1000) catch |_| 0usize
+    assert(got > 0usize)
+    let msg = Transport.pop_message(inout client) catch |_| .None
+    assert(match msg {
+        .Some(m) => (m.object_id == 1u32) and (m.opcode == 0u16),
+        .None => false,
+    })
 }

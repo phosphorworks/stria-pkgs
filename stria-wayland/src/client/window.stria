@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// High-level Wayland xdg_toplevel window abstraction with optional SSD
-// decoration, fractional scale, viewport, tearing control, FIFO, content type,
-// idle inhibition, and explicit DRM syncobj attachment.
+// High-level Wayland xdg_toplevel window abstraction with opt-in WSI/sync
+// extensions, version-gated buffer damage, and configure acknowledgement.
 
 module client/window
 
 import net/connection as conn_mod
+import net/transport as tr
 import protocol/core as wl_core
 import protocol/wp/content_type as wl_ct
 import protocol/wp/fifo as wl_fifo
@@ -18,6 +18,35 @@ import protocol/xdg/decoration as xdg_decor
 import protocol/xdg/shell as xdg_shell
 import protocol/zwp/idle_inhibit as wl_idle
 import surface/dmabuf as dmabuf
+import wire/types as wt
+
+// Opt-in protocol extensions attached during window creation. Extensions that
+// conflict with EGL/Vulkan WSI or require explicit sync points per commit stay
+// off by default.
+@flat
+pub struct WindowOptions {
+    server_decorations: bool,
+    fractional_scale: bool,
+    viewport: bool,
+    tearing_control: bool,
+    fifo: bool,
+    content_type: bool,
+    explicit_syncobj: bool,
+}
+
+impl WindowOptions {
+    pub fn default() -> WindowOptions {
+        WindowOptions.{
+            server_decorations: true,
+            fractional_scale: true,
+            viewport: false,
+            tearing_control: false,
+            fifo: false,
+            content_type: false,
+            explicit_syncobj: false,
+        }
+    }
+}
 
 @flat
 pub struct Window {
@@ -42,6 +71,8 @@ pub struct Window {
     bounds_height: i32,
     states: u32,
     scale_120: u32,
+    pending_configure_serial: u32,
+    has_pending_configure: bool,
     configured: bool,
     closed: bool,
 }
@@ -70,6 +101,8 @@ impl Window {
             bounds_height: 0,
             states: 0u32,
             scale_120: 120u32,
+            pending_configure_serial: 0u32,
+            has_pending_configure: false,
             configured: false,
             closed: false,
         }
@@ -154,15 +187,37 @@ impl Window {
         }
     }
 
+    // Acknowledges the latest coalesced xdg_surface.configure serial, if any.
+    pub fn ack_pending_configure(inout w: Window, inout conn: conn_mod.Connection) needs Alloc fails conn_mod.ConnError {
+        if w.has_pending_configure and (w.xdg_surface_id != 0u32) {
+            xdg_shell.xdg_surface_ack_configure(inout conn, w.xdg_surface_id, w.pending_configure_serial)?
+            w.has_pending_configure = false
+        }
+    }
+
+    // Attaches a buffer, acknowledges any pending xdg_surface.configure serial,
+    // sends version-appropriate surface damage, and commits.
     pub fn attach_damage_commit(
-        in w: Window,
+        inout w: Window,
         inout conn: conn_mod.Connection,
         buffer_id: u32,
         buf_width: i32,
         buf_height: i32,
     ) needs Alloc fails conn_mod.ConnError {
+        if !w.configured {
+            fail conn_mod.ConnError.NotConfigured
+        }
+        Window.ack_pending_configure(inout w, inout conn)?
         wl_core.wl_surface_attach(inout conn, w.surface_id, buffer_id, 0, 0)?
-        wl_core.wl_surface_damage_buffer(inout conn, w.surface_id, 0, 0, buf_width, buf_height)?
+        let surf_ver = match conn_mod.Connection.lookup_object(in conn, w.surface_id) {
+            .Some(e) => e.version,
+            .None => 1u32,
+        }
+        if surf_ver >= wl_core.WL_SURFACE_REQ_DAMAGE_BUFFER_SINCE {
+            wl_core.wl_surface_damage_buffer(inout conn, w.surface_id, 0, 0, buf_width, buf_height)?
+        } else {
+            wl_core.wl_surface_damage(inout conn, w.surface_id, 0, 0, buf_width, buf_height)?
+        }
         wl_core.wl_surface_commit(inout conn, w.surface_id)?
     }
 
@@ -213,4 +268,75 @@ impl Window {
             w.surface_id = 0u32
         }
     }
+}
+
+test "window scaling unconfigured guard and v3 damage fallback" {
+    let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn = move c0
+    var server = move s0
+    defer conn_mod.Connection.close(inout conn)
+    defer tr.Transport.close(inout server)
+
+    let surf_v3 = conn_mod.Connection.alloc_id(inout conn, wt.IFACE_WL_SURFACE, 3u32) catch |_| 0u32
+    let xdg_surf = conn_mod.Connection.alloc_id(inout conn, wt.IFACE_XDG_SURFACE, 1u32) catch |_| 0u32
+
+    var w = Window.empty()
+    w.surface_id = surf_v3
+    w.xdg_surface_id = xdg_surf
+    w.width = 640
+    w.height = 480
+    w.scale_120 = 150u32
+    assert(Window.physical_width(in w) == 800)
+    assert(Window.physical_height(in w) == 600)
+
+    // Unconfigured window refuses buffer commit.
+    var not_cfg = false
+    Window.attach_damage_commit(inout w, inout conn, 10u32, 640, 480) catch |e| {
+        match e {
+            .NotConfigured => {
+                not_cfg = true
+            }
+            _ => {}
+        }
+    }
+    assert(not_cfg)
+
+    // Once configured, v3 surface uses wl_surface.damage (opcode 2) and acks pending serial.
+    w.configured = true
+    w.pending_configure_serial = 77u32
+    w.has_pending_configure = true
+    Window.attach_damage_commit(inout w, inout conn, 10u32, 640, 480) catch |_| {
+        assert(false)
+    }
+    assert(!w.has_pending_configure)
+    conn_mod.Connection.flush(inout conn) catch |_| {
+        assert(false)
+    }
+    let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+
+    var saw_ack = false
+    var saw_damage_v1 = false
+    var saw_damage_buf = false
+    loop {
+        match tr.Transport.pop_message(inout server) catch |_| .None {
+            .None => {
+                break
+            }
+            .Some(m) => {
+                if (m.object_id == xdg_surf) and (m.opcode == xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE) {
+                    saw_ack = true
+                }
+                if (m.object_id == surf_v3) and (m.opcode == wl_core.WL_SURFACE_REQ_DAMAGE) {
+                    saw_damage_v1 = true
+                }
+                if (m.object_id == surf_v3) and (m.opcode == wl_core.WL_SURFACE_REQ_DAMAGE_BUFFER) {
+                    saw_damage_buf = true
+                }
+            }
+        }
+    }
+    assert(saw_ack and saw_damage_v1 and (!saw_damage_buf))
 }

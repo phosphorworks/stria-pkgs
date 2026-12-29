@@ -1,0 +1,16 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+# Changelog
+
+All notable changes to `stria-pkgs` appear in this file.
+
+## [Unreleased]
+
+### Added
+
+- `stria-wayland`: Pure-Stria Wayland 1.26 wire protocol codec, `AF_UNIX` + `SCM_RIGHTS` transport, object table, and client facade.
+- `stria-wayland`: Generated bindings for 25 Wayland 1.26.0 and wayland-protocols 1.50 XML specifications.
+- `stria-wayland`: Sealed `MemFd` `wl_shm` multi-buffered pool, `zwp_linux_dmabuf_v1` v6 helpers, and `wp_linux_drm_syncobj_v1` helpers.
+- `stria-wayland`: Pure-Stria XKB v1 keymap parser and Linux `evdev` gamepad manager with `inotify` hotplug and rumble.
+- `stria-wayland`: Standalone `hello_window` native ELF64 example.

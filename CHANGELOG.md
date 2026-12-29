@@ -18,6 +18,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-wayland`: Standalone `hello_window` native ELF64 example.
 - `stria-vulkan`: Pure-Stria Vulkan 1.2/1.3 dynamic `libvulkan.so.1` loader, `CFn` dispatch tables, layered GPU runtime (devices, memory, buffers, images, samplers, SPIR-V pipelines, linear command recording, sync2 barriers, dynamic rendering), WSI/DMA-BUF export helpers, and headless offscreen rendering.
 - `stria-vulkan`: Pure-Stria Khronos `vk.xml` registry scanner (`stria-vulkan/tools/vk_scanner`) built on `stria-xml`, with `--check` drift detection.
+- `stria-vulkan`: Standalone `hello_vulkan` native ELF64 Wayland and Vulkan rotating-triangle example with zero-copy DMA-BUF presentation and `wl_shm` fallback.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

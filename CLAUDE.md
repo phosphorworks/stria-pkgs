@@ -1,0 +1,61 @@
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<!-- BEGIN shared: tools/sync writes this block from workspace/sync/claude-header.md. Change it there. -->
+# stria-pkgs
+
+This file has two parts. The rules that every phosphor-works repository follows come first, from the conventions of
+the workspace repository, imported below. The sections after them belong to this repository only: what it is, its
+layout, how to build and test it, and its own rules, code, skills and agents, and links to the other repositories.
+A section here does not repeat a convention. When a section and the conventions disagree, change one of them so
+that they agree.
+
+The Claude Code tooling comes from the plugins that `.claude/settings.json` enables and `workspace/tools/setup`
+installs. The `phosphor-works` plugin has the command guard, the shared skills (`phosphor-works:build`, `debug`,
+`code-audit`, `record-lesson`, `new-repo`), the shared reviewers, and the lesson index, which adds the lessons that
+fit each prompt.
+
+@../workspace/claude/conventions.md
+<!-- END shared -->
+
+## Overview
+
+First-party pure-Stria library packages for Linux windowing, graphics, audio, and media codecs.
+Every package is a member of the root Stria virtual workspace (`stria.toml`).
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `stria.toml` | Root Stria virtual workspace manifest |
+| `stria-wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
+| `stria-wayland/tools/gen_protocols.py` | Deterministic Wayland XML to Stria protocol generator |
+| `stria-wayland/examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
+| `stria-codecs/` | Placeholder package for pure-Stria codecs |
+| `stria-vulkan/` | Placeholder package for pure-Stria Vulkan loader and rendering helpers |
+| `stria-audio/` | Placeholder package for lock-free real-time PCM audio |
+| `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
+
+## Build and test
+
+Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` pointing at `../Stria/std`:
+
+```sh
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria fmt --check .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria lint .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland
+```
+
+Check generated Wayland protocol bindings against installed XML specifications:
+
+```sh
+python3 stria-wayland/tools/gen_protocols.py --check
+```
+
+## Rules
+
+- Do not edit files under `stria-wayland/src/protocol/` by hand. Update `stria-wayland/tools/gen_protocols.py` and run
+  it to regenerate them.
+- Keep library packages free of Phosphor Works application names in code, tests, comments, and docs.

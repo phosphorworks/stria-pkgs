@@ -3,29 +3,48 @@
 
 # stria-pkgs
 
-First-party pure-Stria library packages for Linux graphics, windowing, real-time audio and media codecs. Every package
-lives as a member of this Stria virtual workspace and builds with zero C runtime wrappers where the OS exposes a native
-interface.
+This repository provides first-party pure-Stria library packages for Linux windowing, graphics, audio, and media codecs.
+Every package builds as a member of the root Stria virtual workspace.
 
-## Packages
+## Libraries
 
-| Package | Directory | Role |
-| --- | --- | --- |
-| `stria_codecs` | `stria-codecs/` | Pure-Stria PNG encoder and decoder, `m77` planar codec, WAV, Ogg/Vorbis and FSB5 |
-| `stria_wayland` | `stria-wayland/` | Pure-Stria Wayland wire client (`xdg-shell`, seat, input) and Linux `evdev` gamepads |
-| `stria_vulkan` | `stria-vulkan/` | Pure-Stria Vulkan 1.2+ loader (`libvulkan.so.1`), dynamic rendering, swapchains and SPIR-V pipelines |
-| `stria_audio` | `stria-audio/` | Lock-free `@no_drop_alloc` real-time PCM mixer and Linux ALSA or PipeWire output |
+| Library | Directory | Status | Description |
+| --- | --- | --- | --- |
+| `stria_wayland` | `stria-wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
+| `stria_codecs` | `stria-codecs/` | Placeholder | Reserves a package slot for pure-Stria image and audio codecs. |
+| `stria_vulkan` | `stria-vulkan/` | Placeholder | Reserves a package slot for a pure-Stria Vulkan loader and rendering helpers. |
+| `stria_audio` | `stria-audio/` | Placeholder | Reserves a package slot for a lock-free real-time PCM mixer and Linux audio backend. |
 
 ## Build
 
-Run checks and tests across every workspace member with the `stria` compiler:
+Set `STRIA_STD_DIR` to the Stria standard library directory and run the `stria` compiler from the repository root:
 
 ```sh
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 ```
 
+Build the standalone Wayland example binary:
+
+```sh
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/examples/hello_window -o /tmp/hello_window
+```
+
+## Use from an app
+
+Add a package from this repository to your `stria.toml` using a local path dependency:
+
+```toml
+[dependencies]
+wayland = { path = "../stria-pkgs/stria-wayland" }
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, commit sign-off, and licensing details.
+
 ## License
 
-Packages and tests are licensed under LGPL-2.1-or-later. Configuration files are licensed under CC0-1.0. Full texts are
-in `LICENSES/`.
+Library packages and their tests use LGPL-2.1-or-later. Generated Wayland protocol bindings also include MIT or
+HPND-sell-variant terms from upstream Wayland XML files. Example programs use GPL-3.0-or-later. Configuration files use
+CC0-1.0. Full license texts are in `LICENSES/`.

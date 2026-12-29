@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 // Linux /dev/input evdev gamepad manager with inotify hotplug detection,
-// normalized stick/trigger axes, HAT0 -> D-pad synthesis, and edge events.
+// normalized stick/trigger axes, HAT0 -> D-pad synthesis, SYN_DROPPED resync,
+// and edge events.
 
 module input/evdev_manager
 
@@ -67,6 +68,7 @@ struct ManagedPad {
     id: u32,
     device: dev.EvdevDevice,
     state: GamepadState,
+    dropping: bool,
 }
 
 fn is_event_node_name(name: Str) -> bool {
@@ -85,6 +87,28 @@ fn is_event_node_name(name: Str) -> bool {
     true
 }
 
+fn apply_hat_to_buttons(buttons: u32, axis: u16, val: i32) -> u32 {
+    if axis == ec.ABS_HAT0X {
+        var b = buttons & (~(ec.PAD_DPAD_LEFT | ec.PAD_DPAD_RIGHT))
+        if val < 0 {
+            b = b | ec.PAD_DPAD_LEFT
+        } else if val > 0 {
+            b = b | ec.PAD_DPAD_RIGHT
+        }
+        return b
+    }
+    if axis == ec.ABS_HAT0Y {
+        var b = buttons & (~(ec.PAD_DPAD_UP | ec.PAD_DPAD_DOWN))
+        if val < 0 {
+            b = b | ec.PAD_DPAD_UP
+        } else if val > 0 {
+            b = b | ec.PAD_DPAD_DOWN
+        }
+        return b
+    }
+    buttons
+}
+
 pub struct EvdevManager {
     pads: Vec[ManagedPad],
     next_id: u32,
@@ -94,6 +118,16 @@ pub struct EvdevManager {
 }
 
 impl EvdevManager {
+    pub fn disabled(deadzone: f32) -> EvdevManager needs Alloc {
+        EvdevManager.{
+            pads: Vec.[ManagedPad].new(),
+            next_id: 1u32,
+            deadzone: deadzone,
+            watcher: watch.Watcher.empty(),
+            watching: false,
+        }
+    }
+
     pub fn new(deadzone: f32) -> EvdevManager needs Alloc {
         var watcher = watch.Watcher.new() catch |_| watch.Watcher.empty()
         var watching = false
@@ -102,6 +136,8 @@ impl EvdevManager {
             let wd = watch.Watcher.add(inout watcher, "/dev/input", mask) catch |_| -1
             if wd >= 0 {
                 watching = true
+            } else {
+                let _ = watch.Watcher.close(inout watcher)
             }
         }
         EvdevManager.{
@@ -157,8 +193,48 @@ impl EvdevManager {
             id: id,
             device: move d,
             state: st,
+            dropping: false,
         })
         Vec.push(inout events, GamepadEvent.Connected(id, move pname))
+    }
+
+    fn resync_pad(inout pad: ManagedPad, deadzone: f32) {
+        var btns = dev.EvdevDevice.query_gamepad_buttons(in pad.device)
+        dev.EvdevDevice.refresh_abs_values(inout pad.device)
+        let n = Vec.len(pad.device.abs_info)
+        if usize.from(ec.ABS_X) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_X)]
+            if info.present { pad.state.left_x = ec.AbsInfo.normalize_signed(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_Y) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_Y)]
+            if info.present { pad.state.left_y = ec.AbsInfo.normalize_signed(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_RX) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_RX)]
+            if info.present { pad.state.right_x = ec.AbsInfo.normalize_signed(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_RY) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_RY)]
+            if info.present { pad.state.right_y = ec.AbsInfo.normalize_signed(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_Z) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_Z)]
+            if info.present { pad.state.left_trigger = ec.AbsInfo.normalize_trigger(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_RZ) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_RZ)]
+            if info.present { pad.state.right_trigger = ec.AbsInfo.normalize_trigger(in info, info.value, deadzone) }
+        }
+        if usize.from(ec.ABS_HAT0X) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_HAT0X)]
+            if info.present { btns = apply_hat_to_buttons(btns, ec.ABS_HAT0X, info.value) }
+        }
+        if usize.from(ec.ABS_HAT0Y) < n {
+            let info = pad.device.abs_info[usize.from(ec.ABS_HAT0Y)]
+            if info.present { btns = apply_hat_to_buttons(btns, ec.ABS_HAT0Y, info.value) }
+        }
+        pad.state.buttons = btns
     }
 
     // Scans /dev/input/event* and attaches any newly accessible gamepads.
@@ -177,7 +253,6 @@ impl EvdevManager {
 
     // Polls hotplug watcher and reads all pending events from connected gamepads.
     pub fn poll(inout m: EvdevManager, inout events: Vec[GamepadEvent]) needs Alloc {
-        // 1. Check /dev/input inotify hotplug events.
         if m.watching {
             let wevs = watch.Watcher.poll_events(in m.watcher) catch |_| Vec.[watch.Event].new()
             if Vec.len(wevs) > 0usize {
@@ -185,7 +260,6 @@ impl EvdevManager {
             }
         }
 
-        // 2. Poll every open gamepad and collect disconnected indices.
         var raw_evs = Vec.[ec.InputEvent].new()
         var i: usize = 0usize
         loop {
@@ -209,7 +283,6 @@ impl EvdevManager {
                 dev.EvdevDevice.close(inout m.pads[i].device)
                 let last = Vec.len(m.pads) - 1usize
                 if i != last {
-                    // Swap-remove via core.replace with dummy? Easier: swap elements if we keep tail.
                     let moved_last = Vec.pop(inout m.pads)
                     match moved_last {
                         .Some(tail_pad) => {
@@ -225,62 +298,64 @@ impl EvdevManager {
             }
 
             let pad_id = m.pads[i].id
+            let dz = m.deadzone
             for j in 0usize..Vec.len(raw_evs) {
                 let ev = raw_evs[j]
+                if (ev.ev_type == ec.EV_SYN) and (ev.code == ec.SYN_DROPPED) {
+                    m.pads[i].dropping = true
+                    continue
+                }
+                if m.pads[i].dropping {
+                    if (ev.ev_type == ec.EV_SYN) and (ev.code == ec.SYN_REPORT) {
+                        m.pads[i].dropping = false
+                        EvdevManager.resync_pad(inout m.pads[i], dz)
+                    }
+                    continue
+                }
                 if ev.ev_type == ec.EV_KEY {
-                    let bit = ec.btn_to_pad_bit(ev.code)
-                    if bit != 0u32 {
-                        let down = ev.value != 0
-                        if down {
-                            m.pads[i].state.buttons = m.pads[i].state.buttons | bit
-                        } else {
-                            m.pads[i].state.buttons = m.pads[i].state.buttons & (~bit)
+                    // Ignore kernel key auto-repeat (value == 2) on gamepad buttons.
+                    if (ev.value == 0) or (ev.value == 1) {
+                        let bit = ec.btn_to_pad_bit(ev.code)
+                        if bit != 0u32 {
+                            let down = ev.value == 1
+                            if down {
+                                m.pads[i].state.buttons = m.pads[i].state.buttons | bit
+                            } else {
+                                m.pads[i].state.buttons = m.pads[i].state.buttons & (~bit)
+                            }
+                            Vec.push(inout events, GamepadEvent.Button(pad_id, bit, down))
                         }
-                        Vec.push(inout events, GamepadEvent.Button(pad_id, bit, down))
                     }
                 } else if ev.ev_type == ec.EV_ABS {
                     let axis_idx = usize.from(ev.code)
                     if axis_idx < Vec.len(m.pads[i].device.abs_info) {
                         let info = m.pads[i].device.abs_info[axis_idx]
                         if ev.code == ec.ABS_X {
-                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, dz)
                             m.pads[i].state.left_x = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
                         } else if ev.code == ec.ABS_Y {
-                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, dz)
                             m.pads[i].state.left_y = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
                         } else if ev.code == ec.ABS_RX {
-                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, dz)
                             m.pads[i].state.right_x = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
                         } else if ev.code == ec.ABS_RY {
-                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_signed(in info, ev.value, dz)
                             m.pads[i].state.right_y = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
                         } else if ev.code == ec.ABS_Z {
-                            let v = ec.AbsInfo.normalize_trigger(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_trigger(in info, ev.value, dz)
                             m.pads[i].state.left_trigger = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
                         } else if ev.code == ec.ABS_RZ {
-                            let v = ec.AbsInfo.normalize_trigger(in info, ev.value, m.deadzone)
+                            let v = ec.AbsInfo.normalize_trigger(in info, ev.value, dz)
                             m.pads[i].state.right_trigger = v
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, v))
-                        } else if ev.code == ec.ABS_HAT0X {
-                            m.pads[i].state.buttons = m.pads[i].state.buttons & (~(ec.PAD_DPAD_LEFT | ec.PAD_DPAD_RIGHT))
-                            if ev.value < 0 {
-                                m.pads[i].state.buttons = m.pads[i].state.buttons | ec.PAD_DPAD_LEFT
-                            } else if ev.value > 0 {
-                                m.pads[i].state.buttons = m.pads[i].state.buttons | ec.PAD_DPAD_RIGHT
-                            }
-                            Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, f32.from(ev.value)))
-                        } else if ev.code == ec.ABS_HAT0Y {
-                            m.pads[i].state.buttons = m.pads[i].state.buttons & (~(ec.PAD_DPAD_UP | ec.PAD_DPAD_DOWN))
-                            if ev.value < 0 {
-                                m.pads[i].state.buttons = m.pads[i].state.buttons | ec.PAD_DPAD_UP
-                            } else if ev.value > 0 {
-                                m.pads[i].state.buttons = m.pads[i].state.buttons | ec.PAD_DPAD_DOWN
-                            }
+                        } else if (ev.code == ec.ABS_HAT0X) or (ev.code == ec.ABS_HAT0Y) {
+                            m.pads[i].state.buttons = apply_hat_to_buttons(m.pads[i].state.buttons, ev.code, ev.value)
                             Vec.push(inout events, GamepadEvent.Axis(pad_id, ev.code, f32.from(ev.value)))
                         }
                     }
@@ -295,19 +370,24 @@ impl EvdevManager {
             dev.EvdevDevice.close(inout m.pads[i].device)
         }
         Vec.clear(inout m.pads)
-        if m.watching {
+        if m.watcher.fd >= 0 {
             let _ = watch.Watcher.close(inout m.watcher)
-            m.watching = false
         }
+        m.watching = false
     }
 }
 
-test "evdev manager node name filter and gamepad state edges" {
+test "evdev manager node name filter disabled mode and gamepad state edges" {
     assert(is_event_node_name("event0"))
     assert(is_event_node_name("event23"))
     assert(!is_event_node_name("mice"))
     assert(!is_event_node_name("event"))
     assert(!is_event_node_name("event0a"))
+
+    var mgr = EvdevManager.disabled(0.12f32)
+    assert(mgr.watcher.fd < 0)
+    assert(!mgr.watching)
+    EvdevManager.close(inout mgr)
 
     var g = GamepadState.empty(1u32)
     g.buttons = ec.PAD_SOUTH

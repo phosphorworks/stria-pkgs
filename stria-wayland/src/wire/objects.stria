@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 // Spec-compliant Wayland client (1..=0xFEFFFFFF) and server (0xFF000000..=0xFFFFFFFF)
-// object ID allocator with strict delete_id recycling.
+// object ID allocator with strict delete_id recycling and destroyed-object tracking.
 
 module wire/objects
 
 import wire/types as wt
+
+const MAX_RETAINED_SERVER_ENTRIES: usize = 256usize
 
 @flat
 pub struct ObjectEntry {
@@ -58,6 +60,9 @@ impl ObjectTable {
         interface_tag: u32,
         version: u32,
     ) -> u32 needs Alloc fails wt.WireError {
+        if version == 0u32 {
+            fail wt.WireError.InvalidVersion
+        }
         match Vec.pop(inout t.free_client_ids) {
             .Some(reused_id) => {
                 let idx = usize.from(reused_id)
@@ -88,6 +93,27 @@ impl ObjectTable {
         }
     }
 
+    // Rolls back a freshly allocated client ID whose request was never queued on the wire.
+    pub fn rollback_client(inout t: ObjectTable, id: u32) needs Alloc {
+        if (id <= wt.DISPLAY_ID) or (id > wt.CLIENT_ID_MAX) {
+            return
+        }
+        let idx = usize.from(id)
+        let n = Vec.len(t.client_slots)
+        if idx >= n {
+            return
+        }
+        if !t.client_slots[idx].alive {
+            return
+        }
+        if idx == (n - 1usize) {
+            let _ = Vec.pop(inout t.client_slots)
+        } else {
+            t.client_slots[idx] = ObjectEntry.empty()
+            Vec.push(inout t.free_client_ids, id)
+        }
+    }
+
     pub fn register_server(
         inout t: ObjectTable,
         id: u32,
@@ -100,7 +126,7 @@ impl ObjectTable {
         let n = Vec.len(t.server_entries)
         for i in 0usize..n {
             if t.server_entries[i].id == id {
-                if t.server_entries[i].alive {
+                if t.server_entries[i].alive and (!t.server_entries[i].destroyed_locally) {
                     fail wt.WireError.DuplicateServerObjectId
                 }
                 t.server_entries[i] = ObjectEntry.{
@@ -113,6 +139,21 @@ impl ObjectTable {
                 return
             }
         }
+        // Reuse an older destroyed server slot when the table grows beyond the cap.
+        if n >= MAX_RETAINED_SERVER_ENTRIES {
+            for i in 0usize..n {
+                if t.server_entries[i].destroyed_locally or (!t.server_entries[i].alive) {
+                    t.server_entries[i] = ObjectEntry.{
+                        id: id,
+                        interface_tag: interface_tag,
+                        version: version,
+                        alive: true,
+                        destroyed_locally: false,
+                    }
+                    return
+                }
+            }
+        }
         Vec.push(inout t.server_entries, ObjectEntry.{
             id: id,
             interface_tag: interface_tag,
@@ -122,6 +163,9 @@ impl ObjectTable {
         })
     }
 
+    // Marks an object destroyed locally. Keeps server entries readable with
+    // destroyed_locally=true so in-flight FD-bearing events can still be drained
+    // until prune_destroyed_server runs after a sync barrier.
     pub fn mark_destroyed_locally(inout t: ObjectTable, id: u32) {
         if (id >= wt.CLIENT_ID_MIN) and (id <= wt.CLIENT_ID_MAX) {
             let idx = usize.from(id)
@@ -132,11 +176,30 @@ impl ObjectTable {
             let n = Vec.len(t.server_entries)
             for i in 0usize..n {
                 if t.server_entries[i].id == id {
-                    t.server_entries[i].alive = false
                     t.server_entries[i].destroyed_locally = true
                     return
                 }
             }
+        }
+    }
+
+    // Removes all locally destroyed server entries once a roundtrip confirms no
+    // earlier in-flight server events remain.
+    pub fn prune_destroyed_server(inout t: ObjectTable) {
+        var i: usize = 0usize
+        loop {
+            if i >= Vec.len(t.server_entries) {
+                break
+            }
+            if t.server_entries[i].destroyed_locally or (!t.server_entries[i].alive) {
+                let last = Vec.len(t.server_entries) - 1usize
+                if i != last {
+                    t.server_entries[i] = t.server_entries[last]
+                }
+                let _ = Vec.pop(inout t.server_entries)
+                continue
+            }
+            i = i + 1usize
         }
     }
 
@@ -176,6 +239,21 @@ impl ObjectTable {
         .None
     }
 
+    // Validates that `id` is live, not locally destroyed, and negotiated at >= min_version.
+    pub fn check_request_target(in t: ObjectTable, id: u32, min_version: u32) -> u32 fails wt.WireError {
+        let entry = match ObjectTable.lookup(in t, id) {
+            .Some(e) => e,
+            .None => fail wt.WireError.InvalidObjectId,
+        }
+        if entry.destroyed_locally {
+            fail wt.WireError.DestroyedObject
+        }
+        if entry.version < min_version {
+            fail wt.WireError.UnsupportedVersion
+        }
+        entry.version
+    }
+
     pub fn live_client_count(in t: ObjectTable) -> usize {
         var count: usize = 0usize
         for i in 1usize..Vec.len(t.client_slots) {
@@ -185,30 +263,82 @@ impl ObjectTable {
         }
         count
     }
+
+    pub fn server_entry_count(in t: ObjectTable) -> usize {
+        Vec.len(t.server_entries)
+    }
 }
 
-test "wire objects client recycling and server IDs" {
+test "wire objects client recycling rollback server IDs and version checks" {
     var tab = ObjectTable.new()
     assert(ObjectTable.live_client_count(in tab) == 1usize)
 
+    // Reject zero version allocation.
+    var bad_ver = false
+    let _ = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_REGISTRY, 0u32) catch |e| {
+        match e {
+            .InvalidVersion => {
+                bad_ver = true
+            }
+            _ => {}
+        }
+        0u32
+    }
+    assert(bad_ver)
+
     let id2 = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_REGISTRY, 1u32) catch |_| 0u32
-    let id3 = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_COMPOSITOR, 7u32) catch |_| 0u32
+    let id3 = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_COMPOSITOR, 3u32) catch |_| 0u32
     assert((id2 == 2u32) and (id3 == 3u32))
 
-    ObjectTable.mark_destroyed_locally(inout tab, id2)
-    let id4 = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_SURFACE, 7u32) catch |_| 0u32
+    // Version check passes for <=3, fails UnsupportedVersion for 4.
+    assert((ObjectTable.check_request_target(in tab, id3, 3u32) catch |_| 0u32) == 3u32)
+    var unsupported = false
+    let _ = ObjectTable.check_request_target(in tab, id3, 4u32) catch |e| {
+        match e {
+            .UnsupportedVersion => {
+                unsupported = true
+            }
+            _ => {}
+        }
+        0u32
+    }
+    assert(unsupported)
+
+    // Rollback tail client ID reuses slot immediately.
+    let tmp_id = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_SURFACE, 3u32) catch |_| 0u32
+    assert(tmp_id == 4u32)
+    ObjectTable.rollback_client(inout tab, tmp_id)
+    let id4 = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_SURFACE, 3u32) catch |_| 0u32
     assert(id4 == 4u32)
+
+    // Destroyed locally blocks request targets until delete_id recycles.
+    ObjectTable.mark_destroyed_locally(inout tab, id2)
+    var destroyed_err = false
+    let _ = ObjectTable.check_request_target(in tab, id2, 1u32) catch |e| {
+        match e {
+            .DestroyedObject => {
+                destroyed_err = true
+            }
+            _ => {}
+        }
+        0u32
+    }
+    assert(destroyed_err)
 
     ObjectTable.handle_delete_id(inout tab, id2)
     let reused = ObjectTable.alloc_client(inout tab, wt.IFACE_WL_CALLBACK, 1u32) catch |_| 0u32
     assert(reused == 2u32)
 
+    // Server ID stays discoverable as destroyed_locally until pruned.
     let srv_id: u32 = 0xFF00_0001u32
     ObjectTable.register_server(inout tab, srv_id, wt.IFACE_WL_DATA_OFFER, 4u32) catch |_| {
         assert(false)
     }
+    ObjectTable.mark_destroyed_locally(inout tab, srv_id)
     assert(match ObjectTable.lookup(in tab, srv_id) {
-        .Some(e) => (e.interface_tag == wt.IFACE_WL_DATA_OFFER) and (e.version == 4u32),
+        .Some(e) => (e.interface_tag == wt.IFACE_WL_DATA_OFFER) and e.destroyed_locally,
         .None => false,
     })
+    ObjectTable.prune_destroyed_server(inout tab)
+    assert(ObjectTable.server_entry_count(in tab) == 0usize)
 }

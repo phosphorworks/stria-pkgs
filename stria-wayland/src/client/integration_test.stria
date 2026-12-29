@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// End-to-end mock-compositor integration tests exercising the full Wayland
+// client lifecycle over a real AF_UNIX socketpair with SCM_RIGHTS FDs.
+
+module client/integration_test
+
+import client/client as cli_mod
+import client/events as ev
+import client/window as win_mod
+import input/xkb_state as xkb_st
+import net/connection as conn_mod
+import net/transport as tr
+import protocol/core as wl_core
+import protocol/wp/fractional_scale as wl_fscale
+import protocol/xdg/decoration as xdg_decor
+import protocol/xdg/shell as xdg_shell
+import std/encoding/bin as bin
+import std/sys/mmap as mmap
+import wire/codec as wc
+import wire/types as wt
+
+fn srv_send_global(inout w: wc.MsgWriter, reg_id: u32, name: u32, iface: Str, ver: u32) needs Alloc {
+    let s = wc.MsgWriter.begin(inout w, reg_id, wl_core.WL_REGISTRY_EVT_GLOBAL)
+    wc.MsgWriter.put_u32(inout w, name)
+    wc.MsgWriter.put_str(inout w, iface)
+    wc.MsgWriter.put_u32(inout w, ver)
+    wc.MsgWriter.finish(inout w, s, reg_id, wl_core.WL_REGISTRY_EVT_GLOBAL) catch |_| {
+        assert(false)
+    }
+}
+
+fn srv_send_cb_done(inout w: wc.MsgWriter, cb_id: u32, serial: u32) needs Alloc {
+    let s = wc.MsgWriter.begin(inout w, cb_id, wl_core.WL_CALLBACK_EVT_DONE)
+    wc.MsgWriter.put_u32(inout w, serial)
+    wc.MsgWriter.finish(inout w, s, cb_id, wl_core.WL_CALLBACK_EVT_DONE) catch |_| {
+        assert(false)
+    }
+    let sd = wc.MsgWriter.begin(inout w, wt.DISPLAY_ID, wl_core.WL_DISPLAY_EVT_DELETE_ID)
+    wc.MsgWriter.put_u32(inout w, cb_id)
+    wc.MsgWriter.finish(inout w, sd, wt.DISPLAY_ID, wl_core.WL_DISPLAY_EVT_DELETE_ID) catch |_| {
+        assert(false)
+    }
+}
+
+test "end-to-end client window ping pong configure scale xkb keymap and pointer" {
+    let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn = move c0
+    var server = move s0
+    defer tr.Transport.close(inout server)
+
+    // 1. Registry discovery + advertise latest Wayland 1.26 / wayland-protocols 1.50 globals.
+    let reg_id = conn_mod.Connection.get_registry(inout conn) catch |_| 0u32
+    let sync1 = conn_mod.Connection.send_sync(inout conn) catch |_| 0u32
+    conn_mod.Connection.flush(inout conn) catch |_| {
+        assert(false)
+    }
+
+    let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    let _ = tr.Transport.pop_message(inout server) catch |_| .None
+    let _ = tr.Transport.pop_message(inout server) catch |_| .None
+
+    var w1 = wc.MsgWriter.new()
+    srv_send_global(inout w1, reg_id, 1u32, wl_core.WL_COMPOSITOR_INTERFACE, 7u32)
+    srv_send_global(inout w1, reg_id, 2u32, wl_core.WL_SHM_INTERFACE, 3u32)
+    srv_send_global(inout w1, reg_id, 3u32, xdg_shell.XDG_WM_BASE_INTERFACE, 7u32)
+    srv_send_global(inout w1, reg_id, 4u32, wl_core.WL_SEAT_INTERFACE, 11u32)
+    srv_send_global(inout w1, reg_id, 5u32, wl_fscale.WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE, 1u32)
+    srv_send_global(inout w1, reg_id, 6u32, xdg_decor.ZXDG_DECORATION_MANAGER_V1_INTERFACE, 2u32)
+    srv_send_cb_done(inout w1, sync1, 10u32)
+    tr.Transport.enqueue_writer(inout server, in w1) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let _ = conn_mod.Connection.poll_and_read(inout conn, 1000) catch |_| 0usize
+    loop {
+        match conn_mod.Connection.next_message(inout conn) catch |_| .None {
+            .Some(_) => {}
+            .None => {
+                break
+            }
+        }
+    }
+
+    // 2. Bind globals & create window.
+    var cli = cli_mod.Client.from_ready_connection(move conn, false) catch |_| {
+        assert(false)
+        return
+    }
+    defer cli_mod.Client.close(inout cli)
+
+    assert(cli.globals.compositor_id != 0u32)
+    assert(cli.globals.compositor_ver == 7u32)
+    assert(cli.globals.xdg_wm_base_id != 0u32)
+    assert(cli.globals.xdg_wm_base_ver == 7u32)
+    assert(cli.globals.seat_id != 0u32)
+    assert(cli.globals.seat_ver == 11u32)
+
+    let win_idx = cli_mod.Client.create_window(inout cli, "Rain World", "org.phosphor_works.stria_rw", 1280, 720) catch |_| 999usize
+    assert(win_idx == 0usize)
+    let surf_id = cli.windows[0].surface_id
+    let xdg_surf_id = cli.windows[0].xdg_surface_id
+    let xdg_top_id = cli.windows[0].xdg_toplevel_id
+    let fscale_id = cli.windows[0].fractional_scale_id
+    assert((surf_id != 0u32) and (xdg_surf_id != 0u32) and (xdg_top_id != 0u32) and (fscale_id != 0u32))
+
+    // Drain bind + window creation requests on mock compositor.
+    let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    loop {
+        match tr.Transport.pop_message(inout server) catch |_| .None {
+            .Some(_) => {}
+            .None => {
+                break
+            }
+        }
+    }
+
+    // 3. Mock compositor sends: ping(42), toplevel.configure(1280x720, ACTIVATED),
+    //    xdg_surface.configure(99), fractional_scale(180 = 1.5x), and seat capabilities.
+    var w2 = wc.MsgWriter.new()
+    let sp = wc.MsgWriter.begin(inout w2, cli.globals.xdg_wm_base_id, xdg_shell.XDG_WM_BASE_EVT_PING)
+    wc.MsgWriter.put_u32(inout w2, 42u32)
+    wc.MsgWriter.finish(inout w2, sp, cli.globals.xdg_wm_base_id, xdg_shell.XDG_WM_BASE_EVT_PING) catch |_| {
+        assert(false)
+    }
+
+    var state_bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var sb_mut = Slice.as_mut(inout state_bytes)
+    bin.write_u32_le(inout sb_mut, 0usize, xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED)
+    let stc = wc.MsgWriter.begin(inout w2, xdg_top_id, xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE)
+    wc.MsgWriter.put_i32(inout w2, 1280)
+    wc.MsgWriter.put_i32(inout w2, 720)
+    wc.MsgWriter.put_array(inout w2, Slice.as_view(state_bytes))
+    wc.MsgWriter.finish(inout w2, stc, xdg_top_id, xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE) catch |_| {
+        assert(false)
+    }
+
+    let sxc = wc.MsgWriter.begin(inout w2, xdg_surf_id, xdg_shell.XDG_SURFACE_EVT_CONFIGURE)
+    wc.MsgWriter.put_u32(inout w2, 99u32)
+    wc.MsgWriter.finish(inout w2, sxc, xdg_surf_id, xdg_shell.XDG_SURFACE_EVT_CONFIGURE) catch |_| {
+        assert(false)
+    }
+
+    let sfs = wc.MsgWriter.begin(inout w2, fscale_id, wl_fscale.WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE)
+    wc.MsgWriter.put_u32(inout w2, 180u32)
+    wc.MsgWriter.finish(inout w2, sfs, fscale_id, wl_fscale.WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE) catch |_| {
+        assert(false)
+    }
+
+    let scap = wc.MsgWriter.begin(inout w2, cli.globals.seat_id, wl_core.WL_SEAT_EVT_CAPABILITIES)
+    wc.MsgWriter.put_u32(inout w2, wl_core.WL_SEAT_CAPABILITY_KEYBOARD | wl_core.WL_SEAT_CAPABILITY_POINTER)
+    wc.MsgWriter.finish(inout w2, scap, cli.globals.seat_id, wl_core.WL_SEAT_EVT_CAPABILITIES) catch |_| {
+        assert(false)
+    }
+
+    tr.Transport.enqueue_writer(inout server, in w2) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    var events = Vec.[ev.WaylandEvent].new()
+    cli_mod.Client.poll_events(inout cli, 1000, inout events) catch |_| {
+        assert(false)
+    }
+    cli_mod.Client.flush(inout cli) catch |_| {
+        assert(false)
+    }
+
+    // Verify configure + fractional scale state on window.
+    assert(cli.windows[0].configured)
+    assert((cli.windows[0].width == 1280) and (cli.windows[0].height == 720))
+    assert((cli.windows[0].states & ev.STATE_ACTIVATED) != 0u32)
+    assert(cli.windows[0].scale_120 == 180u32)
+    assert(win_mod.Window.physical_width(in cli.windows[0]) == 1920)
+    assert(win_mod.Window.physical_height(in cli.windows[0]) == 1080)
+    assert((cli.keyboard_id != 0u32) and (cli.pointer_id != 0u32))
+
+    // Verify mock compositor received automatic pong(42) and ack_configure(99)!
+    let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    var got_pong = false
+    var got_ack = false
+    loop {
+        match tr.Transport.pop_message(inout server) catch |_| .None {
+            .None => {
+                break
+            }
+            .Some(m) => {
+                if (m.object_id == cli.globals.xdg_wm_base_id) and (m.opcode == xdg_shell.XDG_WM_BASE_REQ_PONG) {
+                    var r = wc.MsgReader.new(Vec.as_slice(m.payload))
+                    if (wc.MsgReader.get_u32(inout r) catch |_| 0u32) == 42u32 {
+                        got_pong = true
+                    }
+                }
+                if (m.object_id == xdg_surf_id) and (m.opcode == xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE) {
+                    var r = wc.MsgReader.new(Vec.as_slice(m.payload))
+                    if (wc.MsgReader.get_u32(inout r) catch |_| 0u32) == 99u32 {
+                        got_ack = true
+                    }
+                }
+            }
+        }
+    }
+    assert(got_pong)
+    assert(got_ack)
+
+    // 4. Send real XKB keymap over SCM_RIGHTS MemFd + Shift + key 'A' + pointer + close.
+    let km_text = "xkb_keymap { xkb_keycodes \"evdev\" { <AC01> = 38; }; xkb_symbols \"us\" { key <AC01> { [ a, A ] }; }; };\n"
+    let km_len = Slice.len(km_text) + 1usize
+    var km_fd = mmap.MemFd.create("test-xkb", km_len) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = mmap.MemFd.close(inout km_fd)
+    }
+    let _ = mmap.MemFd.write_at(in km_fd, 0i64, km_text) catch |_| 0usize
+
+    var w3 = wc.MsgWriter.new()
+    let skm = wc.MsgWriter.begin(inout w3, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_KEYMAP)
+    wc.MsgWriter.put_u32(inout w3, wl_core.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+    wc.MsgWriter.put_fd(inout w3, km_fd.fd)
+    wc.MsgWriter.put_u32(inout w3, u32.trunc(km_len))
+    wc.MsgWriter.finish(inout w3, skm, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_KEYMAP) catch |_| {
+        assert(false)
+    }
+
+    let smod = wc.MsgWriter.begin(inout w3, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_MODIFIERS)
+    wc.MsgWriter.put_u32(inout w3, 100u32)
+    wc.MsgWriter.put_u32(inout w3, xkb_st.MOD_SHIFT)
+    wc.MsgWriter.put_u32(inout w3, 0u32)
+    wc.MsgWriter.put_u32(inout w3, 0u32)
+    wc.MsgWriter.put_u32(inout w3, 0u32)
+    wc.MsgWriter.finish(inout w3, smod, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_MODIFIERS) catch |_| {
+        assert(false)
+    }
+
+    let skey = wc.MsgWriter.begin(inout w3, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_KEY)
+    wc.MsgWriter.put_u32(inout w3, 101u32)
+    wc.MsgWriter.put_u32(inout w3, 500u32)
+    wc.MsgWriter.put_u32(inout w3, 30u32)
+    wc.MsgWriter.put_u32(inout w3, wl_core.WL_KEYBOARD_KEY_STATE_PRESSED)
+    wc.MsgWriter.finish(inout w3, skey, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_KEY) catch |_| {
+        assert(false)
+    }
+
+    let sclose = wc.MsgWriter.begin(inout w3, xdg_top_id, xdg_shell.XDG_TOPLEVEL_EVT_CLOSE)
+    wc.MsgWriter.finish(inout w3, sclose, xdg_top_id, xdg_shell.XDG_TOPLEVEL_EVT_CLOSE) catch |_| {
+        assert(false)
+    }
+
+    tr.Transport.enqueue_writer(inout server, in w3) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    Vec.clear(inout events)
+    cli_mod.Client.poll_events(inout cli, 1000, inout events) catch |_| {
+        assert(false)
+    }
+
+    var saw_shift_a = false
+    var saw_close = false
+    loop {
+        match Vec.pop(inout events) {
+            .None => {
+                break
+            }
+            .Some(item) => {
+                match item {
+                    .Key(k) => {
+                        if (k.evdev_key == 30u32) and (k.keysym == 65u32) and (String.as_str(k.utf8) == "A") and k.pressed {
+                            saw_shift_a = true
+                        }
+                    }
+                    .WindowClose(sid) => {
+                        if sid == surf_id {
+                            saw_close = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert(saw_shift_a)
+    assert(saw_close)
+    assert(cli.windows[0].closed)
+}

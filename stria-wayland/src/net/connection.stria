@@ -1,0 +1,463 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full Wayland client connection combining Transport, ObjectTable, wl_display
+// error/delete_id handling, GlobalRegistry tracking, and lossless roundtrip().
+
+module net/connection
+
+import net/transport as tr
+import std/core as core
+import wire/codec as wc
+import wire/objects as wo
+import wire/types as wt
+
+const WL_DISPLAY_REQ_SYNC: u16 = 0u16
+const WL_DISPLAY_REQ_GET_REGISTRY: u16 = 1u16
+const WL_DISPLAY_EVT_ERROR: u16 = 0u16
+const WL_DISPLAY_EVT_DELETE_ID: u16 = 1u16
+
+const WL_REGISTRY_REQ_BIND: u16 = 0u16
+const WL_REGISTRY_EVT_GLOBAL: u16 = 0u16
+const WL_REGISTRY_EVT_GLOBAL_REMOVE: u16 = 1u16
+
+const WL_CALLBACK_EVT_DONE: u16 = 0u16
+
+pub struct ProtocolError {
+    object_id: u32,
+    code: u32,
+    message: String,
+}
+
+pub struct GlobalInfo {
+    name: u32,
+    interface_name: String,
+    version: u32,
+}
+
+pub enum ConnError {
+    Transport(tr.TransportError),
+    Wire(wt.WireError),
+    Protocol(ProtocolError),
+    NoRegistry,
+    GlobalNotFound,
+}
+
+pub struct Connection {
+    sock: tr.Transport,
+    objects: wo.ObjectTable,
+    globals: Vec[GlobalInfo],
+    registry_id: u32,
+    pending_events: Vec[tr.RawMessage],
+    pending_pos: usize,
+}
+
+impl Connection {
+    pub fn from_transport(move sock: tr.Transport) -> Connection needs Alloc {
+        Connection.{
+            sock: move sock,
+            objects: wo.ObjectTable.new(),
+            globals: Vec.[GlobalInfo].new(),
+            registry_id: 0u32,
+            pending_events: Vec.[tr.RawMessage].new(),
+            pending_pos: 0usize,
+        }
+    }
+
+    pub fn connect_default() -> Connection needs Alloc fails ConnError {
+        let s = tr.Transport.connect_default() catch |e| {
+            fail ConnError.Transport(e)
+        }
+        Connection.from_transport(move s)
+    }
+
+    pub fn connect_path(path: Str) -> Connection needs Alloc fails ConnError {
+        let s = tr.Transport.connect_path(path) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        Connection.from_transport(move s)
+    }
+
+    pub fn pair() -> (Connection, tr.Transport) needs Alloc fails ConnError {
+        let (c_tr, s_tr) = tr.Transport.pair() catch |e| {
+            fail ConnError.Transport(e)
+        }
+        (Connection.from_transport(move c_tr), move s_tr)
+    }
+
+    pub fn raw_fd(in c: Connection) -> i32 {
+        tr.Transport.raw_fd(in c.sock)
+    }
+
+    pub fn alloc_id(
+        inout c: Connection,
+        interface_tag: u32,
+        version: u32,
+    ) -> u32 needs Alloc fails ConnError {
+        wo.ObjectTable.alloc_client(inout c.objects, interface_tag, version) catch |e| {
+            fail ConnError.Wire(e)
+        }
+    }
+
+    pub fn register_server_id(
+        inout c: Connection,
+        id: u32,
+        interface_tag: u32,
+        version: u32,
+    ) needs Alloc fails ConnError {
+        wo.ObjectTable.register_server(inout c.objects, id, interface_tag, version) catch |e| {
+            fail ConnError.Wire(e)
+        }
+    }
+
+    pub fn mark_destroyed(inout c: Connection, id: u32) {
+        wo.ObjectTable.mark_destroyed_locally(inout c.objects, id)
+    }
+
+    pub fn lookup_object(in c: Connection, id: u32) -> Option[wo.ObjectEntry] {
+        wo.ObjectTable.lookup(in c.objects, id)
+    }
+
+    pub fn send_writer(inout c: Connection, in w: wc.MsgWriter) needs Alloc fails ConnError {
+        tr.Transport.enqueue_writer(inout c.sock, in w) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn flush(inout c: Connection) fails ConnError {
+        tr.Transport.flush(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn flush_nonblocking(inout c: Connection) -> bool fails ConnError {
+        tr.Transport.flush_nonblocking(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn read_nonblocking(inout c: Connection) -> usize needs Alloc fails ConnError {
+        tr.Transport.read_nonblocking(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn poll_and_read(inout c: Connection, timeout_ms: i32) -> usize needs Alloc fails ConnError {
+        tr.Transport.poll_and_read(inout c.sock, timeout_ms) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn pop_fd(inout c: Connection) -> i32 fails ConnError {
+        tr.Transport.pop_fd(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn send_sync(inout c: Connection) -> u32 needs Alloc fails ConnError {
+        let cb_id = Connection.alloc_id(inout c, wt.IFACE_WL_CALLBACK, 1u32)?
+        var w = wc.MsgWriter.new()
+        let start = wc.MsgWriter.begin(inout w, wt.DISPLAY_ID, WL_DISPLAY_REQ_SYNC)
+        wc.MsgWriter.put_new_id(inout w, cb_id)
+        wc.MsgWriter.finish(inout w, start, wt.DISPLAY_ID, WL_DISPLAY_REQ_SYNC) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        Connection.send_writer(inout c, in w)?
+        cb_id
+    }
+
+    pub fn get_registry(inout c: Connection) -> u32 needs Alloc fails ConnError {
+        if c.registry_id != 0u32 {
+            return c.registry_id
+        }
+        let reg_id = Connection.alloc_id(inout c, wt.IFACE_WL_REGISTRY, 1u32)?
+        var w = wc.MsgWriter.new()
+        let start = wc.MsgWriter.begin(inout w, wt.DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY)
+        wc.MsgWriter.put_new_id(inout w, reg_id)
+        wc.MsgWriter.finish(inout w, start, wt.DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        Connection.send_writer(inout c, in w)?
+        c.registry_id = reg_id
+        reg_id
+    }
+
+    pub fn bind_global(
+        inout c: Connection,
+        global_name: u32,
+        interface_name: Str,
+        interface_tag: u32,
+        version: u32,
+    ) -> u32 needs Alloc fails ConnError {
+        if c.registry_id == 0u32 {
+            fail ConnError.NoRegistry
+        }
+        let new_id = Connection.alloc_id(inout c, interface_tag, version)?
+        var w = wc.MsgWriter.new()
+        let start = wc.MsgWriter.begin(inout w, c.registry_id, WL_REGISTRY_REQ_BIND)
+        wc.MsgWriter.put_u32(inout w, global_name)
+        wc.MsgWriter.put_new_id_untyped(inout w, interface_name, version, new_id)
+        wc.MsgWriter.finish(inout w, start, c.registry_id, WL_REGISTRY_REQ_BIND) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        Connection.send_writer(inout c, in w)?
+        new_id
+    }
+
+    pub fn bind_interface(
+        inout c: Connection,
+        interface_name: Str,
+        interface_tag: u32,
+        max_version: u32,
+    ) -> (u32, u32) needs Alloc fails ConnError {
+        var found = false
+        var g_name: u32 = 0u32
+        var g_ver: u32 = 0u32
+        for i in 0usize..Vec.len(c.globals) {
+            if String.as_str(c.globals[i].interface_name) == interface_name {
+                found = true
+                g_name = c.globals[i].name
+                g_ver = c.globals[i].version
+                break
+            }
+        }
+        if !found {
+            fail ConnError.GlobalNotFound
+        }
+        let ver = if g_ver < max_version { g_ver } else { max_version }
+        let id = Connection.bind_global(inout c, g_name, interface_name, interface_tag, ver)?
+        (id, ver)
+    }
+
+    pub fn global_count(in c: Connection) -> usize {
+        Vec.len(c.globals)
+    }
+
+    pub fn has_global(in c: Connection, interface_name: Str) -> bool {
+        for i in 0usize..Vec.len(c.globals) {
+            if String.as_str(c.globals[i].interface_name) == interface_name {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn global_version(in c: Connection, interface_name: Str) -> Option[u32] {
+        for i in 0usize..Vec.len(c.globals) {
+            if String.as_str(c.globals[i].interface_name) == interface_name {
+                return .Some(c.globals[i].version)
+            }
+        }
+        .None
+    }
+
+    fn process_internal(inout c: Connection, in msg: tr.RawMessage) -> bool needs Alloc fails ConnError {
+        if msg.object_id == wt.DISPLAY_ID {
+            var r = wc.MsgReader.new(Vec.as_slice(msg.payload))
+            if msg.opcode == WL_DISPLAY_EVT_ERROR {
+                let err_obj = wc.MsgReader.get_object(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                let err_code = wc.MsgReader.get_u32(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                let err_msg = wc.MsgReader.get_str(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                fail ConnError.Protocol(ProtocolError.{
+                    object_id: err_obj,
+                    code: err_code,
+                    message: move err_msg,
+                })
+            }
+            if msg.opcode == WL_DISPLAY_EVT_DELETE_ID {
+                let del_id = wc.MsgReader.get_u32(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                wo.ObjectTable.handle_delete_id(inout c.objects, del_id)
+                return true
+            }
+            fail ConnError.Wire(wt.WireError.UnknownOpcode)
+        }
+        if (c.registry_id != 0u32) and (msg.object_id == c.registry_id) {
+            var r = wc.MsgReader.new(Vec.as_slice(msg.payload))
+            if msg.opcode == WL_REGISTRY_EVT_GLOBAL {
+                let name = wc.MsgReader.get_u32(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                let iface = wc.MsgReader.get_str(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                let ver = wc.MsgReader.get_u32(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                Vec.push(inout c.globals, GlobalInfo.{
+                    name: name,
+                    interface_name: move iface,
+                    version: ver,
+                })
+                return false
+            }
+            if msg.opcode == WL_REGISTRY_EVT_GLOBAL_REMOVE {
+                let name = wc.MsgReader.get_u32(inout r) catch |e| {
+                    fail ConnError.Wire(e)
+                }
+                let n = Vec.len(c.globals)
+                for i in 0usize..n {
+                    if c.globals[i].name == name {
+                        let last = n - 1usize
+                        if i != last {
+                            let moved = core.replace(inout c.globals[last], GlobalInfo.{
+                                name: 0u32,
+                                interface_name: String.new(),
+                                version: 0u32,
+                            })
+                            c.globals[i] = move moved
+                        }
+                        let _ = Vec.pop(inout c.globals)
+                        break
+                    }
+                }
+                return false
+            }
+        }
+        false
+    }
+
+    pub fn next_message(inout c: Connection) -> Option[tr.RawMessage] needs Alloc fails ConnError {
+        if c.pending_pos < Vec.len(c.pending_events) {
+            let msg = core.replace(inout c.pending_events[c.pending_pos], tr.RawMessage.{
+                object_id: 0u32,
+                opcode: 0u16,
+                payload: Vec.[u8].new(),
+            })
+            c.pending_pos = c.pending_pos + 1usize
+            if c.pending_pos == Vec.len(c.pending_events) {
+                Vec.clear(inout c.pending_events)
+                c.pending_pos = 0usize
+            }
+            return .Some(move msg)
+        }
+        loop {
+            let maybe = tr.Transport.pop_message(inout c.sock) catch |e| {
+                fail ConnError.Transport(e)
+            }
+            match maybe {
+                .None => {
+                    return .None
+                }
+                .Some(msg) => {
+                    if Connection.process_internal(inout c, in msg)? {
+                        continue
+                    }
+                    return .Some(move msg)
+                }
+            }
+        }
+        .None
+    }
+
+    pub fn roundtrip(inout c: Connection) -> u32 needs Alloc fails ConnError {
+        let cb_id = Connection.send_sync(inout c)?
+        Connection.flush(inout c)?
+        loop {
+            let maybe = tr.Transport.pop_message(inout c.sock) catch |e| {
+                fail ConnError.Transport(e)
+            }
+            match maybe {
+                .Some(msg) => {
+                    if Connection.process_internal(inout c, in msg)? {
+                        continue
+                    }
+                    if (msg.object_id == cb_id) and (msg.opcode == WL_CALLBACK_EVT_DONE) {
+                        var r = wc.MsgReader.new(Vec.as_slice(msg.payload))
+                        let serial = wc.MsgReader.get_u32(inout r) catch |e| {
+                            fail ConnError.Wire(e)
+                        }
+                        Connection.mark_destroyed(inout c, cb_id)
+                        return serial
+                    }
+                    Vec.push(inout c.pending_events, move msg)
+                }
+                .None => {
+                    let _ = Connection.poll_and_read(inout c, -1)?
+                }
+            }
+        }
+        0u32
+    }
+
+    pub fn close(inout c: Connection) {
+        tr.Transport.close(inout c.sock)
+    }
+}
+
+test "net connection registry roundtrip and delete_id over socket pair" {
+    let (c0, s0) = Connection.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn = move c0
+    var server = move s0
+    defer Connection.close(inout conn)
+    defer tr.Transport.close(inout server)
+
+    let reg_id = Connection.get_registry(inout conn) catch |_| 0u32
+    assert(reg_id == 2u32)
+    let cb_id = Connection.send_sync(inout conn) catch |_| 0u32
+    assert(cb_id == 3u32)
+    Connection.flush(inout conn) catch |_| {
+        assert(false)
+    }
+
+    let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    let m1 = tr.Transport.pop_message(inout server) catch |_| .None
+    let m2 = tr.Transport.pop_message(inout server) catch |_| .None
+    assert(match m1 {
+        .Some(m) => (m.object_id == wt.DISPLAY_ID) and (m.opcode == WL_DISPLAY_REQ_GET_REGISTRY),
+        .None => false,
+    })
+    assert(match m2 {
+        .Some(m) => (m.object_id == wt.DISPLAY_ID) and (m.opcode == WL_DISPLAY_REQ_SYNC),
+        .None => false,
+    })
+
+    var reply = wc.MsgWriter.new()
+    let s1 = wc.MsgWriter.begin(inout reply, reg_id, WL_REGISTRY_EVT_GLOBAL)
+    wc.MsgWriter.put_u32(inout reply, 1u32)
+    wc.MsgWriter.put_str(inout reply, "wl_compositor")
+    wc.MsgWriter.put_u32(inout reply, 7u32)
+    wc.MsgWriter.finish(inout reply, s1, reg_id, WL_REGISTRY_EVT_GLOBAL) catch |_| {
+        assert(false)
+    }
+    let s2 = wc.MsgWriter.begin(inout reply, cb_id, WL_CALLBACK_EVT_DONE)
+    wc.MsgWriter.put_u32(inout reply, 77u32)
+    wc.MsgWriter.finish(inout reply, s2, cb_id, WL_CALLBACK_EVT_DONE) catch |_| {
+        assert(false)
+    }
+    let s3 = wc.MsgWriter.begin(inout reply, wt.DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID)
+    wc.MsgWriter.put_u32(inout reply, cb_id)
+    wc.MsgWriter.finish(inout reply, s3, wt.DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID) catch |_| {
+        assert(false)
+    }
+
+    tr.Transport.enqueue_writer(inout server, in reply) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let _ = Connection.poll_and_read(inout conn, 1000) catch |_| 0usize
+    let _ = Connection.next_message(inout conn) catch |_| .None
+    assert(Connection.has_global(in conn, "wl_compositor"))
+    assert(match Connection.global_version(in conn, "wl_compositor") {
+        .Some(v) => v == 7u32,
+        .None => false,
+    })
+    let _ = Connection.next_message(inout conn) catch |_| .None
+    let _ = Connection.next_message(inout conn) catch |_| .None
+
+    let (comp_id, comp_ver) = Connection.bind_interface(inout conn, "wl_compositor", wt.IFACE_WL_COMPOSITOR, 7u32) catch |_| (0u32, 0u32)
+    assert((comp_id == 3u32) and (comp_ver == 7u32))
+}

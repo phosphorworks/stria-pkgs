@@ -1,0 +1,473 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria XKB v1 text keymap parser (xkb_keycodes + xkb_symbols + fd loader).
+
+module input/xkb_parser
+
+import input/keysyms as ks
+import input/xkb_state as xs
+import std/os/linux as linux
+import std/sys/mmap as mmap
+
+pub enum XkbError {
+    Os(i32),
+    InvalidKeymap,
+}
+
+struct KeycodeBinding {
+    name: String,
+    keycode: u32,
+}
+
+struct KeycodeAlias {
+    alias_name: String,
+    target_name: String,
+}
+
+fn parse_u32_decimal(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > 10usize) {
+        return .None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < 48u8) or (ch > 57u8) {
+            return .None
+        }
+        acc = (acc * 10u64) + u64.from(ch - 48u8)
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+    }
+    .Some(u32.trunc(acc))
+}
+
+fn is_ws(ch: u8) -> bool {
+    (ch == 32u8) or (ch == 9u8) or (ch == 10u8) or (ch == 13u8)
+}
+
+fn is_ident_ch(ch: u8) -> bool {
+    ((ch >= 48u8) and (ch <= 57u8)) or
+        ((ch >= 65u8) and (ch <= 90u8)) or
+        ((ch >= 97u8) and (ch <= 122u8)) or
+        (ch == 95u8) or
+        (ch == 43u8) or
+        (ch == 45u8)
+}
+
+fn skip_ws_and_comments(src: Str, pos_in: usize) -> usize {
+    let n = Slice.len(src)
+    var p = pos_in
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = src[p]
+        if is_ws(ch) {
+            p = p + 1usize
+            continue
+        }
+        if (ch == 35u8) or ((ch == 47u8) and ((p + 1usize) < n) and (src[p + 1usize] == 47u8)) {
+            loop {
+                if (p >= n) or (src[p] == 10u8) {
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        break
+    }
+    p
+}
+
+fn find_substr(src: Str, start: usize, needle: Str) -> Option[usize] {
+    let n = Slice.len(src)
+    let m = Slice.len(needle)
+    if (m == 0usize) or ((start + m) > n) {
+        return .None
+    }
+    let last = n - m
+    for i in start..(last + 1usize) {
+        var matched = true
+        for j in 0usize..m {
+            if src[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_matching_brace(src: Str, open_pos: usize) -> Option[usize] {
+    let n = Slice.len(src)
+    if (open_pos >= n) or (src[open_pos] != 123u8) {
+        return .None
+    }
+    var depth: usize = 0usize
+    var p = open_pos
+    var in_str = false
+    loop {
+        if p >= n {
+            break
+        }
+        let ch = src[p]
+        if in_str {
+            if (ch == 92u8) and ((p + 1usize) < n) {
+                p = p + 2usize
+                continue
+            }
+            if ch == 34u8 {
+                in_str = false
+            }
+            p = p + 1usize
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            p = p + 1usize
+            continue
+        }
+        if (ch == 47u8) and ((p + 1usize) < n) and (src[p + 1usize] == 47u8) {
+            loop {
+                if (p >= n) or (src[p] == 10u8) {
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        if ch == 123u8 {
+            depth = depth + 1usize
+        } else if ch == 125u8 {
+            depth = depth - 1usize
+            if depth == 0usize {
+                return .Some(p)
+            }
+        }
+        p = p + 1usize
+    }
+    .None
+}
+
+fn find_section_body(src: Str, section_kw: Str) -> Option[Str] {
+    let start = match find_substr(src, 0usize, section_kw) {
+        .Some(i) => i + Slice.len(section_kw),
+        .None => {
+            return .None
+        }
+    }
+    let n = Slice.len(src)
+    var p = start
+    loop {
+        if p >= n {
+            return .None
+        }
+        if src[p] == 123u8 {
+            break
+        }
+        p = p + 1usize
+    }
+    let close = match find_matching_brace(src, p) {
+        .Some(c) => c,
+        .None => {
+            return .None
+        }
+    }
+    .Some(Slice.sub(src, p + 1usize, close))
+}
+
+fn read_angle_name(src: Str, pos_in: usize) -> Option[(Str, usize)] {
+    let n = Slice.len(src)
+    let p = skip_ws_and_comments(src, pos_in)
+    if (p >= n) or (src[p] != 60u8) {
+        return .None
+    }
+    var end = p + 1usize
+    loop {
+        if end >= n {
+            return .None
+        }
+        if src[end] == 62u8 {
+            return .Some((Slice.sub(src, p + 1usize, end), end + 1usize))
+        }
+        end = end + 1usize
+    }
+    .None
+}
+
+fn lookup_keycode(
+    in bindings: Vec[KeycodeBinding],
+    in aliases: Vec[KeycodeAlias],
+    name: Str,
+) -> Option[u32] {
+    for i in 0usize..Vec.len(bindings) {
+        if String.as_str(bindings[i].name) == name {
+            return .Some(bindings[i].keycode)
+        }
+    }
+    for i in 0usize..Vec.len(aliases) {
+        if String.as_str(aliases[i].alias_name) == name {
+            let target = String.as_str(aliases[i].target_name)
+            for j in 0usize..Vec.len(bindings) {
+                if String.as_str(bindings[j].name) == target {
+                    return .Some(bindings[j].keycode)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn parse_sym_list(
+    src: Str,
+    bracket_open: usize,
+    inout entry: xs.KeySymsEntry,
+    group: usize,
+) -> usize {
+    let n = Slice.len(src)
+    var p = bracket_open + 1usize
+    var level: usize = 0usize
+    loop {
+        p = skip_ws_and_comments(src, p)
+        if p >= n {
+            break
+        }
+        if src[p] == 93u8 {
+            p = p + 1usize
+            break
+        }
+        if src[p] == 44u8 {
+            p = p + 1usize
+            continue
+        }
+        let tok_start = p
+        loop {
+            if (p >= n) or (!is_ident_ch(src[p])) {
+                break
+            }
+            p = p + 1usize
+        }
+        if p > tok_start {
+            let sym_name = Slice.sub(src, tok_start, p)
+            if (group < xs.MAX_GROUPS) and (level < xs.MAX_LEVELS) {
+                entry.syms[(group * xs.MAX_LEVELS) + level] = ks.keysym_from_name(sym_name)
+                level = level + 1usize
+                entry.level_counts[group] = u8.trunc(level)
+            }
+        } else {
+            p = p + 1usize
+        }
+    }
+    p
+}
+
+pub fn parse_keymap_str(src: Str) -> xs.XkbKeymap needs Alloc fails XkbError {
+    var km = xs.XkbKeymap.empty()
+    var bindings = Vec.[KeycodeBinding].new()
+    var aliases = Vec.[KeycodeAlias].new()
+
+    match find_section_body(src, "xkb_keycodes") {
+        .Some(kc_body) => {
+            let n = Slice.len(kc_body)
+            var p: usize = 0usize
+            loop {
+                p = skip_ws_and_comments(kc_body, p)
+                if p >= n {
+                    break
+                }
+                if ((p + 5usize) < n) and (Slice.sub(kc_body, p, p + 5usize) == "alias") {
+                    p = p + 5usize
+                    match read_angle_name(kc_body, p) {
+                        .Some((a_name, p1)) => {
+                            let p2 = skip_ws_and_comments(kc_body, p1)
+                            if (p2 < n) and (kc_body[p2] == 61u8) {
+                                match read_angle_name(kc_body, p2 + 1usize) {
+                                    .Some((t_name, p3)) => {
+                                        Vec.push(inout aliases, KeycodeAlias.{
+                                            alias_name: String.from_str(a_name),
+                                            target_name: String.from_str(t_name),
+                                        })
+                                        p = p3
+                                        continue
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if kc_body[p] == 60u8 {
+                    match read_angle_name(kc_body, p) {
+                        .Some((kname, p1)) => {
+                            let p2 = skip_ws_and_comments(kc_body, p1)
+                            if (p2 < n) and (kc_body[p2] == 61u8) {
+                                let p3 = skip_ws_and_comments(kc_body, p2 + 1usize)
+                                var num_end = p3
+                                loop {
+                                    if (num_end >= n) or (kc_body[num_end] < 48u8) or (kc_body[num_end] > 57u8) {
+                                        break
+                                    }
+                                    num_end = num_end + 1usize
+                                }
+                                match parse_u32_decimal(Slice.sub(kc_body, p3, num_end)) {
+                                    .Some(code) => {
+                                        Vec.push(inout bindings, KeycodeBinding.{
+                                            name: String.from_str(kname),
+                                            keycode: code,
+                                        })
+                                    }
+                                    .None => {}
+                                }
+                                p = num_end
+                                continue
+                            }
+                            p = p1
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                p = p + 1usize
+            }
+        }
+        .None => fail XkbError.InvalidKeymap,
+    }
+
+    match find_section_body(src, "xkb_symbols") {
+        .Some(sym_body) => {
+            let n = Slice.len(sym_body)
+            var p: usize = 0usize
+            loop {
+                p = skip_ws_and_comments(sym_body, p)
+                if p >= n {
+                    break
+                }
+                if ((p + 4usize) < n) and
+                    (Slice.sub(sym_body, p, p + 3usize) == "key") and
+                    is_ws(sym_body[p + 3usize]) {
+                    match read_angle_name(sym_body, p + 3usize) {
+                        .Some((kname, p1)) => {
+                            let p2 = skip_ws_and_comments(sym_body, p1)
+                            if (p2 < n) and (sym_body[p2] == 123u8) {
+                                match find_matching_brace(sym_body, p2) {
+                                    .Some(close) => {
+                                        let block = Slice.sub(sym_body, p2 + 1usize, close)
+                                        match lookup_keycode(in bindings, in aliases, kname) {
+                                            .Some(kc) => {
+                                                let kidx = usize.from(kc)
+                                                if kidx < xs.MAX_XKB_KEYCODE {
+                                                    var entry = km.entries[kidx]
+                                                    var bp: usize = 0usize
+                                                    let bn = Slice.len(block)
+                                                    var cur_group: usize = 0usize
+                                                    loop {
+                                                        bp = skip_ws_and_comments(block, bp)
+                                                        if bp >= bn {
+                                                            break
+                                                        }
+                                                        if ((bp + 6usize) <= bn) and (Slice.sub(block, bp, bp + 5usize) == "Group") {
+                                                            let gch = block[bp + 5usize]
+                                                            if (gch >= 49u8) and (gch <= 52u8) {
+                                                                cur_group = usize.from(gch - 49u8)
+                                                                let gnum = u32.trunc(cur_group + 1usize)
+                                                                if gnum > km.num_groups {
+                                                                    km.num_groups = gnum
+                                                                }
+                                                                bp = bp + 6usize
+                                                                continue
+                                                            }
+                                                        }
+                                                        if block[bp] == 91u8 {
+                                                            bp = parse_sym_list(block, bp, inout entry, cur_group)
+                                                            cur_group = cur_group + 1usize
+                                                            continue
+                                                        }
+                                                        bp = bp + 1usize
+                                                    }
+                                                    km.entries[kidx] = entry
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                        p = close + 1usize
+                                        continue
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                p = p + 1usize
+            }
+        }
+        .None => fail XkbError.InvalidKeymap,
+    }
+
+    move km
+}
+
+pub fn parse_keymap_fd(fd: i32, size: u32) -> xs.XkbKeymap needs Alloc fails XkbError {
+    defer {
+        if fd >= 0 {
+            let _ = linux.close(fd)
+        }
+    }
+    let nbytes = usize.from(size)
+    if nbytes == 0usize {
+        fail XkbError.InvalidKeymap
+    }
+    var mapping = mmap.Mapping.map_file(fd, nbytes, mmap.PROT_READ, mmap.MAP_PRIVATE, 0i64) catch |e| {
+        fail XkbError.Os(e)
+    }
+    defer {
+        let _ = mmap.Mapping.unmap(inout mapping)
+    }
+    var raw = Vec.[u8].with_capacity(nbytes)
+    for i in 0usize..nbytes {
+        let b = mmap.Mapping.read_byte(in mapping, i)
+        if b == 0u8 {
+            break
+        }
+        Vec.push(inout raw, b)
+    }
+    let src = String.from_str(Vec.as_slice(raw))
+    parse_keymap_str(String.as_str(src))?
+}
+
+test "input xkb parser handles modifiers caps inversion altgr and aliases" {
+    let sample = "xkb_keymap {\n  xkb_keycodes \"evdev\" {\n    <ESC> = 9;\n    <AE01> = 10;\n    <AC01> = 38;\n    <RTRN> = 36;\n    alias <RET> = <RTRN>;\n  };\n  xkb_symbols \"pc+us\" {\n    key <ESC> { [ Escape ] };\n    key <AE01> { [ 1, exclam, U00A1 ] };\n    key <AC01> { [ a, A, a, A ] };\n    key <RET> { [ Return ] };\n  };\n};\n"
+    let km = parse_keymap_str(sample) catch |_| {
+        assert(false)
+        return
+    }
+    var st = xs.XkbState.new()
+
+    assert(xs.XkbKeymap.lookup_keysym(in km, in st, 30u32) == 97u32)
+    assert(String.as_str(xs.XkbKeymap.lookup_utf8(in km, in st, 30u32)) == "a")
+
+    xs.XkbState.update_modifiers(inout st, xs.MOD_SHIFT, 0u32, 0u32, 0u32)
+    assert(xs.XkbKeymap.lookup_keysym(in km, in st, 30u32) == 65u32)
+    assert(String.as_str(xs.XkbKeymap.lookup_utf8(in km, in st, 2u32)) == "!")
+
+    xs.XkbState.update_modifiers(inout st, xs.MOD_SHIFT, 0u32, xs.MOD_CAPS, 0u32)
+    assert(String.as_str(xs.XkbKeymap.lookup_utf8(in km, in st, 30u32)) == "a")
+    assert(String.as_str(xs.XkbKeymap.lookup_utf8(in km, in st, 2u32)) == "!")
+
+    xs.XkbState.update_modifiers(inout st, xs.MOD_ALTGR, 0u32, 0u32, 0u32)
+    let u = xs.XkbKeymap.lookup_utf8(in km, in st, 2u32)
+    let us = String.as_str(u)
+    assert((Slice.len(us) == 2usize) and (us[0] == 0xC2u8) and (us[1] == 0xA1u8))
+
+    xs.XkbState.update_modifiers(inout st, 0u32, 0u32, 0u32, 0u32)
+    assert(xs.XkbKeymap.lookup_keysym(in km, in st, 28u32) == ks.XKB_KEY_Return)
+}

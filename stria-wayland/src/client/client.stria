@@ -1,0 +1,859 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-level pure-Stria Wayland Client facade combining:
+// - Automatic global discovery and latest-version binding (wayland 1.26 / wayland-protocols 1.50)
+// - Window management with auto ping/pong, configure ack, fractional scale, SSD, tearing, FIFO
+// - Integrated pure-Stria XKB keyboard state, pointer, relative pointer, touch, outputs, clipboard
+// - Integrated Linux evdev gamepad polling and hotplug
+
+module client/client
+
+import client/events as ev
+import client/window as win_mod
+import input/evdev_manager as ev_mgr
+import input/xkb_parser as xkb_parse
+import input/xkb_state as xkb_st
+import net/connection as conn_mod
+import net/transport as tr
+import protocol/core as wl_core
+import protocol/wp/content_type as wl_ct
+import protocol/wp/cursor_shape as wl_cursor
+import protocol/wp/fifo as wl_fifo
+import protocol/wp/fractional_scale as wl_fscale
+import protocol/wp/linux_drm_syncobj as wl_syncobj
+import protocol/wp/presentation_time as wl_pres
+import protocol/wp/tearing_control as wl_tear
+import protocol/wp/viewporter as wl_vp
+import protocol/xdg/activation as xdg_act
+import protocol/xdg/decoration as xdg_decor
+import protocol/xdg/shell as xdg_shell
+import protocol/zwp/idle_inhibit as wl_idle
+import protocol/zwp/linux_dmabuf as wl_dmabuf
+import protocol/zwp/pointer_constraints as wl_pcon
+import protocol/zwp/relative_pointer as wl_relptr
+import std/encoding/bin as bin
+import surface/dmabuf as dmabuf
+import wire/types as wt
+
+@flat
+pub struct BoundGlobals {
+    compositor_id: u32,
+    compositor_ver: u32,
+    shm_id: u32,
+    xdg_wm_base_id: u32,
+    xdg_wm_base_ver: u32,
+    seat_id: u32,
+    seat_ver: u32,
+    data_device_mgr_id: u32,
+    subcompositor_id: u32,
+    decoration_mgr_id: u32,
+    viewporter_id: u32,
+    fractional_scale_mgr_id: u32,
+    cursor_shape_mgr_id: u32,
+    dmabuf_id: u32,
+    dmabuf_ver: u32,
+    syncobj_mgr_id: u32,
+    presentation_id: u32,
+    tearing_mgr_id: u32,
+    fifo_mgr_id: u32,
+    content_type_mgr_id: u32,
+    relative_pointer_mgr_id: u32,
+    pointer_constraints_id: u32,
+    idle_inhibit_mgr_id: u32,
+    xdg_activation_id: u32,
+}
+
+impl BoundGlobals {
+    pub fn empty() -> BoundGlobals {
+        BoundGlobals.{
+            compositor_id: 0u32,
+            compositor_ver: 0u32,
+            shm_id: 0u32,
+            xdg_wm_base_id: 0u32,
+            xdg_wm_base_ver: 0u32,
+            seat_id: 0u32,
+            seat_ver: 0u32,
+            data_device_mgr_id: 0u32,
+            subcompositor_id: 0u32,
+            decoration_mgr_id: 0u32,
+            viewporter_id: 0u32,
+            fractional_scale_mgr_id: 0u32,
+            cursor_shape_mgr_id: 0u32,
+            dmabuf_id: 0u32,
+            dmabuf_ver: 0u32,
+            syncobj_mgr_id: 0u32,
+            presentation_id: 0u32,
+            tearing_mgr_id: 0u32,
+            fifo_mgr_id: 0u32,
+            content_type_mgr_id: 0u32,
+            relative_pointer_mgr_id: 0u32,
+            pointer_constraints_id: 0u32,
+            idle_inhibit_mgr_id: 0u32,
+            xdg_activation_id: 0u32,
+        }
+    }
+}
+
+pub struct Client {
+    conn: conn_mod.Connection,
+    globals: BoundGlobals,
+    windows: Vec[win_mod.Window],
+    outputs: Vec[ev.OutputInfo],
+    shm_formats: Vec[u32],
+    dmabuf_formats: Vec[dmabuf.FormatModifier],
+    pointer_id: u32,
+    keyboard_id: u32,
+    touch_id: u32,
+    cursor_shape_device_id: u32,
+    relative_pointer_id: u32,
+    data_device_id: u32,
+    pointer_surface_id: u32,
+    keyboard_surface_id: u32,
+    keymap: xkb_st.XkbKeymap,
+    xkb_state: xkb_st.XkbState,
+    gamepads: ev_mgr.EvdevManager,
+    enable_evdev: bool,
+}
+
+fn try_bind(
+    inout conn: conn_mod.Connection,
+    iface_name: Str,
+    iface_tag: u32,
+    max_ver: u32,
+) -> (u32, u32) needs Alloc {
+    conn_mod.Connection.bind_interface(inout conn, iface_name, iface_tag, max_ver) catch |_| (0u32, 0u32)
+}
+
+fn decode_xdg_states(raw: view [u8]) -> u32 {
+    var mask: u32 = 0u32
+    let count = Slice.len(raw) / 4usize
+    for i in 0usize..count {
+        let st = bin.read_u32_le(raw, i * 4usize)
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_MAXIMIZED { mask = mask | ev.STATE_MAXIMIZED }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_FULLSCREEN { mask = mask | ev.STATE_FULLSCREEN }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_RESIZING { mask = mask | ev.STATE_RESIZING }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED { mask = mask | ev.STATE_ACTIVATED }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_TILED_LEFT { mask = mask | ev.STATE_TILED_LEFT }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_TILED_RIGHT { mask = mask | ev.STATE_TILED_RIGHT }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_TILED_TOP { mask = mask | ev.STATE_TILED_TOP }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_TILED_BOTTOM { mask = mask | ev.STATE_TILED_BOTTOM }
+        if st == xdg_shell.XDG_TOPLEVEL_STATE_SUSPENDED { mask = mask | ev.STATE_SUSPENDED }
+    }
+    mask
+}
+
+impl Client {
+    // Initializes a Client from a connection whose registry globals have already been received.
+    pub fn from_ready_connection(
+        move conn: conn_mod.Connection,
+        enable_evdev: bool,
+    ) -> Client needs Alloc fails conn_mod.ConnError {
+        var cli = Client.{
+            conn: move conn,
+            globals: BoundGlobals.empty(),
+            windows: Vec.[win_mod.Window].new(),
+            outputs: Vec.[ev.OutputInfo].new(),
+            shm_formats: Vec.[u32].new(),
+            dmabuf_formats: Vec.[dmabuf.FormatModifier].new(),
+            pointer_id: 0u32,
+            keyboard_id: 0u32,
+            touch_id: 0u32,
+            cursor_shape_device_id: 0u32,
+            relative_pointer_id: 0u32,
+            data_device_id: 0u32,
+            pointer_surface_id: 0u32,
+            keyboard_surface_id: 0u32,
+            keymap: xkb_st.XkbKeymap.empty(),
+            xkb_state: xkb_st.XkbState.new(),
+            gamepads: ev_mgr.EvdevManager.new(0.12f32),
+            enable_evdev: enable_evdev,
+        }
+        Client.bind_known_globals(inout cli)?
+        conn_mod.Connection.flush(inout cli.conn)?
+        move cli
+    }
+
+    pub fn from_connection(
+        move conn: conn_mod.Connection,
+        enable_evdev: bool,
+    ) -> Client needs Alloc fails conn_mod.ConnError {
+        var c = move conn
+        let _ = conn_mod.Connection.get_registry(inout c)?
+        let _ = conn_mod.Connection.roundtrip(inout c)?
+        var cli = Client.from_ready_connection(move c, enable_evdev)?
+        let _ = conn_mod.Connection.roundtrip(inout cli.conn)?
+        var init_evs = Vec.[ev.WaylandEvent].new()
+        Client.dispatch_pending(inout cli, inout init_evs)?
+        if enable_evdev {
+            var g_evs = Vec.[ev_mgr.GamepadEvent].new()
+            ev_mgr.EvdevManager.scan(inout cli.gamepads, inout g_evs)
+        }
+        move cli
+    }
+
+    pub fn connect(enable_evdev: bool) -> Client needs Alloc fails conn_mod.ConnError {
+        let conn = conn_mod.Connection.connect_default()?
+        Client.from_connection(move conn, enable_evdev)?
+    }
+
+    pub fn connect_path(path: Str, enable_evdev: bool) -> Client needs Alloc fails conn_mod.ConnError {
+        let conn = conn_mod.Connection.connect_path(path)?
+        Client.from_connection(move conn, enable_evdev)?
+    }
+
+    fn bind_known_globals(inout cli: Client) needs Alloc fails conn_mod.ConnError {
+        let (comp_id, comp_ver) = try_bind(inout cli.conn, wl_core.WL_COMPOSITOR_INTERFACE, wt.IFACE_WL_COMPOSITOR, wl_core.WL_COMPOSITOR_VERSION)
+        cli.globals.compositor_id = comp_id
+        cli.globals.compositor_ver = comp_ver
+
+        let (shm_id, _) = try_bind(inout cli.conn, wl_core.WL_SHM_INTERFACE, wt.IFACE_WL_SHM, wl_core.WL_SHM_VERSION)
+        cli.globals.shm_id = shm_id
+
+        let (wm_id, wm_ver) = try_bind(inout cli.conn, xdg_shell.XDG_WM_BASE_INTERFACE, wt.IFACE_XDG_WM_BASE, xdg_shell.XDG_WM_BASE_VERSION)
+        cli.globals.xdg_wm_base_id = wm_id
+        cli.globals.xdg_wm_base_ver = wm_ver
+
+        let (seat_id, seat_ver) = try_bind(inout cli.conn, wl_core.WL_SEAT_INTERFACE, wt.IFACE_WL_SEAT, wl_core.WL_SEAT_VERSION)
+        cli.globals.seat_id = seat_id
+        cli.globals.seat_ver = seat_ver
+
+        let (ddm_id, _) = try_bind(inout cli.conn, wl_core.WL_DATA_DEVICE_MANAGER_INTERFACE, wt.IFACE_WL_DATA_DEVICE_MANAGER, wl_core.WL_DATA_DEVICE_MANAGER_VERSION)
+        cli.globals.data_device_mgr_id = ddm_id
+
+        let (sub_id, _) = try_bind(inout cli.conn, wl_core.WL_SUBCOMPOSITOR_INTERFACE, wt.IFACE_WL_SUBCOMPOSITOR, wl_core.WL_SUBCOMPOSITOR_VERSION)
+        cli.globals.subcompositor_id = sub_id
+
+        let (dec_id, _) = try_bind(inout cli.conn, xdg_decor.ZXDG_DECORATION_MANAGER_V1_INTERFACE, wt.IFACE_ZXDG_DECORATION_MANAGER_V1, xdg_decor.ZXDG_DECORATION_MANAGER_V1_VERSION)
+        cli.globals.decoration_mgr_id = dec_id
+
+        let (vp_id, _) = try_bind(inout cli.conn, wl_vp.WP_VIEWPORTER_INTERFACE, wt.IFACE_WP_VIEWPORTER, wl_vp.WP_VIEWPORTER_VERSION)
+        cli.globals.viewporter_id = vp_id
+
+        let (fs_id, _) = try_bind(inout cli.conn, wl_fscale.WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE, wt.IFACE_WP_FRACTIONAL_SCALE_MANAGER_V1, wl_fscale.WP_FRACTIONAL_SCALE_MANAGER_V1_VERSION)
+        cli.globals.fractional_scale_mgr_id = fs_id
+
+        let (cs_id, _) = try_bind(inout cli.conn, wl_cursor.WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE, wt.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, wl_cursor.WP_CURSOR_SHAPE_MANAGER_V1_VERSION)
+        cli.globals.cursor_shape_mgr_id = cs_id
+
+        let (dma_id, dma_ver) = try_bind(inout cli.conn, wl_dmabuf.ZWP_LINUX_DMABUF_V1_INTERFACE, wt.IFACE_ZWP_LINUX_DMABUF_V1, wl_dmabuf.ZWP_LINUX_DMABUF_V1_VERSION)
+        cli.globals.dmabuf_id = dma_id
+        cli.globals.dmabuf_ver = dma_ver
+
+        let (sync_id, _) = try_bind(inout cli.conn, wl_syncobj.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE, wt.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, wl_syncobj.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_VERSION)
+        cli.globals.syncobj_mgr_id = sync_id
+
+        let (pres_id, _) = try_bind(inout cli.conn, wl_pres.WP_PRESENTATION_INTERFACE, wt.IFACE_WP_PRESENTATION, wl_pres.WP_PRESENTATION_VERSION)
+        cli.globals.presentation_id = pres_id
+
+        let (tear_id, _) = try_bind(inout cli.conn, wl_tear.WP_TEARING_CONTROL_MANAGER_V1_INTERFACE, wt.IFACE_WP_TEARING_CONTROL_MANAGER_V1, wl_tear.WP_TEARING_CONTROL_MANAGER_V1_VERSION)
+        cli.globals.tearing_mgr_id = tear_id
+
+        let (fifo_id, _) = try_bind(inout cli.conn, wl_fifo.WP_FIFO_MANAGER_V1_INTERFACE, wt.IFACE_WP_FIFO_MANAGER_V1, wl_fifo.WP_FIFO_MANAGER_V1_VERSION)
+        cli.globals.fifo_mgr_id = fifo_id
+
+        let (ct_id, _) = try_bind(inout cli.conn, wl_ct.WP_CONTENT_TYPE_MANAGER_V1_INTERFACE, wt.IFACE_WP_CONTENT_TYPE_MANAGER_V1, wl_ct.WP_CONTENT_TYPE_MANAGER_V1_VERSION)
+        cli.globals.content_type_mgr_id = ct_id
+
+        let (rp_id, _) = try_bind(inout cli.conn, wl_relptr.ZWP_RELATIVE_POINTER_MANAGER_V1_INTERFACE, wt.IFACE_ZWP_RELATIVE_POINTER_MANAGER_V1, wl_relptr.ZWP_RELATIVE_POINTER_MANAGER_V1_VERSION)
+        cli.globals.relative_pointer_mgr_id = rp_id
+
+        let (pc_id, _) = try_bind(inout cli.conn, wl_pcon.ZWP_POINTER_CONSTRAINTS_V1_INTERFACE, wt.IFACE_ZWP_POINTER_CONSTRAINTS_V1, wl_pcon.ZWP_POINTER_CONSTRAINTS_V1_VERSION)
+        cli.globals.pointer_constraints_id = pc_id
+
+        let (idle_id, _) = try_bind(inout cli.conn, wl_idle.ZWP_IDLE_INHIBIT_MANAGER_V1_INTERFACE, wt.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1, wl_idle.ZWP_IDLE_INHIBIT_MANAGER_V1_VERSION)
+        cli.globals.idle_inhibit_mgr_id = idle_id
+
+        let (act_id, _) = try_bind(inout cli.conn, xdg_act.XDG_ACTIVATION_V1_INTERFACE, wt.IFACE_XDG_ACTIVATION_V1, xdg_act.XDG_ACTIVATION_V1_VERSION)
+        cli.globals.xdg_activation_id = act_id
+
+        // Bind every advertised wl_output.
+        let nglobals = Vec.len(cli.conn.globals)
+        for i in 0usize..nglobals {
+            if String.as_str(cli.conn.globals[i].interface_name) == wl_core.WL_OUTPUT_INTERFACE {
+                let gname = cli.conn.globals[i].name
+                let gver = cli.conn.globals[i].version
+                let ver = if gver < wl_core.WL_OUTPUT_VERSION { gver } else { wl_core.WL_OUTPUT_VERSION }
+                let oid = conn_mod.Connection.bind_global(inout cli.conn, gname, wl_core.WL_OUTPUT_INTERFACE, wt.IFACE_WL_OUTPUT, ver)?
+                Vec.push(inout cli.outputs, ev.OutputInfo.new(oid, gname))
+            }
+        }
+
+        // Bind clipboard data device if seat + data_device_manager exist.
+        let ddm_id_bind = cli.globals.data_device_mgr_id
+        let seat_id_bind = cli.globals.seat_id
+        if (ddm_id_bind != 0u32) and (seat_id_bind != 0u32) {
+            cli.data_device_id = wl_core.wl_data_device_manager_get_data_device(
+                inout cli.conn,
+                ddm_id_bind,
+                seat_id_bind,
+            )?
+        }
+    }
+
+    // Creates a toplevel window with automatic optional extensions (SSD, fractional scale,
+    // viewport, tearing control, FIFO, content type, explicit syncobj).
+    pub fn create_window(
+        inout cli: Client,
+        title: Str,
+        app_id: Str,
+        width: i32,
+        height: i32,
+    ) -> usize needs Alloc fails conn_mod.ConnError {
+        let g = cli.globals
+        if (g.compositor_id == 0u32) or (g.xdg_wm_base_id == 0u32) {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        var w = win_mod.Window.empty()
+        w.width = width
+        w.height = height
+        w.surface_id = wl_core.wl_compositor_create_surface(inout cli.conn, g.compositor_id)?
+        w.xdg_surface_id = xdg_shell.xdg_wm_base_get_xdg_surface(inout cli.conn, g.xdg_wm_base_id, w.surface_id)?
+        w.xdg_toplevel_id = xdg_shell.xdg_surface_get_toplevel(inout cli.conn, w.xdg_surface_id)?
+
+        xdg_shell.xdg_toplevel_set_title(inout cli.conn, w.xdg_toplevel_id, title)?
+        xdg_shell.xdg_toplevel_set_app_id(inout cli.conn, w.xdg_toplevel_id, app_id)?
+
+        if g.decoration_mgr_id != 0u32 {
+            w.decoration_id = xdg_decor.zxdg_decoration_manager_v1_get_toplevel_decoration(
+                inout cli.conn,
+                g.decoration_mgr_id,
+                w.xdg_toplevel_id,
+            )?
+            xdg_decor.zxdg_toplevel_decoration_v1_set_mode(
+                inout cli.conn,
+                w.decoration_id,
+                xdg_decor.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE,
+            )?
+        }
+        if g.fractional_scale_mgr_id != 0u32 {
+            w.fractional_scale_id = wl_fscale.wp_fractional_scale_manager_v1_get_fractional_scale(
+                inout cli.conn,
+                g.fractional_scale_mgr_id,
+                w.surface_id,
+            )?
+        }
+        if g.viewporter_id != 0u32 {
+            w.viewport_id = wl_vp.wp_viewporter_get_viewport(
+                inout cli.conn,
+                g.viewporter_id,
+                w.surface_id,
+            )?
+        }
+        if g.tearing_mgr_id != 0u32 {
+            w.tearing_id = wl_tear.wp_tearing_control_manager_v1_get_tearing_control(
+                inout cli.conn,
+                g.tearing_mgr_id,
+                w.surface_id,
+            )?
+        }
+        if g.fifo_mgr_id != 0u32 {
+            w.fifo_id = wl_fifo.wp_fifo_manager_v1_get_fifo(
+                inout cli.conn,
+                g.fifo_mgr_id,
+                w.surface_id,
+            )?
+        }
+        if g.content_type_mgr_id != 0u32 {
+            w.content_type_id = wl_ct.wp_content_type_manager_v1_get_surface_content_type(
+                inout cli.conn,
+                g.content_type_mgr_id,
+                w.surface_id,
+            )?
+        }
+        if g.syncobj_mgr_id != 0u32 {
+            w.syncobj_surface = dmabuf.SyncobjSurface.attach_to_surface(
+                inout cli.conn,
+                g.syncobj_mgr_id,
+                w.surface_id,
+            ) catch |_| dmabuf.SyncobjSurface.{ sync_surface_id: 0u32 }
+        }
+
+        // Initial empty commit triggers compositor's first xdg_surface.configure.
+        wl_core.wl_surface_commit(inout cli.conn, w.surface_id)?
+        conn_mod.Connection.flush(inout cli.conn)?
+
+        let idx = Vec.len(cli.windows)
+        Vec.push(inout cli.windows, w)
+        idx
+    }
+
+    pub fn set_cursor_shape(inout cli: Client, enter_serial: u32, shape: u32) needs Alloc fails conn_mod.ConnError {
+        let csd = cli.cursor_shape_device_id
+        if csd != 0u32 {
+            wl_cursor.wp_cursor_shape_device_v1_set_shape(
+                inout cli.conn,
+                csd,
+                enter_serial,
+                shape,
+            )?
+        }
+    }
+
+    pub fn request_frame_callback(inout cli: Client, win_idx: usize) -> u32 needs Alloc fails conn_mod.ConnError {
+        var win = cli.windows[win_idx]
+        let cb = win_mod.Window.request_frame_callback(inout win, inout cli.conn)?
+        cli.windows[win_idx] = win
+        cb
+    }
+
+    pub fn attach_damage_commit(
+        inout cli: Client,
+        win_idx: usize,
+        buffer_id: u32,
+        buf_width: i32,
+        buf_height: i32,
+    ) needs Alloc fails conn_mod.ConnError {
+        let win = cli.windows[win_idx]
+        win_mod.Window.attach_damage_commit(in win, inout cli.conn, buffer_id, buf_width, buf_height)?
+    }
+
+    pub fn flush(inout cli: Client) fails conn_mod.ConnError {
+        conn_mod.Connection.flush(inout cli.conn)?
+    }
+
+    pub fn roundtrip(inout cli: Client) -> u32 needs Alloc fails conn_mod.ConnError {
+        conn_mod.Connection.roundtrip(inout cli.conn)?
+    }
+
+    // Dispatches all buffered Wayland messages into high-level events.
+    pub fn dispatch_pending(
+        inout cli: Client,
+        inout out: Vec[ev.WaylandEvent],
+    ) needs Alloc fails conn_mod.ConnError {
+        loop {
+            let maybe = conn_mod.Connection.next_message(inout cli.conn)?
+            match maybe {
+                .None => {
+                    break
+                }
+                .Some(msg) => {
+                    Client.handle_message(inout cli, in msg, inout out)?
+                }
+            }
+        }
+        if cli.enable_evdev {
+            var g_evs = Vec.[ev_mgr.GamepadEvent].new()
+            ev_mgr.EvdevManager.poll(inout cli.gamepads, inout g_evs)
+            var rev = Vec.[ev_mgr.GamepadEvent].new()
+            loop {
+                match Vec.pop(inout g_evs) {
+                    .Some(ge) => Vec.push(inout rev, move ge),
+                    .None => {
+                        break
+                    }
+                }
+            }
+            loop {
+                match Vec.pop(inout rev) {
+                    .Some(ge) => Vec.push(inout out, ev.WaylandEvent.Gamepad(move ge)),
+                    .None => {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn poll_events(
+        inout cli: Client,
+        timeout_ms: i32,
+        inout out: Vec[ev.WaylandEvent],
+    ) needs Alloc fails conn_mod.ConnError {
+        conn_mod.Connection.flush(inout cli.conn)?
+        let _ = conn_mod.Connection.poll_and_read(inout cli.conn, timeout_ms)?
+        Client.dispatch_pending(inout cli, inout out)?
+    }
+
+    fn handle_message(
+        inout cli: Client,
+        in msg: tr.RawMessage,
+        inout out: Vec[ev.WaylandEvent],
+    ) needs Alloc fails conn_mod.ConnError {
+        let obj = match conn_mod.Connection.lookup_object(in cli.conn, msg.object_id) {
+            .Some(e) => e,
+            .None => {
+                return
+            }
+        }
+
+        if obj.interface_tag == wt.IFACE_XDG_WM_BASE {
+            match xdg_shell.xdg_wm_base_decode_event(inout cli.conn, in msg)? {
+                .Ping(p) => {
+                    xdg_shell.xdg_wm_base_pong(inout cli.conn, msg.object_id, p.serial)?
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_SHM {
+            match wl_core.wl_shm_decode_event(inout cli.conn, in msg)? {
+                .Format(f) => {
+                    Vec.push(inout cli.shm_formats, f.format)
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_ZWP_LINUX_DMABUF_V1 {
+            match wl_dmabuf.zwp_linux_dmabuf_v1_decode_event(inout cli.conn, in msg)? {
+                .Format(f) => {
+                    Vec.push(inout cli.dmabuf_formats, dmabuf.FormatModifier.{
+                        drm_format: f.format,
+                        modifier: dmabuf.DRM_FORMAT_MOD_INVALID,
+                    })
+                }
+                .Modifier(m) => {
+                    let modifier = (u64.from(m.modifier_hi) << 32u64) | u64.from(m.modifier_lo)
+                    Vec.push(inout cli.dmabuf_formats, dmabuf.FormatModifier.{
+                        drm_format: m.format,
+                        modifier: modifier,
+                    })
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_SEAT {
+            match wl_core.wl_seat_decode_event(inout cli.conn, in msg)? {
+                .Capabilities(caps) => {
+                    if ((caps.capabilities & wl_core.WL_SEAT_CAPABILITY_POINTER) != 0u32) and (cli.pointer_id == 0u32) {
+                        let ptr_id = wl_core.wl_seat_get_pointer(inout cli.conn, msg.object_id)?
+                        cli.pointer_id = ptr_id
+                        let cs_mgr = cli.globals.cursor_shape_mgr_id
+                        if cs_mgr != 0u32 {
+                            cli.cursor_shape_device_id = wl_cursor.wp_cursor_shape_manager_v1_get_pointer(
+                                inout cli.conn,
+                                cs_mgr,
+                                ptr_id,
+                            )?
+                        }
+                        let rp_mgr = cli.globals.relative_pointer_mgr_id
+                        if rp_mgr != 0u32 {
+                            cli.relative_pointer_id = wl_relptr.zwp_relative_pointer_manager_v1_get_relative_pointer(
+                                inout cli.conn,
+                                rp_mgr,
+                                ptr_id,
+                            )?
+                        }
+                    }
+                    if ((caps.capabilities & wl_core.WL_SEAT_CAPABILITY_KEYBOARD) != 0u32) and (cli.keyboard_id == 0u32) {
+                        cli.keyboard_id = wl_core.wl_seat_get_keyboard(inout cli.conn, msg.object_id)?
+                    }
+                    if ((caps.capabilities & wl_core.WL_SEAT_CAPABILITY_TOUCH) != 0u32) and (cli.touch_id == 0u32) {
+                        cli.touch_id = wl_core.wl_seat_get_touch(inout cli.conn, msg.object_id)?
+                    }
+                }
+                .Name(_) => {}
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_KEYBOARD {
+            match wl_core.wl_keyboard_decode_event(inout cli.conn, in msg)? {
+                .Keymap(km) => {
+                    if km.format == wl_core.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
+                        cli.keymap = xkb_parse.parse_keymap_fd(km.fd, km.size) catch |_| xkb_st.XkbKeymap.empty()
+                    }
+                }
+                .Enter(e) => {
+                    cli.keyboard_surface_id = e.surface
+                }
+                .Leave(_) => {
+                    cli.keyboard_surface_id = 0u32
+                }
+                .Key(k) => {
+                    let sym = xkb_st.XkbKeymap.lookup_keysym(in cli.keymap, in cli.xkb_state, k.key)
+                    let text = xkb_st.XkbKeymap.lookup_utf8(in cli.keymap, in cli.xkb_state, k.key)
+                    Vec.push(inout out, ev.WaylandEvent.Key(ev.KeyEvent.{
+                        surface_id: cli.keyboard_surface_id,
+                        evdev_key: k.key,
+                        keysym: sym,
+                        utf8: move text,
+                        pressed: k.state == wl_core.WL_KEYBOARD_KEY_STATE_PRESSED,
+                        modifiers: xkb_st.XkbState.effective_mods(in cli.xkb_state),
+                        serial: k.serial,
+                        time_ms: k.time,
+                    }))
+                }
+                .Modifiers(m) => {
+                    xkb_st.XkbState.update_modifiers(inout cli.xkb_state, m.mods_depressed, m.mods_latched, m.mods_locked, m.group)
+                }
+                .RepeatInfo(ri) => {
+                    xkb_st.XkbState.update_repeat_info(inout cli.xkb_state, ri.rate, ri.delay)
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_POINTER {
+            match wl_core.wl_pointer_decode_event(inout cli.conn, in msg)? {
+                .Enter(e) => {
+                    cli.pointer_surface_id = e.surface
+                    Vec.push(inout out, ev.WaylandEvent.PointerEnter(
+                        e.surface,
+                        wt.Fixed.to_f64(in e.surface_x),
+                        wt.Fixed.to_f64(in e.surface_y),
+                        e.serial,
+                    ))
+                }
+                .Leave(l) => {
+                    cli.pointer_surface_id = 0u32
+                    Vec.push(inout out, ev.WaylandEvent.PointerLeave(l.surface, l.serial))
+                }
+                .Motion(m) => {
+                    Vec.push(inout out, ev.WaylandEvent.PointerMotion(ev.PointerMotionEvent.{
+                        surface_id: cli.pointer_surface_id,
+                        x: wt.Fixed.to_f64(in m.surface_x),
+                        y: wt.Fixed.to_f64(in m.surface_y),
+                        time_ms: m.time,
+                    }))
+                }
+                .Button(b) => {
+                    Vec.push(inout out, ev.WaylandEvent.PointerButton(ev.PointerButtonEvent.{
+                        surface_id: cli.pointer_surface_id,
+                        button: b.button,
+                        pressed: b.state == wl_core.WL_POINTER_BUTTON_STATE_PRESSED,
+                        serial: b.serial,
+                        time_ms: b.time,
+                    }))
+                }
+                .Axis(a) => {
+                    Vec.push(inout out, ev.WaylandEvent.PointerScroll(ev.PointerScrollEvent.{
+                        surface_id: cli.pointer_surface_id,
+                        axis: a.axis,
+                        value: wt.Fixed.to_f64(in a.value),
+                        value120: 0,
+                        time_ms: a.time,
+                    }))
+                }
+                .AxisValue120(a) => {
+                    Vec.push(inout out, ev.WaylandEvent.PointerScroll(ev.PointerScrollEvent.{
+                        surface_id: cli.pointer_surface_id,
+                        axis: a.axis,
+                        value: f64.from(a.value120) / 120.0,
+                        value120: a.value120,
+                        time_ms: 0u32,
+                    }))
+                }
+                _ => {}
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_ZWP_RELATIVE_POINTER_V1 {
+            match wl_relptr.zwp_relative_pointer_v1_decode_event(inout cli.conn, in msg)? {
+                .RelativeMotion(rm) => {
+                    let ts = (u64.from(rm.utime_hi) << 32u64) | u64.from(rm.utime_lo)
+                    Vec.push(inout out, ev.WaylandEvent.RelativeMotion(ev.RelativeMotionEvent.{
+                        dx: wt.Fixed.to_f64(in rm.dx),
+                        dy: wt.Fixed.to_f64(in rm.dy),
+                        dx_unaccel: wt.Fixed.to_f64(in rm.dx_unaccel),
+                        dy_unaccel: wt.Fixed.to_f64(in rm.dy_unaccel),
+                        time_us: ts,
+                    }))
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_TOUCH {
+            match wl_core.wl_touch_decode_event(inout cli.conn, in msg)? {
+                .Down(d) => {
+                    Vec.push(inout out, ev.WaylandEvent.TouchDown(d.surface, d.id, wt.Fixed.to_f64(in d.x), wt.Fixed.to_f64(in d.y), d.time))
+                }
+                .Up(u) => {
+                    Vec.push(inout out, ev.WaylandEvent.TouchUp(u.id, u.time))
+                }
+                .Motion(m) => {
+                    Vec.push(inout out, ev.WaylandEvent.TouchMotion(m.id, wt.Fixed.to_f64(in m.x), wt.Fixed.to_f64(in m.y), m.time))
+                }
+                .Frame => {
+                    Vec.push(inout out, ev.WaylandEvent.TouchFrame)
+                }
+                _ => {}
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_XDG_TOPLEVEL {
+            let decoded = xdg_shell.xdg_toplevel_decode_event(inout cli.conn, in msg)?
+            for i in 0usize..Vec.len(cli.windows) {
+                if cli.windows[i].xdg_toplevel_id == msg.object_id {
+                    match decoded {
+                        .Configure(c) => {
+                            cli.windows[i].pending_width = c.width
+                            cli.windows[i].pending_height = c.height
+                            cli.windows[i].pending_states = decode_xdg_states(Vec.as_slice(c.states))
+                        }
+                        .Close => {
+                            cli.windows[i].closed = true
+                            Vec.push(inout out, ev.WaylandEvent.WindowClose(cli.windows[i].surface_id))
+                        }
+                        .ConfigureBounds(b) => {
+                            cli.windows[i].bounds_width = b.width
+                            cli.windows[i].bounds_height = b.height
+                        }
+                        .WmCapabilities(_) => {}
+                    }
+                    return
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_XDG_SURFACE {
+            match xdg_shell.xdg_surface_decode_event(inout cli.conn, in msg)? {
+                .Configure(c) => {
+                    xdg_shell.xdg_surface_ack_configure(inout cli.conn, msg.object_id, c.serial)?
+                    for i in 0usize..Vec.len(cli.windows) {
+                        if cli.windows[i].xdg_surface_id == msg.object_id {
+                            if cli.windows[i].pending_width > 0 {
+                                cli.windows[i].width = cli.windows[i].pending_width
+                            }
+                            if cli.windows[i].pending_height > 0 {
+                                cli.windows[i].height = cli.windows[i].pending_height
+                            }
+                            cli.windows[i].states = cli.windows[i].pending_states
+                            cli.windows[i].configured = true
+                            Vec.push(inout out, ev.WaylandEvent.WindowConfigure(ev.ConfigureEvent.{
+                                surface_id: cli.windows[i].surface_id,
+                                width: cli.windows[i].width,
+                                height: cli.windows[i].height,
+                                states: cli.windows[i].states,
+                                bounds_width: cli.windows[i].bounds_width,
+                                bounds_height: cli.windows[i].bounds_height,
+                                serial: c.serial,
+                            }))
+                            return
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WP_FRACTIONAL_SCALE_V1 {
+            match wl_fscale.wp_fractional_scale_v1_decode_event(inout cli.conn, in msg)? {
+                .PreferredScale(ps) => {
+                    for i in 0usize..Vec.len(cli.windows) {
+                        if cli.windows[i].fractional_scale_id == msg.object_id {
+                            cli.windows[i].scale_120 = ps.scale
+                            Vec.push(inout out, ev.WaylandEvent.ScaleChanged(cli.windows[i].surface_id, ps.scale))
+                            return
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_SURFACE {
+            match wl_core.wl_surface_decode_event(inout cli.conn, in msg)? {
+                .PreferredBufferScale(ps) => {
+                    for i in 0usize..Vec.len(cli.windows) {
+                        if (cli.windows[i].surface_id == msg.object_id) and (cli.windows[i].fractional_scale_id == 0u32) {
+                            if ps.factor > 0 {
+                                let s120 = u32.trunc(ps.factor) * 120u32
+                                cli.windows[i].scale_120 = s120
+                                Vec.push(inout out, ev.WaylandEvent.ScaleChanged(cli.windows[i].surface_id, s120))
+                            }
+                            return
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_BUFFER {
+            match wl_core.wl_buffer_decode_event(inout cli.conn, in msg)? {
+                .Release => {
+                    Vec.push(inout out, ev.WaylandEvent.BufferReleased(msg.object_id))
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_CALLBACK {
+            match wl_core.wl_callback_decode_event(inout cli.conn, in msg)? {
+                .Done(d) => {
+                    conn_mod.Connection.mark_destroyed(inout cli.conn, msg.object_id)
+                    for i in 0usize..Vec.len(cli.windows) {
+                        if cli.windows[i].frame_callback_id == msg.object_id {
+                            cli.windows[i].frame_callback_id = 0u32
+                            Vec.push(inout out, ev.WaylandEvent.FrameDone(cli.windows[i].surface_id, d.callback_data))
+                            return
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_DATA_DEVICE {
+            match wl_core.wl_data_device_decode_event(inout cli.conn, in msg)? {
+                .Selection(s) => {
+                    if s.id != 0u32 {
+                        Vec.push(inout out, ev.WaylandEvent.ClipboardOffer(s.id))
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_WL_OUTPUT {
+            let decoded = wl_core.wl_output_decode_event(inout cli.conn, in msg)?
+            for i in 0usize..Vec.len(cli.outputs) {
+                if cli.outputs[i].object_id == msg.object_id {
+                    match decoded {
+                        .Geometry(g) => {
+                            cli.outputs[i].x = g.x
+                            cli.outputs[i].y = g.y
+                            cli.outputs[i].physical_width_mm = g.physical_width
+                            cli.outputs[i].physical_height_mm = g.physical_height
+                            cli.outputs[i].transform = g.transform
+                            cli.outputs[i].make = move g.make
+                            cli.outputs[i].model = move g.model
+                        }
+                        .Mode(m) => {
+                            if (m.flags & wl_core.WL_OUTPUT_MODE_CURRENT) != 0u32 {
+                                cli.outputs[i].mode_width = m.width
+                                cli.outputs[i].mode_height = m.height
+                                cli.outputs[i].refresh_mhz = m.refresh
+                            }
+                        }
+                        .Scale(s) => {
+                            cli.outputs[i].scale = s.factor
+                        }
+                        .Name(n) => {
+                            cli.outputs[i].name = move n.name
+                        }
+                        .Description(d) => {
+                            cli.outputs[i].description = move d.description
+                        }
+                        .Done => {
+                            cli.outputs[i].done = true
+                            Vec.push(inout out, ev.WaylandEvent.OutputUpdated(msg.object_id))
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    pub fn close(inout cli: Client) needs Alloc {
+        for i in 0usize..Vec.len(cli.windows) {
+            var w = cli.windows[i]
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            cli.windows[i] = w
+        }
+        Vec.clear(inout cli.windows)
+        let _ = conn_mod.Connection.flush_nonblocking(inout cli.conn) catch |_| false
+        ev_mgr.EvdevManager.close(inout cli.gamepads)
+        conn_mod.Connection.close(inout cli.conn)
+    }
+}

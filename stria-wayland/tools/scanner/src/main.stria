@@ -1,0 +1,733 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// CLI entry point for the pure-Stria Wayland protocol scanner.
+// Reads canonical Wayland 1.26.0 and wayland-protocols 1.50 XML specifications
+// via stria-xml and emits deterministic Stria modules under stria-wayland/src/protocol/.
+
+module main
+
+import codegen as cg
+import error as err_mod
+import protocols as protos
+import std/env/vars as env_vars
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/io as std_io
+import std/io/fd as io_fd
+import std/process/command as proc_cmd
+import std/strconv as strconv
+import std/text/str as str_mod
+import xml/core/error as xml_err_mod
+import xml/dom/builder as dom_builder
+import xml/dom/node as dn
+import xml/dom/query as dq
+
+struct CliOptions {
+    wayland_dir: String,
+    wayland_protocols_dir: String,
+    has_out_dir: bool,
+    out_dir: String,
+    check_only: bool,
+    verify_hashes: bool,
+    show_help: bool,
+}
+
+fn default_cli_options() -> CliOptions needs Alloc {
+    CliOptions.{
+        wayland_dir: String.from_str("/usr/share/wayland"),
+        wayland_protocols_dir: String.from_str("/usr/share/wayland-protocols"),
+        has_out_dir: false,
+        out_dir: String.new(),
+        check_only: false,
+        verify_hashes: true,
+        show_help: false,
+    }
+}
+
+fn validate_flag_value(flag: Str, val: Str, from_next_arg: bool) -> String needs Alloc fails err_mod.ScannerError {
+    if Slice.len(val) == 0usize {
+        var msg = String.from_str("empty value for ")
+        String.push_str(inout msg, flag)
+        fail err_mod.ScannerError.from_string(move msg)
+    }
+    if from_next_arg and str_mod.starts_with(val, "-") {
+        var msg = String.from_str("missing value for ")
+        String.push_str(inout msg, flag)
+        fail err_mod.ScannerError.from_string(move msg)
+    }
+    String.from_str(val)
+}
+
+fn parse_cli_args(in argv: Vec[String]) -> CliOptions needs Alloc fails err_mod.ScannerError {
+    var opts = default_cli_options()
+    let argc = Vec.len(argv)
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(argv[i])
+        if (arg == "-h") or (arg == "--help") {
+            opts.show_help = true
+            i = i + 1usize
+        } else if arg == "--check" {
+            opts.check_only = true
+            i = i + 1usize
+        } else if arg == "--no-verify-hashes" {
+            opts.verify_hashes = false
+            i = i + 1usize
+        } else if arg == "--wayland-dir" {
+            if (i + 1usize) >= argc {
+                fail err_mod.ScannerError.new("missing value for --wayland-dir")
+            }
+            opts.wayland_dir = validate_flag_value("--wayland-dir", String.as_str(argv[i + 1usize]), true)?
+            i = i + 2usize
+        } else if arg == "--wayland-protocols-dir" {
+            if (i + 1usize) >= argc {
+                fail err_mod.ScannerError.new("missing value for --wayland-protocols-dir")
+            }
+            opts.wayland_protocols_dir = validate_flag_value("--wayland-protocols-dir", String.as_str(argv[i + 1usize]), true)?
+            i = i + 2usize
+        } else if arg == "--out-dir" {
+            if (i + 1usize) >= argc {
+                fail err_mod.ScannerError.new("missing value for --out-dir")
+            }
+            opts.has_out_dir = true
+            opts.out_dir = validate_flag_value("--out-dir", String.as_str(argv[i + 1usize]), true)?
+            i = i + 2usize
+        } else {
+            match str_mod.strip_prefix(arg, "--wayland-dir=") {
+                .Some(val) => {
+                    opts.wayland_dir = validate_flag_value("--wayland-dir", val, false)?
+                    i = i + 1usize
+                    continue
+                }
+                .None => {}
+            }
+            match str_mod.strip_prefix(arg, "--wayland-protocols-dir=") {
+                .Some(val) => {
+                    opts.wayland_protocols_dir = validate_flag_value("--wayland-protocols-dir", val, false)?
+                    i = i + 1usize
+                    continue
+                }
+                .None => {}
+            }
+            match str_mod.strip_prefix(arg, "--out-dir=") {
+                .Some(val) => {
+                    opts.has_out_dir = true
+                    opts.out_dir = validate_flag_value("--out-dir", val, false)?
+                    i = i + 1usize
+                    continue
+                }
+                .None => {}
+            }
+            var msg = String.from_str("unknown argument: ")
+            String.push_str(inout msg, arg)
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+    }
+    move opts
+}
+
+fn resolve_out_dir(in opts: CliOptions) -> String needs Alloc {
+    if opts.has_out_dir {
+        return String.from_str(String.as_str(opts.out_dir))
+    }
+    if fs_ops.is_dir("stria-wayland/src/protocol") {
+        return String.from_str("stria-wayland/src/protocol")
+    }
+    if fs_ops.is_dir("src/protocol") {
+        return String.from_str("src/protocol")
+    }
+    if fs_ops.is_dir("../src/protocol") {
+        return String.from_str("../src/protocol")
+    }
+    if fs_ops.is_dir("../../src/protocol") {
+        return String.from_str("../../src/protocol")
+    }
+    String.from_str("stria-wayland/src/protocol")
+}
+
+fn xml_error_kind_name(kind: xml_err_mod.ErrorKind) -> Str {
+    match kind {
+        .InvalidUtf8 => "InvalidUtf8",
+        .InvalidXmlChar => "InvalidXmlChar",
+        .UnexpectedEof => "UnexpectedEof",
+        .UnexpectedToken => "UnexpectedToken",
+        .InvalidName => "InvalidName",
+        .InvalidXmlDecl => "InvalidXmlDecl",
+        .InvalidComment => "InvalidComment",
+        .InvalidCData => "InvalidCData",
+        .InvalidProcessingInstruction => "InvalidProcessingInstruction",
+        .InvalidDocType => "InvalidDocType",
+        .InvalidAttribute => "InvalidAttribute",
+        .DuplicateAttribute => "DuplicateAttribute",
+        .MismatchedEndTag => "MismatchedEndTag",
+        .UnclosedElement => "UnclosedElement",
+        .MissingRootElement => "MissingRootElement",
+        .MultipleRootElements => "MultipleRootElements",
+        .TextOutsideRoot => "TextOutsideRoot",
+        .ForbiddenCDataEndInText => "ForbiddenCDataEndInText",
+        .InvalidEntityRef => "InvalidEntityRef",
+        .UnknownEntity => "UnknownEntity",
+        .EntityCycle => "EntityCycle",
+        .EntityExpansionLimit => "EntityExpansionLimit",
+        .InvalidCharRef => "InvalidCharRef",
+        .InvalidQName => "InvalidQName",
+        .UnboundPrefix => "UnboundPrefix",
+        .ReservedNamespacePrefix => "ReservedNamespacePrefix",
+        .EmptyNamespacePrefix => "EmptyNamespacePrefix",
+        .DepthLimitExceeded => "DepthLimitExceeded",
+        .AttributeLimitExceeded => "AttributeLimitExceeded",
+        .ArenaOverflow => "ArenaOverflow",
+        .WriterError => "WriterError",
+    }
+}
+
+fn append_fs_error(inout out: String, fs_err: fs_ops.FsError) needs Alloc {
+    match fs_err {
+        .NotFound => String.push_str(inout out, "entity not found"),
+        .PermissionDenied => String.push_str(inout out, "permission denied"),
+        .AlreadyExists => String.push_str(inout out, "entity already exists"),
+        .NotADirectory => String.push_str(inout out, "not a directory"),
+        .IsADirectory => String.push_str(inout out, "is a directory"),
+        .DirectoryNotEmpty => String.push_str(inout out, "directory not empty"),
+        .InvalidInput => String.push_str(inout out, "invalid input"),
+        .NameTooLong => String.push_str(inout out, "name too long"),
+        .FileTooLarge => String.push_str(inout out, "file too large"),
+        .Loop => String.push_str(inout out, "symlink loop"),
+        .Other(code) => {
+            String.push_str(inout out, "os error ")
+            strconv.append_i64_radix(inout out, i64.from(code), 10u32, false)
+        }
+    }
+}
+
+fn print_usage() {
+    std_io.write_line("Usage: stria_wayland_scanner [OPTIONS]")
+    std_io.write_line("")
+    std_io.write_line("Options:")
+    std_io.write_line("  --wayland-dir <dir>            Directory containing wayland.xml (default: /usr/share/wayland)")
+    std_io.write_line("  --wayland-protocols-dir <dir>  Directory containing wayland-protocols XML specs (default: /usr/share/wayland-protocols)")
+    std_io.write_line("  --out-dir <dir>                Output protocol directory (default: stria-wayland/src/protocol)")
+    std_io.write_line("  --check                        Verify generated files match disk without writing")
+    std_io.write_line("  --no-verify-hashes             Skip SHA-256 verification of upstream XML files")
+    std_io.write_line("  -h, --help                     Show this help message")
+}
+
+fn report_drift(display_rel: Str, existing: Str, expected: Str) needs Alloc {
+    var hdr = String.from_str("drift: ")
+    String.push_str(inout hdr, display_rel)
+    io_fd.eprintln(String.as_str(hdr))
+
+    let a_lines = str_mod.split_lines(existing)
+    let b_lines = str_mod.split_lines(expected)
+    let na = Vec.len(a_lines)
+    let nb = Vec.len(b_lines)
+    let limit = if na > nb { na } else { nb }
+    var shown: usize = 0usize
+    for i in 0usize..limit {
+        let a_s = if i < na { str_mod.span_slice(existing, a_lines[i]) } else { "" }
+        let b_s = if i < nb { str_mod.span_slice(expected, b_lines[i]) } else { "" }
+        let differs = (i >= na) or (i >= nb) or (a_s != b_s)
+        if differs {
+            if shown >= 20usize {
+                io_fd.eprintln("  ...")
+                break
+            }
+            var lnum = String.from_str("  line ")
+            strconv.append_u64_radix(inout lnum, u64.trunc(i + 1usize), 10u32, false)
+            String.push_str(inout lnum, ":")
+            io_fd.eprintln(String.as_str(lnum))
+            if i < na {
+                var minus = String.from_str("  - ")
+                String.push_str(inout minus, a_s)
+                io_fd.eprintln(String.as_str(minus))
+            }
+            if i < nb {
+                var plus = String.from_str("  + ")
+                String.push_str(inout plus, b_s)
+                io_fd.eprintln(String.as_str(plus))
+            }
+            shown = shown + 1usize
+        }
+    }
+    if shown == 0usize {
+        var note = String.from_str("  line-ending or trailing-newline mismatch (existing ")
+        strconv.append_u64_radix(inout note, u64.trunc(Slice.len(existing)), 10u32, false)
+        String.push_str(inout note, " bytes, expected ")
+        strconv.append_u64_radix(inout note, u64.trunc(Slice.len(expected)), 10u32, false)
+        String.push_str(inout note, " bytes)")
+        io_fd.eprintln(String.as_str(note))
+    }
+}
+
+fn count_lines(s: Str) -> usize {
+    let n = Slice.len(s)
+    var count: usize = 0usize
+    for i in 0usize..n {
+        if s[i] == 10u8 {
+            count = count + 1usize
+        }
+    }
+    if (n > 0usize) and (s[n - 1usize] != 10u8) {
+        count = count + 1usize
+    }
+    count
+}
+
+// Writes a generated module or verifies it against disk in check mode.
+// Returns true when check mode detects drift.
+fn check_or_write_module(
+    out_path: Str,
+    display_rel: Str,
+    code: Str,
+    check_only: bool,
+    iface_count: usize,
+) -> bool needs Alloc fails err_mod.ScannerError {
+    if check_only {
+        let existing_owned = if fs_ops.exists(out_path) {
+            fs_ops.read_to_string(out_path) catch |fs_err| {
+                var msg = String.from_str("failed to read existing file ")
+                String.push_str(inout msg, out_path)
+                String.push_str(inout msg, ": ")
+                append_fs_error(inout msg, fs_err)
+                fail err_mod.ScannerError.from_string(move msg)
+            }
+        } else {
+            String.new()
+        }
+        if String.as_str(existing_owned) != code {
+            report_drift(display_rel, String.as_str(existing_owned), code)
+            return true
+        }
+        return false
+    }
+    match fs_path.parent(out_path) {
+        .Some(parent_dir) => {
+            if Slice.len(parent_dir) > 0usize {
+                fs_ops.mkdir_all(parent_dir) catch |fs_err| {
+                    var msg = String.from_str("failed to create directory ")
+                    String.push_str(inout msg, parent_dir)
+                    String.push_str(inout msg, ": ")
+                    append_fs_error(inout msg, fs_err)
+                    fail err_mod.ScannerError.from_string(move msg)
+                }
+            }
+        }
+        .None => {}
+    }
+    fs_ops.write_file(out_path, code) catch |fs_err| {
+        var msg = String.from_str("failed to write output file ")
+        String.push_str(inout msg, out_path)
+        String.push_str(inout msg, ": ")
+        append_fs_error(inout msg, fs_err)
+        fail err_mod.ScannerError.from_string(move msg)
+    }
+    var line = String.from_str("generated ")
+    String.push_str(inout line, display_rel)
+    String.push_str(inout line, " (")
+    strconv.append_u64_radix(inout line, u64.trunc(iface_count), 10u32, false)
+    String.push_str(inout line, " interfaces, ")
+    strconv.append_u64_radix(inout line, u64.trunc(count_lines(code)), 10u32, false)
+    String.push_str(inout line, " lines)")
+    std_io.write_line(String.as_str(line))
+    false
+}
+
+fn run_scanner(in opts: CliOptions) -> i32 needs Alloc fails err_mod.ScannerError {
+    if opts.show_help {
+        print_usage()
+        return 0
+    }
+    let out_dir_owned = resolve_out_dir(in opts)
+    let out_dir = String.as_str(out_dir_owned)
+    let specs = protos.protocol_specs()
+
+    var parsed = Vec.[cg.ParsedProtocol].with_capacity(Vec.len(specs))
+    for i in 0usize..Vec.len(specs) {
+        let mod_rel_s = String.as_str(specs[i].mod_rel)
+        let rel_xml_s = String.as_str(specs[i].rel_xml)
+        let expected_hash_s = String.as_str(specs[i].expected_hash)
+        let base = match specs[i].kind {
+            .Wayland => String.as_str(opts.wayland_dir),
+            .Protocols => String.as_str(opts.wayland_protocols_dir),
+        }
+        let xml_path_owned = fs_path.join(base, rel_xml_s)
+        let xml_path = String.as_str(xml_path_owned)
+        if !fs_ops.exists(xml_path) {
+            var msg = String.from_str("missing Wayland XML: ")
+            String.push_str(inout msg, xml_path)
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+        let raw_bytes = fs_ops.read_file(xml_path) catch |fs_err| {
+            var msg = String.from_str("failed to read Wayland XML ")
+            String.push_str(inout msg, xml_path)
+            String.push_str(inout msg, ": ")
+            append_fs_error(inout msg, fs_err)
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+        let raw_slice = Vec.as_slice(raw_bytes)
+        if opts.verify_hashes {
+            let actual_hash_owned = protos.sha256_prefix16(raw_slice)
+            let actual_hash = String.as_str(actual_hash_owned)
+            if actual_hash != expected_hash_s {
+                var msg = String.from_str("XML hash mismatch for ")
+                String.push_str(inout msg, xml_path)
+                String.push_str(inout msg, ": expected ")
+                String.push_str(inout msg, expected_hash_s)
+                String.push_str(inout msg, ", got ")
+                String.push_str(inout msg, actual_hash)
+                String.push_str(inout msg, " (pass --no-verify-hashes when upgrading XML specs)")
+                fail err_mod.ScannerError.from_string(move msg)
+            }
+        }
+        let doc = dom_builder.parse_str(raw_slice) catch |xml_err| {
+            var msg = String.from_str("failed to parse ")
+            String.push_str(inout msg, xml_path)
+            String.push_str(inout msg, ": ")
+            String.push_str(inout msg, xml_error_kind_name(xml_err.kind))
+            String.push_str(inout msg, " at line ")
+            strconv.append_u64_radix(inout msg, u64.from(xml_err.pos.line), 10u32, false)
+            String.push_str(inout msg, ", column ")
+            strconv.append_u64_radix(inout msg, u64.from(xml_err.pos.column), 10u32, false)
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+        let root_id = match dn.XmlDocument.root(in doc) {
+            .Some(r) => r,
+            .None => {
+                var msg = String.from_str("invalid Wayland protocol root in ")
+                String.push_str(inout msg, xml_path)
+                fail err_mod.ScannerError.from_string(move msg)
+            }
+        }
+        let has_proto_name = match dq.attr(in doc, root_id, "name") {
+            .Some(_) => true,
+            .None => false,
+        }
+        if (dn.XmlDocument.node_name(in doc, root_id) != "protocol") or (!has_proto_name) {
+            var msg = String.from_str("invalid Wayland protocol root in ")
+            String.push_str(inout msg, xml_path)
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+        let xml_name = match fs_path.file_name(xml_path) {
+            .Some(name) => name,
+            .None => rel_xml_s,
+        }
+        Vec.push(inout parsed, cg.ParsedProtocol.{
+            mod_rel: String.from_str(mod_rel_s),
+            xml_name: String.from_str(xml_name),
+            doc: move doc,
+        })
+    }
+
+    let known_ifaces = cg.collect_known_ifaces(in parsed)?
+    let enum_signedness = cg.collect_enum_signedness(in parsed)?
+
+    var total_ifaces: usize = 0usize
+    var total_reqs: usize = 0usize
+    var total_evts: usize = 0usize
+    var mismatches: usize = 0usize
+
+    for i in 0usize..Vec.len(parsed) {
+        let root_id = match dn.XmlDocument.root(in parsed[i].doc) {
+            .Some(r) => r,
+            .None => fail err_mod.ScannerError.new("missing protocol root"),
+        }
+        let ifaces = dq.children_by_name(in parsed[i].doc, root_id, "interface")
+        let iface_count = Vec.len(ifaces)
+        total_ifaces = total_ifaces + iface_count
+        for j in 0usize..iface_count {
+            total_reqs = total_reqs + Vec.len(dq.children_by_name(in parsed[i].doc, ifaces[j], "request"))
+            total_evts = total_evts + Vec.len(dq.children_by_name(in parsed[i].doc, ifaces[j], "event"))
+        }
+
+        let mod_rel = String.as_str(parsed[i].mod_rel)
+        let xml_name = String.as_str(parsed[i].xml_name)
+        let code_owned = cg.generate_module(mod_rel, xml_name, in parsed[i].doc, in known_ifaces, in enum_signedness)?
+
+        var rel_file = String.from_str(mod_rel)
+        String.push_str(inout rel_file, ".stria")
+        let out_path_owned = fs_path.join(out_dir, String.as_str(rel_file))
+        let display_rel_owned = if opts.has_out_dir {
+            String.from_str(String.as_str(out_path_owned))
+        } else {
+            var rel_disp = String.from_str("src/protocol/")
+            String.push_str(inout rel_disp, String.as_str(rel_file))
+            move rel_disp
+        }
+
+        let drifted = check_or_write_module(
+            String.as_str(out_path_owned),
+            String.as_str(display_rel_owned),
+            String.as_str(code_owned),
+            opts.check_only,
+            iface_count,
+        )?
+        if drifted {
+            mismatches = mismatches + 1usize
+        }
+    }
+
+    if opts.check_only {
+        if mismatches > 0usize {
+            var msg = String.from_str("FAIL: ")
+            strconv.append_u64_radix(inout msg, u64.trunc(mismatches), 10u32, false)
+            String.push_str(inout msg, " protocol file(s) out of date")
+            io_fd.eprintln(String.as_str(msg))
+            return 1
+        }
+        var ok_msg = String.from_str("OK: ")
+        strconv.append_u64_radix(inout ok_msg, u64.trunc(Vec.len(parsed)), 10u32, false)
+        String.push_str(inout ok_msg, " protocols (")
+        strconv.append_u64_radix(inout ok_msg, u64.trunc(total_ifaces), 10u32, false)
+        String.push_str(inout ok_msg, " interfaces, ")
+        strconv.append_u64_radix(inout ok_msg, u64.trunc(total_reqs), 10u32, false)
+        String.push_str(inout ok_msg, " requests, ")
+        strconv.append_u64_radix(inout ok_msg, u64.trunc(total_evts), 10u32, false)
+        String.push_str(inout ok_msg, " events) up to date")
+        std_io.write_line(String.as_str(ok_msg))
+        return 0
+    }
+
+    var total_msg = String.from_str("TOTAL: ")
+    strconv.append_u64_radix(inout total_msg, u64.trunc(Vec.len(parsed)), 10u32, false)
+    String.push_str(inout total_msg, " protocols, ")
+    strconv.append_u64_radix(inout total_msg, u64.trunc(total_ifaces), 10u32, false)
+    String.push_str(inout total_msg, " interfaces, ")
+    strconv.append_u64_radix(inout total_msg, u64.trunc(total_reqs), 10u32, false)
+    String.push_str(inout total_msg, " requests, ")
+    strconv.append_u64_radix(inout total_msg, u64.trunc(total_evts), 10u32, false)
+    String.push_str(inout total_msg, " events")
+    std_io.write_line(String.as_str(total_msg))
+    0
+}
+
+fn main() -> i32 needs Alloc {
+    let argv = env_vars.args() catch |_| {
+        io_fd.eprintln("error: failed to read process arguments")
+        return 1
+    }
+    let opts = parse_cli_args(in argv) catch |e| {
+        var line = String.from_str("error: ")
+        String.push_str(inout line, String.as_str(e.message))
+        io_fd.eprintln(String.as_str(line))
+        return 1
+    }
+    let rc = run_scanner(in opts) catch |e| {
+        var line = String.from_str("error: ")
+        String.push_str(inout line, String.as_str(e.message))
+        io_fd.eprintln(String.as_str(line))
+        return 1
+    }
+    rc
+}
+
+fn expect_cli_err(in argv: Vec[String]) needs Alloc {
+    var rejected = false
+    let _ = parse_cli_args(in argv) catch |_| {
+        rejected = true
+        default_cli_options()
+    }
+    assert(rejected)
+}
+
+fn make_argv2(a1: Str, a2: Str) -> Vec[String] needs Alloc {
+    var argv = Vec.[String].new()
+    Vec.push(inout argv, String.from_str("stria_wayland_scanner"))
+    Vec.push(inout argv, String.from_str(a1))
+    Vec.push(inout argv, String.from_str(a2))
+    move argv
+}
+
+fn make_argv1(a1: Str) -> Vec[String] needs Alloc {
+    var argv = Vec.[String].new()
+    Vec.push(inout argv, String.from_str("stria_wayland_scanner"))
+    Vec.push(inout argv, String.from_str(a1))
+    move argv
+}
+
+test "cli argument parser handles all flags help and rejects missing empty or flag-like values" {
+    var argv = Vec.[String].new()
+    Vec.push(inout argv, String.from_str("stria_wayland_scanner"))
+    Vec.push(inout argv, String.from_str("--wayland-dir"))
+    Vec.push(inout argv, String.from_str("/opt/wl"))
+    Vec.push(inout argv, String.from_str("--wayland-protocols-dir=/opt/wlp"))
+    Vec.push(inout argv, String.from_str("--out-dir"))
+    Vec.push(inout argv, String.from_str("/tmp/out"))
+    Vec.push(inout argv, String.from_str("--check"))
+    Vec.push(inout argv, String.from_str("--no-verify-hashes"))
+
+    let opts = parse_cli_args(in argv) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(opts.wayland_dir) == "/opt/wl")
+    assert(String.as_str(opts.wayland_protocols_dir) == "/opt/wlp")
+    assert(opts.has_out_dir)
+    assert(String.as_str(opts.out_dir) == "/tmp/out")
+    assert(opts.check_only)
+    assert(!opts.verify_hashes)
+    assert(!opts.show_help)
+
+    let h_short_argv = make_argv1("-h")
+    let h_short = parse_cli_args(in h_short_argv) catch |_| {
+        assert(false)
+        return
+    }
+    assert(h_short.show_help)
+
+    let h_long_argv = make_argv1("--help")
+    let h_long = parse_cli_args(in h_long_argv) catch |_| {
+        assert(false)
+        return
+    }
+    assert(h_long.show_help)
+
+    // Reject unknown flags, missing trailing values, flag-like values, and empty values.
+    let bad_unknown = make_argv1("--unknown-flag")
+    expect_cli_err(in bad_unknown)
+    let bad_missing_wl = make_argv1("--wayland-dir")
+    expect_cli_err(in bad_missing_wl)
+    let bad_missing_wlp = make_argv1("--wayland-protocols-dir")
+    expect_cli_err(in bad_missing_wlp)
+    let bad_missing_out = make_argv1("--out-dir")
+    expect_cli_err(in bad_missing_out)
+    let bad_flag_as_val = make_argv2("--out-dir", "--check")
+    expect_cli_err(in bad_flag_as_val)
+    let bad_empty_space = make_argv2("--out-dir", "")
+    expect_cli_err(in bad_empty_space)
+    let bad_empty_eq_out = make_argv1("--out-dir=")
+    expect_cli_err(in bad_empty_eq_out)
+    let bad_empty_eq_wl = make_argv1("--wayland-dir=")
+    expect_cli_err(in bad_empty_eq_wl)
+    let bad_empty_eq_wlp = make_argv1("--wayland-protocols-dir=")
+    expect_cli_err(in bad_empty_eq_wlp)
+}
+
+test "check mode detects content missing trailing-newline and CRLF drift cleanly" {
+    var tmp_dir = String.from_str("/tmp/stria_wl_scanner_test_")
+    strconv.append_i64_radix(inout tmp_dir, i64.from(proc_cmd.pid()), 10u32, false)
+    let dir_s = String.as_str(tmp_dir)
+    let out_file_owned = fs_path.join(dir_s, "xdg/sample.stria")
+    let out_file = String.as_str(out_file_owned)
+    defer {
+        let _ = fs_ops.remove_dir_all(dir_s) catch |_| {}
+    }
+
+    // Missing file reports drift in check mode.
+    let drifted_missing = check_or_write_module(out_file, out_file, "module a\n", true, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(drifted_missing)
+
+    // Write file, then verify check mode passes when identical and fails when changed.
+    let drifted_write = check_or_write_module(out_file, out_file, "module a\n", false, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!drifted_write)
+
+    let drifted_match = check_or_write_module(out_file, out_file, "module a\n", true, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!drifted_match)
+
+    let drifted_diff = check_or_write_module(out_file, out_file, "module b\n", true, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(drifted_diff)
+
+    // Trailing-newline-only drift and CRLF-only drift trigger the fallback diagnostic.
+    let drifted_no_nl = check_or_write_module(out_file, out_file, "module a", true, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(drifted_no_nl)
+
+    let drifted_crlf = check_or_write_module(out_file, out_file, "module a\r\n", true, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(drifted_crlf)
+}
+
+test "run_scanner reports missing XML hash mismatch malformed XML and invalid root" {
+    var tmp_dir = String.from_str("/tmp/stria_wl_scanner_err_")
+    strconv.append_i64_radix(inout tmp_dir, i64.from(proc_cmd.pid()), 10u32, false)
+    let dir_s = String.as_str(tmp_dir)
+    defer {
+        let _ = fs_ops.remove_dir_all(dir_s) catch |_| {}
+    }
+    fs_ops.mkdir_all(dir_s) catch |_| {
+        assert(false)
+        return
+    }
+
+    // 1. Missing wayland.xml
+    var opts = CliOptions.{
+        wayland_dir: String.from_str(dir_s),
+        wayland_protocols_dir: String.from_str(dir_s),
+        has_out_dir: true,
+        out_dir: String.from_str(dir_s),
+        check_only: true,
+        verify_hashes: true,
+        show_help: false,
+    }
+    var err_msg = String.new()
+    let _ = run_scanner(in opts) catch |e| {
+        err_msg = String.from_str(String.as_str(e.message))
+        1
+    }
+    assert(str_mod.contains(String.as_str(err_msg), "missing Wayland XML"))
+
+    // 2. SHA-256 mismatch when verify_hashes is enabled
+    let wl_xml = fs_path.join(dir_s, "wayland.xml")
+    fs_ops.write_file(String.as_str(wl_xml), "<protocol name=\"bad\">") catch |_| {
+        assert(false)
+        return
+    }
+    err_msg = String.new()
+    let _ = run_scanner(in opts) catch |e| {
+        err_msg = String.from_str(String.as_str(e.message))
+        1
+    }
+    assert(str_mod.contains(String.as_str(err_msg), "XML hash mismatch"))
+
+    // 3. With --no-verify-hashes, malformed XML reports ErrorKind and line/column
+    opts.verify_hashes = false
+    err_msg = String.new()
+    let _ = run_scanner(in opts) catch |e| {
+        err_msg = String.from_str(String.as_str(e.message))
+        1
+    }
+    assert(str_mod.contains(String.as_str(err_msg), "UnclosedElement"))
+
+    // 4. Invalid root tag
+    fs_ops.write_file(String.as_str(wl_xml), "<not_protocol name=\"x\"/>") catch |_| {
+        assert(false)
+        return
+    }
+    err_msg = String.new()
+    let _ = run_scanner(in opts) catch |e| {
+        err_msg = String.from_str(String.as_str(e.message))
+        1
+    }
+    assert(str_mod.contains(String.as_str(err_msg), "invalid Wayland protocol root"))
+
+    // 5. <protocol> missing required name attribute
+    fs_ops.write_file(String.as_str(wl_xml), "<protocol/>") catch |_| {
+        assert(false)
+        return
+    }
+    err_msg = String.new()
+    let _ = run_scanner(in opts) catch |e| {
+        err_msg = String.from_str(String.as_str(e.message))
+        1
+    }
+    assert(str_mod.contains(String.as_str(err_msg), "invalid Wayland protocol root"))
+}

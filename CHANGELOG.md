@@ -9,6 +9,7 @@ All notable changes to `stria-pkgs` appear in this file.
 
 ### Added
 
+- `stria-xml`: Pure-Stria XML 1.0 (Fifth Edition) and XML Namespaces 1.0 lexer, entity decoder, streaming pull parser, arena DOM, query helpers, and writer.
 - `stria-wayland`: Pure-Stria Wayland 1.26 wire protocol codec, `AF_UNIX` + `SCM_RIGHTS` transport, object table, and client facade.
 - `stria-wayland`: Generated bindings for 25 Wayland 1.26.0 and wayland-protocols 1.50 XML specifications.
 - `stria-wayland`: Sealed `MemFd` `wl_shm` multi-buffered pool, `zwp_linux_dmabuf_v1` v6 helpers, and `wp_linux_drm_syncobj_v1` helpers.

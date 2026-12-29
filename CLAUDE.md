@@ -20,7 +20,7 @@ fit each prompt.
 
 ## Overview
 
-First-party pure-Stria library packages for Linux windowing, graphics, audio, and media codecs.
+First-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, and media codecs.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
 
 ## Layout
@@ -28,6 +28,7 @@ Every package is a member of the root Stria virtual workspace (`stria.toml`).
 | Path | What |
 | --- | --- |
 | `stria.toml` | Root Stria virtual workspace manifest |
+| `stria-xml/` | Pure-Stria XML 1.0 and Namespaces 1.0 streaming pull parser, arena DOM, query helpers, and writer |
 | `stria-wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
 | `stria-wayland/tools/gen_protocols.py` | Deterministic Wayland XML to Stria protocol generator |
 | `stria-wayland/examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
@@ -45,6 +46,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria lint .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-xml
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland
 ```
 

@@ -3,13 +3,15 @@
 
 # stria-pkgs
 
-This repository provides first-party pure-Stria library packages for Linux windowing, graphics, audio, and media codecs.
+This repository provides first-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, and
+media codecs.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
 
 | Library | Directory | Status | Description |
 | --- | --- | --- | --- |
+| `stria_xml` | `stria-xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
 | `stria_wayland` | `stria-wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
 | `stria_codecs` | `stria-codecs/` | Placeholder | Reserves a package slot for pure-Stria image and audio codecs. |
 | `stria_vulkan` | `stria-vulkan/` | Placeholder | Reserves a package slot for a pure-Stria Vulkan loader and rendering helpers. |

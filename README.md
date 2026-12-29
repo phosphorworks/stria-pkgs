@@ -26,6 +26,14 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 ```
 
+Build the pure-Stria Wayland protocol scanner (`stria-wayland/tools/scanner`, built on `stria-xml`) and verify generated
+bindings:
+
+```sh
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/tools/scanner -o /tmp/stria_wayland_scanner
+/tmp/stria_wayland_scanner --check --out-dir stria-wayland/src/protocol
+```
+
 Build the standalone Wayland example binary:
 
 ```sh
@@ -34,7 +42,19 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/examp
 
 ## Use from an app
 
-Add a package from this repository to your `stria.toml` using a local path dependency:
+Add a package from this repository to your `stria.toml` with a pinned `git` commit and `subdir`:
+
+```toml
+[dependencies]
+wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-wayland" }
+xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
+```
+
+To test against a local sibling checkout, pass `--override` on the command line or use a `path` dependency:
+
+```sh
+stria check . --override wayland=../stria-pkgs/stria-wayland
+```
 
 ```toml
 [dependencies]
@@ -47,6 +67,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, commit sign-off, 
 
 ## License
 
-Library packages and their tests use LGPL-2.1-or-later. Generated Wayland protocol bindings also include MIT or
-HPND-sell-variant terms from upstream Wayland XML files. Example programs use GPL-3.0-or-later. Configuration files use
-CC0-1.0. Full license texts are in `LICENSES/`.
+Library packages, their tests, and the protocol scanner use LGPL-2.1-or-later. Generated Wayland protocol bindings also
+include MIT or HPND-sell-variant terms from upstream Wayland XML files. Example programs use GPL-3.0-or-later.
+Configuration files use CC0-1.0. Full license texts are in `LICENSES/`.

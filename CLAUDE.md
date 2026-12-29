@@ -22,6 +22,7 @@ fit each prompt.
 
 First-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, and media codecs.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
+Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
 
 ## Layout
 
@@ -30,7 +31,7 @@ Every package is a member of the root Stria virtual workspace (`stria.toml`).
 | `stria.toml` | Root Stria virtual workspace manifest |
 | `stria-xml/` | Pure-Stria XML 1.0 and Namespaces 1.0 streaming pull parser, arena DOM, query helpers, and writer |
 | `stria-wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
-| `stria-wayland/tools/gen_protocols.py` | Deterministic Wayland XML to Stria protocol generator |
+| `stria-wayland/tools/scanner/` | Pure-Stria Wayland XML protocol scanner built on `stria-xml` |
 | `stria-wayland/examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
 | `stria-codecs/` | Placeholder package for pure-Stria codecs |
 | `stria-vulkan/` | Placeholder package for pure-Stria Vulkan loader and rendering helpers |
@@ -48,16 +49,18 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-xml
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-wayland/tools/scanner
 ```
 
-Check generated Wayland protocol bindings against installed XML specifications:
+Build the pure-Stria Wayland protocol scanner and check generated protocol bindings against installed XML files:
 
 ```sh
-python3 stria-wayland/tools/gen_protocols.py --check
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/tools/scanner -o /tmp/stria_wayland_scanner
+/tmp/stria_wayland_scanner --check --out-dir stria-wayland/src/protocol
 ```
 
 ## Rules
 
-- Do not edit files under `stria-wayland/src/protocol/` by hand. Update `stria-wayland/tools/gen_protocols.py` and run
-  it to regenerate them.
+- Do not edit files under `stria-wayland/src/protocol/` by hand. Update `stria-wayland/tools/scanner/` and run the
+  compiled scanner binary to regenerate them.
 - Keep library packages free of Phosphor Works application names in code, tests, comments, and docs.

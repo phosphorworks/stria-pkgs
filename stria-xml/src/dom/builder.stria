@@ -1,0 +1,698 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Direct single-pool flat-arena DOM builder: scans XML directly into XmlDocument's
+// contiguous string pool, node arena, attribute arena, and namespace-declaration
+// arena with zero per-node or per-attribute heap allocations.
+
+module dom/builder
+
+import core/chars as ch
+import core/entities as ent
+import core/error as err_mod
+import dom/node as dn
+import lexer/scanner as sc
+import ns/namespace as ns_mod
+import parser/reader as rd
+
+@flat
+struct OpenDomTag {
+    node_id: u32,
+    name_ref: dn.StrRef,
+    pushed_ns: bool,
+}
+
+@flat
+struct RawAttrSlot {
+    name_ref: dn.StrRef,
+    val_ref: dn.StrRef,
+    offset: usize,
+    has_colon: bool,
+    is_xmlns_default: bool,
+    is_xmlns_prefix: bool,
+}
+
+@flat
+struct DomNsBinding {
+    prefix: dn.StrRef,
+    uri: dn.StrRef,
+}
+
+fn check_arena_budget(len: usize, pos: err_mod.SourcePos) fails err_mod.XmlError {
+    if len >= usize.from(dn.NONE_ID) {
+        fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, pos)
+    }
+}
+
+fn lookup_ns_uri_ref(
+    in doc: dn.XmlDocument,
+    in bindings: Vec[DomNsBinding],
+    prefix: Str,
+) -> Option[dn.StrRef] {
+    var i = Vec.len(bindings)
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let b = bindings[i]
+        if dn.XmlDocument.pool_str(in doc, b.prefix) == prefix {
+            if b.uri.len == 0u32 {
+                return .None
+            }
+            return .Some(b.uri)
+        }
+    }
+    .None
+}
+
+fn pop_ns_ref_scope(inout bindings: Vec[DomNsBinding], inout marks: Vec[usize]) {
+    match Vec.pop(inout marks) {
+        .Some(mark) => {
+            Vec.truncate(inout bindings, mark)
+        }
+        .None => {}
+    }
+}
+
+pub fn parse_str(src: Str) -> dn.XmlDocument needs Alloc fails err_mod.XmlError {
+    parse_str_with_options(src, rd.ParseOptions.default())?
+}
+
+pub fn parse_str_with_options(
+    src: Str,
+    opts: rd.ParseOptions,
+) -> dn.XmlDocument needs Alloc fails err_mod.XmlError {
+    parse_str_with_options_inner(src, opts) catch |e| {
+        if e.pos.line == 0u32 {
+            fail err_mod.XmlError.new(e.kind, err_mod.SourcePos.from_offset(src, e.pos.offset))
+        }
+        fail e
+    }
+}
+
+fn parse_str_with_options_inner(
+    src: Str,
+    opts: rd.ParseOptions,
+) -> dn.XmlDocument needs Alloc fails err_mod.XmlError {
+    let src_len = Slice.len(src)
+    check_arena_budget(src_len, err_mod.SourcePos.start())?
+
+    // Pre-size arenas proportionally to input length; copy `src` once into doc.pool[0..src_len]
+    // so clean tokens become O(1) StrRef views with zero extra copies or allocations.
+    let pool_cap = src_len + (src_len >> 4usize) + 64usize
+    let node_cap = (src_len >> 5usize) + 16usize
+    let attr_cap = (src_len >> 6usize) + 16usize
+    var doc = dn.XmlDocument.with_capacity_hint(pool_cap, node_cap, attr_cap)
+    Vec.extend_from_slice(inout doc.pool, src)
+
+    var scanner = sc.Scanner.new(src)
+    var entities = ent.EntityTable.with_limits(opts.max_entity_expansions, opts.max_entity_bytes, 16usize)
+    var ns = ns_mod.NamespaceStack.new()
+    var ns_ref_bindings = Vec.[DomNsBinding].with_capacity(8usize)
+    var ns_ref_marks = Vec.[usize].with_capacity(16usize)
+    var xml_ns_uri_ref = dn.StrRef.empty()
+    var stack = Vec.[OpenDomTag].with_capacity(32usize)
+    var raw_attrs = Vec.[RawAttrSlot].with_capacity(16usize)
+
+    // 0 = before root, 1 = inside root, 2 = after root
+    var root_state: u8 = 0u8
+    var saw_doctype = false
+
+    loop {
+        let t = sc.Scanner.next_token(inout scanner)?
+        let parent = if Vec.len(stack) > 0usize {
+            stack[Vec.len(stack) - 1usize].node_id
+        } else {
+            dn.NONE_ID
+        }
+
+        match t.kind {
+            .XmlDecl => {
+                let raw = err_mod.Span.slice(in t.value_span, src)
+                let tpos = err_mod.SourcePos.from_offset(src, t.offset)
+                let decl = rd.parse_xml_decl(raw, tpos)?
+                doc.has_decl = true
+                doc.decl_version = dn.XmlDocument.intern_str(inout doc, String.as_str(decl.version))
+                doc.has_decl_encoding = decl.has_encoding
+                if decl.has_encoding {
+                    doc.decl_encoding = dn.XmlDocument.intern_str(inout doc, String.as_str(decl.encoding))
+                }
+                check_arena_budget(Vec.len(doc.pool), tpos)?
+                match decl.standalone {
+                    .Some(st) => {
+                        doc.has_decl_standalone = true
+                        doc.decl_standalone = st
+                    }
+                    .None => {
+                        doc.has_decl_standalone = false
+                    }
+                }
+            }
+            .DocType => {
+                let tpos = err_mod.SourcePos.from_offset(src, t.offset)
+                if (root_state != 0u8) or saw_doctype {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, tpos)
+                }
+                saw_doctype = true
+                if opts.namespaces and t.has_colon {
+                    let dname = err_mod.Span.slice(in t.name_span, src)
+                    let _ = ns_mod.split_qname(dname, tpos)?
+                }
+                if err_mod.Span.len(in t.value_span) > 0usize {
+                    sc.parse_dtd_entities(src, t.value_span, opts.namespaces, opts.expand_dtd_entities, inout entities)?
+                }
+                doc.has_doctype = true
+                doc.doctype_name = dn.StrRef.new(t.name_span.start, err_mod.Span.len(in t.name_span))
+            }
+            .StartTagOpen => {
+                if root_state == 2u8 {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.MultipleRootElements, err_mod.SourcePos.from_offset(src, t.offset))
+                }
+                if Vec.len(stack) >= opts.max_depth {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.DepthLimitExceeded, err_mod.SourcePos.from_offset(src, t.offset))
+                }
+
+                let tag_name_ref = dn.StrRef.new(t.name_span.start, err_mod.Span.len(in t.name_span))
+                let tag_name_str = err_mod.Span.slice(in t.name_span, src)
+                let tag_offset = t.offset
+                let tag_has_colon = t.has_colon
+
+                Vec.clear(inout raw_attrs)
+                var self_closing = false
+                var has_xmlns_attr = false
+                var any_attr_has_colon = false
+
+                loop {
+                    let at = sc.Scanner.next_token(inout scanner)?
+                    match at.kind {
+                        .Attr => {
+                            if Vec.len(raw_attrs) >= opts.max_attrs {
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.AttributeLimitExceeded, err_mod.SourcePos.from_offset(src, at.offset))
+                            }
+                            let n_start = at.name_span.start
+                            let n_len = err_mod.Span.len(in at.name_span)
+                            let aname = Slice.sub(src, n_start, at.name_span.end)
+                            // Raw duplicate attribute check (XML 1.0 section 3.1).
+                            let existing = Vec.len(raw_attrs)
+                            for j in 0usize..existing {
+                                let prev = raw_attrs[j].name_ref
+                                if usize.from(prev.len) == n_len {
+                                    let ps = usize.from(prev.start)
+                                    if Slice.sub(src, ps, ps + n_len) == aname {
+                                        fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, err_mod.SourcePos.from_offset(src, at.offset))
+                                    }
+                                }
+                            }
+                            let val_ref = if !at.needs_decode {
+                                dn.StrRef.new(at.value_span.start, err_mod.Span.len(in at.value_span))
+                            } else {
+                                let p_before = Vec.len(doc.pool)
+                                let aval_raw = err_mod.Span.slice(in at.value_span, src)
+                                let apos = err_mod.SourcePos.at_offset(at.offset)
+                                ent.decode_into_vec(aval_raw, true, inout entities, apos, inout doc.pool)?
+                                let p_after = Vec.len(doc.pool)
+                                check_arena_budget(p_after, apos)?
+                                dn.StrRef.new(p_before, p_after - p_before)
+                            }
+
+                            var is_xmlns_def = false
+                            var is_xmlns_pfx = false
+                            if opts.namespaces {
+                                if (!at.has_colon) and (n_len == 5usize) and (aname[0] == 120u8) and (aname == "xmlns") {
+                                    is_xmlns_def = true
+                                    has_xmlns_attr = true
+                                } else if at.has_colon and (n_len > 6usize) and (aname[0] == 120u8) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:") {
+                                    is_xmlns_pfx = true
+                                    has_xmlns_attr = true
+                                } else if at.has_colon {
+                                    any_attr_has_colon = true
+                                }
+                            }
+                            Vec.push(inout raw_attrs, RawAttrSlot.{
+                                name_ref: dn.StrRef.new(n_start, n_len),
+                                val_ref: val_ref,
+                                offset: at.offset,
+                                has_colon: at.has_colon,
+                                is_xmlns_default: is_xmlns_def,
+                                is_xmlns_prefix: is_xmlns_pfx,
+                            })
+                        }
+                        .TagClose => {
+                            self_closing = false
+                            break
+                        }
+                        .EmptyTagClose => {
+                            self_closing = true
+                            break
+                        }
+                        _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.from_offset(src, at.offset)),
+                    }
+                }
+
+                var elem_prefix = dn.StrRef.empty()
+                var elem_local = tag_name_ref
+                var elem_ns = dn.StrRef.empty()
+                let attr_start = Vec.len(doc.attrs)
+                let ns_decl_start = Vec.len(doc.ns_decls)
+                var pushed_ns = false
+
+                if opts.namespaces {
+                    if has_xmlns_attr {
+                        ns_mod.NamespaceStack.push_scope(inout ns)
+                        Vec.push(inout ns_ref_marks, Vec.len(ns_ref_bindings))
+                        pushed_ns = true
+                        for i in 0usize..Vec.len(raw_attrs) {
+                            let ra = raw_attrs[i]
+                            if ra.is_xmlns_default {
+                                let apos = err_mod.SourcePos.at_offset(ra.offset)
+                                let aval = dn.XmlDocument.pool_str(in doc, ra.val_ref)
+                                ns_mod.NamespaceStack.declare(inout ns, "", aval, apos)?
+                                Vec.push(inout ns_ref_bindings, DomNsBinding.{
+                                    prefix: dn.StrRef.empty(),
+                                    uri: ra.val_ref,
+                                })
+                                Vec.push(inout doc.ns_decls, dn.XmlNsDecl.{
+                                    prefix: dn.StrRef.empty(),
+                                    uri: ra.val_ref,
+                                })
+                            } else if ra.is_xmlns_prefix {
+                                let apos = err_mod.SourcePos.at_offset(ra.offset)
+                                let pfx_start = usize.from(ra.name_ref.start) + 6usize
+                                let pfx_len = usize.from(ra.name_ref.len) - 6usize
+                                let decl_pfx = Slice.sub(src, pfx_start, pfx_start + pfx_len)
+                                let pfx_ref = dn.StrRef.new(pfx_start, pfx_len)
+                                let aval = dn.XmlDocument.pool_str(in doc, ra.val_ref)
+                                ns_mod.NamespaceStack.declare(inout ns, decl_pfx, aval, apos)?
+                                Vec.push(inout ns_ref_bindings, DomNsBinding.{
+                                    prefix: pfx_ref,
+                                    uri: ra.val_ref,
+                                })
+                                Vec.push(inout doc.ns_decls, dn.XmlNsDecl.{
+                                    prefix: pfx_ref,
+                                    uri: ra.val_ref,
+                                })
+                            }
+                        }
+                    }
+
+                    if tag_has_colon {
+                        let tag_pos = err_mod.SourcePos.at_offset(tag_offset)
+                        let eq = ns_mod.split_qname(tag_name_str, tag_pos)?
+                        elem_local = dn.StrRef.new(t.name_span.start + eq.local_start, eq.local_end - eq.local_start)
+                        let eq_pfx = ns_mod.QNameParts.prefix(in eq, tag_name_str)
+                        match eq_pfx {
+                            .Some(p) => {
+                                if p == "xmlns" {
+                                    fail err_mod.XmlError.new(err_mod.ErrorKind.ReservedNamespacePrefix, tag_pos)
+                                }
+                                elem_prefix = dn.StrRef.new(t.name_span.start + eq.prefix_start, eq.prefix_end - eq.prefix_start)
+                                if p == "xml" {
+                                    if xml_ns_uri_ref.len == 0u32 {
+                                        xml_ns_uri_ref = dn.XmlDocument.intern_str(inout doc, ns_mod.XML_NAMESPACE_URI)
+                                        check_arena_budget(Vec.len(doc.pool), tag_pos)?
+                                    }
+                                    elem_ns = xml_ns_uri_ref
+                                } else {
+                                    match lookup_ns_uri_ref(in doc, in ns_ref_bindings, p) {
+                                        .Some(uref) => {
+                                            elem_ns = uref
+                                        }
+                                        .None => fail err_mod.XmlError.new(err_mod.ErrorKind.UnboundPrefix, tag_pos),
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    } else if Vec.len(ns_ref_bindings) > 0usize {
+                        match lookup_ns_uri_ref(in doc, in ns_ref_bindings, "") {
+                            .Some(uref) => {
+                                elem_ns = uref
+                            }
+                            .None => {}
+                        }
+                    }
+
+                    // Fast path: when no non-xmlns attribute has a colon, raw duplicate check already
+                    // guarantees unique (namespace_uri="", local_name=raw_name) for every attribute.
+                    if !any_attr_has_colon {
+                        for i in 0usize..Vec.len(raw_attrs) {
+                            let ra = raw_attrs[i]
+                            if ra.is_xmlns_default or ra.is_xmlns_prefix {
+                                continue
+                            }
+                            Vec.push(inout doc.attrs, dn.XmlAttr.{
+                                name: ra.name_ref,
+                                prefix: dn.StrRef.empty(),
+                                local_name: ra.name_ref,
+                                namespace_uri: dn.StrRef.empty(),
+                                value: ra.val_ref,
+                            })
+                        }
+                    } else {
+                        for i in 0usize..Vec.len(raw_attrs) {
+                            let ra = raw_attrs[i]
+                            if ra.is_xmlns_default or ra.is_xmlns_prefix {
+                                continue
+                            }
+                            if !ra.has_colon {
+                                Vec.push(inout doc.attrs, dn.XmlAttr.{
+                                    name: ra.name_ref,
+                                    prefix: dn.StrRef.empty(),
+                                    local_name: ra.name_ref,
+                                    namespace_uri: dn.StrRef.empty(),
+                                    value: ra.val_ref,
+                                })
+                            } else {
+                                let apos = err_mod.SourcePos.at_offset(ra.offset)
+                                let ns_st = usize.from(ra.name_ref.start)
+                                let ns_ln = usize.from(ra.name_ref.len)
+                                let aname = Slice.sub(src, ns_st, ns_st + ns_ln)
+                                let aq = ns_mod.split_qname(aname, apos)?
+                                let apfx_opt = ns_mod.QNameParts.prefix(in aq, aname)
+                                let alocal = ns_mod.QNameParts.local(in aq, aname)
+                                let alocal_ref = dn.StrRef.new(ns_st + aq.local_start, aq.local_end - aq.local_start)
+                                let apfx_ref = if aq.has_prefix {
+                                    dn.StrRef.new(ns_st + aq.prefix_start, aq.prefix_end - aq.prefix_start)
+                                } else {
+                                    dn.StrRef.empty()
+                                }
+                                var ans_ref = dn.StrRef.empty()
+                                match apfx_opt {
+                                    .Some(p) => {
+                                        if p == "xml" {
+                                            if xml_ns_uri_ref.len == 0u32 {
+                                                xml_ns_uri_ref = dn.XmlDocument.intern_str(inout doc, ns_mod.XML_NAMESPACE_URI)
+                                                check_arena_budget(Vec.len(doc.pool), apos)?
+                                            }
+                                            ans_ref = xml_ns_uri_ref
+                                        } else {
+                                            match lookup_ns_uri_ref(in doc, in ns_ref_bindings, p) {
+                                                .Some(uref) => {
+                                                    ans_ref = uref
+                                                }
+                                                .None => fail err_mod.XmlError.new(err_mod.ErrorKind.UnboundPrefix, apos),
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                let ans_uri = dn.XmlDocument.pool_str(in doc, ans_ref)
+                                // Check duplicate expanded (namespace_uri, local_name) against already-added attrs.
+                                for j in attr_start..Vec.len(doc.attrs) {
+                                    let prev_a = doc.attrs[j]
+                                    if (dn.XmlDocument.pool_str(in doc, prev_a.local_name) == alocal) and
+                                        (dn.XmlDocument.pool_str(in doc, prev_a.namespace_uri) == ans_uri) {
+                                        fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, apos)
+                                    }
+                                }
+                                Vec.push(inout doc.attrs, dn.XmlAttr.{
+                                    name: ra.name_ref,
+                                    prefix: apfx_ref,
+                                    local_name: alocal_ref,
+                                    namespace_uri: ans_ref,
+                                    value: ra.val_ref,
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0usize..Vec.len(raw_attrs) {
+                        let ra = raw_attrs[i]
+                        Vec.push(inout doc.attrs, dn.XmlAttr.{
+                            name: ra.name_ref,
+                            prefix: dn.StrRef.empty(),
+                            local_name: ra.name_ref,
+                            namespace_uri: dn.StrRef.empty(),
+                            value: ra.val_ref,
+                        })
+                    }
+                }
+
+                let tag_err_pos = err_mod.SourcePos.at_offset(tag_offset)
+                check_arena_budget(Vec.len(doc.attrs), tag_err_pos)?
+                check_arena_budget(Vec.len(doc.ns_decls), tag_err_pos)?
+
+                let attr_len = Vec.len(doc.attrs) - attr_start
+                let ns_decl_len = Vec.len(doc.ns_decls) - ns_decl_start
+                let node_id = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                    kind: dn.NodeKind.Element,
+                    parent: dn.NONE_ID,
+                    first_child: dn.NONE_ID,
+                    last_child: dn.NONE_ID,
+                    next_sibling: dn.NONE_ID,
+                    name: tag_name_ref,
+                    prefix: elem_prefix,
+                    local_name: elem_local,
+                    namespace_uri: elem_ns,
+                    text: dn.StrRef.empty(),
+                    attr_start: u32.trunc(attr_start),
+                    attr_len: u32.trunc(attr_len),
+                    ns_decl_start: u32.trunc(ns_decl_start),
+                    ns_decl_len: u32.trunc(ns_decl_len),
+                })
+                if node_id == dn.NONE_ID {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, err_mod.SourcePos.from_offset(src, tag_offset))
+                }
+                if (parent == dn.NONE_ID) and (doc.root_id == dn.NONE_ID) {
+                    doc.root_id = node_id
+                }
+                if root_state == 0u8 {
+                    root_state = 1u8
+                }
+                if self_closing {
+                    if pushed_ns {
+                        ns_mod.NamespaceStack.pop_scope(inout ns)
+                        pop_ns_ref_scope(inout ns_ref_bindings, inout ns_ref_marks)
+                    }
+                    if Vec.len(stack) == 0usize {
+                        root_state = 2u8
+                    }
+                } else {
+                    Vec.push(inout stack, OpenDomTag.{
+                        node_id: node_id,
+                        name_ref: tag_name_ref,
+                        pushed_ns: pushed_ns,
+                    })
+                }
+            }
+            .EndTag => {
+                let end_len = err_mod.Span.len(in t.name_span)
+                let end_name = err_mod.Span.slice(in t.name_span, src)
+                match Vec.pop(inout stack) {
+                    .None => fail err_mod.XmlError.new(err_mod.ErrorKind.MismatchedEndTag, err_mod.SourcePos.from_offset(src, t.offset)),
+                    .Some(top) => {
+                        let top_start = usize.from(top.name_ref.start)
+                        let top_len = usize.from(top.name_ref.len)
+                        if (top_len != end_len) or (Slice.sub(src, top_start, top_start + top_len) != end_name) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.MismatchedEndTag, err_mod.SourcePos.from_offset(src, t.offset))
+                        }
+                        if top.pushed_ns {
+                            ns_mod.NamespaceStack.pop_scope(inout ns)
+                            pop_ns_ref_scope(inout ns_ref_bindings, inout ns_ref_marks)
+                        }
+                        if Vec.len(stack) == 0usize {
+                            root_state = 2u8
+                        }
+                    }
+                }
+            }
+            .Text => {
+                let raw = err_mod.Span.slice(in t.span, src)
+                if root_state != 1u8 {
+                    if !ch.is_all_xml_ws(raw) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, err_mod.SourcePos.from_offset(src, t.offset))
+                    }
+                    continue
+                }
+                if !t.needs_decode {
+                    if opts.trim_whitespace_text and ch.is_all_xml_ws(raw) {
+                        continue
+                    }
+                    let tid = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                        kind: dn.NodeKind.Text,
+                        parent: dn.NONE_ID,
+                        first_child: dn.NONE_ID,
+                        last_child: dn.NONE_ID,
+                        next_sibling: dn.NONE_ID,
+                        name: dn.StrRef.empty(),
+                        prefix: dn.StrRef.empty(),
+                        local_name: dn.StrRef.empty(),
+                        namespace_uri: dn.StrRef.empty(),
+                        text: dn.StrRef.new(t.span.start, err_mod.Span.len(in t.span)),
+                        attr_start: 0u32,
+                        attr_len: 0u32,
+                        ns_decl_start: 0u32,
+                        ns_decl_len: 0u32,
+                    })
+                    if tid == dn.NONE_ID {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, err_mod.SourcePos.from_offset(src, t.offset))
+                    }
+                } else {
+                    let p_before = Vec.len(doc.pool)
+                    let tpos = err_mod.SourcePos.at_offset(t.offset)
+                    ent.decode_into_vec(raw, false, inout entities, tpos, inout doc.pool)?
+                    let p_after = Vec.len(doc.pool)
+                    check_arena_budget(p_after, tpos)?
+                    let dec_ref = dn.StrRef.new(p_before, p_after - p_before)
+                    if opts.trim_whitespace_text and ch.is_all_xml_ws(dn.XmlDocument.pool_str(in doc, dec_ref)) {
+                        Vec.truncate(inout doc.pool, p_before)
+                        continue
+                    }
+                    let tid = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                        kind: dn.NodeKind.Text,
+                        parent: dn.NONE_ID,
+                        first_child: dn.NONE_ID,
+                        last_child: dn.NONE_ID,
+                        next_sibling: dn.NONE_ID,
+                        name: dn.StrRef.empty(),
+                        prefix: dn.StrRef.empty(),
+                        local_name: dn.StrRef.empty(),
+                        namespace_uri: dn.StrRef.empty(),
+                        text: dec_ref,
+                        attr_start: 0u32,
+                        attr_len: 0u32,
+                        ns_decl_start: 0u32,
+                        ns_decl_len: 0u32,
+                    })
+                    if tid == dn.NONE_ID {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, tpos)
+                    }
+                }
+            }
+            .CData => {
+                if root_state != 1u8 {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, err_mod.SourcePos.from_offset(src, t.offset))
+                }
+                let text_ref = if !t.needs_decode {
+                    dn.StrRef.new(t.value_span.start, err_mod.Span.len(in t.value_span))
+                } else {
+                    let p_before = Vec.len(doc.pool)
+                    ch.append_normalized_eol(inout doc.pool, err_mod.Span.slice(in t.value_span, src))
+                    let p_after = Vec.len(doc.pool)
+                    check_arena_budget(p_after, err_mod.SourcePos.at_offset(t.offset))?
+                    dn.StrRef.new(p_before, p_after - p_before)
+                }
+                let cid = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                    kind: dn.NodeKind.CData,
+                    parent: dn.NONE_ID,
+                    first_child: dn.NONE_ID,
+                    last_child: dn.NONE_ID,
+                    next_sibling: dn.NONE_ID,
+                    name: dn.StrRef.empty(),
+                    prefix: dn.StrRef.empty(),
+                    local_name: dn.StrRef.empty(),
+                    namespace_uri: dn.StrRef.empty(),
+                    text: text_ref,
+                    attr_start: 0u32,
+                    attr_len: 0u32,
+                    ns_decl_start: 0u32,
+                    ns_decl_len: 0u32,
+                })
+                if cid == dn.NONE_ID {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, err_mod.SourcePos.from_offset(src, t.offset))
+                }
+            }
+            .Comment => {
+                if opts.include_comments {
+                    let text_ref = if !t.needs_decode {
+                        dn.StrRef.new(t.value_span.start, err_mod.Span.len(in t.value_span))
+                    } else {
+                        let p_before = Vec.len(doc.pool)
+                        ch.append_normalized_eol(inout doc.pool, err_mod.Span.slice(in t.value_span, src))
+                        let p_after = Vec.len(doc.pool)
+                        check_arena_budget(p_after, err_mod.SourcePos.at_offset(t.offset))?
+                        dn.StrRef.new(p_before, p_after - p_before)
+                    }
+                    let cid = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                        kind: dn.NodeKind.Comment,
+                        parent: dn.NONE_ID,
+                        first_child: dn.NONE_ID,
+                        last_child: dn.NONE_ID,
+                        next_sibling: dn.NONE_ID,
+                        name: dn.StrRef.empty(),
+                        prefix: dn.StrRef.empty(),
+                        local_name: dn.StrRef.empty(),
+                        namespace_uri: dn.StrRef.empty(),
+                        text: text_ref,
+                        attr_start: 0u32,
+                        attr_len: 0u32,
+                        ns_decl_start: 0u32,
+                        ns_decl_len: 0u32,
+                    })
+                    if cid == dn.NONE_ID {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, err_mod.SourcePos.from_offset(src, t.offset))
+                    }
+                }
+            }
+            .ProcessingInstruction => {
+                if opts.namespaces and t.has_colon {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, err_mod.SourcePos.from_offset(src, t.offset))
+                }
+                if opts.include_pis {
+                    let name_ref = dn.StrRef.new(t.name_span.start, err_mod.Span.len(in t.name_span))
+                    let data_ref = if !t.needs_decode {
+                        dn.StrRef.new(t.value_span.start, err_mod.Span.len(in t.value_span))
+                    } else {
+                        let p_before = Vec.len(doc.pool)
+                        ch.append_normalized_eol(inout doc.pool, err_mod.Span.slice(in t.value_span, src))
+                        let p_after = Vec.len(doc.pool)
+                        check_arena_budget(p_after, err_mod.SourcePos.at_offset(t.offset))?
+                        dn.StrRef.new(p_before, p_after - p_before)
+                    }
+                    let pid = dn.XmlDocument.add_node(inout doc, parent, dn.XmlNode.{
+                        kind: dn.NodeKind.ProcessingInstruction,
+                        parent: dn.NONE_ID,
+                        first_child: dn.NONE_ID,
+                        last_child: dn.NONE_ID,
+                        next_sibling: dn.NONE_ID,
+                        name: name_ref,
+                        prefix: dn.StrRef.empty(),
+                        local_name: name_ref,
+                        namespace_uri: dn.StrRef.empty(),
+                        text: data_ref,
+                        attr_start: 0u32,
+                        attr_len: 0u32,
+                        ns_decl_start: 0u32,
+                        ns_decl_len: 0u32,
+                    })
+                    if pid == dn.NONE_ID {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.ArenaOverflow, err_mod.SourcePos.from_offset(src, t.offset))
+                    }
+                }
+            }
+            .Eof => {
+                let tpos = err_mod.SourcePos.from_offset(src, t.offset)
+                if Vec.len(stack) > 0usize {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.UnclosedElement, tpos)
+                }
+                if root_state == 0u8 {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.MissingRootElement, tpos)
+                }
+                break
+            }
+            _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.from_offset(src, t.offset)),
+        }
+    }
+
+    move doc
+}
+
+test "dom builder constructs flat single-pool arena tree preserving hierarchy and namespaces" {
+    let xml = "<p:protocol xmlns:p=\"urn:p\" name=\"sample\"><interface name=\"foo\" version=\"3\"><request name=\"bar\"/></interface></p:protocol>"
+    let doc = parse_str(xml) catch |_| {
+        assert(false)
+        return
+    }
+    assert(dn.XmlDocument.node_count(in doc) == 3usize)
+    assert(dn.XmlDocument.attr_count(in doc) == 4usize)
+    assert(dn.XmlDocument.ns_decl_count(in doc) == 1usize)
+    match dn.XmlDocument.root(in doc) {
+        .Some(rid) => {
+            assert(dn.XmlDocument.node_name(in doc, rid) == "p:protocol")
+            assert(dn.XmlDocument.node_local_name(in doc, rid) == "protocol")
+            assert(dn.XmlDocument.node_namespace(in doc, rid) == "urn:p")
+        }
+        .None => assert(false),
+    }
+}

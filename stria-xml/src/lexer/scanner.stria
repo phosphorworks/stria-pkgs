@@ -1,0 +1,1194 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Single-pass zero-copy XML 1.0 byte-slice lexer with inline UTF-8 and Char
+// validation, lazy line/column error reporting, strict DOCTYPE [28] scanning,
+// and tokenized DTD internal subset entity extraction.
+
+module lexer/scanner
+
+import core/chars as ch
+import core/entities as ent
+import core/error as err_mod
+import lexer/token as tok
+import std/text/utf8 as utf8
+
+// ASCII lookup tables for branch-minimal single-pass scanning.
+// Name classes: 0 = non-name, 1 = NameStartChar (not ':'), 2 = NameChar-only, 3 = ':'
+const ASCII_NAME_LUT: [u8; 128] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 0u8, // 0x20..0x2F ('-', '.')
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x30..0x3F ('0'-'9', ':')
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x40..0x4F ('A'-'O')
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, // 0x50..0x5F ('P'-'Z', '_')
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x60..0x6F ('a'-'o')
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x70..0x7F ('p'-'z')
+]
+
+// Text plain-byte LUT: 0 = safe literal ASCII text byte (including \t, \n), 1 = special/stop (<, &, ], \r, ctrl).
+const ASCII_TEXT_STOP: [u8; 128] = [
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x00..0x0F (\t=0, \n=0)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x20..0x2F ('&'=1)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, // 0x30..0x3F ('<'=1)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x40..0x4F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, // 0x50..0x5F (']'=1)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x60..0x6F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x70..0x7F
+]
+
+// Attr plain-byte LUT: 0 = safe literal ASCII attr byte, 1 = special/stop (", ', &, <, ctrl/\t/\n/\r).
+const ASCII_ATTR_STOP: [u8; 128] = [
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x00..0x0F
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, // 0x10..0x1F
+    0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x20..0x2F ('"', '&', '\'')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, // 0x30..0x3F ('<')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x40..0x4F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x50..0x5F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x60..0x6F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x70..0x7F
+]
+
+@flat
+struct NameScan {
+    span: err_mod.Span,
+    has_colon: bool,
+}
+
+pub view struct Scanner {
+    src: Str,
+    pos: usize,
+    in_tag: bool,
+    need_attr_ws: bool,
+    at_start: bool,
+}
+
+impl Scanner {
+    pub fn new(src: Str) -> Scanner {
+        let bom_off = ch.strip_utf8_bom_offset(src)
+        Scanner.{
+            src: src,
+            pos: bom_off,
+            in_tag: false,
+            need_attr_ws: false,
+            at_start: true,
+        }
+    }
+
+    pub fn pos_at(in s: Scanner, offset: usize) -> err_mod.SourcePos {
+        err_mod.SourcePos.from_offset(s.src, offset)
+    }
+
+    pub fn position(in s: Scanner) -> err_mod.SourcePos {
+        err_mod.SourcePos.from_offset(s.src, s.pos)
+    }
+
+    fn starts_with(in s: Scanner, lit: Str) -> bool {
+        let m = Slice.len(lit)
+        let n = Slice.len(s.src)
+        if (s.pos + m) > n {
+            return false
+        }
+        for i in 0usize..m {
+            if s.src[s.pos + i] != lit[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    fn skip_ws(inout s: Scanner) -> usize {
+        let src = s.src
+        let n = Slice.len(src)
+        let start = s.pos
+        var p = start
+        loop {
+            if p >= n {
+                break
+            }
+            let b = src[p]
+            if (b != 0x20u8) and (b != 0x0Au8) and (b != 0x09u8) and (b != 0x0Du8) {
+                break
+            }
+            p = p + 1usize
+        }
+        s.pos = p
+        p - start
+    }
+
+    fn scan_name(inout s: Scanner) -> NameScan fails err_mod.XmlError {
+        let src = s.src
+        let n = Slice.len(src)
+        let start = s.pos
+        if start >= n {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidName, err_mod.SourcePos.from_offset(src, start))
+        }
+        var p = start
+        var has_colon = false
+        let b0 = src[p]
+        if b0 < 0x80u8 {
+            let cls0 = ASCII_NAME_LUT[usize.from(b0)]
+            if (cls0 != 1u8) and (cls0 != 3u8) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidName, err_mod.SourcePos.from_offset(src, start))
+            }
+            if cls0 == 3u8 {
+                has_colon = true
+            }
+            p = p + 1usize
+        } else {
+            let d0 = utf8.decode_next(src, p)
+            if !d0.ok {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+            }
+            if !ch.is_name_start_char(d0.codepoint) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidName, err_mod.SourcePos.from_offset(src, start))
+            }
+            p = p + d0.len
+        }
+        loop {
+            if p >= n {
+                break
+            }
+            let b = src[p]
+            if b < 0x80u8 {
+                let cls = ASCII_NAME_LUT[usize.from(b)]
+                if cls == 0u8 {
+                    break
+                }
+                if cls == 3u8 {
+                    has_colon = true
+                }
+                p = p + 1usize
+            } else {
+                let dec = utf8.decode_next(src, p)
+                if !dec.ok {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                }
+                if !ch.is_name_char(dec.codepoint) {
+                    break
+                }
+                p = p + dec.len
+            }
+        }
+        s.pos = p
+        NameScan.{
+            span: err_mod.Span.new(start, p),
+            has_colon: has_colon,
+        }
+    }
+
+    fn scan_comment(inout s: Scanner, start: usize) -> tok.RawToken fails err_mod.XmlError {
+        let src = s.src
+        let n = Slice.len(src)
+        var p = start + 4usize // "<!--"
+        let body_start = p
+        var needs_decode = false
+        loop {
+            if (p + 2usize) >= n {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidComment, err_mod.SourcePos.from_offset(src, start))
+            }
+            let b = src[p]
+            if b >= 0x20u8 {
+                if b < 0x80u8 {
+                    if (b == 45u8) and (src[p + 1usize] == 45u8) {
+                        // XML 1.0 [15]: '--' may ONLY appear as closing '-->' (so '--->' is illegal).
+                        if src[p + 2usize] != 62u8 {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidComment, err_mod.SourcePos.from_offset(src, p))
+                        }
+                        let body_end = p
+                        s.pos = p + 3usize
+                        return tok.RawToken.named(
+                            tok.TokenKind.Comment,
+                            err_mod.Span.new(start, s.pos),
+                            err_mod.Span.empty(),
+                            err_mod.Span.new(body_start, body_end),
+                            start,
+                            needs_decode,
+                            false,
+                        )
+                    }
+                    p = p + 1usize
+                } else {
+                    let dec = utf8.decode_next(src, p)
+                    if !dec.ok {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if !ch.is_xml_char(dec.codepoint) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + dec.len
+                }
+            } else {
+                if (b == 0x09u8) or (b == 0x0Au8) {
+                    p = p + 1usize
+                } else if b == 0x0Du8 {
+                    needs_decode = true
+                    p = p + 1usize
+                } else {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                }
+            }
+        }
+        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidComment, err_mod.SourcePos.from_offset(src, start))
+    }
+
+    fn scan_cdata(inout s: Scanner, start: usize) -> tok.RawToken fails err_mod.XmlError {
+        let src = s.src
+        let n = Slice.len(src)
+        var p = start + 9usize // "<![CDATA["
+        let body_start = p
+        var needs_decode = false
+        loop {
+            if (p + 2usize) >= n {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCData, err_mod.SourcePos.from_offset(src, start))
+            }
+            let b = src[p]
+            if b >= 0x20u8 {
+                if b < 0x80u8 {
+                    if (b == 93u8) and (src[p + 1usize] == 93u8) and (src[p + 2usize] == 62u8) {
+                        let body_end = p
+                        s.pos = p + 3usize
+                        return tok.RawToken.named(
+                            tok.TokenKind.CData,
+                            err_mod.Span.new(start, s.pos),
+                            err_mod.Span.empty(),
+                            err_mod.Span.new(body_start, body_end),
+                            start,
+                            needs_decode,
+                            false,
+                        )
+                    }
+                    p = p + 1usize
+                } else {
+                    let dec = utf8.decode_next(src, p)
+                    if !dec.ok {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if !ch.is_xml_char(dec.codepoint) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + dec.len
+                }
+            } else {
+                if (b == 0x09u8) or (b == 0x0Au8) {
+                    p = p + 1usize
+                } else if b == 0x0Du8 {
+                    needs_decode = true
+                    p = p + 1usize
+                } else {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                }
+            }
+        }
+        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCData, err_mod.SourcePos.from_offset(src, start))
+    }
+
+    fn scan_pi_or_decl(inout s: Scanner, start: usize, allow_decl: bool) -> tok.RawToken fails err_mod.XmlError {
+        let n = Slice.len(s.src)
+        s.pos = start + 2usize // "<?"
+        let tscan = Scanner.scan_name(inout s) catch |e| {
+            match e.kind {
+                .InvalidUtf8 => fail e,
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidProcessingInstruction, err_mod.SourcePos.from_offset(s.src, start)),
+            }
+        }
+        let target_span = tscan.span
+        let target = err_mod.Span.slice(in target_span, s.src)
+        let is_exact_xml = target == "xml"
+        let is_icase_xml = ch.eq_ascii_icase(target, "xml")
+        if is_icase_xml and ((!is_exact_xml) or (!allow_decl)) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidProcessingInstruction, err_mod.SourcePos.from_offset(s.src, start))
+        }
+
+        var data_start = s.pos
+        if (s.pos + 1usize) < n {
+            if !((s.src[s.pos] == 63u8) and (s.src[s.pos + 1usize] == 62u8)) {
+                // XML 1.0 [16]: whitespace is required between PITarget and data.
+                if !ch.is_xml_ws_byte(s.src[s.pos]) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidProcessingInstruction, err_mod.SourcePos.from_offset(s.src, s.pos))
+                }
+                let _ = Scanner.skip_ws(inout s)
+                data_start = s.pos
+            }
+        }
+        var p = s.pos
+        var needs_decode = false
+        var data_end = p
+        {
+            let src = s.src
+            loop {
+                if (p + 1usize) >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidProcessingInstruction, err_mod.SourcePos.from_offset(src, start))
+                }
+                let b = src[p]
+                if b >= 0x20u8 {
+                    if b < 0x80u8 {
+                        if (b == 63u8) and (src[p + 1usize] == 62u8) {
+                            data_end = p
+                            break
+                        }
+                        p = p + 1usize
+                    } else {
+                        let dec = utf8.decode_next(src, p)
+                        if !dec.ok {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                        }
+                        if !ch.is_xml_char(dec.codepoint) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                        }
+                        p = p + dec.len
+                    }
+                } else {
+                    if (b == 0x09u8) or (b == 0x0Au8) {
+                        p = p + 1usize
+                    } else if b == 0x0Du8 {
+                        needs_decode = true
+                        p = p + 1usize
+                    } else {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                }
+            }
+        }
+        s.pos = data_end + 2usize
+        let kind = if is_exact_xml { tok.TokenKind.XmlDecl } else { tok.TokenKind.ProcessingInstruction }
+        tok.RawToken.named(
+            kind,
+            err_mod.Span.new(start, s.pos),
+            target_span,
+            err_mod.Span.new(data_start, data_end),
+            start,
+            needs_decode,
+            tscan.has_colon,
+        )
+    }
+
+    // Scans a quoted SystemLiteral or PubidLiteral, validating UTF-8/XML chars (and PubidChar if pubid).
+    fn scan_dtd_quoted(inout s: Scanner, is_pubid: bool, err_offset: usize) fails err_mod.XmlError {
+        let n = Slice.len(s.src)
+        if s.pos >= n {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, err_offset))
+        }
+        let q = s.src[s.pos]
+        if (q != 34u8) and (q != 39u8) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+        }
+        var p = s.pos + 1usize
+        {
+            let src = s.src
+            loop {
+                if p >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(src, err_offset))
+                }
+                let b = src[p]
+                if b == q {
+                    p = p + 1usize
+                    break
+                }
+                if is_pubid {
+                    if !ch.is_pubid_char(b) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + 1usize
+                } else if b < 0x80u8 {
+                    if (b < 0x20u8) and (b != 0x09u8) and (b != 0x0Au8) and (b != 0x0Du8) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + 1usize
+                } else {
+                    let dec = utf8.decode_next(src, p)
+                    if !dec.ok {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if !ch.is_xml_char(dec.codepoint) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + dec.len
+                }
+            }
+        }
+        s.pos = p
+    }
+
+    // XML 1.0 [28] doctypedecl ::= '<!DOCTYPE' S Name (S ExternalID)? S? ('[' intSubset ']' S?)? '>'
+    fn scan_doctype(inout s: Scanner, start: usize) -> tok.RawToken fails err_mod.XmlError {
+        let n = Slice.len(s.src)
+        s.pos = start + 9usize // "<!DOCTYPE"
+        if Scanner.skip_ws(inout s) == 0usize {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, start))
+        }
+        let nscan = Scanner.scan_name(inout s) catch |e| {
+            match e.kind {
+                .InvalidUtf8 => fail e,
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos)),
+            }
+        }
+        let ws_after_name = Scanner.skip_ws(inout s)
+
+        // Optional ExternalID: ('SYSTEM' S SystemLiteral) | ('PUBLIC' S PubidLiteral S SystemLiteral)
+        if (ws_after_name > 0usize) and Scanner.starts_with(in s, "SYSTEM") {
+            let after_kw = s.pos + 6usize
+            if (after_kw < n) and ch.is_xml_ws_byte(s.src[after_kw]) {
+                s.pos = after_kw
+                let _ = Scanner.skip_ws(inout s)
+                Scanner.scan_dtd_quoted(inout s, false, start)?
+                let _ = Scanner.skip_ws(inout s)
+            } else {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+            }
+        } else if (ws_after_name > 0usize) and Scanner.starts_with(in s, "PUBLIC") {
+            let after_kw = s.pos + 6usize
+            if (after_kw < n) and ch.is_xml_ws_byte(s.src[after_kw]) {
+                s.pos = after_kw
+                let _ = Scanner.skip_ws(inout s)
+                Scanner.scan_dtd_quoted(inout s, true, start)?
+                if Scanner.skip_ws(inout s) == 0usize {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+                }
+                Scanner.scan_dtd_quoted(inout s, false, start)?
+                let _ = Scanner.skip_ws(inout s)
+            } else {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+            }
+        }
+
+        var subset_start: usize = 0usize
+        var subset_end: usize = 0usize
+
+        // Optional '[' intSubset ']' S?
+        if (s.pos < n) and (s.src[s.pos] == 91u8) {
+            s.pos = s.pos + 1usize
+            subset_start = s.pos
+            loop {
+                let _ = Scanner.skip_ws(inout s)
+                if s.pos >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, start))
+                }
+                let b = s.src[s.pos]
+                if b == 93u8 {
+                    subset_end = s.pos
+                    s.pos = s.pos + 1usize
+                    break
+                }
+                if Scanner.starts_with(in s, "<!--") {
+                    let c_start = s.pos
+                    let _ = Scanner.scan_comment(inout s, c_start)?
+                    continue
+                }
+                if Scanner.starts_with(in s, "<?") {
+                    let pi_start = s.pos
+                    let _ = Scanner.scan_pi_or_decl(inout s, pi_start, false)?
+                    continue
+                }
+                if b == 37u8 {
+                    // PEReference: '%' Name ';'
+                    s.pos = s.pos + 1usize
+                    let _ = Scanner.scan_name(inout s) catch |_| {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+                    }
+                    if (s.pos >= n) or (s.src[s.pos] != 59u8) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+                    }
+                    s.pos = s.pos + 1usize
+                    continue
+                }
+                if (b == 60u8) and ((s.pos + 1usize) < n) and (s.src[s.pos + 1usize] == 33u8) {
+                    // Markup declaration: <!ELEMENT ...>, <!ATTLIST ...>, <!ENTITY ...>, <!NOTATION ...>
+                    let decl_start = s.pos
+                    s.pos = s.pos + 2usize
+                    let kw = Scanner.scan_name(inout s) catch |_| {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, decl_start))
+                    }
+                    let kw_s = err_mod.Span.slice(in kw.span, s.src)
+                    let valid_kw = (kw_s == "ENTITY") or (kw_s == "ELEMENT") or (kw_s == "ATTLIST") or (kw_s == "NOTATION")
+                    if !valid_kw {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, decl_start))
+                    }
+                    if Scanner.skip_ws(inout s) == 0usize {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, decl_start))
+                    }
+                    // Scan to closing '>' while respecting quoted strings and validating UTF-8 / XML Char.
+                    loop {
+                        if s.pos >= n {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, decl_start))
+                        }
+                        let db = s.src[s.pos]
+                        if (db == 34u8) or (db == 39u8) {
+                            Scanner.scan_dtd_quoted(inout s, false, decl_start)?
+                            continue
+                        }
+                        if db == 62u8 {
+                            s.pos = s.pos + 1usize
+                            break
+                        }
+                        if db == 60u8 {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+                        }
+                        if db < 0x80u8 {
+                            if (db < 0x20u8) and (db != 0x09u8) and (db != 0x0Au8) and (db != 0x0Du8) {
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(s.src, s.pos))
+                            }
+                            s.pos = s.pos + 1usize
+                        } else {
+                            let dec = utf8.decode_next(s.src, s.pos)
+                            if !dec.ok {
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(s.src, s.pos))
+                            }
+                            if !ch.is_xml_char(dec.codepoint) {
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(s.src, s.pos))
+                            }
+                            s.pos = s.pos + dec.len
+                        }
+                    }
+                    continue
+                }
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+            }
+            let _ = Scanner.skip_ws(inout s)
+        }
+
+        if (s.pos >= n) or (s.src[s.pos] != 62u8) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(s.src, s.pos))
+        }
+        s.pos = s.pos + 1usize
+        tok.RawToken.named(
+            tok.TokenKind.DocType,
+            err_mod.Span.new(start, s.pos),
+            nscan.span,
+            err_mod.Span.new(subset_start, subset_end),
+            start,
+            false,
+            nscan.has_colon,
+        )
+    }
+
+    fn scan_tag_interior(inout s: Scanner) -> tok.RawToken fails err_mod.XmlError {
+        let n = Slice.len(s.src)
+        let ws_skipped = Scanner.skip_ws(inout s)
+        let start = s.pos
+        if start >= n {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedEof, err_mod.SourcePos.from_offset(s.src, start))
+        }
+        let b = s.src[start]
+        if b == 62u8 {
+            s.pos = start + 1usize
+            s.in_tag = false
+            s.need_attr_ws = false
+            return tok.RawToken.simple(tok.TokenKind.TagClose, err_mod.Span.new(start, s.pos), start, false)
+        }
+        if (b == 47u8) and ((start + 1usize) < n) and (s.src[start + 1usize] == 62u8) {
+            s.pos = start + 2usize
+            s.in_tag = false
+            s.need_attr_ws = false
+            return tok.RawToken.simple(tok.TokenKind.EmptyTagClose, err_mod.Span.new(start, s.pos), start, false)
+        }
+        // XML 1.0 [40]: attributes MUST be separated from the tag name and previous attribute by whitespace.
+        if s.need_attr_ws and (ws_skipped == 0usize) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(s.src, start))
+        }
+        let nscan = Scanner.scan_name(inout s) catch |e| {
+            match e.kind {
+                .InvalidUtf8 => fail e,
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(s.src, start)),
+            }
+        }
+        let _ = Scanner.skip_ws(inout s)
+        if (s.pos >= n) or (s.src[s.pos] != 61u8) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(s.src, s.pos))
+        }
+        s.pos = s.pos + 1usize // '='
+        let _ = Scanner.skip_ws(inout s)
+        if s.pos >= n {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(s.src, s.pos))
+        }
+        let quote = s.src[s.pos]
+        if (quote != 34u8) and (quote != 39u8) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(s.src, s.pos))
+        }
+        var p = s.pos + 1usize
+        let val_start = p
+        var val_end = p
+        var needs_decode = false
+        {
+            let src = s.src
+            loop {
+                if p >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(src, start))
+                }
+                let cur = src[p]
+                if cur < 0x80u8 {
+                    if ASCII_ATTR_STOP[usize.from(cur)] == 0u8 {
+                        p = p + 1usize
+                        continue
+                    }
+                    if cur == quote {
+                        val_end = p
+                        break
+                    }
+                    // XML 1.0 [10]: raw '<' is forbidden inside AttValue.
+                    if cur == 60u8 {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if (cur == 38u8) or (cur == 0x09u8) or (cur == 0x0Au8) or (cur == 0x0Du8) {
+                        needs_decode = true
+                        p = p + 1usize
+                    } else if (cur == 34u8) or (cur == 39u8) {
+                        // The other quote character is literal inside this quoted attribute.
+                        p = p + 1usize
+                    } else {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                } else {
+                    let dec = utf8.decode_next(src, p)
+                    if !dec.ok {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if !ch.is_xml_char(dec.codepoint) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + dec.len
+                }
+            }
+        }
+        s.pos = val_end + 1usize
+        s.need_attr_ws = true
+        tok.RawToken.named(
+            tok.TokenKind.Attr,
+            err_mod.Span.new(start, s.pos),
+            nscan.span,
+            err_mod.Span.new(val_start, val_end),
+            start,
+            needs_decode,
+            nscan.has_colon,
+        )
+    }
+
+    pub fn next_token(inout s: Scanner) -> tok.RawToken fails err_mod.XmlError {
+        if s.in_tag {
+            return Scanner.scan_tag_interior(inout s)?
+        }
+        let n = Slice.len(s.src)
+        let start = s.pos
+        if start >= n {
+            return tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.new(start, start), start, false)
+        }
+        let allow_decl = s.at_start
+        s.at_start = false
+
+        if s.src[start] == 60u8 {
+            if (start + 1usize) >= n {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedEof, err_mod.SourcePos.from_offset(s.src, start))
+            }
+            let next_b = s.src[start + 1usize]
+            if next_b == 47u8 {
+                s.pos = start + 2usize // "</"
+                let nscan = Scanner.scan_name(inout s)?
+                let _ = Scanner.skip_ws(inout s)
+                if (s.pos >= n) or (s.src[s.pos] != 62u8) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.from_offset(s.src, s.pos))
+                }
+                s.pos = s.pos + 1usize
+                return tok.RawToken.named(
+                    tok.TokenKind.EndTag,
+                    err_mod.Span.new(start, s.pos),
+                    nscan.span,
+                    err_mod.Span.empty(),
+                    start,
+                    false,
+                    nscan.has_colon,
+                )
+            }
+            if next_b == 63u8 {
+                return Scanner.scan_pi_or_decl(inout s, start, allow_decl)?
+            }
+            if next_b == 33u8 {
+                if Scanner.starts_with(in s, "<!--") {
+                    return Scanner.scan_comment(inout s, start)?
+                }
+                if Scanner.starts_with(in s, "<![CDATA[") {
+                    return Scanner.scan_cdata(inout s, start)?
+                }
+                if Scanner.starts_with(in s, "<!DOCTYPE") {
+                    return Scanner.scan_doctype(inout s, start)?
+                }
+                fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.from_offset(s.src, start))
+            }
+            s.pos = start + 1usize // '<'
+            let nscan = Scanner.scan_name(inout s)?
+            s.in_tag = true
+            s.need_attr_ws = true
+            return tok.RawToken.named(
+                tok.TokenKind.StartTagOpen,
+                err_mod.Span.new(start, s.pos),
+                nscan.span,
+                err_mod.Span.empty(),
+                start,
+                false,
+                nscan.has_colon,
+            )
+        }
+
+        // Character data up to the next '<', validating UTF-8 and XML 1.0 Char in one pass.
+        var p = start
+        var needs_decode = false
+        {
+            let src = s.src
+            loop {
+                if p >= n {
+                    break
+                }
+                let b = src[p]
+                if b < 0x80u8 {
+                    if ASCII_TEXT_STOP[usize.from(b)] == 0u8 {
+                        p = p + 1usize
+                        continue
+                    }
+                    if b == 60u8 {
+                        break
+                    }
+                    if (b == 38u8) or (b == 0x0Du8) {
+                        needs_decode = true
+                        p = p + 1usize
+                    } else if b == 93u8 {
+                        if ((p + 2usize) < n) and (src[p + 1usize] == 93u8) and (src[p + 2usize] == 62u8) {
+                            // XML 1.0 section 2.4: ']]>' is forbidden inside normal character data.
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.ForbiddenCDataEndInText, err_mod.SourcePos.from_offset(src, p))
+                        }
+                        p = p + 1usize
+                    } else {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                } else {
+                    let dec = utf8.decode_next(src, p)
+                    if !dec.ok {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    if !ch.is_xml_char(dec.codepoint) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlChar, err_mod.SourcePos.from_offset(src, p))
+                    }
+                    p = p + dec.len
+                }
+            }
+        }
+        s.pos = p
+        tok.RawToken.simple(tok.TokenKind.Text, err_mod.Span.new(start, p), start, needs_decode)
+    }
+}
+
+fn skip_subset_ws(sub: Str, pos: usize) -> usize {
+    let n = Slice.len(sub)
+    var p = pos
+    loop {
+        if (p >= n) or (!ch.is_xml_ws_byte(sub[p])) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+fn skip_subset_quoted(sub: Str, pos: usize, is_pubid: bool, err_pos: err_mod.SourcePos) -> usize fails err_mod.XmlError {
+    let n = Slice.len(sub)
+    if (pos >= n) or ((sub[pos] != 34u8) and (sub[pos] != 39u8)) {
+        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_pos)
+    }
+    let q = sub[pos]
+    var p = pos + 1usize
+    loop {
+        if p >= n {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_pos)
+        }
+        let b = sub[p]
+        if b == q {
+            return p + 1usize
+        }
+        if is_pubid and (!ch.is_pubid_char(b)) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_pos)
+        }
+        p = p + 1usize
+    }
+    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_pos)
+}
+
+fn scan_subset_name(sub: Str, pos: usize) -> usize {
+    let n = Slice.len(sub)
+    var p = pos
+    loop {
+        if p >= n {
+            break
+        }
+        let b = sub[p]
+        if ch.is_xml_ws_byte(b) or (b == 62u8) or (b == 59u8) or (b == 34u8) or (b == 39u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// Tokenizes a validated DOCTYPE internal subset, validates PI/entity declarations,
+// and optionally registers internal general entities into `ent_tab`.
+pub fn parse_dtd_entities(
+    src: Str,
+    subset_span: err_mod.Span,
+    is_ns_mode: bool,
+    register_entities: bool,
+    inout ent_tab: ent.EntityTable,
+) needs Alloc fails err_mod.XmlError {
+    let sub = err_mod.Span.slice(in subset_span, src)
+    let base_off = subset_span.start
+    let n = Slice.len(sub)
+    var p: usize = 0usize
+    loop {
+        p = skip_subset_ws(sub, p)
+        if p >= n {
+            break
+        }
+        // Skip comments cleanly so commented-out <!ENTITY ...> is never parsed.
+        if ((p + 4usize) <= n) and (Slice.sub(sub, p, p + 4usize) == "<!--") {
+            p = p + 4usize
+            loop {
+                if (p + 2usize) >= n {
+                    break
+                }
+                if (sub[p] == 45u8) and (sub[p + 1usize] == 45u8) and (sub[p + 2usize] == 62u8) {
+                    p = p + 3usize
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        // Skip PIs cleanly and enforce Namespaces 1.0 NCName on PI target.
+        if ((p + 2usize) <= n) and (sub[p] == 60u8) and (sub[p + 1usize] == 63u8) {
+            let pi_off = base_off + p
+            p = p + 2usize
+            let t_start = p
+            loop {
+                if (p >= n) or ch.is_xml_ws_byte(sub[p]) or ((sub[p] == 63u8) and ((p + 1usize) < n) and (sub[p + 1usize] == 62u8)) {
+                    break
+                }
+                p = p + 1usize
+            }
+            if is_ns_mode {
+                let target = Slice.sub(sub, t_start, p)
+                if !ch.is_valid_ncname(target) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, err_mod.SourcePos.from_offset(src, pi_off))
+                }
+            }
+            loop {
+                if (p + 1usize) >= n {
+                    break
+                }
+                if (sub[p] == 63u8) and (sub[p + 1usize] == 62u8) {
+                    p = p + 2usize
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        // Skip parameter entity reference `%name;`.
+        if sub[p] == 37u8 {
+            p = p + 1usize
+            loop {
+                if p >= n {
+                    break
+                }
+                if sub[p] == 59u8 {
+                    p = p + 1usize
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        if ((p + 2usize) <= n) and (sub[p] == 60u8) and (sub[p + 1usize] == 33u8) {
+            let decl_off = base_off + p
+            let decl_pos = err_mod.SourcePos.from_offset(src, decl_off)
+            if ((p + 9usize) <= n) and (Slice.sub(sub, p, p + 8usize) == "<!ENTITY") and ch.is_xml_ws_byte(sub[p + 8usize]) {
+                p = skip_subset_ws(sub, p + 9usize)
+                // Parameter entity declaration: <!ENTITY % Name S PEDef S? '>'.
+                if (p < n) and (sub[p] == 37u8) {
+                    p = p + 1usize
+                    let ws_after_pct = skip_subset_ws(sub, p)
+                    if ws_after_pct == p {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = ws_after_pct
+                    let pe_end = scan_subset_name(sub, p)
+                    let pe_name = Slice.sub(sub, p, pe_end)
+                    if is_ns_mode {
+                        if !ch.is_valid_ncname(pe_name) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, decl_pos)
+                        }
+                    } else if !ch.is_valid_name(pe_name) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_ws(sub, pe_end)
+                    if (p == pe_end) or (p >= n) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    // PEDef ::= EntityValue | ExternalID
+                    if (sub[p] == 34u8) or (sub[p] == 39u8) {
+                        p = skip_subset_quoted(sub, p, false, decl_pos)?
+                    } else if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "SYSTEM") {
+                        let ws1 = skip_subset_ws(sub, p + 6usize)
+                        if ws1 == (p + 6usize) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                        }
+                        p = skip_subset_quoted(sub, ws1, false, decl_pos)?
+                    } else if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "PUBLIC") {
+                        let ws1 = skip_subset_ws(sub, p + 6usize)
+                        if ws1 == (p + 6usize) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                        }
+                        let after_pub = skip_subset_quoted(sub, ws1, true, decl_pos)?
+                        let ws2 = skip_subset_ws(sub, after_pub)
+                        if ws2 == after_pub {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                        }
+                        p = skip_subset_quoted(sub, ws2, false, decl_pos)?
+                    } else {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_ws(sub, p)
+                    if (p >= n) or (sub[p] != 62u8) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = p + 1usize
+                    continue
+                }
+
+                // General entity declaration: <!ENTITY Name S EntityDef S? '>'.
+                let name_end = scan_subset_name(sub, p)
+                let ename = Slice.sub(sub, p, name_end)
+                if Slice.len(ename) == 0usize {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                if is_ns_mode {
+                    if !ch.is_valid_ncname(ename) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, decl_pos)
+                    }
+                } else if !ch.is_valid_name(ename) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                let ws_after_name = skip_subset_ws(sub, name_end)
+                if ws_after_name == name_end {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                p = ws_after_name
+                if p >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                if (sub[p] == 34u8) or (sub[p] == 39u8) {
+                    // Internal entity: EntityValue S? '>' (no NDATA or trailing tokens allowed).
+                    let val_start = p + 1usize
+                    let after_q = skip_subset_quoted(sub, p, false, decl_pos)?
+                    let eval = Slice.sub(sub, val_start, after_q - 1usize)
+                    p = skip_subset_ws(sub, after_q)
+                    if (p >= n) or (sub[p] != 62u8) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = p + 1usize
+                    if register_entities {
+                        ent.EntityTable.define(inout ent_tab, ename, eval, is_ns_mode, decl_pos)?
+                    } else {
+                        let _ = ent.EntityTable.resolve_entity_value(eval, is_ns_mode, decl_pos)?
+                    }
+                    continue
+                }
+                // External general entity: SYSTEM / PUBLIC (+ optional NDATA Name).
+                if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "SYSTEM") {
+                    let ws1 = skip_subset_ws(sub, p + 6usize)
+                    if ws1 == (p + 6usize) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_quoted(sub, ws1, false, decl_pos)?
+                } else if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "PUBLIC") {
+                    let ws1 = skip_subset_ws(sub, p + 6usize)
+                    if ws1 == (p + 6usize) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    let after_pub = skip_subset_quoted(sub, ws1, true, decl_pos)?
+                    let ws2 = skip_subset_ws(sub, after_pub)
+                    if ws2 == after_pub {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_quoted(sub, ws2, false, decl_pos)?
+                } else {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                let ws_ndata = skip_subset_ws(sub, p)
+                if (ws_ndata > p) and ((ws_ndata + 5usize) <= n) and (Slice.sub(sub, ws_ndata, ws_ndata + 5usize) == "NDATA") {
+                    let ws_n = skip_subset_ws(sub, ws_ndata + 5usize)
+                    if ws_n == (ws_ndata + 5usize) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    let nd_end = scan_subset_name(sub, ws_n)
+                    let nd_name = Slice.sub(sub, ws_n, nd_end)
+                    if is_ns_mode {
+                        if !ch.is_valid_ncname(nd_name) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, decl_pos)
+                        }
+                    } else if !ch.is_valid_name(nd_name) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_ws(sub, nd_end)
+                } else {
+                    p = ws_ndata
+                }
+                if (p >= n) or (sub[p] != 62u8) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                p = p + 1usize
+                continue
+            }
+
+            // Validate <!NOTATION Name S (ExternalID | PublicID) S? '>'.
+            if ((p + 11usize) <= n) and (Slice.sub(sub, p, p + 10usize) == "<!NOTATION") and ch.is_xml_ws_byte(sub[p + 10usize]) {
+                p = skip_subset_ws(sub, p + 11usize)
+                let not_end = scan_subset_name(sub, p)
+                let not_name = Slice.sub(sub, p, not_end)
+                if Slice.len(not_name) == 0usize {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                if is_ns_mode {
+                    if !ch.is_valid_ncname(not_name) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, decl_pos)
+                    }
+                } else if !ch.is_valid_name(not_name) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                let ws_after = skip_subset_ws(sub, not_end)
+                if ws_after == not_end {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                p = ws_after
+                if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "SYSTEM") {
+                    let ws1 = skip_subset_ws(sub, p + 6usize)
+                    if ws1 == (p + 6usize) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    p = skip_subset_quoted(sub, ws1, false, decl_pos)?
+                } else if ((p + 6usize) <= n) and (Slice.sub(sub, p, p + 6usize) == "PUBLIC") {
+                    let ws1 = skip_subset_ws(sub, p + 6usize)
+                    if ws1 == (p + 6usize) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                    }
+                    let after_pub = skip_subset_quoted(sub, ws1, true, decl_pos)?
+                    let ws2 = skip_subset_ws(sub, after_pub)
+                    if (ws2 > after_pub) and (ws2 < n) and ((sub[ws2] == 34u8) or (sub[ws2] == 39u8)) {
+                        p = skip_subset_quoted(sub, ws2, false, decl_pos)?
+                    } else {
+                        p = ws2
+                    }
+                } else {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                p = skip_subset_ws(sub, p)
+                if (p >= n) or (sub[p] != 62u8) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                p = p + 1usize
+                continue
+            }
+
+            // Skip other markup declarations (<!ELEMENT>, <!ATTLIST>) respecting quotes.
+            p = p + 2usize
+            loop {
+                if p >= n {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, decl_pos)
+                }
+                if (sub[p] == 34u8) or (sub[p] == 39u8) {
+                    p = skip_subset_quoted(sub, p, false, decl_pos)?
+                    continue
+                }
+                if sub[p] == 62u8 {
+                    p = p + 1usize
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, err_mod.SourcePos.from_offset(src, base_off + p))
+    }
+}
+
+test "lexer scanner handles decl doctype entities cdata comments tags and rejects malformed markup" {
+    let xml = "<?xml version=\"1.0\"?>\n<!DOCTYPE doc [<!-- <!ENTITY ignored \"no\"> --><!ENTITY hi \"hello\">]>\n<!-- ok --><doc a=\"1\" b='2'><![CDATA[<raw>]]>&hi;</doc>"
+    var sc = Scanner.new(xml)
+    var count: usize = 0usize
+    var ent_tab = ent.EntityTable.new()
+    loop {
+        let t = Scanner.next_token(inout sc) catch |_| {
+            assert(false)
+            break
+        }
+        match t.kind {
+            .DocType => {
+                parse_dtd_entities(xml, t.value_span, true, true, inout ent_tab) catch |_| {
+                    assert(false)
+                }
+            }
+            .Eof => {
+                break
+            }
+            _ => {
+                count = count + 1usize
+            }
+        }
+    }
+    assert(count >= 8usize)
+    assert(ent.EntityTable.len(in ent_tab) == 1usize)
+
+    // Reject '--' inside comments, missing whitespace between attributes, and comments outside DOCTYPE subset.
+    var bad_c = Scanner.new("<!-- bad -- comment -->")
+    var rejected_c = false
+    let _ = Scanner.next_token(inout bad_c) catch |e| {
+        match e.kind {
+            .InvalidComment => {
+                rejected_c = true
+            }
+            _ => {}
+        }
+        tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.empty(), 0usize, false)
+    }
+    assert(rejected_c)
+
+    var bad_dt = Scanner.new("<!DOCTYPE doc <!-- illegal -->>")
+    var rejected_dt = false
+    let _ = Scanner.next_token(inout bad_dt) catch |e| {
+        match e.kind {
+            .InvalidDocType => {
+                rejected_dt = true
+            }
+            _ => {}
+        }
+        tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.empty(), 0usize, false)
+    }
+    assert(rejected_dt)
+
+    var bad_a = Scanner.new("<e a=\"1\"b=\"2\"/>")
+    let _ = Scanner.next_token(inout bad_a) catch |_| {
+        assert(false)
+        tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.empty(), 0usize, false)
+    }
+    let _ = Scanner.next_token(inout bad_a) catch |_| {
+        assert(false)
+        tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.empty(), 0usize, false)
+    }
+    var rejected_a = false
+    let _ = Scanner.next_token(inout bad_a) catch |e| {
+        match e.kind {
+            .InvalidAttribute => {
+                rejected_a = true
+            }
+            _ => {}
+        }
+        tok.RawToken.simple(tok.TokenKind.Eof, err_mod.Span.empty(), 0usize, false)
+    }
+    assert(rejected_a)
+}

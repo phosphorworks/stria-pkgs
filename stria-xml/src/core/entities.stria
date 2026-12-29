@@ -1,0 +1,589 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// XML 1.0 predefined entities, numeric character references (&#dec; and &#xhex;),
+// DTD internal general entity table with cumulative expansion-bomb protection,
+// declaration-time character reference resolution (section 4.5), and section 3.3.3
+// attribute-value normalization.
+
+module core/entities
+
+import core/chars as ch
+import core/error as err_mod
+import std/text/utf8 as utf8
+
+pub struct EntityDef {
+    name: String,
+    value: String,
+}
+
+pub struct EntityTable {
+    entries: Vec[EntityDef],
+    max_expansions: usize,
+    max_expanded_bytes: usize,
+    max_depth: usize,
+    max_entities: usize,
+    max_def_bytes: usize,
+    total_expansions: usize,
+    total_expanded_bytes: usize,
+    total_def_bytes: usize,
+}
+
+impl EntityTable {
+    pub fn new() -> EntityTable needs Alloc {
+        EntityTable.with_limits(1024usize, 1024usize * 1024usize, 16usize)
+    }
+
+    pub fn with_limits(
+        max_expansions: usize,
+        max_expanded_bytes: usize,
+        max_depth: usize,
+    ) -> EntityTable needs Alloc {
+        EntityTable.{
+            entries: Vec.[EntityDef].new(),
+            max_expansions: max_expansions,
+            max_expanded_bytes: max_expanded_bytes,
+            max_depth: max_depth,
+            max_entities: 1024usize,
+            max_def_bytes: 1024usize * 1024usize,
+            total_expansions: 0usize,
+            total_expanded_bytes: 0usize,
+            total_def_bytes: 0usize,
+        }
+    }
+
+    // Validates an internal EntityValue (rejecting '%' and invalid char refs,
+    // and resolving char refs + normalizing raw EOL per XML 1.0 section 4.5).
+    pub fn resolve_entity_value(
+        raw_value: Str,
+        is_ns_mode: bool,
+        pos: err_mod.SourcePos,
+    ) -> Vec[u8] needs Alloc fails err_mod.XmlError {
+        let n = Slice.len(raw_value)
+        var resolved = Vec.[u8].with_capacity(n)
+        var i: usize = 0usize
+        loop {
+            if i >= n {
+                break
+            }
+            let b = raw_value[i]
+            if b == 37u8 {
+                // Parameter-entity reference '%' is forbidden in internal subset EntityValue.
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, pos)
+            }
+            if b == 38u8 {
+                var semi = i + 1usize
+                loop {
+                    if (semi >= n) or (raw_value[semi] == 59u8) or (raw_value[semi] == 38u8) or (raw_value[semi] == 60u8) {
+                        break
+                    }
+                    semi = semi + 1usize
+                }
+                if (semi >= n) or (raw_value[semi] != 59u8) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+                }
+                let body = Slice.sub(raw_value, i + 1usize, semi)
+                if Slice.len(body) == 0usize {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+                }
+                if body[0] == 35u8 {
+                    match parse_char_ref(body) {
+                        .Some(cp) => {
+                            push_utf8(inout resolved, cp)
+                        }
+                        .None => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCharRef, pos),
+                    }
+                } else {
+                    if is_ns_mode {
+                        if !ch.is_valid_ncname(body) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, pos)
+                        }
+                    } else if !ch.is_valid_name(body) {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+                    }
+                    // General entity references remain literal until expansion time (section 4.5).
+                    Vec.extend_from_slice(inout resolved, Slice.sub(raw_value, i, semi + 1usize))
+                }
+                i = semi + 1usize
+            } else if b == 0x0Du8 {
+                Vec.push(inout resolved, 0x0Au8)
+                if ((i + 1usize) < n) and (raw_value[i + 1usize] == 0x0Au8) {
+                    i = i + 2usize
+                } else {
+                    i = i + 1usize
+                }
+            } else {
+                Vec.push(inout resolved, b)
+                i = i + 1usize
+            }
+        }
+        move resolved
+    }
+
+    // Validates and registers a DTD internal general entity declaration per XML 1.0
+    // section 4.2 (first declaration wins) and section 4.5.
+    pub fn define(
+        inout t: EntityTable,
+        name: Str,
+        raw_value: Str,
+        is_ns_mode: bool,
+        pos: err_mod.SourcePos,
+    ) needs Alloc fails err_mod.XmlError {
+        if is_ns_mode {
+            if !ch.is_valid_ncname(name) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, pos)
+            }
+        } else if !ch.is_valid_name(name) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidName, pos)
+        }
+
+        let resolved = EntityTable.resolve_entity_value(raw_value, is_ns_mode, pos)?
+
+        // XML 1.0 section 4.2: the first declaration of a given entity name wins.
+        for j in 0usize..Vec.len(t.entries) {
+            if String.as_str(t.entries[j].name) == name {
+                return
+            }
+        }
+
+        if Vec.len(t.entries) >= t.max_entities {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+        }
+        let def_bytes = Slice.len(name) + Vec.len(resolved)
+        if (def_bytes > t.max_def_bytes) or ((t.max_def_bytes - t.total_def_bytes) < def_bytes) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+        }
+        t.total_def_bytes = t.total_def_bytes + def_bytes
+
+        Vec.push(inout t.entries, EntityDef.{
+            name: String.from_str(name),
+            value: String.from_str(Vec.as_slice(resolved)),
+        })
+    }
+
+    pub fn lookup(in t: EntityTable, name: Str) -> Option[usize] {
+        for i in 0usize..Vec.len(t.entries) {
+            if String.as_str(t.entries[i].name) == name {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn len(in t: EntityTable) -> usize {
+        Vec.len(t.entries)
+    }
+}
+
+fn parse_char_ref(body: Str) -> Option[u32] {
+    let n = Slice.len(body)
+    if n < 2usize {
+        return .None
+    }
+    if body[0] != 35u8 {
+        return .None
+    }
+    var cp: u64 = 0u64
+    if body[1] == 120u8 {
+        // Hexadecimal: &#x...; (XML 1.0 requires lowercase 'x')
+        if n < 3usize {
+            return .None
+        }
+        for i in 2usize..n {
+            let b = body[i]
+            var d: u64 = 0u64
+            if (b >= 48u8) and (b <= 57u8) {
+                d = u64.from(b - 48u8)
+            } else if (b >= 65u8) and (b <= 70u8) {
+                d = u64.from(b - 55u8)
+            } else if (b >= 97u8) and (b <= 102u8) {
+                d = u64.from(b - 87u8)
+            } else {
+                return .None
+            }
+            cp = (cp << 4u64) | d
+            if cp > 0x10FFFFu64 {
+                return .None
+            }
+        }
+    } else {
+        // Decimal: &#...;
+        for i in 1usize..n {
+            let b = body[i]
+            if (b < 48u8) or (b > 57u8) {
+                return .None
+            }
+            cp = (cp * 10u64) + u64.from(b - 48u8)
+            if cp > 0x10FFFFu64 {
+                return .None
+            }
+        }
+    }
+    let val = u32.trunc(cp)
+    if !ch.is_xml_char(val) {
+        return .None
+    }
+    .Some(val)
+}
+
+fn push_utf8(inout out: Vec[u8], cp: u32) needs Alloc {
+    var buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var bm = Slice.as_mut(inout buf)
+    let n = utf8.encode_char(cp, inout bm)
+    for i in 0usize..n {
+        Vec.push(inout out, buf[i])
+    }
+}
+
+fn lookup_predefined(name: Str) -> Option[u8] {
+    let n = Slice.len(name)
+    if n == 2usize {
+        if (name[0] == 108u8) and (name[1] == 116u8) { return .Some(60u8) } // "lt"
+        if (name[0] == 103u8) and (name[1] == 116u8) { return .Some(62u8) } // "gt"
+        return .None
+    }
+    if n == 3usize {
+        if (name[0] == 97u8) and (name[1] == 109u8) and (name[2] == 112u8) { return .Some(38u8) } // "amp"
+        return .None
+    }
+    if n == 4usize {
+        if name == "quot" { return .Some(34u8) }
+        if name == "apos" { return .Some(39u8) }
+    }
+    .None
+}
+
+fn charge_expanded_bytes(
+    inout ent_tab: EntityTable,
+    count: usize,
+    pos: err_mod.SourcePos,
+) fails err_mod.XmlError {
+    if count > ent_tab.max_expanded_bytes {
+        fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+    }
+    if (ent_tab.max_expanded_bytes - ent_tab.total_expanded_bytes) < count {
+        fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+    }
+    ent_tab.total_expanded_bytes = ent_tab.total_expanded_bytes + count
+}
+
+fn decode_impl(
+    raw: Str,
+    is_attr: bool,
+    in_entity: bool,
+    inout ent_tab: EntityTable,
+    pos: err_mod.SourcePos,
+    inout active_stack: Vec[usize],
+    inout out: Vec[u8],
+) needs Alloc fails err_mod.XmlError {
+    let n = Slice.len(raw)
+    var chunk_start: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = raw[i]
+        if b == 38u8 {
+            if i > chunk_start {
+                let lit_len = i - chunk_start
+                if in_entity {
+                    charge_expanded_bytes(inout ent_tab, lit_len, pos)?
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(raw, chunk_start, i))
+            }
+            var semi = i + 1usize
+            loop {
+                if (semi >= n) or (raw[semi] == 59u8) or (raw[semi] == 38u8) or (raw[semi] == 60u8) {
+                    break
+                }
+                semi = semi + 1usize
+            }
+            if (semi >= n) or (raw[semi] != 59u8) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+            }
+            let body = Slice.sub(raw, i + 1usize, semi)
+            if Slice.len(body) == 0usize {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+            }
+            if body[0] == 35u8 {
+                match parse_char_ref(body) {
+                    .Some(cp) => {
+                        let before = Vec.len(out)
+                        push_utf8(inout out, cp)
+                        if in_entity {
+                            charge_expanded_bytes(inout ent_tab, Vec.len(out) - before, pos)?
+                        }
+                    }
+                    .None => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCharRef, pos),
+                }
+            } else {
+                if !ch.is_valid_name(body) {
+                    fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidEntityRef, pos)
+                }
+                match lookup_predefined(body) {
+                    .Some(lit) => {
+                        if in_entity {
+                            charge_expanded_bytes(inout ent_tab, 1usize, pos)?
+                        }
+                        Vec.push(inout out, lit)
+                    }
+                    .None => {
+                        match EntityTable.lookup(in ent_tab, body) {
+                            .Some(idx) => {
+                                for k in 0usize..Vec.len(active_stack) {
+                                    if active_stack[k] == idx {
+                                        fail err_mod.XmlError.new(err_mod.ErrorKind.EntityCycle, pos)
+                                    }
+                                }
+                                if Vec.len(active_stack) >= ent_tab.max_depth {
+                                    fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+                                }
+                                ent_tab.total_expansions = ent_tab.total_expansions + 1usize
+                                if ent_tab.total_expansions > ent_tab.max_expansions {
+                                    fail err_mod.XmlError.new(err_mod.ErrorKind.EntityExpansionLimit, pos)
+                                }
+                                Vec.push(inout active_stack, idx)
+                                // Copy replacement text so `inout ent_tab` is not aliased during recursion.
+                                let rep_owned = String.from_str(String.as_str(ent_tab.entries[idx].value))
+                                let rep = String.as_str(rep_owned)
+                                let rep_len = Slice.len(rep)
+                                // XML 1.0 section 3.1 forbids '<' in replacement text of attribute values;
+                                // in character data, raw '<' or ']]>' in replacement text is also rejected.
+                                for rj in 0usize..rep_len {
+                                    let rb = rep[rj]
+                                    if rb == 60u8 {
+                                        let _ = Vec.pop(inout active_stack)
+                                        if is_attr {
+                                            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidAttribute, pos)
+                                        }
+                                        fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, pos)
+                                    }
+                                    if (!is_attr) and (rb == 93u8) and ((rj + 2usize) < rep_len) and
+                                        (rep[rj + 1usize] == 93u8) and (rep[rj + 2usize] == 62u8) {
+                                        let _ = Vec.pop(inout active_stack)
+                                        fail err_mod.XmlError.new(err_mod.ErrorKind.ForbiddenCDataEndInText, pos)
+                                    }
+                                }
+                                decode_impl(rep, is_attr, true, inout ent_tab, pos, inout active_stack, inout out)?
+                                let _ = Vec.pop(inout active_stack)
+                            }
+                            .None => fail err_mod.XmlError.new(err_mod.ErrorKind.UnknownEntity, pos),
+                        }
+                    }
+                }
+            }
+            i = semi + 1usize
+            chunk_start = i
+        } else if is_attr and ((b == 0x09u8) or (b == 0x0Au8) or (b == 0x0Du8)) {
+            if i > chunk_start {
+                let lit_len = i - chunk_start
+                if in_entity {
+                    charge_expanded_bytes(inout ent_tab, lit_len, pos)?
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(raw, chunk_start, i))
+            }
+            if in_entity {
+                charge_expanded_bytes(inout ent_tab, 1usize, pos)?
+            }
+            Vec.push(inout out, 0x20u8)
+            if (b == 0x0Du8) and ((i + 1usize) < n) and (raw[i + 1usize] == 0x0Au8) {
+                i = i + 2usize
+            } else {
+                i = i + 1usize
+            }
+            chunk_start = i
+        } else if (!is_attr) and (!in_entity) and (b == 0x0Du8) {
+            if i > chunk_start {
+                Vec.extend_from_slice(inout out, Slice.sub(raw, chunk_start, i))
+            }
+            Vec.push(inout out, 0x0Au8)
+            if ((i + 1usize) < n) and (raw[i + 1usize] == 0x0Au8) {
+                i = i + 2usize
+            } else {
+                i = i + 1usize
+            }
+            chunk_start = i
+        } else {
+            i = i + 1usize
+        }
+    }
+    if chunk_start < n {
+        let lit_len = n - chunk_start
+        if in_entity {
+            charge_expanded_bytes(inout ent_tab, lit_len, pos)?
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(raw, chunk_start, n))
+    }
+}
+
+// Appends decoded XML text or attribute value directly into `out`.
+pub fn decode_into_vec(
+    raw: Str,
+    is_attr: bool,
+    inout ent_tab: EntityTable,
+    pos: err_mod.SourcePos,
+    inout out: Vec[u8],
+) needs Alloc fails err_mod.XmlError {
+    var stack = Vec.[usize].new()
+    decode_impl(raw, is_attr, false, inout ent_tab, pos, inout stack, inout out)?
+}
+
+// Decodes XML text content (EOL normalization + entity/char-ref expansion).
+pub fn decode_text(
+    raw: Str,
+    inout ent_tab: EntityTable,
+    pos: err_mod.SourcePos,
+) -> String needs Alloc fails err_mod.XmlError {
+    var out = Vec.[u8].with_capacity(Slice.len(raw))
+    decode_into_vec(raw, false, inout ent_tab, pos, inout out)?
+    String.from_str(Vec.as_slice(out))
+}
+
+// Decodes an XML attribute value (section 3.3.3 normalization + entity/char-ref expansion).
+pub fn decode_attr_value(
+    raw: Str,
+    inout ent_tab: EntityTable,
+    pos: err_mod.SourcePos,
+) -> String needs Alloc fails err_mod.XmlError {
+    var out = Vec.[u8].with_capacity(Slice.len(raw))
+    decode_into_vec(raw, true, inout ent_tab, pos, inout out)?
+    String.from_str(Vec.as_slice(out))
+}
+
+test "core entities predefined char refs section 4.5 cumulative budgets and bomb defense" {
+    var tab = EntityTable.new()
+    let pos = err_mod.SourcePos.start()
+
+    let t1 = decode_text("a &lt; b &amp; c &#65; &#x3B1; &quot;&apos;&gt;", inout tab, pos) catch |_| String.new()
+    assert(String.as_str(t1) == "a < b & c A α \"'>")
+
+    // Attribute normalization turns literal \t/\r\n into space, but preserves direct &#10;.
+    let a1 = decode_attr_value("hi\tthere\r\nline&#10;kept", inout tab, pos) catch |_| String.new()
+    assert(String.as_str(a1) == "hi there line\nkept")
+
+    // Section 4.5 + 3.3.3: &#10; inside entity def resolves at define time, so it normalizes to space in attr.
+    EntityTable.define(inout tab, "nl", "a&#10;b", true, pos) catch |_| {
+        assert(false)
+    }
+    let a2 = decode_attr_value("&nl;", inout tab, pos) catch |_| String.new()
+    assert(String.as_str(a2) == "a b")
+
+    // Section 4.2: first declaration wins.
+    EntityTable.define(inout tab, "first", "one", true, pos) catch |_| {
+        assert(false)
+    }
+    EntityTable.define(inout tab, "first", "two", true, pos) catch |_| {
+        assert(false)
+    }
+    let f1 = decode_text("&first;", inout tab, pos) catch |_| String.new()
+    assert(String.as_str(f1) == "one")
+
+    // Reject illegal XML 1.0 char ref (&#0;) both at decode time and at define time.
+    var bad_zero = false
+    let _ = decode_text("&#0;", inout tab, pos) catch |e| {
+        match e.kind {
+            .InvalidCharRef => {
+                bad_zero = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(bad_zero)
+
+    var bad_def_char = false
+    EntityTable.define(inout tab, "badc", "&#0;", true, pos) catch |e| {
+        match e.kind {
+            .InvalidCharRef => {
+                bad_def_char = true
+            }
+            _ => {}
+        }
+    }
+    assert(bad_def_char)
+
+    // Section 3.1: &#60; inside entity resolves to '<' at define time and is rejected in attribute values.
+    EntityTable.define(inout tab, "rawlt", "&#60;", true, pos) catch |_| {
+        assert(false)
+    }
+    var bad_attr_lt = false
+    let _ = decode_attr_value("&rawlt;", inout tab, pos) catch |e| {
+        match e.kind {
+            .InvalidAttribute => {
+                bad_attr_lt = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(bad_attr_lt)
+
+    // Custom DTD entity expansion + cycle detection.
+    EntityTable.define(inout tab, "greeting", "hello &target;", true, pos) catch |_| {
+        assert(false)
+    }
+    EntityTable.define(inout tab, "target", "world", true, pos) catch |_| {
+        assert(false)
+    }
+    let t2 = decode_text("&greeting;!", inout tab, pos) catch |_| String.new()
+    assert(String.as_str(t2) == "hello world!")
+
+    EntityTable.define(inout tab, "cyc1", "&cyc2;", true, pos) catch |_| {
+        assert(false)
+    }
+    EntityTable.define(inout tab, "cyc2", "&cyc1;", true, pos) catch |_| {
+        assert(false)
+    }
+    var saw_cycle = false
+    let _ = decode_text("&cyc1;", inout tab, pos) catch |e| {
+        match e.kind {
+            .EntityCycle => {
+                saw_cycle = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(saw_cycle)
+
+    // Cumulative expansion budget across repeated calls + plain literal text not falsely counted.
+    var cum = EntityTable.with_limits(3usize, 15usize, 2usize)
+    EntityTable.define(inout cum, "x", "123456", true, pos) catch |_| {
+        assert(false)
+    }
+    let ok_lit = decode_text("01234567890123456789&x;", inout cum, pos) catch |_| String.new()
+    assert(Slice.len(String.as_str(ok_lit)) == 26usize)
+    let _ = decode_text("&x;", inout cum, pos) catch |_| {
+        assert(false)
+        String.new()
+    }
+    var hit_cum_bytes = false
+    let _ = decode_text("&x;", inout cum, pos) catch |e| {
+        match e.kind {
+            .EntityExpansionLimit => {
+                hit_cum_bytes = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(hit_cum_bytes)
+
+    // Depth limit check.
+    var dep = EntityTable.with_limits(100usize, 1024usize, 2usize)
+    EntityTable.define(inout dep, "d1", "ok", true, pos) catch |_| { assert(false) }
+    EntityTable.define(inout dep, "d2", "&d1;", true, pos) catch |_| { assert(false) }
+    EntityTable.define(inout dep, "d3", "&d2;", true, pos) catch |_| { assert(false) }
+    var hit_depth = false
+    let _ = decode_text("&d3;", inout dep, pos) catch |e| {
+        match e.kind {
+            .EntityExpansionLimit => {
+                hit_depth = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(hit_depth)
+}

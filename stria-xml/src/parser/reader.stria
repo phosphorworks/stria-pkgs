@@ -1,0 +1,723 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Spec-strict streaming XML 1.0 + XML Namespaces 1.0 pull parser.
+
+module parser/reader
+
+import core/chars as ch
+import core/entities as ent
+import core/error as err_mod
+import lexer/scanner as sc
+import lexer/token as tok
+import ns/namespace as ns_mod
+import parser/events as ev
+import std/core as core
+
+@flat
+pub struct ParseOptions {
+    namespaces: bool,
+    include_comments: bool,
+    include_pis: bool,
+    trim_whitespace_text: bool,
+    expand_dtd_entities: bool,
+    max_depth: usize,
+    max_attrs: usize,
+    max_entity_expansions: usize,
+    max_entity_bytes: usize,
+}
+
+impl ParseOptions {
+    pub fn default() -> ParseOptions {
+        ParseOptions.{
+            namespaces: true,
+            include_comments: false,
+            include_pis: false,
+            trim_whitespace_text: false,
+            expand_dtd_entities: true,
+            max_depth: 256usize,
+            max_attrs: 256usize,
+            max_entity_expansions: 1024usize,
+            max_entity_bytes: 1024usize * 1024usize,
+        }
+    }
+}
+
+struct OpenTag {
+    name: String,
+    prefix: String,
+    local_name: String,
+    namespace_uri: String,
+}
+
+struct RawAttrPair {
+    name: String,
+    value: String,
+    offset: usize,
+    has_colon: bool,
+}
+
+// Parses and validates XML 1.0 [23] XMLDecl pseudo-attributes (version, encoding, standalone).
+pub fn parse_xml_decl(raw: Str, pos: err_mod.SourcePos) -> ev.XmlDeclInfo needs Alloc fails err_mod.XmlError {
+    let n = Slice.len(raw)
+    var p: usize = 0usize
+    var version = String.new()
+    var has_version = false
+    var encoding = String.new()
+    var has_encoding = false
+    var standalone: Option[bool] = .None
+    var has_standalone = false
+
+    loop {
+        loop {
+            if (p >= n) or (!ch.is_xml_ws_byte(raw[p])) {
+                break
+            }
+            p = p + 1usize
+        }
+        if p >= n {
+            break
+        }
+        let k_start = p
+        loop {
+            if (p >= n) or ch.is_xml_ws_byte(raw[p]) or (raw[p] == 61u8) {
+                break
+            }
+            p = p + 1usize
+        }
+        let key = Slice.sub(raw, k_start, p)
+        loop {
+            if (p >= n) or (!ch.is_xml_ws_byte(raw[p])) {
+                break
+            }
+            p = p + 1usize
+        }
+        if (p >= n) or (raw[p] != 61u8) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+        }
+        p = p + 1usize
+        loop {
+            if (p >= n) or (!ch.is_xml_ws_byte(raw[p])) {
+                break
+            }
+            p = p + 1usize
+        }
+        if (p >= n) or ((raw[p] != 34u8) and (raw[p] != 39u8)) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+        }
+        let q = raw[p]
+        p = p + 1usize
+        let v_start = p
+        loop {
+            if (p >= n) or (raw[p] == q) {
+                break
+            }
+            p = p + 1usize
+        }
+        if (p >= n) or (raw[p] != q) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+        }
+        let val = Slice.sub(raw, v_start, p)
+        p = p + 1usize
+        if (p < n) and (!ch.is_xml_ws_byte(raw[p])) {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+        }
+
+        if key == "version" {
+            if has_version or has_encoding or has_standalone {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            if !ch.is_valid_version_num(val) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            version = String.from_str(val)
+            has_version = true
+        } else if key == "encoding" {
+            if (!has_version) or has_encoding or has_standalone {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            if !ch.is_valid_enc_name(val) {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            encoding = String.from_str(val)
+            has_encoding = true
+        } else if key == "standalone" {
+            if (!has_version) or has_standalone {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            if val == "yes" {
+                standalone = .Some(true)
+            } else if val == "no" {
+                standalone = .Some(false)
+            } else {
+                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+            }
+            has_standalone = true
+        } else {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+        }
+    }
+    if !has_version {
+        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidXmlDecl, pos)
+    }
+    ev.XmlDeclInfo.{
+        version: move version,
+        has_encoding: has_encoding,
+        encoding: move encoding,
+        standalone: standalone,
+    }
+}
+
+pub view struct XmlReader {
+    scanner: sc.Scanner,
+    opts: ParseOptions,
+    entities: ent.EntityTable,
+    ns: ns_mod.NamespaceStack,
+    open_tags: Vec[OpenTag],
+    has_pending_empty_end: bool,
+    pending_empty_end: Option[ev.EndElementEvent],
+    last_pos: err_mod.SourcePos,
+    // 0 = before root, 1 = inside root, 2 = after root
+    root_state: u8,
+    saw_doctype: bool,
+    done: bool,
+}
+
+impl XmlReader {
+    pub fn new(src: Str) -> XmlReader needs Alloc {
+        XmlReader.with_options(src, ParseOptions.default())
+    }
+
+    pub fn with_options(src: Str, opts: ParseOptions) -> XmlReader needs Alloc {
+        let bom_off = ch.strip_utf8_bom_offset(src)
+        XmlReader.{
+            scanner: sc.Scanner.new(src),
+            opts: opts,
+            entities: ent.EntityTable.with_limits(opts.max_entity_expansions, opts.max_entity_bytes, 16usize),
+            ns: ns_mod.NamespaceStack.new(),
+            open_tags: Vec.[OpenTag].new(),
+            has_pending_empty_end: false,
+            pending_empty_end: .None,
+            last_pos: err_mod.SourcePos.{ offset: bom_off, line: 1u32, column: 1u32 },
+            root_state: 0u8,
+            saw_doctype: false,
+            done: false,
+        }
+    }
+
+    fn resolve_pos(inout r: XmlReader, offset: usize) -> err_mod.SourcePos {
+        let p = err_mod.SourcePos.advance(r.scanner.src, r.last_pos, offset)
+        if offset >= r.last_pos.offset {
+            r.last_pos = p
+        }
+        p
+    }
+
+    pub fn depth(in r: XmlReader) -> usize {
+        let pending_inc: usize = if r.has_pending_empty_end { 1usize } else { 0usize }
+        Vec.len(r.open_tags) + pending_inc
+    }
+
+    fn finish_start_tag(
+        inout r: XmlReader,
+        tag_name_raw: Str,
+        tag_offset: usize,
+        tag_has_colon: bool,
+    ) -> ev.PullEvent needs Alloc fails err_mod.XmlError {
+        let tag_pos = XmlReader.resolve_pos(inout r, tag_offset)
+        if r.root_state == 2u8 {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.MultipleRootElements, tag_pos)
+        }
+        if Vec.len(r.open_tags) >= r.opts.max_depth {
+            fail err_mod.XmlError.new(err_mod.ErrorKind.DepthLimitExceeded, tag_pos)
+        }
+
+        // Collect all raw attributes until '>' or '/>'.
+        var raw_attrs = Vec.[RawAttrPair].new()
+        var self_closing = false
+        loop {
+            let t = sc.Scanner.next_token(inout r.scanner)?
+            match t.kind {
+                .Attr => {
+                    if Vec.len(raw_attrs) >= r.opts.max_attrs {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.AttributeLimitExceeded, sc.Scanner.pos_at(in r.scanner, t.offset))
+                    }
+                    let aname = err_mod.Span.slice(in t.name_span, r.scanner.src)
+                    for j in 0usize..Vec.len(raw_attrs) {
+                        if String.as_str(raw_attrs[j].name) == aname {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, sc.Scanner.pos_at(in r.scanner, t.offset))
+                        }
+                    }
+                    let aval_raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                    let aval = if t.needs_decode {
+                        let apos = XmlReader.resolve_pos(inout r, t.offset)
+                        let raw_copy = String.from_str(aval_raw)
+                        ent.decode_attr_value(String.as_str(raw_copy), inout r.entities, apos)?
+                    } else {
+                        String.from_str(aval_raw)
+                    }
+                    Vec.push(inout raw_attrs, RawAttrPair.{
+                        name: String.from_str(aname),
+                        value: move aval,
+                        offset: t.offset,
+                        has_colon: t.has_colon,
+                    })
+                }
+                .TagClose => {
+                    self_closing = false
+                    break
+                }
+                .EmptyTagClose => {
+                    self_closing = true
+                    break
+                }
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, sc.Scanner.pos_at(in r.scanner, t.offset)),
+            }
+        }
+
+        var elem_prefix = String.new()
+        var elem_local = String.from_str(tag_name_raw)
+        var elem_ns = String.new()
+        var resolved_attrs = Vec.[ev.Attr].with_capacity(Vec.len(raw_attrs))
+        var ns_decls = Vec.[ev.NsDecl].new()
+
+        if r.opts.namespaces {
+            ns_mod.NamespaceStack.push_scope(inout r.ns)
+            // Pass 1: apply xmlns and xmlns:prefix declarations before resolving element or attributes.
+            for i in 0usize..Vec.len(raw_attrs) {
+                let aname = String.as_str(raw_attrs[i].name)
+                let aval = String.as_str(raw_attrs[i].value)
+                if aname == "xmlns" {
+                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
+                    ns_mod.NamespaceStack.declare(inout r.ns, "", aval, apos) catch |e| {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                        fail e
+                    }
+                    Vec.push(inout ns_decls, ev.NsDecl.{
+                        prefix: String.new(),
+                        uri: String.from_str(aval),
+                    })
+                } else if (Slice.len(aname) > 6usize) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:") {
+                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
+                    let decl_pfx = Slice.sub(aname, 6usize, Slice.len(aname))
+                    ns_mod.NamespaceStack.declare(inout r.ns, decl_pfx, aval, apos) catch |e| {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                        fail e
+                    }
+                    Vec.push(inout ns_decls, ev.NsDecl.{
+                        prefix: String.from_str(decl_pfx),
+                        uri: String.from_str(aval),
+                    })
+                }
+            }
+
+            if tag_has_colon {
+                let eq = ns_mod.split_qname(tag_name_raw, tag_pos) catch |e| {
+                    ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    fail e
+                }
+                elem_local = String.from_str(ns_mod.QNameParts.local(in eq, tag_name_raw))
+                let eq_pfx = ns_mod.QNameParts.prefix(in eq, tag_name_raw)
+                match eq_pfx {
+                    .Some(p) => {
+                        if p == "xmlns" {
+                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.ReservedNamespacePrefix, tag_pos)
+                        }
+                        elem_prefix = String.from_str(p)
+                    }
+                    .None => {}
+                }
+                let res_ns = ns_mod.NamespaceStack.resolve_element(in r.ns, eq_pfx, tag_pos) catch |e| {
+                    ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    fail e
+                }
+                match res_ns {
+                    .Some(u) => {
+                        elem_ns = String.from_str(u)
+                    }
+                    .None => {}
+                }
+            } else if ns_mod.NamespaceStack.has_custom_bindings(in r.ns) {
+                match ns_mod.NamespaceStack.lookup_prefix(in r.ns, "") {
+                    .Some(u) => {
+                        elem_ns = String.from_str(u)
+                    }
+                    .None => {}
+                }
+            }
+
+            // Pass 2: resolve every non-xmlns attribute and reject duplicate expanded (ns, local) names.
+            for i in 0usize..Vec.len(raw_attrs) {
+                let aname = String.as_str(raw_attrs[i].name)
+                let aval = String.as_str(raw_attrs[i].value)
+                if (aname == "xmlns") or ((Slice.len(aname) > 6usize) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:")) {
+                    continue
+                }
+                if raw_attrs[i].has_colon {
+                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
+                    let aq = ns_mod.split_qname(aname, apos) catch |e| {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                        fail e
+                    }
+                    let alocal = ns_mod.QNameParts.local(in aq, aname)
+                    let apfx_opt = ns_mod.QNameParts.prefix(in aq, aname)
+                    let apfx_str = match apfx_opt {
+                        .Some(p) => p,
+                        .None => "",
+                    }
+                    let ans_opt = ns_mod.NamespaceStack.resolve_attribute(in r.ns, apfx_opt, apos) catch |e| {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                        fail e
+                    }
+                    let ans_str = match ans_opt {
+                        .Some(u) => u,
+                        .None => "",
+                    }
+                    for j in 0usize..Vec.len(resolved_attrs) {
+                        if (String.as_str(resolved_attrs[j].local_name) == alocal) and
+                            (String.as_str(resolved_attrs[j].namespace_uri) == ans_str) {
+                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, apos)
+                        }
+                    }
+                    Vec.push(inout resolved_attrs, ev.Attr.{
+                        name: String.from_str(aname),
+                        prefix: String.from_str(apfx_str),
+                        local_name: String.from_str(alocal),
+                        namespace_uri: String.from_str(ans_str),
+                        value: String.from_str(aval),
+                    })
+                } else {
+                    Vec.push(inout resolved_attrs, ev.Attr.{
+                        name: String.from_str(aname),
+                        prefix: String.new(),
+                        local_name: String.from_str(aname),
+                        namespace_uri: String.new(),
+                        value: String.from_str(aval),
+                    })
+                }
+            }
+        } else {
+            for i in 0usize..Vec.len(raw_attrs) {
+                let aname = String.as_str(raw_attrs[i].name)
+                let aval = String.as_str(raw_attrs[i].value)
+                Vec.push(inout resolved_attrs, ev.Attr.{
+                    name: String.from_str(aname),
+                    prefix: String.new(),
+                    local_name: String.from_str(aname),
+                    namespace_uri: String.new(),
+                    value: String.from_str(aval),
+                })
+            }
+        }
+
+        if r.root_state == 0u8 {
+            r.root_state = 1u8
+        }
+
+        if self_closing {
+            r.has_pending_empty_end = true
+            r.pending_empty_end = .Some(ev.EndElementEvent.{
+                name: String.from_str(tag_name_raw),
+                prefix: String.from_str(String.as_str(elem_prefix)),
+                local_name: String.from_str(String.as_str(elem_local)),
+                namespace_uri: String.from_str(String.as_str(elem_ns)),
+                pos: tag_pos,
+            })
+        } else {
+            Vec.push(inout r.open_tags, OpenTag.{
+                name: String.from_str(tag_name_raw),
+                prefix: String.from_str(String.as_str(elem_prefix)),
+                local_name: String.from_str(String.as_str(elem_local)),
+                namespace_uri: String.from_str(String.as_str(elem_ns)),
+            })
+        }
+
+        ev.PullEvent.StartElement(ev.StartElementEvent.{
+            name: String.from_str(tag_name_raw),
+            prefix: move elem_prefix,
+            local_name: move elem_local,
+            namespace_uri: move elem_ns,
+            attrs: move resolved_attrs,
+            ns_decls: move ns_decls,
+            self_closing: self_closing,
+            pos: tag_pos,
+        })
+    }
+
+    fn next_event_inner(inout r: XmlReader) -> Option[ev.PullEvent] needs Alloc fails err_mod.XmlError {
+        if r.has_pending_empty_end {
+            r.has_pending_empty_end = false
+            let none_end: Option[ev.EndElementEvent] = .None
+            let pending = core.replace(inout r.pending_empty_end, move none_end)
+            match pending {
+                .Some(end_ev) => {
+                    if r.opts.namespaces {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    }
+                    if Vec.len(r.open_tags) == 0usize {
+                        r.root_state = 2u8
+                    }
+                    return .Some(ev.PullEvent.EndElement(move end_ev))
+                }
+                .None => {}
+            }
+        }
+
+        if r.done {
+            return .None
+        }
+
+        loop {
+            let t = sc.Scanner.next_token(inout r.scanner)?
+            match t.kind {
+                .XmlDecl => {
+                    let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                    let decl = parse_xml_decl(raw, sc.Scanner.pos_at(in r.scanner, t.offset))?
+                    return .Some(ev.PullEvent.XmlDecl(move decl))
+                }
+                .DocType => {
+                    let tpos = sc.Scanner.pos_at(in r.scanner, t.offset)
+                    if (r.root_state != 0u8) or r.saw_doctype {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, tpos)
+                    }
+                    r.saw_doctype = true
+                    let dname = err_mod.Span.slice(in t.name_span, r.scanner.src)
+                    if r.opts.namespaces and t.has_colon {
+                        let _ = ns_mod.split_qname(dname, tpos)?
+                    }
+                    if err_mod.Span.len(in t.value_span) > 0usize {
+                        let subset_base = t.value_span.start
+                        let subset_copy = String.from_str(err_mod.Span.slice(in t.value_span, r.scanner.src))
+                        let sub_str = String.as_str(subset_copy)
+                        let ns_mode = r.opts.namespaces
+                        let expand_dtd = r.opts.expand_dtd_entities
+                        sc.parse_dtd_entities(
+                            sub_str,
+                            err_mod.Span.new(0usize, Slice.len(sub_str)),
+                            ns_mode,
+                            expand_dtd,
+                            inout r.entities,
+                        ) catch |e| {
+                            fail err_mod.XmlError.new(e.kind, err_mod.SourcePos.from_offset(r.scanner.src, subset_base + e.pos.offset))
+                        }
+                    }
+                    let draw = err_mod.Span.slice(in t.span, r.scanner.src)
+                    return .Some(ev.PullEvent.DocType(ev.DocTypeEvent.{
+                        name: String.from_str(dname),
+                        raw: String.from_str(draw),
+                        pos: tpos,
+                    }))
+                }
+                .StartTagOpen => {
+                    let name = err_mod.Span.slice(in t.name_span, r.scanner.src)
+                    let start_ev = XmlReader.finish_start_tag(inout r, name, t.offset, t.has_colon)?
+                    return .Some(move start_ev)
+                }
+                .EndTag => {
+                    let tpos = XmlReader.resolve_pos(inout r, t.offset)
+                    let end_name = err_mod.Span.slice(in t.name_span, r.scanner.src)
+                    match Vec.pop(inout r.open_tags) {
+                        .None => fail err_mod.XmlError.new(err_mod.ErrorKind.MismatchedEndTag, tpos),
+                        .Some(top) => {
+                            if String.as_str(top.name) != end_name {
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.MismatchedEndTag, tpos)
+                            }
+                            if r.opts.namespaces {
+                                ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            }
+                            if Vec.len(r.open_tags) == 0usize {
+                                r.root_state = 2u8
+                            }
+                            let end_ev = ev.EndElementEvent.{
+                                name: String.from_str(String.as_str(top.name)),
+                                prefix: String.from_str(String.as_str(top.prefix)),
+                                local_name: String.from_str(String.as_str(top.local_name)),
+                                namespace_uri: String.from_str(String.as_str(top.namespace_uri)),
+                                pos: tpos,
+                            }
+                            return .Some(ev.PullEvent.EndElement(move end_ev))
+                        }
+                    }
+                }
+                .Text => {
+                    let raw = err_mod.Span.slice(in t.span, r.scanner.src)
+                    if r.root_state != 1u8 {
+                        if !ch.is_all_xml_ws(raw) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, sc.Scanner.pos_at(in r.scanner, t.offset))
+                        }
+                        continue
+                    }
+                    if (!t.needs_decode) and r.opts.trim_whitespace_text and ch.is_all_xml_ws(raw) {
+                        continue
+                    }
+                    let decoded = if t.needs_decode {
+                        let tpos = XmlReader.resolve_pos(inout r, t.offset)
+                        let raw_copy = String.from_str(raw)
+                        ent.decode_text(String.as_str(raw_copy), inout r.entities, tpos)?
+                    } else {
+                        String.from_str(raw)
+                    }
+                    if r.opts.trim_whitespace_text and ch.is_all_xml_ws(String.as_str(decoded)) {
+                        continue
+                    }
+                    return .Some(ev.PullEvent.Text(move decoded))
+                }
+                .CData => {
+                    if r.root_state != 1u8 {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, sc.Scanner.pos_at(in r.scanner, t.offset))
+                    }
+                    let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                    if !t.needs_decode {
+                        return .Some(ev.PullEvent.CData(String.from_str(raw)))
+                    }
+                    var norm = Vec.[u8].with_capacity(Slice.len(raw))
+                    ch.append_normalized_eol(inout norm, raw)
+                    return .Some(ev.PullEvent.CData(String.from_str(Vec.as_slice(norm))))
+                }
+                .Comment => {
+                    if r.opts.include_comments {
+                        let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                        if !t.needs_decode {
+                            return .Some(ev.PullEvent.Comment(String.from_str(raw)))
+                        }
+                        var norm = Vec.[u8].with_capacity(Slice.len(raw))
+                        ch.append_normalized_eol(inout norm, raw)
+                        return .Some(ev.PullEvent.Comment(String.from_str(Vec.as_slice(norm))))
+                    }
+                    continue
+                }
+                .ProcessingInstruction => {
+                    // XML Namespaces 1.0 section 6: PI targets must be NCNames even when PIs are filtered.
+                    if r.opts.namespaces and t.has_colon {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, sc.Scanner.pos_at(in r.scanner, t.offset))
+                    }
+                    if r.opts.include_pis {
+                        let target = err_mod.Span.slice(in t.name_span, r.scanner.src)
+                        let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                        let data = if !t.needs_decode {
+                            String.from_str(raw)
+                        } else {
+                            var norm = Vec.[u8].with_capacity(Slice.len(raw))
+                            ch.append_normalized_eol(inout norm, raw)
+                            String.from_str(Vec.as_slice(norm))
+                        }
+                        return .Some(ev.PullEvent.ProcessingInstruction(ev.ProcessingInstructionEvent.{
+                            target: String.from_str(target),
+                            data: move data,
+                            pos: sc.Scanner.pos_at(in r.scanner, t.offset),
+                        }))
+                    }
+                    continue
+                }
+                .Eof => {
+                    r.done = true
+                    let tpos = sc.Scanner.pos_at(in r.scanner, t.offset)
+                    if Vec.len(r.open_tags) > 0usize {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.UnclosedElement, tpos)
+                    }
+                    if r.root_state == 0u8 {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.MissingRootElement, tpos)
+                    }
+                    return .None
+                }
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, sc.Scanner.pos_at(in r.scanner, t.offset)),
+            }
+        }
+        .None
+    }
+
+    pub fn next_event(inout r: XmlReader) -> Option[ev.PullEvent] needs Alloc fails err_mod.XmlError {
+        let res = XmlReader.next_event_inner(inout r) catch |e| {
+            // Fuse reader after any error so subsequent calls return None.
+            r.done = true
+            fail e
+        }
+        move res
+    }
+}
+
+test "parser reader streams events tracks depth fuses on error and validates namespaces" {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<p:root xmlns:p=\"https://example.org/p\" id=\"1\"><item/>text &amp; more</p:root>"
+    var reader = XmlReader.new(xml)
+    var starts: usize = 0usize
+    var ends: usize = 0usize
+    var saw_text = false
+    var saw_self_closing_depth = false
+    loop {
+        match XmlReader.next_event(inout reader) catch |_| {
+            assert(false)
+            .None
+        } {
+            .None => {
+                break
+            }
+            .Some(e) => {
+                match e {
+                    .StartElement(se) => {
+                        starts = starts + 1usize
+                        if starts == 1usize {
+                            assert(String.as_str(se.local_name) == "root")
+                            assert(String.as_str(se.namespace_uri) == "https://example.org/p")
+                            assert(Vec.len(se.attrs) == 1usize)
+                            assert(Vec.len(se.ns_decls) == 1usize)
+                            assert(XmlReader.depth(in reader) == 1usize)
+                        } else if starts == 2usize {
+                            if XmlReader.depth(in reader) == 2usize {
+                                saw_self_closing_depth = true
+                            }
+                        }
+                    }
+                    .EndElement(_) => {
+                        ends = ends + 1usize
+                    }
+                    .Text(t) => {
+                        if String.as_str(t) == "text & more" {
+                            saw_text = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert((starts == 2usize) and (ends == 2usize) and saw_text and saw_self_closing_depth)
+    assert(XmlReader.depth(in reader) == 0usize)
+
+    // Reject duplicate expanded attribute names from two prefixes bound to the same URI,
+    // and verify the reader fuses on error.
+    var dup_r = XmlReader.new("<e xmlns:a=\"urn:x\" xmlns:b=\"urn:x\" a:k=\"1\" b:k=\"2\"/>")
+    var saw_dup = false
+    let _ = XmlReader.next_event(inout dup_r) catch |e| {
+        match e.kind {
+            .DuplicateAttribute => {
+                saw_dup = true
+            }
+            _ => {}
+        }
+        .None
+    }
+    assert(saw_dup)
+    let after_err = XmlReader.next_event(inout dup_r) catch |_| {
+        assert(false)
+        .None
+    }
+    assert(match after_err { .None => true, .Some(_) => false })
+
+    // Reject mismatched end tag.
+    var mis_r = XmlReader.new("<a><b></a>")
+    let _ = XmlReader.next_event(inout mis_r) catch |_| .None
+    let _ = XmlReader.next_event(inout mis_r) catch |_| .None
+    var saw_mis = false
+    let _ = XmlReader.next_event(inout mis_r) catch |e| {
+        match e.kind {
+            .MismatchedEndTag => {
+                saw_mis = true
+            }
+            _ => {}
+        }
+        .None
+    }
+    assert(saw_mis)
+}

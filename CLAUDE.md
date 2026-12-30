@@ -21,7 +21,7 @@ fit each prompt.
 ## Overview
 
 First-party pure-Stria library packages for XML, Wayland, Vulkan, audio, codecs, fonts, BCn textures, LZMA, Unity
-containers, and SDL3-style platform shells.
+containers, SDL3-style platform shells, and 2D rendering.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
 Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
 
@@ -45,6 +45,8 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-unity/` | Pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria-lzma` and `stria-bcn` |
 | `stria-platform/` | Pure-Stria SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing platform layer over `stria-wayland`, `stria-vulkan`, and `stria-audio` |
 | `stria-platform/examples/hello_platform/` | Standalone native ELF64 rotating-triangle example built on `stria-platform` |
+| `stria-2d/` | Pure-Stria zero-GC 2D sprite, shape, curve, atlas, BMFont, SDF/MSDF text, and multi-frame Vulkan rendering library |
+| `stria-2d/examples/hello_2d/` | Standalone native ELF64 2D rendering showcase built on `stria-2d` and `stria-platform` |
 | `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
 
 ## Build and test
@@ -68,6 +70,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-lzma
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-unity
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-platform
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-2d
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

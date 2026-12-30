@@ -1,0 +1,643 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Standalone pure-Stria 2D rendering showcase built on stria-2d and stria-platform.
+// Demonstrates rotated TexturePacker sprites, 9-slice panels, gradient quads, rounded rects,
+// animated polylines and Bezier curves, circles/rings/arcs, scissor-clipped tiled sub-panels,
+// and BMFont + fallback 5x7 text.
+// Supports --headless, --frames N, --fps, --shm, --out-png <path>, and --help.
+
+module main
+
+import codecs/core/error as cerr
+import codecs/png/encoder as png_enc
+import platform/app/platform as papp
+import platform/core/error as perr
+import platform/core/time as ptime
+import platform/gpu/device as pgpu
+import platform/gpu/types as pgt
+import platform/input/state as pstate
+import platform/input/types as pinput
+import platform/platform/window as pwin
+import s2d/atlas/atlas as atl
+import s2d/batch/batcher as batch_mod
+import s2d/core/error as rerr
+import s2d/core/math as m2
+import s2d/core/types as ct
+import s2d/gpu/renderer as gpu_ren
+import s2d/text/text as txt
+import std/env/vars as env_vars
+import std/fs as fs
+import std/math/scalar as scalar
+import std/math/trig as trig
+import std/text/str as str_mod
+
+enum CliError {
+    UnknownFlag(String),
+    MissingValue(String),
+    InvalidFrames(String),
+    InvalidOutPng(String),
+}
+
+struct CliOpts {
+    headless: bool,
+    force_shm: bool,
+    show_fps: bool,
+    max_frames: u64,
+    out_png: String,
+    has_out_png: bool,
+    show_help: bool,
+}
+
+fn parse_u64(s: Str) -> Option[u64] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return .None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < 48u8) or (b > 57u8) {
+            return .None
+        }
+        let d = u64.from(b - 48u8)
+        if acc > ((u64.MAX - d) / 10u64) {
+            return .None
+        }
+        acc = (acc * 10u64) + d
+    }
+    .Some(acc)
+}
+
+fn is_valid_out_png_path(path: Str) -> bool {
+    let n = Slice.len(path)
+    (n > 0usize) and (path[n - 1usize] != 47u8)
+}
+
+fn parse_cli() -> CliOpts needs Alloc fails CliError {
+    var opts = CliOpts.{
+        headless: false,
+        force_shm: false,
+        show_fps: false,
+        max_frames: 0u64,
+        out_png: String.new(),
+        has_out_png: false,
+        show_help: false,
+    }
+    let argv = env_vars.args() catch |_| {
+        return move opts
+    }
+    let argc = Vec.len(argv)
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(argv[i])
+        if arg == "--headless" {
+            opts.headless = true
+        } else if arg == "--shm" {
+            opts.force_shm = true
+        } else if arg == "--fps" {
+            opts.show_fps = true
+        } else if (arg == "--help") or (arg == "-h") {
+            opts.show_help = true
+        } else if arg == "--frames" {
+            if (i + 1usize) >= argc {
+                fail CliError.MissingValue(String.from_str("--frames"))
+            }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u64(val) {
+                .Some(n) => {
+                    if n == 0u64 {
+                        fail CliError.InvalidFrames(String.from_str(val))
+                    }
+                    opts.max_frames = n
+                    i = i + 1usize
+                }
+                .None => fail CliError.InvalidFrames(String.from_str(val)),
+            }
+        } else if str_mod.starts_with(arg, "--frames=") {
+            let val = match str_mod.strip_prefix(arg, "--frames=") {
+                .Some(v) => v,
+                .None => "",
+            }
+            match parse_u64(val) {
+                .Some(n) => {
+                    if n == 0u64 {
+                        fail CliError.InvalidFrames(String.from_str(val))
+                    }
+                    opts.max_frames = n
+                }
+                .None => fail CliError.InvalidFrames(String.from_str(val)),
+            }
+        } else if arg == "--out-png" {
+            if (i + 1usize) >= argc {
+                fail CliError.MissingValue(String.from_str("--out-png"))
+            }
+            let val = String.as_str(argv[i + 1usize])
+            if !is_valid_out_png_path(val) {
+                fail CliError.InvalidOutPng(String.from_str(val))
+            }
+            opts.out_png = String.from_str(val)
+            opts.has_out_png = true
+            i = i + 1usize
+        } else if str_mod.starts_with(arg, "--out-png=") {
+            let val = match str_mod.strip_prefix(arg, "--out-png=") {
+                .Some(v) => v,
+                .None => "",
+            }
+            if !is_valid_out_png_path(val) {
+                fail CliError.InvalidOutPng(String.from_str(val))
+            }
+            opts.out_png = String.from_str(val)
+            opts.has_out_png = true
+        } else {
+            fail CliError.UnknownFlag(String.from_str(arg))
+        }
+        i = i + 1usize
+    }
+    move opts
+}
+
+fn fmt_ms_hundredths(ms: f64) -> String needs Alloc {
+    let hundredths = u64.trunc(ms * 100.0)
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 {
+        return String.fmt("{}.0{}", whole, frac)
+    }
+    String.fmt("{}.{}", whole, frac)
+}
+
+fn path_label(path: pwin.PresentPath) -> Str {
+    match path {
+        .HeadlessOffscreen => "headless",
+        .WaylandDmaBuf => "wayland-dmabuf",
+        .WaylandShm => "wayland-shm",
+    }
+}
+
+// Builds a procedural 64x64 RGBA8 sprite sheet:
+//   (0..32, 0..32): diamond emblem sprite
+//   (32..64, 0..32): bordered 9-slice panel sprite (8px borders)
+//   (0..32, 32..64): checkered tile pattern
+fn build_procedural_sheet() -> Vec[u8] needs Alloc {
+    let w: usize = 64usize
+    let h: usize = 64usize
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, w * h * 4usize, 0u8)
+
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let off = ((y * w) + x) * 4usize
+            if (x < 32usize) and (y < 32usize) {
+                // Diamond emblem in top-left 32x32.
+                let dx = if x >= 16usize { x - 16usize } else { 16usize - x }
+                let dy = if y >= 16usize { y - 16usize } else { 16usize - y }
+                let dist = dx + dy
+                if dist <= 13usize {
+                    px[off] = 255u8
+                    px[off + 1usize] = if dist <= 6usize { 240u8 } else { 130u8 }
+                    px[off + 2usize] = if dist <= 6usize { 90u8 } else { 220u8 }
+                    px[off + 3usize] = 255u8
+                }
+            } else if (x >= 32usize) and (y < 32usize) {
+                // 9-slice frame in top-right 32x32.
+                let lx = x - 32usize
+                let ly = y
+                let border = (lx < 4usize) or (lx >= 28usize) or (ly < 4usize) or (ly >= 28usize)
+                let inner_rim = (lx < 6usize) or (lx >= 26usize) or (ly < 6usize) or (ly >= 26usize)
+                if border {
+                    px[off] = 110u8
+                    px[off + 1usize] = 195u8
+                    px[off + 2usize] = 255u8
+                    px[off + 3usize] = 255u8
+                } else if inner_rim {
+                    px[off] = 45u8
+                    px[off + 1usize] = 85u8
+                    px[off + 2usize] = 135u8
+                    px[off + 3usize] = 255u8
+                } else {
+                    px[off] = 22u8
+                    px[off + 1usize] = 34u8
+                    px[off + 2usize] = 56u8
+                    px[off + 3usize] = 230u8
+                }
+            } else if (x < 32usize) and (y >= 32usize) {
+                // Checkered tile in bottom-left 32x32.
+                let ly = y - 32usize
+                let odd = ((x / 8usize) + (ly / 8usize)) & 1usize
+                if odd == 0usize {
+                    px[off] = 40u8
+                    px[off + 1usize] = 155u8
+                    px[off + 2usize] = 140u8
+                    px[off + 3usize] = 255u8
+                } else {
+                    px[off] = 26u8
+                    px[off + 1usize] = 95u8
+                    px[off + 2usize] = 115u8
+                    px[off + 3usize] = 255u8
+                }
+            }
+        }
+    }
+    move px
+}
+
+// Rasterizes the built-in 5x7 ASCII glyphs (32..126) into a 128x64 RGBA8 BMFont page texture
+// and generates a matching AngelCode text `.fnt` descriptor.
+fn build_procedural_bmfont() -> (Vec[u8], String) needs Alloc {
+    let tw: usize = 128usize
+    let th: usize = 64usize
+    var px = Vec.[u8].new()
+    Vec.resize(inout px, tw * th * 4usize, 0u8)
+
+    var fnt = String.from_str(
+        "info face=\"DemoBM\" size=14\ncommon lineHeight=16 base=12 scaleW=128 scaleH=64 pages=1\npage id=0 file=\"demo_0.png\"\nchars count=95\n",
+    )
+    for idx in 0u32..95u32 {
+        let cp = 32u32 + idx
+        let col_cell = idx % 16u32
+        let row_cell = idx / 16u32
+        let gx = col_cell * 8u32
+        let gy = row_cell * 10u32
+        let rows = txt.fallback_glyph_rows(cp)
+        for r in 0u32..7u32 {
+            let mask = rows[usize.from(r)]
+            for c in 0u32..5u32 {
+                if (mask & (1u8 << u8.trunc(4u32 - c))) != 0u8 {
+                    let px_x = usize.from(gx + c)
+                    let px_y = usize.from(gy + r)
+                    let off = ((px_y * tw) + px_x) * 4usize
+                    px[off] = 255u8
+                    px[off + 1usize] = 255u8
+                    px[off + 2usize] = 255u8
+                    px[off + 3usize] = 255u8
+                }
+            }
+        }
+        let line = String.fmt(
+            "char id={} x={} y={} width=5 height=7 xoffset=0 yoffset=1 xadvance=6 page=0 chnl=15\n",
+            cp,
+            gx,
+            gy,
+        )
+        String.push_str(inout fnt, String.as_str(line))
+    }
+    (move px, move fnt)
+}
+
+fn draw_showcase_scene(
+    inout batch: batch_mod.Batch2D,
+    in atlas: atl.SpriteAtlas,
+    in bmf: atl.BmFont,
+    fw: f32,
+    fh: f32,
+    t: f32,
+) needs Alloc {
+    batch_mod.Batch2D.begin_frame(inout batch)
+
+    // Layer 0: vertical gradient sky backdrop.
+    batch_mod.Batch2D.set_layer_z(inout batch, 0u16, 0)
+    batch_mod.Batch2D.draw_quad_gradient(
+        inout batch,
+        m2.Rect.new(0.0f32, 0.0f32, fw, fh),
+        m2.Color.from_hex(0x0D1528FFu32),
+        m2.Color.from_hex(0x162442FFu32),
+        m2.Color.from_hex(0x2A1F3DFFu32),
+        m2.Color.from_hex(0x1A1B33FFu32),
+        ct.BlendMode2D.Opaque,
+    )
+
+    // Layer 1: 9-slice panel + rotated TexturePacker sprites.
+    batch_mod.Batch2D.set_layer_z(inout batch, 1u16, 0)
+    match atl.SpriteAtlas.lookup(in atlas, "panel") {
+        .Some(panel_reg) => {
+            batch_mod.Batch2D.draw_nine_slice(
+                inout batch,
+                in panel_reg,
+                m2.Rect.new(24.0f32, 24.0f32, 260.0f32, 160.0f32),
+                m2.Color.white(),
+                ct.BlendMode2D.Alpha,
+            )
+        }
+        .None => {}
+    }
+
+    batch_mod.Batch2D.set_z(inout batch, 2)
+    match atl.SpriteAtlas.lookup(in atlas, "emblem") {
+        .Some(emblem_reg) => {
+            batch_mod.Batch2D.draw_sprite_region(
+                inout batch,
+                in emblem_reg,
+                154.0f32,
+                108.0f32,
+                2.6f32,
+                2.6f32,
+                t * 1.4f32,
+                false,
+                false,
+                m2.Color.white(),
+                ct.BlendMode2D.Alpha,
+            )
+        }
+        .None => {}
+    }
+
+    // Layer 2: rounded rect card, animated sine polyline, cubic Bezier, circle/ring/arc.
+    batch_mod.Batch2D.set_layer_z(inout batch, 2u16, 0)
+    let card = m2.Rect.new(310.0f32, 24.0f32, 306.0f32, 160.0f32)
+    batch_mod.Batch2D.draw_rounded_rect(inout batch, card, 14.0f32, 8u32, m2.Color.from_hex(0x182640E8u32), ct.BlendMode2D.Alpha)
+    batch_mod.Batch2D.draw_rounded_rect_outline(inout batch, card, 14.0f32, 2.5f32, 8u32, m2.Color.from_hex(0x5BD2F5FFu32), ct.BlendMode2D.Alpha)
+
+    var wave = Vec.[m2.Vec2].with_capacity(28usize)
+    for i in 0usize..28usize {
+        let fx = f32.from(i) / 27.0f32
+        let wx = 330.0f32 + (fx * 266.0f32)
+        let wy = 98.0f32 + (trig.sin_f32((fx * scalar.TAU_F32 * 2.0f32) + (t * 2.5f32)) * 28.0f32)
+        Vec.push(inout wave, m2.Vec2.new(wx, wy))
+    }
+    batch_mod.Batch2D.draw_polyline(inout batch, Vec.as_slice(wave), 3.5f32, false, m2.Color.from_hex(0x3CF2B8FFu32), ct.BlendMode2D.Alpha)
+
+    batch_mod.Batch2D.draw_bezier_cubic(
+        inout batch,
+        m2.Vec2.new(330.0f32, 152.0f32),
+        m2.Vec2.new(400.0f32, 110.0f32),
+        m2.Vec2.new(520.0f32, 178.0f32),
+        m2.Vec2.new(596.0f32, 140.0f32),
+        2.5f32,
+        24u32,
+        m2.Color.from_hex(0xFF9E4AFFu32),
+        ct.BlendMode2D.Alpha,
+    )
+
+    // Circles, rings, and animated arc in bottom-left area.
+    let c_pos = m2.Vec2.new(154.0f32, 326.0f32)
+    batch_mod.Batch2D.draw_circle(inout batch, c_pos, 66.0f32, 32u32, m2.Color.from_hex(0x22365CE0u32), ct.BlendMode2D.Alpha)
+    batch_mod.Batch2D.draw_ring(inout batch, c_pos, 50.0f32, 62.0f32, 32u32, m2.Color.from_hex(0x4C79C7FFu32), ct.BlendMode2D.Alpha)
+    batch_mod.Batch2D.draw_arc(
+        inout batch,
+        c_pos,
+        74.0f32,
+        t,
+        t + 3.4f32,
+        6.0f32,
+        28u32,
+        m2.Color.from_hex(0xFFD24CFFu32),
+        ct.BlendMode2D.Alpha,
+    )
+
+    // Layer 3: scissor-clipped sub-panel with tiled sprite background and overflowing bars.
+    batch_mod.Batch2D.set_layer_z(inout batch, 3u16, 0)
+    let clip_box = m2.Rect.new(310.0f32, 212.0f32, 306.0f32, 190.0f32)
+    batch_mod.Batch2D.draw_rect_outline(inout batch, m2.Rect.new(308.0f32, 210.0f32, 310.0f32, 194.0f32), 2.0f32, m2.Color.from_hex(0xF56CA8FFu32), ct.BlendMode2D.Alpha)
+
+    batch_mod.Batch2D.push_clip(inout batch, clip_box)
+    match atl.SpriteAtlas.lookup(in atlas, "tile") {
+        .Some(tile_reg) => {
+            batch_mod.Batch2D.draw_tiled_sprite(
+                inout batch,
+                in tile_reg,
+                m2.Rect.new(294.0f32, 196.0f32, 340.0f32, 224.0f32),
+                32.0f32,
+                32.0f32,
+                m2.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.45f32),
+                ct.BlendMode2D.Alpha,
+            )
+        }
+        .None => {}
+    }
+    for k in 0u32..5u32 {
+        let bar_y = 228.0f32 + (f32.from(k) * 32.0f32)
+        let phase = trig.sin_f32((t * 2.0f32) + (f32.from(k) * 0.7f32))
+        let bar_w = 180.0f32 + (phase * 150.0f32)
+        let bar_col = m2.Color.from_hsv(f32.from(k) * 55.0f32, 0.78f32, 0.95f32, 0.92f32)
+        batch_mod.Batch2D.draw_rounded_rect(inout batch, m2.Rect.new(322.0f32, bar_y, bar_w, 20.0f32), 6.0f32, 6u32, bar_col, ct.BlendMode2D.Alpha)
+    }
+    batch_mod.Batch2D.pop_clip(inout batch)
+
+    // Layer 4: crisp fallback 5x7 header and BMFont footer text with drop shadows.
+    batch_mod.Batch2D.set_layer_z(inout batch, 4u16, 0)
+    let title_style = txt.TextStyle.with_shadow(
+        in txt.TextStyle.default(14.0f32, m2.Color.white()),
+        2.0f32,
+        2.0f32,
+        m2.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.75f32),
+    )
+    batch_mod.Batch2D.draw_text_fallback(inout batch, "STRIA-2D SHOWCASE", 38.0f32, 36.0f32, in title_style)
+
+    let bmf_style = txt.TextStyle.with_shadow(
+        in txt.TextStyle.default(20.0f32, m2.Color.from_hex(0xFFE78CFFu32)),
+        2.0f32,
+        2.0f32,
+        m2.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.8f32),
+    )
+    batch_mod.Batch2D.draw_text_bmfont(inout batch, in bmf, "BMFont + Scissor + 9-Slice + Shapes", 24.0f32, 434.0f32, in bmf_style)
+
+    batch_mod.Batch2D.compile(inout batch)
+}
+
+fn main() -> i32 needs Alloc, Threads {
+    let opts = parse_cli() catch |e| {
+        match move e {
+            .UnknownFlag(f) => io.eprintln(String.as_str(String.fmt("hello_2d: unknown argument: {}", String.as_str(f)))),
+            .MissingValue(f) => io.eprintln(String.as_str(String.fmt("hello_2d: missing value for {}", String.as_str(f)))),
+            .InvalidFrames(v) => io.eprintln(String.as_str(String.fmt("hello_2d: invalid --frames value (must be >= 1): {}", String.as_str(v)))),
+            .InvalidOutPng(v) => io.eprintln(String.as_str(String.fmt("hello_2d: invalid --out-png path: {}", String.as_str(v)))),
+        }
+        io.eprintln("Usage: hello_2d [--headless] [--frames N] [--fps] [--shm] [--out-png PATH] [--help]")
+        return 2
+    }
+    if opts.show_help {
+        io.println("Usage: hello_2d [--headless] [--frames N] [--fps] [--shm] [--out-png PATH] [--help]")
+        return 0
+    }
+
+    var cfg = if opts.headless {
+        papp.PlatformConfig.headless("hello_2d", 640, 480)
+    } else {
+        papp.PlatformConfig.default("hello_2d", 640, 480)
+    }
+    cfg.window.force_shm = opts.force_shm
+
+    var plat = papp.Platform.create(in cfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: platform init failed: {}", perr.PlatformError.message(in e))))
+        return 1
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = gpu_ren.Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: renderer init failed: {}", rerr.Render2dError.message(move e))))
+        return 3
+    }
+    defer gpu_ren.Renderer2D.destroy(inout ren, in plat.gpu)
+
+    // Create procedural sprite sheet texture and TexturePacker JSON atlas.
+    let sheet_px = build_procedural_sheet()
+    let sheet_tex = gpu_ren.Renderer2D.create_texture_rgba8(
+        inout ren,
+        in plat.gpu,
+        64u32,
+        64u32,
+        Vec.as_slice(sheet_px),
+        pgt.SamplerConfig.nearest_clamp(),
+    ) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: texture upload failed: {}", rerr.Render2dError.message(move e))))
+        return 3
+    }
+
+    let atlas_json = "{\"frames\":{\"emblem.png\":{\"frame\":{\"x\":0,\"y\":0,\"w\":32,\"h\":32},\"rotated\":false,\"trimmed\":false,\"pivot\":{\"x\":0.5,\"y\":0.5}},\"panel.png\":{\"frame\":{\"x\":32,\"y\":0,\"w\":32,\"h\":32},\"rotated\":false,\"trimmed\":false},\"tile.png\":{\"frame\":{\"x\":0,\"y\":32,\"w\":32,\"h\":32},\"rotated\":false,\"trimmed\":false}},\"meta\":{\"size\":{\"w\":64,\"h\":64}}}"
+    var atlas = atl.SpriteAtlas.parse_texture_packer_json(atlas_json, 64u32, 64u32, sheet_tex) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: atlas parse failed: {}", rerr.Render2dError.message(move e))))
+        return 4
+    }
+    let _ = atl.SpriteAtlas.set_nine_slice(inout atlas, "panel", ct.NineSlice.uniform(8.0f32))
+
+    // Create procedural BMFont page texture and parser instance.
+    let (bmf_px, bmf_src) = build_procedural_bmfont()
+    let bmf_tex = gpu_ren.Renderer2D.create_texture_rgba8(
+        inout ren,
+        in plat.gpu,
+        128u32,
+        64u32,
+        Vec.as_slice(bmf_px),
+        pgt.SamplerConfig.nearest_clamp(),
+    ) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: bmfont texture failed: {}", rerr.Render2dError.message(move e))))
+        return 5
+    }
+    var bmf = atl.BmFont.parse_text(String.as_str(bmf_src)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_2d: bmfont parse failed: {}", rerr.Render2dError.message(move e))))
+        return 6
+    }
+    let _ = atl.BmFont.set_page_texture(inout bmf, 0usize, bmf_tex)
+
+    var batch = batch_mod.Batch2D.with_capacity(8192usize, 16384usize, 1024usize)
+    var rendered: u64 = 0u64
+    var t_sec: f32 = 0.0f32
+    let target_frames = if (opts.max_frames == 0u64) and opts.has_out_png and (!papp.Platform.is_wayland(in plat)) { 1u64 } else { opts.max_frames }
+
+    loop {
+        if papp.Platform.should_quit(in plat) {
+            break
+        }
+        if (target_frames > 0u64) and (rendered >= target_frames) {
+            break
+        }
+
+        papp.Platform.poll_events(inout plat) catch |e| {
+            io.eprintln(String.as_str(String.fmt("hello_2d: poll failed: {}", perr.PlatformError.message(in e))))
+            return 7
+        }
+        var quit_req = false
+        loop {
+            match papp.Platform.next_event(inout plat) {
+                .None => { break }
+                .Some(ev) => match ev {
+                    .Quit | .WindowCloseRequested => { quit_req = true }
+                    _ => {}
+                },
+            }
+        }
+        if quit_req or
+            pstate.InputState.is_key_pressed(in plat.input, pinput.KEY_ESCAPE) or
+            pstate.InputState.is_key_pressed(in plat.input, pinput.KEY_Q) {
+            papp.Platform.request_quit(inout plat)
+            break
+        }
+
+        let acq = papp.Platform.begin_frame(inout plat) catch |e| {
+            io.eprintln(String.as_str(String.fmt("hello_2d: begin_frame failed: {}", perr.PlatformError.message(in e))))
+            return 8
+        }
+        match move acq {
+            .Skip => {}
+            .Ready(frame) => {
+                let fw = f32.from(papp.FrameContext.width(in frame))
+                let fh = f32.from(papp.FrameContext.height(in frame))
+                draw_showcase_scene(inout batch, in atlas, in bmf, fw, fh, t_sec)
+                let cam = ct.Camera2D.screen_space(fw, fh)
+                gpu_ren.Renderer2D.set_time(inout ren, t_sec)
+                gpu_ren.Renderer2D.render_to_swapchain(
+                    inout ren,
+                    inout plat,
+                    move frame,
+                    in batch,
+                    in cam,
+                    m2.Color.black(),
+                ) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("hello_2d: render failed: {}", rerr.Render2dError.message(move e))))
+                    return 9
+                }
+                rendered = rendered + 1u64
+                t_sec = t_sec + 0.04f32
+            }
+        }
+    }
+
+    if opts.has_out_png {
+        let w_u32 = u32.trunc(if pwin.Window.width(in plat.window) > 0 { pwin.Window.width(in plat.window) } else { 640 })
+        let h_u32 = u32.trunc(if pwin.Window.height(in plat.window) > 0 { pwin.Window.height(in plat.window) } else { 480 })
+        let rgba = if !papp.Platform.is_wayland(in plat) {
+            papp.Platform.readback_rgba(inout plat) catch |e| {
+                io.eprintln(String.as_str(String.fmt("hello_2d: readback failed: {}", perr.PlatformError.message(in e))))
+                return 10
+            }
+        } else {
+            let rt = gpu_ren.Renderer2D.create_render_target(inout ren, in plat.gpu, w_u32, h_u32) catch |e| {
+                io.eprintln(String.as_str(String.fmt("hello_2d: offscreen target failed: {}", rerr.Render2dError.message(move e))))
+                return 10
+            }
+            let cam = ct.Camera2D.screen_space(f32.from(w_u32), f32.from(h_u32))
+            draw_showcase_scene(inout batch, in atlas, in bmf, f32.from(w_u32), f32.from(h_u32), t_sec)
+            gpu_ren.Renderer2D.render_to_target(inout ren, in plat.gpu, rt, in batch, in cam, m2.Color.black()) catch |e| {
+                gpu_ren.Renderer2D.destroy_render_target(inout ren, in plat.gpu, rt)
+                io.eprintln(String.as_str(String.fmt("hello_2d: offscreen render failed: {}", rerr.Render2dError.message(move e))))
+                return 10
+            }
+            let px_out = gpu_ren.Renderer2D.readback_target_rgba8(inout ren, in plat.gpu, rt) catch |e| {
+                gpu_ren.Renderer2D.destroy_render_target(inout ren, in plat.gpu, rt)
+                io.eprintln(String.as_str(String.fmt("hello_2d: offscreen readback failed: {}", rerr.Render2dError.message(move e))))
+                return 10
+            }
+            gpu_ren.Renderer2D.destroy_render_target(inout ren, in plat.gpu, rt)
+            move px_out
+        }
+        let png = png_enc.encode_png_rgba8(w_u32, h_u32, Vec.as_slice(rgba)) catch |ce| {
+            io.eprintln(String.as_str(String.fmt("hello_2d: png encode failed: {}", cerr.CodecError.message(in ce))))
+            return 11
+        }
+        let out_path = String.as_str(opts.out_png)
+        let tmp_path = String.fmt("{}.tmp", out_path)
+        let tmp_str = String.as_str(tmp_path)
+        fs.write_file(tmp_str, Vec.as_slice(png)) catch |_| {
+            let _ = fs.remove_file(tmp_str) catch |_| {}
+            io.eprintln(String.as_str(String.fmt("hello_2d: failed writing {}", out_path)))
+            return 12
+        }
+        fs.rename(tmp_str, out_path) catch |_| {
+            let _ = fs.remove_file(tmp_str) catch |_| {}
+            io.eprintln(String.as_str(String.fmt("hello_2d: failed renaming {} to {}", tmp_str, out_path)))
+            return 12
+        }
+    }
+
+    if opts.show_fps or (target_frames > 0u64) {
+        let st = ptime.FrameTimer.stats(in plat.timer)
+        let avg_str = fmt_ms_hundredths(st.avg_ms)
+        let p95_str = fmt_ms_hundredths(st.p95_ms)
+        io.println(String.as_str(String.fmt(
+            "hello_2d: backend={} gpu={} frames={} batches={} verts={} fps={} avg_ms={} p95_ms={}",
+            path_label(pwin.Window.present_path(in plat.window)),
+            pgpu.GpuDevice.device_name(in plat.gpu),
+            rendered,
+            batch_mod.Batch2D.batch_count(in batch),
+            batch_mod.Batch2D.vertex_count(in batch),
+            u64.trunc(st.fps),
+            String.as_str(avg_str),
+            String.as_str(p95_str),
+        )))
+    }
+    0
+}

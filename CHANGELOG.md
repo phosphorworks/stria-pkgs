@@ -31,6 +31,9 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-unity`: Pure-Stria SerializedFile v9 to v22+ TypeTree reader and `Texture2D` (via `stria-bcn`), `AudioClip`, `TextAsset`, `Sprite`, and `AssetBundle` extractors.
 - `stria-platform`: Pure-Stria SDL3-style window, `EventQueue`, zero-allocation `InputState`, `FrameTimer`, `FixedStep`, and `AudioEngine` platform shell.
 - `stria-platform`: `SDL_GPU`-style `GpuDevice` with `linear` copy, render, and compute passes, DMA-BUF/`wl_shm`/headless presenters, and `hello_platform` example.
+- `stria-2d`: Pure-Stria NaN-safe 2D math, 48-byte `Vertex2D`, `Camera2D`, TexturePacker JSON atlases, AngelCode BMFont parsers, and skyline `DynamicAtlas`.
+- `stria-2d`: Zero-GC SoA `Batch2D` with transform and scissor stacks, frustum culling, stable sorting, and Analytic, SDF, MSDF, BMFont, and 5x7 fallback text.
+- `stria-2d`: Multi-frame Vulkan `Renderer2D` with five blend modes including `Multiply`, offscreen targets, screen grab, custom material hooks, and `hello_2d`.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

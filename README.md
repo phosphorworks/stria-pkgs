@@ -4,7 +4,7 @@
 # stria-pkgs
 
 This repository provides first-party pure-Stria library packages for XML, Wayland, Vulkan, audio, codecs, fonts,
-BCn textures, LZMA, Unity containers, and SDL3-style platform shells.
+BCn textures, LZMA, Unity containers, SDL3-style platform shells, and 2D rendering.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -21,6 +21,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_lzma` | `stria-lzma/` | Active | Provides pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked compression and decompression. |
 | `stria_unity` | `stria-unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |
 | `stria_platform` | `stria-platform/` | Active | Provides an SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing shell over `stria_wayland`, `stria_vulkan`, and `stria_audio`. |
+| `stria_2d` | `stria-2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
 
 ## Build
 
@@ -47,7 +48,7 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/tools/
 /tmp/stria_vk_scanner --check --out-dir stria-vulkan/src/raw
 ```
 
-Build the standalone Wayland, Vulkan, and platform example binaries:
+Build the standalone Wayland, Vulkan, platform, and 2D example binaries:
 
 ```sh
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/examples/hello_window -o /tmp/hello_window
@@ -55,6 +56,8 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/exampl
 /tmp/hello_vulkan --help
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-platform/examples/hello_platform -o /tmp/hello_platform
 /tmp/hello_platform --help
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-2d/examples/hello_2d -o /tmp/hello_2d
+/tmp/hello_2d --help
 ```
 
 ## Use from an app
@@ -72,12 +75,13 @@ bcn = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-com
 lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-lzma" }
 unity = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-unity" }
 platform = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-platform" }
+stria2d = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-2d" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
 ```
 
-Packages that import `stria_vulkan`, `stria_audio`, or `stria_platform` also declare `allow_ffi_deps` (for example
-`["vulkan", "audio", "platform"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch modules
-(`libvulkan.so.1`, `libpipewire-0.3.so.0`, and ALSA `ioctl` pointers).
+Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, or `stria_2d` also declare `allow_ffi_deps` (for
+example `["vulkan", "audio", "platform"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch
+modules (`libvulkan.so.1`, `libpipewire-0.3.so.0`, and ALSA `ioctl` pointers).
 
 To test against a local sibling checkout, pass `--override` on the command line or use a `path` dependency:
 

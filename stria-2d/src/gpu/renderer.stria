@@ -1,0 +1,2182 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Multi-frame-safe Vulkan 2D renderer built on stria-platform and stria-vulkan:
+// - All built-in 2D materials (sprite, shape, SDF/analytic text, MSDF text) x 5 blend modes
+//   including Multiply, plus extensible custom material pipeline registration
+// - Multi-frame-in-flight ring buffers (UBO, vertex, index, descriptor pool)
+// - Generational TexturePool (RGBA8, R8, PNG via stria-codecs, FontAtlas & DynamicAtlas sync)
+// - Offscreen RenderTarget2D pool with vkCmdCopyImage, screen-grab support, and RGBA8 readback
+// - Direct swapchain rendering with error-safe Platform.cancel_frame cleanup
+
+module gpu/renderer
+
+import atlas/atlas as atl
+import batch/batcher as batch_mod
+import codecs/png/decoder as png_dec
+import core/error as rerr
+import core/math as m2
+import core/types as ct
+import font/atlas/glyph_atlas as glyph_atlas
+import platform/app/platform as papp
+import platform/gpu/device as pgpu
+import platform/gpu/pass as ppass
+import platform/gpu/types as pgt
+import shaders/shaders_2d as sh2d
+import std/core as core
+import std/encoding/bin as bin
+import std/math/scalar as scalar
+import vulkan/commands/recorder as vk_rec
+import vulkan/loader/dispatch as vk_disp
+import vulkan/pipeline/descriptor as vk_desc
+import vulkan/pipeline/pipeline as vk_pipe
+import vulkan/pipeline/shader as vk_sh
+import vulkan/raw/constants as raw_const
+import vulkan/raw/enums as raw_en
+import vulkan/raw/handles as raw_h
+import vulkan/raw/structs as raw_st
+
+pub const MAX_FRAMES_IN_FLIGHT: usize = 2usize
+const MAX_TEXTURE_SLOTS: usize = 4096usize
+const MAX_TARGET_SLOTS: usize = 256usize
+const MAX_CUSTOM_MATERIALS: usize = 128usize
+const INITIAL_VERTEX_BYTES: u64 = 65536u64
+const INITIAL_INDEX_BYTES: u64 = 32768u64
+const INITIAL_DESC_SETS: u32 = 256u32
+const UBO_BUFFER_BYTES: u64 = 256u64
+
+fn color_write_all_2d() -> u32 {
+    raw_en.VK_COLOR_COMPONENT_R_BIT |
+    raw_en.VK_COLOR_COMPONENT_G_BIT |
+    raw_en.VK_COLOR_COMPONENT_B_BIT |
+    raw_en.VK_COLOR_COMPONENT_A_BIT
+}
+
+pub fn blend_state_2d(mode: ct.BlendMode2D) -> raw_st.VkPipelineColorBlendAttachmentState {
+    match mode {
+        .Alpha => raw_st.VkPipelineColorBlendAttachmentState.{
+            blendEnable: raw_const.VK_TRUE,
+            srcColorBlendFactor: raw_en.VK_BLEND_FACTOR_SRC_ALPHA,
+            dstColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            colorBlendOp: raw_en.VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            alphaBlendOp: raw_en.VK_BLEND_OP_ADD,
+            colorWriteMask: color_write_all_2d(),
+        },
+        .PremultipliedAlpha => raw_st.VkPipelineColorBlendAttachmentState.{
+            blendEnable: raw_const.VK_TRUE,
+            srcColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            colorBlendOp: raw_en.VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            alphaBlendOp: raw_en.VK_BLEND_OP_ADD,
+            colorWriteMask: color_write_all_2d(),
+        },
+        .Additive => raw_st.VkPipelineColorBlendAttachmentState.{
+            blendEnable: raw_const.VK_TRUE,
+            srcColorBlendFactor: raw_en.VK_BLEND_FACTOR_SRC_ALPHA,
+            dstColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            colorBlendOp: raw_en.VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            alphaBlendOp: raw_en.VK_BLEND_OP_ADD,
+            colorWriteMask: color_write_all_2d(),
+        },
+        .Multiply => raw_st.VkPipelineColorBlendAttachmentState.{
+            blendEnable: raw_const.VK_TRUE,
+            srcColorBlendFactor: raw_en.VK_BLEND_FACTOR_DST_COLOR,
+            dstColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            colorBlendOp: raw_en.VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            alphaBlendOp: raw_en.VK_BLEND_OP_ADD,
+            colorWriteMask: color_write_all_2d(),
+        },
+        .Opaque => raw_st.VkPipelineColorBlendAttachmentState.{
+            blendEnable: raw_const.VK_FALSE,
+            srcColorBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstColorBlendFactor: raw_en.VK_BLEND_FACTOR_ZERO,
+            colorBlendOp: raw_en.VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: raw_en.VK_BLEND_FACTOR_ZERO,
+            alphaBlendOp: raw_en.VK_BLEND_OP_ADD,
+            colorWriteMask: color_write_all_2d(),
+        },
+    }
+}
+
+fn create_2d_pipeline(
+    in dev: pgpu.GpuDevice,
+    in layout: vk_pipe.PipelineLayout,
+    in vert: vk_sh.ShaderModule,
+    in frag: vk_sh.ShaderModule,
+    color_format: pgt.TextureFormat,
+    blend: ct.BlendMode2D,
+    use_vertex_input: bool,
+) -> vk_pipe.GraphicsPipeline needs Alloc fails rerr.Render2dError {
+    let color_fmts: [i32; 1] = [pgt.TextureFormat.to_vk(color_format)]
+    let blends: [raw_st.VkPipelineColorBlendAttachmentState; 1] = [blend_state_2d(blend)]
+
+    var raw_vb = Vec.[raw_st.VkVertexInputBindingDescription].new()
+    var raw_va = Vec.[raw_st.VkVertexInputAttributeDescription].new()
+    if use_vertex_input {
+        Vec.push(inout raw_vb, raw_st.VkVertexInputBindingDescription.{
+            binding: 0u32,
+            stride: 48u32,
+            inputRate: raw_en.VK_VERTEX_INPUT_RATE_VERTEX,
+        })
+        Vec.push(inout raw_va, raw_st.VkVertexInputAttributeDescription.{
+            location: 0u32,
+            binding: 0u32,
+            format: raw_en.VK_FORMAT_R32G32_SFLOAT,
+            offset: 0u32,
+        })
+        Vec.push(inout raw_va, raw_st.VkVertexInputAttributeDescription.{
+            location: 1u32,
+            binding: 0u32,
+            format: raw_en.VK_FORMAT_R32G32_SFLOAT,
+            offset: 8u32,
+        })
+        Vec.push(inout raw_va, raw_st.VkVertexInputAttributeDescription.{
+            location: 2u32,
+            binding: 0u32,
+            format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT,
+            offset: 16u32,
+        })
+        Vec.push(inout raw_va, raw_st.VkVertexInputAttributeDescription.{
+            location: 3u32,
+            binding: 0u32,
+            format: raw_en.VK_FORMAT_R32G32B32A32_SFLOAT,
+            offset: 32u32,
+        })
+    }
+
+    let handle = vk_disp.DeviceDispatch.create_graphics_pipeline(
+        in dev.vk_device.dispatch,
+        dev.vk_device.handle,
+        layout.handle,
+        vert.handle,
+        "main",
+        frag.handle,
+        "main",
+        Slice.as_view(color_fmts),
+        raw_en.VK_FORMAT_UNDEFINED,
+        Vec.as_slice(raw_vb),
+        Vec.as_slice(raw_va),
+        raw_en.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        raw_en.VK_POLYGON_MODE_FILL,
+        raw_en.VK_CULL_MODE_NONE,
+        raw_en.VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        false,
+        false,
+        raw_en.VK_COMPARE_OP_ALWAYS,
+        Slice.as_view(blends),
+    ) catch |ve| {
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    vk_pipe.GraphicsPipeline.{ handle: handle }
+}
+
+// 5-blend pipeline set for one MaterialId.
+struct MaterialPipelineSet {
+    material_id: ct.MaterialId,
+    pipelines: [vk_pipe.GraphicsPipeline; 5],
+}
+
+fn empty_pipeline_array() -> [vk_pipe.GraphicsPipeline; 5] {
+    [
+        vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+        vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+        vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+        vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+        vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+    ]
+}
+
+fn destroy_pipeline_set(inout ps: MaterialPipelineSet, in dev: pgpu.GpuDevice) {
+    for i in 0usize..ct.BLEND_MODE_COUNT {
+        vk_pipe.GraphicsPipeline.destroy(inout ps.pipelines[i], in dev.vk_device)
+    }
+}
+
+fn create_material_pipeline_set(
+    in dev: pgpu.GpuDevice,
+    in layout: vk_pipe.PipelineLayout,
+    in vert: vk_sh.ShaderModule,
+    in frag: vk_sh.ShaderModule,
+    color_format: pgt.TextureFormat,
+    material_id: ct.MaterialId,
+) -> MaterialPipelineSet needs Alloc fails rerr.Render2dError {
+    let modes: [ct.BlendMode2D; 5] = [
+        ct.BlendMode2D.Alpha,
+        ct.BlendMode2D.PremultipliedAlpha,
+        ct.BlendMode2D.Additive,
+        ct.BlendMode2D.Multiply,
+        ct.BlendMode2D.Opaque,
+    ]
+    var set = MaterialPipelineSet.{
+        material_id: material_id,
+        pipelines: empty_pipeline_array(),
+    }
+    for i in 0usize..ct.BLEND_MODE_COUNT {
+        let gp = create_2d_pipeline(in dev, in layout, in vert, in frag, color_format, modes[i], true) catch |e| {
+            destroy_pipeline_set(inout set, in dev)
+            fail move e
+        }
+        set.pipelines[i] = move gp
+    }
+    move set
+}
+
+// Per-frame-in-flight GPU resource ring slot.
+struct FrameRingSlot {
+    uniform_buf: pgpu.GpuBuffer,
+    vertex_buf: pgpu.GpuBuffer,
+    index_buf: pgpu.GpuBuffer,
+    desc_pool: vk_desc.DescriptorPool,
+    desc_pool_cap: u32,
+}
+
+fn create_desc_pool(in dev: pgpu.GpuDevice, max_sets: u32) -> vk_desc.DescriptorPool needs Alloc fails rerr.Render2dError {
+    let sizes: [vk_desc.DescriptorPoolSizeDesc; 2] = [
+        vk_desc.DescriptorPoolSizeDesc.{
+            descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: max_sets,
+        },
+        vk_desc.DescriptorPoolSizeDesc.{
+            descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: max_sets,
+        },
+    ]
+    let pool = vk_desc.DescriptorPool.create(in dev.vk_device, max_sets, Slice.as_view(sizes), false) catch |ve| {
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    move pool
+}
+
+fn create_ring_slot(in dev: pgpu.GpuDevice) -> FrameRingSlot needs Alloc fails rerr.Render2dError {
+    var ubo = pgpu.GpuDevice.create_buffer(in dev, UBO_BUFFER_BYTES, pgt.BufferUsage.uniform(), true) catch |pe| {
+        fail rerr.Render2dError.from_platform(pe)
+    }
+    var vbuf = pgpu.GpuDevice.create_buffer(in dev, INITIAL_VERTEX_BYTES, pgt.BufferUsage.vertex(), true) catch |pe| {
+        pgpu.GpuBuffer.destroy(inout ubo, in dev)
+        fail rerr.Render2dError.from_platform(pe)
+    }
+    var ibuf = pgpu.GpuDevice.create_buffer(in dev, INITIAL_INDEX_BYTES, pgt.BufferUsage.index(), true) catch |pe| {
+        pgpu.GpuBuffer.destroy(inout vbuf, in dev)
+        pgpu.GpuBuffer.destroy(inout ubo, in dev)
+        fail rerr.Render2dError.from_platform(pe)
+    }
+    let dpool = create_desc_pool(in dev, INITIAL_DESC_SETS) catch |e| {
+        pgpu.GpuBuffer.destroy(inout ibuf, in dev)
+        pgpu.GpuBuffer.destroy(inout vbuf, in dev)
+        pgpu.GpuBuffer.destroy(inout ubo, in dev)
+        fail move e
+    }
+    FrameRingSlot.{
+        uniform_buf: move ubo,
+        vertex_buf: move vbuf,
+        index_buf: move ibuf,
+        desc_pool: move dpool,
+        desc_pool_cap: INITIAL_DESC_SETS,
+    }
+}
+
+fn destroy_ring_slot(inout slot: FrameRingSlot, in dev: pgpu.GpuDevice) {
+    vk_desc.DescriptorPool.destroy(inout slot.desc_pool, in dev.vk_device)
+    pgpu.GpuBuffer.destroy(inout slot.index_buf, in dev)
+    pgpu.GpuBuffer.destroy(inout slot.vertex_buf, in dev)
+    pgpu.GpuBuffer.destroy(inout slot.uniform_buf, in dev)
+    slot.desc_pool_cap = 0u32
+}
+
+struct TextureSlot {
+    alive: bool,
+    generation: u32,
+    texture: Option[pgpu.GpuTexture],
+    sampler: Option[pgpu.GpuTextureSampler],
+    width: u32,
+    height: u32,
+    format: pgt.TextureFormat,
+}
+
+fn empty_texture_slot(gen: u32) -> TextureSlot {
+    TextureSlot.{
+        alive: false,
+        generation: gen,
+        texture: .None,
+        sampler: .None,
+        width: 0u32,
+        height: 0u32,
+        format: pgt.TextureFormat.Rgba8Unorm,
+    }
+}
+
+fn destroy_texture_slot(inout slot: TextureSlot, in dev: pgpu.GpuDevice) {
+    let s_opt = core.replace(inout slot.sampler, Option.[pgpu.GpuTextureSampler].None)
+    match move s_opt {
+        .Some(s_in) => {
+            var s = move s_in
+            pgpu.GpuTextureSampler.destroy(inout s, in dev)
+        }
+        .None => {}
+    }
+    let t_opt = core.replace(inout slot.texture, Option.[pgpu.GpuTexture].None)
+    match move t_opt {
+        .Some(t_in) => {
+            var t = move t_in
+            pgpu.GpuTexture.destroy(inout t, in dev)
+        }
+        .None => {}
+    }
+    slot.alive = false
+    slot.width = 0u32
+    slot.height = 0u32
+}
+
+struct RenderTargetSlot {
+    alive: bool,
+    generation: u32,
+    texture: Option[pgpu.GpuTexture],
+    sampler: Option[pgpu.GpuTextureSampler],
+    width: u32,
+    height: u32,
+    format: pgt.TextureFormat,
+}
+
+fn empty_target_slot(gen: u32) -> RenderTargetSlot {
+    RenderTargetSlot.{
+        alive: false,
+        generation: gen,
+        texture: .None,
+        sampler: .None,
+        width: 0u32,
+        height: 0u32,
+        format: pgt.TextureFormat.Rgba8Unorm,
+    }
+}
+
+fn destroy_target_slot(inout slot: RenderTargetSlot, in dev: pgpu.GpuDevice) {
+    let s_opt = core.replace(inout slot.sampler, Option.[pgpu.GpuTextureSampler].None)
+    match move s_opt {
+        .Some(s_in) => {
+            var s = move s_in
+            pgpu.GpuTextureSampler.destroy(inout s, in dev)
+        }
+        .None => {}
+    }
+    let t_opt = core.replace(inout slot.texture, Option.[pgpu.GpuTexture].None)
+    match move t_opt {
+        .Some(t_in) => {
+            var t = move t_in
+            pgpu.GpuTexture.destroy(inout t, in dev)
+        }
+        .None => {}
+    }
+    slot.alive = false
+    slot.width = 0u32
+    slot.height = 0u32
+}
+
+fn next_pow2_u64_min(v: u64, min_val: u64) -> u64 {
+    var cur = if min_val < 256u64 { 256u64 } else { min_val }
+    loop {
+        if (cur >= v) or (cur >= (1u64 << 30u64)) {
+            break
+        }
+        cur = cur << 1u64
+    }
+    if cur < v { v } else { cur }
+}
+
+fn bump_generation(g: u32) -> u32 {
+    let nxt = g +% 1u32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+fn clamp_scissor_rect(r: m2.Rect, target_w: u32, target_h: u32) -> Option[pgt.ScissorRect] {
+    let nr = m2.Rect.normalized(r)
+    if (nr.w <= 0.0f32) or (nr.h <= 0.0f32) {
+        return .None
+    }
+    let x0_f = m2.clamp_f32(scalar.floor_f32(nr.x), 0.0f32, f32.from(target_w))
+    let y0_f = m2.clamp_f32(scalar.floor_f32(nr.y), 0.0f32, f32.from(target_h))
+    let x1_f = m2.clamp_f32(scalar.ceil_f32(nr.x + nr.w), 0.0f32, f32.from(target_w))
+    let y1_f = m2.clamp_f32(scalar.ceil_f32(nr.y + nr.h), 0.0f32, f32.from(target_h))
+    let x0 = i32.trunc(x0_f)
+    let y0 = i32.trunc(y0_f)
+    let x1 = i32.trunc(x1_f)
+    let y1 = i32.trunc(y1_f)
+    if (x1 <= x0) or (y1 <= y0) {
+        return .None
+    }
+    .Some(pgt.ScissorRect.{
+        x: x0,
+        y: y0,
+        width: u32.trunc(x1 - x0),
+        height: u32.trunc(y1 - y0),
+    })
+}
+
+fn is_bgra_format(fmt: pgt.TextureFormat) -> bool {
+    match fmt {
+        .Bgra8Unorm | .Bgra8Srgb => true,
+        _ => false,
+    }
+}
+
+pub struct Renderer2D {
+    color_format: pgt.TextureFormat,
+    desc_layout: vk_desc.DescriptorSetLayout,
+    pipe_layout: vk_pipe.PipelineLayout,
+
+    // Shared built-in shaders.
+    sh_vert_2d: vk_sh.ShaderModule,
+    sh_frag_sprite: vk_sh.ShaderModule,
+    sh_frag_shape: vk_sh.ShaderModule,
+    sh_frag_sdf: vk_sh.ShaderModule,
+    sh_frag_msdf: vk_sh.ShaderModule,
+    sh_vert_blit: vk_sh.ShaderModule,
+    sh_frag_blit: vk_sh.ShaderModule,
+
+    // Built-in material pipelines (indices 0..3 = SPRITE, SHAPE, SDF_TEXT, MSDF_TEXT) + blit.
+    builtin_materials: Vec[MaterialPipelineSet],
+    blit_pipeline: vk_pipe.GraphicsPipeline,
+    custom_materials: Vec[MaterialPipelineSet],
+
+    // Multi-frame-in-flight resource ring:
+    // indices 0..swapchain_ring_len-1 are indexed by frame.target.slot_index for swapchain frames;
+    // index swapchain_ring_len is a dedicated synchronous slot exclusively for render_to_target.
+    ring: Vec[FrameRingSlot],
+    swapchain_ring_len: usize,
+
+    // Generational pools.
+    textures: Vec[TextureSlot],
+    free_tex_indices: Vec[u32],
+    white_texture: ct.TextureHandle,
+
+    targets: Vec[RenderTargetSlot],
+    free_target_indices: Vec[u32],
+
+    // Lazily allocated offscreen screen-grab texture for needs_screen_grab batches.
+    grab_tex: Option[pgpu.GpuTexture],
+    grab_sampler: Option[pgpu.GpuTextureSampler],
+
+    // Reusable CPU staging scratch buffers (zero steady-state allocations).
+    ubo_bytes: sh2d.Uniforms2dBytes,
+    vert_bytes: Vec[u8],
+    idx_bytes: Vec[u8],
+    rgba_expand_scratch: Vec[u8],
+    batch_sets: Vec[vk_desc.DescriptorSet],
+    time_sec: f32,
+}
+
+impl Renderer2D {
+    pub fn create(in dev: pgpu.GpuDevice, color_format: pgt.TextureFormat) -> Renderer2D needs Alloc fails rerr.Render2dError {
+        let bindings: [vk_desc.DescriptorBindingDesc; 2] = [
+            vk_desc.DescriptorBindingDesc.uniform_buffer(0u32, raw_en.VK_SHADER_STAGE_ALL_GRAPHICS),
+            vk_desc.DescriptorBindingDesc.combined_image_sampler(1u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+        ]
+        var desc_layout = vk_desc.DescriptorSetLayout.create(in dev.vk_device, Slice.as_view(bindings)) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let empty_pc = Vec.[vk_pipe.PushConstantRange].new()
+        var pipe_layout = vk_pipe.PipelineLayout.create_single_set(in dev.vk_device, in desc_layout, Vec.as_slice(empty_pc)) catch |ve| {
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var sh_v2d = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_vert_2d()) catch |ve| {
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_fspr = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_frag_sprite_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_fshp = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_frag_shape_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_fspr, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_fsdf = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_frag_sdf_text_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_fshp, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fspr, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_fmsdf = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_frag_msdf_text_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_fsdf, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fshp, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fspr, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_vblit = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_vert_blit_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_fmsdf, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fsdf, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fshp, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fspr, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var sh_fblit = vk_sh.ShaderModule.from_spirv(in dev.vk_device, sh2d.spirv_frag_blit_2d()) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout sh_vblit, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fmsdf, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fsdf, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fshp, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_fspr, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout sh_v2d, in dev.vk_device)
+            vk_pipe.PipelineLayout.destroy(inout pipe_layout, in dev.vk_device)
+            vk_desc.DescriptorSetLayout.destroy(inout desc_layout, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        // Assemble Renderer2D early so any subsequent failure can invoke Renderer2D.destroy cleanly.
+        var r = Renderer2D.{
+            color_format: color_format,
+            desc_layout: move desc_layout,
+            pipe_layout: move pipe_layout,
+            sh_vert_2d: move sh_v2d,
+            sh_frag_sprite: move sh_fspr,
+            sh_frag_shape: move sh_fshp,
+            sh_frag_sdf: move sh_fsdf,
+            sh_frag_msdf: move sh_fmsdf,
+            sh_vert_blit: move sh_vblit,
+            sh_frag_blit: move sh_fblit,
+            builtin_materials: Vec.[MaterialPipelineSet].with_capacity(4usize),
+            blit_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            custom_materials: Vec.[MaterialPipelineSet].new(),
+            ring: Vec.[FrameRingSlot].with_capacity(5usize),
+            swapchain_ring_len: 0usize,
+            textures: Vec.[TextureSlot].with_capacity(32usize),
+            free_tex_indices: Vec.[u32].new(),
+            white_texture: ct.TextureHandle.invalid(),
+            targets: Vec.[RenderTargetSlot].with_capacity(8usize),
+            free_target_indices: Vec.[u32].new(),
+            grab_tex: .None,
+            grab_sampler: .None,
+            ubo_bytes: sh2d.Uniforms2dBytes.{ ..zeroed },
+            vert_bytes: Vec.[u8].with_capacity(usize.trunc(INITIAL_VERTEX_BYTES)),
+            idx_bytes: Vec.[u8].with_capacity(usize.trunc(INITIAL_INDEX_BYTES)),
+            rgba_expand_scratch: Vec.[u8].new(),
+            batch_sets: Vec.[vk_desc.DescriptorSet].with_capacity(64usize),
+            time_sec: 0.0f32,
+        }
+
+        // Compile built-in material pipeline sets (0=sprite, 1=shape, 2=sdf, 3=msdf) and blit pipeline.
+        let p_spr = create_material_pipeline_set(in dev, in r.pipe_layout, in r.sh_vert_2d, in r.sh_frag_sprite, color_format, ct.MATERIAL_SPRITE) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        Vec.push(inout r.builtin_materials, move p_spr)
+
+        let p_shp = create_material_pipeline_set(in dev, in r.pipe_layout, in r.sh_vert_2d, in r.sh_frag_shape, color_format, ct.MATERIAL_SHAPE) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        Vec.push(inout r.builtin_materials, move p_shp)
+
+        let p_sdf = create_material_pipeline_set(in dev, in r.pipe_layout, in r.sh_vert_2d, in r.sh_frag_sdf, color_format, ct.MATERIAL_SDF_TEXT) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        Vec.push(inout r.builtin_materials, move p_sdf)
+
+        let p_msdf = create_material_pipeline_set(in dev, in r.pipe_layout, in r.sh_vert_2d, in r.sh_frag_msdf, color_format, ct.MATERIAL_MSDF_TEXT) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        Vec.push(inout r.builtin_materials, move p_msdf)
+
+        let bp = create_2d_pipeline(in dev, in r.pipe_layout, in r.sh_vert_blit, in r.sh_frag_blit, color_format, ct.BlendMode2D.Opaque, false) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        r.blit_pipeline = move bp
+
+        // Allocate swapchain_ring_len swapchain slots + 1 dedicated synchronous offscreen slot.
+        let ring_count = if usize.from(dev.max_frames_in_flight) > MAX_FRAMES_IN_FLIGHT {
+            usize.from(dev.max_frames_in_flight)
+        } else {
+            MAX_FRAMES_IN_FLIGHT
+        }
+        for _ in 0usize..(ring_count + 1usize) {
+            let slot = create_ring_slot(in dev) catch |e| {
+                Renderer2D.destroy(inout r, in dev)
+                fail move e
+            }
+            Vec.push(inout r.ring, move slot)
+        }
+        r.swapchain_ring_len = ring_count
+
+        // Reserve slot 0 as invalid in both generational pools.
+        Vec.push(inout r.textures, empty_texture_slot(0u32))
+        Vec.push(inout r.targets, empty_target_slot(0u32))
+
+        // Create built-in 1x1 white fallback texture at slot 1.
+        let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+        let wt = Renderer2D.create_texture_rgba8(inout r, in dev, 1u32, 1u32, Slice.as_view(white_px), pgt.SamplerConfig.nearest_clamp()) catch |e| {
+            Renderer2D.destroy(inout r, in dev)
+            fail move e
+        }
+        r.white_texture = wt
+        move r
+    }
+
+    pub fn color_format(in self: Renderer2D) -> pgt.TextureFormat {
+        self.color_format
+    }
+
+    pub fn white_texture(in self: Renderer2D) -> ct.TextureHandle {
+        self.white_texture
+    }
+
+    pub fn set_time(inout self: Renderer2D, time_sec: f32) {
+        self.time_sec = m2.sanitize_f32(time_sec, 0.0f32)
+    }
+
+    // ---- Custom material registration ----
+
+    pub fn register_custom_material(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        material_id: ct.MaterialId,
+        vert_spirv: view [u32],
+        frag_spirv: view [u32],
+    ) needs Alloc fails rerr.Render2dError {
+        if material_id < ct.MATERIAL_CUSTOM_BASE {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        var existing_idx = Vec.len(self.custom_materials)
+        for i in 0usize..Vec.len(self.custom_materials) {
+            if self.custom_materials[i].material_id == material_id {
+                existing_idx = i
+                break
+            }
+        }
+        if (existing_idx >= Vec.len(self.custom_materials)) and (Vec.len(self.custom_materials) >= MAX_CUSTOM_MATERIALS) {
+            fail rerr.Render2dError.PoolFull
+        }
+
+        var vsh = vk_sh.ShaderModule.from_spirv(in dev.vk_device, vert_spirv) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var fsh = vk_sh.ShaderModule.from_spirv(in dev.vk_device, frag_spirv) catch |ve| {
+            vk_sh.ShaderModule.destroy(inout vsh, in dev.vk_device)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let pset = create_material_pipeline_set(in dev, in self.pipe_layout, in vsh, in fsh, self.color_format, material_id) catch |e| {
+            vk_sh.ShaderModule.destroy(inout fsh, in dev.vk_device)
+            vk_sh.ShaderModule.destroy(inout vsh, in dev.vk_device)
+            fail move e
+        }
+        vk_sh.ShaderModule.destroy(inout fsh, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout vsh, in dev.vk_device)
+
+        if existing_idx < Vec.len(self.custom_materials) {
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            destroy_pipeline_set(inout self.custom_materials[existing_idx], in dev)
+            self.custom_materials[existing_idx] = move pset
+        } else {
+            Vec.push(inout self.custom_materials, move pset)
+        }
+    }
+
+    pub fn register_custom_fragment_material(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        material_id: ct.MaterialId,
+        frag_spirv: view [u32],
+    ) needs Alloc fails rerr.Render2dError {
+        Renderer2D.register_custom_material(inout self, in dev, material_id, sh2d.spirv_vert_2d(), frag_spirv)?
+    }
+
+    // ---- TexturePool operations ----
+
+    fn upload_pixels_to_texture(
+        in dev: pgpu.GpuDevice,
+        inout tex: pgpu.GpuTexture,
+        pixels: view [u8],
+    ) needs Alloc fails rerr.Render2dError {
+        let req = match pgt.TextureFormat.checked_image_byte_size(tex.format, tex.width, tex.height) {
+            .Some(sz) => sz,
+            .None => fail rerr.Render2dError.LimitExceeded,
+        }
+        if u64.from(Slice.len(pixels)) < req {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        var xfer = pgpu.GpuDevice.create_transfer_buffer(in dev, req) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        defer pgpu.TransferBuffer.destroy(inout xfer, in dev)
+
+        pgpu.TransferBuffer.write_bytes(inout xfer, in dev, 0u64, Slice.sub(pixels, 0usize, usize.trunc(req))) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        let orig_layout = tex.current_layout
+        let cmd0 = ppass.GpuCommandBuffer.begin(in dev) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        let cp = ppass.GpuCommandBuffer.begin_copy_pass(move cmd0)
+        ppass.CopyPass.upload_to_texture(in cp, in xfer, inout tex) catch |pe| {
+            let cmd_err = ppass.CopyPass.end(move cp)
+            ppass.GpuCommandBuffer.discard(move cmd_err)
+            tex.current_layout = orig_layout
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        let cmd1 = ppass.CopyPass.end(move cp)
+        ppass.GpuCommandBuffer.submit_and_wait(move cmd1, in dev) catch |pe| {
+            tex.current_layout = orig_layout
+            fail rerr.Render2dError.from_platform(pe)
+        }
+    }
+
+    fn create_texture_internal(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+        format: pgt.TextureFormat,
+        pixels: view [u8],
+        sampler_cfg: pgt.SamplerConfig,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        let max_dim = pgpu.GpuDevice.limits(in dev).max_texture_2d_dim
+        if (width == 0u32) or (height == 0u32) or (width > max_dim) or (height > max_dim) {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        var tex = pgpu.GpuDevice.create_texture(in dev, width, height, format, pgt.TextureUsage.sampled_upload()) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        Renderer2D.upload_pixels_to_texture(in dev, inout tex, pixels) catch |e| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail move e
+        }
+        let samp = pgpu.GpuDevice.create_sampler(in dev, sampler_cfg) catch |pe| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+
+        var slot_idx: usize = 0usize
+        match Vec.pop(inout self.free_tex_indices) {
+            .Some(reused) => {
+                slot_idx = usize.from(reused)
+            }
+            .None => {
+                if Vec.len(self.textures) >= MAX_TEXTURE_SLOTS {
+                    var s_tmp = move samp
+                    pgpu.GpuTextureSampler.destroy(inout s_tmp, in dev)
+                    pgpu.GpuTexture.destroy(inout tex, in dev)
+                    fail rerr.Render2dError.PoolFull
+                }
+                slot_idx = Vec.len(self.textures)
+                Vec.push(inout self.textures, empty_texture_slot(1u32))
+            }
+        }
+        let gen = if self.textures[slot_idx].generation == 0u32 { 1u32 } else { self.textures[slot_idx].generation }
+        self.textures[slot_idx].alive = true
+        self.textures[slot_idx].generation = gen
+        self.textures[slot_idx].texture = .Some(move tex)
+        self.textures[slot_idx].sampler = .Some(move samp)
+        self.textures[slot_idx].width = width
+        self.textures[slot_idx].height = height
+        self.textures[slot_idx].format = format
+        ct.TextureHandle.{ index: u32.trunc(slot_idx), generation: gen }
+    }
+
+    pub fn create_texture_rgba8(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+        pixels: view [u8],
+        sampler_cfg: pgt.SamplerConfig,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        Renderer2D.create_texture_internal(inout self, in dev, width, height, pgt.TextureFormat.Rgba8Unorm, pixels, sampler_cfg)?
+    }
+
+    pub fn create_texture_r8(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+        pixels: view [u8],
+        sampler_cfg: pgt.SamplerConfig,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        Renderer2D.create_texture_internal(inout self, in dev, width, height, pgt.TextureFormat.R8Unorm, pixels, sampler_cfg)?
+    }
+
+    pub fn create_texture_from_png(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        png_bytes: view [u8],
+        sampler_cfg: pgt.SamplerConfig,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        let img = png_dec.decode_png_rgba8(png_bytes) catch |ce| {
+            fail rerr.Render2dError.from_codec(ce)
+        }
+        Renderer2D.create_texture_rgba8(inout self, in dev, img.width, img.height, Vec.as_slice(img.pixels), sampler_cfg)?
+    }
+
+    fn resolve_texture_slot(in self: Renderer2D, handle: ct.TextureHandle) -> Option[usize] {
+        if !ct.TextureHandle.is_valid(handle) {
+            return .None
+        }
+        let idx = usize.from(handle.index)
+        if idx >= Vec.len(self.textures) {
+            return .None
+        }
+        if (!self.textures[idx].alive) or (self.textures[idx].generation != handle.generation) {
+            return .None
+        }
+        .Some(idx)
+    }
+
+    pub fn texture_dimensions(in self: Renderer2D, handle: ct.TextureHandle) -> Option[(u32, u32)] {
+        match Renderer2D.resolve_texture_slot(in self, handle) {
+            .Some(idx) => .Some((self.textures[idx].width, self.textures[idx].height)),
+            .None => .None,
+        }
+    }
+
+    pub fn texture_layout(inout self: Renderer2D, handle: ct.TextureHandle) -> Option[i32] {
+        let idx = match Renderer2D.resolve_texture_slot(in self, handle) {
+            .Some(i) => i,
+            .None => { return .None }
+        }
+        let t_opt = core.replace(inout self.textures[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t) => {
+                let lay = t.current_layout
+                self.textures[idx].texture = .Some(move t)
+                .Some(lay)
+            }
+            .None => .None,
+        }
+    }
+
+    pub fn target_layout(inout self: Renderer2D, target: ct.RenderTargetHandle) -> Option[i32] {
+        let idx = match Renderer2D.resolve_target_slot(in self, target) {
+            .Some(i) => i,
+            .None => { return .None }
+        }
+        let t_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t) => {
+                let lay = t.current_layout
+                self.targets[idx].texture = .Some(move t)
+                .Some(lay)
+            }
+            .None => .None,
+        }
+    }
+
+    pub fn update_texture_rgba8(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        handle: ct.TextureHandle,
+        pixels: view [u8],
+    ) needs Alloc fails rerr.Render2dError {
+        let idx = match Renderer2D.resolve_texture_slot(in self, handle) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        match self.textures[idx].format {
+            .Rgba8Unorm | .Rgba8Srgb => {}
+            _ => fail rerr.Render2dError.InvalidDimension,
+        }
+        let t_opt = core.replace(inout self.textures[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                Renderer2D.upload_pixels_to_texture(in dev, inout t, pixels) catch |e| {
+                    self.textures[idx].texture = .Some(move t)
+                    fail move e
+                }
+                self.textures[idx].texture = .Some(move t)
+            }
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+    }
+
+    pub fn update_texture_r8(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        handle: ct.TextureHandle,
+        pixels: view [u8],
+    ) needs Alloc fails rerr.Render2dError {
+        let idx = match Renderer2D.resolve_texture_slot(in self, handle) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        match self.textures[idx].format {
+            .R8Unorm => {}
+            _ => fail rerr.Render2dError.InvalidDimension,
+        }
+        let t_opt = core.replace(inout self.textures[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                Renderer2D.upload_pixels_to_texture(in dev, inout t, pixels) catch |e| {
+                    self.textures[idx].texture = .Some(move t)
+                    fail move e
+                }
+                self.textures[idx].texture = .Some(move t)
+            }
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+    }
+
+    // Uploads dirty FontAtlas pixels to GPU, recreating texture if dimensions grew.
+    // Preserves FontAtlas's dirty flag whenever any GPU operation fails.
+    pub fn sync_font_atlas(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        inout atlas: glyph_atlas.FontAtlas,
+        existing: ct.TextureHandle,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        let aw = glyph_atlas.FontAtlas.width(in atlas)
+        let ah = glyph_atlas.FontAtlas.height(in atlas)
+        let fmt = glyph_atlas.FontAtlas.format(in atlas)
+        let need_rgba = match fmt {
+            .MsdfRgb8 => true,
+            _ => false,
+        }
+        let dirty = glyph_atlas.FontAtlas.dirty_rect(in atlas).dirty
+        let existing_valid = match Renderer2D.resolve_texture_slot(in self, existing) {
+            .Some(idx) => {
+                let same_dims = (self.textures[idx].width == aw) and (self.textures[idx].height == ah)
+                let same_fmt = if need_rgba {
+                    match self.textures[idx].format { .Rgba8Unorm => true, _ => false }
+                } else {
+                    match self.textures[idx].format { .R8Unorm => true, _ => false }
+                }
+                same_dims and same_fmt
+            }
+            .None => false,
+        }
+        if existing_valid and (!dirty) {
+            return existing
+        }
+
+        if need_rgba {
+            let px_count = usize.from(aw) * usize.from(ah)
+            Vec.clear(inout self.rgba_expand_scratch)
+            Vec.reserve(inout self.rgba_expand_scratch, px_count * 4usize)
+            let src = Vec.as_slice(atlas.pixels)
+            for p in 0usize..px_count {
+                let s = p * 3usize
+                Vec.push(inout self.rgba_expand_scratch, src[s])
+                Vec.push(inout self.rgba_expand_scratch, src[s + 1usize])
+                Vec.push(inout self.rgba_expand_scratch, src[s + 2usize])
+                Vec.push(inout self.rgba_expand_scratch, 255u8)
+            }
+            let rgba_buf = core.replace(inout self.rgba_expand_scratch, Vec.[u8].new())
+            if existing_valid {
+                Renderer2D.update_texture_rgba8(inout self, in dev, existing, Vec.as_slice(rgba_buf)) catch |e| {
+                    self.rgba_expand_scratch = move rgba_buf
+                    fail move e
+                }
+                self.rgba_expand_scratch = move rgba_buf
+                let _ = glyph_atlas.FontAtlas.take_dirty_rect(inout atlas)
+                return existing
+            }
+            let fresh = Renderer2D.create_texture_rgba8(
+                inout self,
+                in dev,
+                aw,
+                ah,
+                Vec.as_slice(rgba_buf),
+                pgt.SamplerConfig.linear_clamp(),
+            ) catch |e| {
+                self.rgba_expand_scratch = move rgba_buf
+                fail move e
+            }
+            self.rgba_expand_scratch = move rgba_buf
+            if ct.TextureHandle.is_valid(existing) {
+                Renderer2D.destroy_texture(inout self, in dev, existing)
+            }
+            let _ = glyph_atlas.FontAtlas.take_dirty_rect(inout atlas)
+            return fresh
+        }
+
+        let src_r8 = Vec.as_slice(atlas.pixels)
+        if existing_valid {
+            Renderer2D.update_texture_r8(inout self, in dev, existing, src_r8)?
+            let _ = glyph_atlas.FontAtlas.take_dirty_rect(inout atlas)
+            return existing
+        }
+        let fresh = Renderer2D.create_texture_r8(inout self, in dev, aw, ah, src_r8, pgt.SamplerConfig.linear_clamp())?
+        if ct.TextureHandle.is_valid(existing) {
+            Renderer2D.destroy_texture(inout self, in dev, existing)
+        }
+        let _ = glyph_atlas.FontAtlas.take_dirty_rect(inout atlas)
+        fresh
+    }
+
+    // Uploads dirty DynamicAtlas RGBA8 pixels to GPU, preserving dirty state on error.
+    pub fn sync_dynamic_atlas(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        inout dyn_atlas: atl.DynamicAtlas,
+        sampler_cfg: pgt.SamplerConfig,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        let existing = atl.DynamicAtlas.texture(in dyn_atlas)
+        let aw = atl.DynamicAtlas.width(in dyn_atlas)
+        let ah = atl.DynamicAtlas.height(in dyn_atlas)
+        let dirty = atl.DynamicAtlas.dirty_rect(in dyn_atlas).dirty
+        let existing_valid = match Renderer2D.resolve_texture_slot(in self, existing) {
+            .Some(idx) => (self.textures[idx].width == aw) and (self.textures[idx].height == ah),
+            .None => false,
+        }
+        if existing_valid and (!dirty) {
+            return existing
+        }
+        let px = atl.DynamicAtlas.pixels_slice(in dyn_atlas)
+        if existing_valid {
+            Renderer2D.update_texture_rgba8(inout self, in dev, existing, px)?
+            let _ = atl.DynamicAtlas.take_dirty_rect(inout dyn_atlas)
+            return existing
+        }
+        let fresh = Renderer2D.create_texture_rgba8(inout self, in dev, aw, ah, px, sampler_cfg)?
+        if ct.TextureHandle.is_valid(existing) {
+            Renderer2D.destroy_texture(inout self, in dev, existing)
+        }
+        atl.DynamicAtlas.set_texture(inout dyn_atlas, fresh)
+        let _ = atl.DynamicAtlas.take_dirty_rect(inout dyn_atlas)
+        fresh
+    }
+
+    pub fn destroy_texture(inout self: Renderer2D, in dev: pgpu.GpuDevice, handle: ct.TextureHandle) needs Alloc {
+        if ct.TextureHandle.eq(handle, self.white_texture) {
+            return
+        }
+        let idx = match Renderer2D.resolve_texture_slot(in self, handle) {
+            .Some(i) => i,
+            .None => { return }
+        }
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+        destroy_texture_slot(inout self.textures[idx], in dev)
+        self.textures[idx].generation = bump_generation(self.textures[idx].generation)
+        Vec.push(inout self.free_tex_indices, u32.trunc(idx))
+    }
+
+    // ---- Offscreen RenderTarget2D pool ----
+
+    pub fn create_render_target(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        width: u32,
+        height: u32,
+    ) -> ct.RenderTargetHandle needs Alloc fails rerr.Render2dError {
+        let max_dim = pgpu.GpuDevice.limits(in dev).max_texture_2d_dim
+        if (width == 0u32) or (height == 0u32) or (width > max_dim) or (height > max_dim) {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        var tex = pgpu.GpuDevice.create_texture(in dev, width, height, self.color_format, pgt.TextureUsage.color_target()) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        let samp = pgpu.GpuDevice.create_sampler(in dev, pgt.SamplerConfig.linear_clamp()) catch |pe| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+
+        var slot_idx: usize = 0usize
+        match Vec.pop(inout self.free_target_indices) {
+            .Some(reused) => {
+                slot_idx = usize.from(reused)
+            }
+            .None => {
+                if Vec.len(self.targets) >= MAX_TARGET_SLOTS {
+                    var s_tmp = move samp
+                    pgpu.GpuTextureSampler.destroy(inout s_tmp, in dev)
+                    pgpu.GpuTexture.destroy(inout tex, in dev)
+                    fail rerr.Render2dError.PoolFull
+                }
+                slot_idx = Vec.len(self.targets)
+                Vec.push(inout self.targets, empty_target_slot(1u32))
+            }
+        }
+        let gen = if self.targets[slot_idx].generation == 0u32 { 1u32 } else { self.targets[slot_idx].generation }
+        self.targets[slot_idx].alive = true
+        self.targets[slot_idx].generation = gen
+        self.targets[slot_idx].texture = .Some(move tex)
+        self.targets[slot_idx].sampler = .Some(move samp)
+        self.targets[slot_idx].width = width
+        self.targets[slot_idx].height = height
+        self.targets[slot_idx].format = self.color_format
+        ct.RenderTargetHandle.{ index: u32.trunc(slot_idx), generation: gen }
+    }
+
+    fn resolve_target_slot(in self: Renderer2D, target: ct.RenderTargetHandle) -> Option[usize] {
+        if !ct.RenderTargetHandle.is_valid(target) {
+            return .None
+        }
+        let idx = usize.from(target.index)
+        if idx >= Vec.len(self.targets) {
+            return .None
+        }
+        if (!self.targets[idx].alive) or (self.targets[idx].generation != target.generation) {
+            return .None
+        }
+        .Some(idx)
+    }
+
+    pub fn destroy_render_target(inout self: Renderer2D, in dev: pgpu.GpuDevice, target: ct.RenderTargetHandle) needs Alloc {
+        let idx = match Renderer2D.resolve_target_slot(in self, target) {
+            .Some(i) => i,
+            .None => { return }
+        }
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+        destroy_target_slot(inout self.targets[idx], in dev)
+        self.targets[idx].generation = bump_generation(self.targets[idx].generation)
+        Vec.push(inout self.free_target_indices, u32.trunc(idx))
+    }
+
+    // Copies one offscreen render target into another of identical dimensions via vkCmdCopyImage.
+    pub fn copy_target(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        src: ct.RenderTargetHandle,
+        dst: ct.RenderTargetHandle,
+    ) fails rerr.Render2dError {
+        let si = match Renderer2D.resolve_target_slot(in self, src) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        let di = match Renderer2D.resolve_target_slot(in self, dst) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        if si == di {
+            return
+        }
+        let sw = self.targets[si].width
+        let sh = self.targets[si].height
+        if (sw != self.targets[di].width) or (sh != self.targets[di].height) {
+            fail rerr.Render2dError.InvalidDimension
+        }
+
+        let s_opt = core.replace(inout self.targets[si].texture, Option.[pgpu.GpuTexture].None)
+        let d_opt = core.replace(inout self.targets[di].texture, Option.[pgpu.GpuTexture].None)
+        match (move s_opt, move d_opt) {
+            (.Some(st_in), .Some(dt_in)) => {
+                var st = move st_in
+                var dt = move dt_in
+                let s_orig_layout = st.current_layout
+                let d_orig_layout = dt.current_layout
+                let cmd = ppass.GpuCommandBuffer.begin(in dev) catch |pe| {
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.transition_texture(in cmd, inout st, raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd)
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.transition_texture(in cmd, inout dt, raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd)
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                vk_rec.RecordingCmd.copy_image(
+                    in cmd.rec,
+                    in st.image,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    in dt.image,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    sw,
+                    sh,
+                ) catch |ve| {
+                    ppass.GpuCommandBuffer.discard(move cmd)
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                ppass.GpuCommandBuffer.transition_texture(in cmd, inout st, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd)
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.transition_texture(in cmd, inout dt, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd)
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.submit_and_wait(move cmd, in dev) catch |pe| {
+                    st.current_layout = s_orig_layout
+                    dt.current_layout = d_orig_layout
+                    self.targets[si].texture = .Some(move st)
+                    self.targets[di].texture = .Some(move dt)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                self.targets[si].texture = .Some(move st)
+                self.targets[di].texture = .Some(move dt)
+            }
+            (so, do_) => {
+                self.targets[si].texture = move so
+                self.targets[di].texture = move do_
+                fail rerr.Render2dError.ResourceNotFound
+            }
+        }
+    }
+
+    // Reads back an offscreen RenderTarget2D as tightly packed RGBA8 pixels.
+    pub fn readback_target_rgba8(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        target: ct.RenderTargetHandle,
+    ) -> Vec[u8] needs Alloc fails rerr.Render2dError {
+        let idx = match Renderer2D.resolve_target_slot(in self, target) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        let w = self.targets[idx].width
+        let h = self.targets[idx].height
+        let fmt = self.targets[idx].format
+        let byte_len = match pgt.TextureFormat.checked_image_byte_size(fmt, w, h) {
+            .Some(sz) => sz,
+            .None => fail rerr.Render2dError.LimitExceeded,
+        }
+        var xfer = pgpu.GpuDevice.create_transfer_buffer(in dev, byte_len) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        defer pgpu.TransferBuffer.destroy(inout xfer, in dev)
+
+        let t_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                let orig_layout = t.current_layout
+                let cmd0 = ppass.GpuCommandBuffer.begin(in dev) catch |pe| {
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                let cp = ppass.GpuCommandBuffer.begin_copy_pass(move cmd0)
+                ppass.CopyPass.download_from_texture(in cp, inout t, in xfer) catch |pe| {
+                    let cmd_e = ppass.CopyPass.end(move cp)
+                    ppass.GpuCommandBuffer.discard(move cmd_e)
+                    t.current_layout = orig_layout
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                let cmd1 = ppass.CopyPass.end(move cp)
+                ppass.GpuCommandBuffer.transition_texture(in cmd1, inout t, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd1)
+                    t.current_layout = orig_layout
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.submit_and_wait(move cmd1, in dev) catch |pe| {
+                    t.current_layout = orig_layout
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                self.targets[idx].texture = .Some(move t)
+            }
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+
+        var pixels = pgpu.TransferBuffer.read_bytes(inout xfer, in dev, 0u64, usize.trunc(byte_len)) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        if is_bgra_format(fmt) {
+            let px_count = Vec.len(pixels) / 4usize
+            for i in 0usize..px_count {
+                let off = i * 4usize
+                let b = pixels[off]
+                let r = pixels[off + 2usize]
+                pixels[off] = r
+                pixels[off + 2usize] = b
+            }
+        }
+        move pixels
+    }
+
+    // ---- Internal rendering preparation & pass execution ----
+
+    fn ensure_grab_texture(inout self: Renderer2D, in dev: pgpu.GpuDevice, w: u32, h: u32) needs Alloc fails rerr.Render2dError {
+        var need_new = false
+        let gt_check = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+        match move gt_check {
+            .Some(gt) => {
+                if (gt.width != w) or (gt.height != h) {
+                    need_new = true
+                }
+                self.grab_tex = .Some(move gt)
+            }
+            .None => { need_new = true }
+        }
+        if !need_new {
+            return
+        }
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+        let old_s = core.replace(inout self.grab_sampler, Option.[pgpu.GpuTextureSampler].None)
+        match move old_s {
+            .Some(s_in) => {
+                var s = move s_in
+                pgpu.GpuTextureSampler.destroy(inout s, in dev)
+            }
+            .None => {}
+        }
+        let old_t = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+        match move old_t {
+            .Some(t_in) => {
+                var t = move t_in
+                pgpu.GpuTexture.destroy(inout t, in dev)
+            }
+            .None => {}
+        }
+        var tex = pgpu.GpuDevice.create_texture(in dev, w, h, self.color_format, pgt.TextureUsage.color_target()) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        let samp = pgpu.GpuDevice.create_sampler(in dev, pgt.SamplerConfig.linear_clamp()) catch |pe| {
+            pgpu.GpuTexture.destroy(inout tex, in dev)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        self.grab_tex = .Some(move tex)
+        self.grab_sampler = .Some(move samp)
+    }
+
+    fn find_pipeline_handle(in self: Renderer2D, material_id: ct.MaterialId, blend: ct.BlendMode2D) -> Option[raw_h.VkPipeline] {
+        let bi = ct.BlendMode2D.to_index(blend)
+        if material_id < 4u32 {
+            let mi = usize.from(material_id)
+            if mi < Vec.len(self.builtin_materials) {
+                return .Some(self.builtin_materials[mi].pipelines[bi].handle)
+            }
+            return .None
+        }
+        for i in 0usize..Vec.len(self.custom_materials) {
+            if self.custom_materials[i].material_id == material_id {
+                return .Some(self.custom_materials[i].pipelines[bi].handle)
+            }
+        }
+        .None
+    }
+
+    fn grab_texture_layout(inout self: Renderer2D) -> i32 {
+        let gt_opt = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+        match move gt_opt {
+            .Some(gt) => {
+                let lay = gt.current_layout
+                self.grab_tex = .Some(move gt)
+                lay
+            }
+            .None => raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        }
+    }
+
+    fn restore_grab_texture_layout(inout self: Renderer2D, layout: i32) {
+        let gt_opt = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+        match move gt_opt {
+            .Some(gt_in) => {
+                var gt = move gt_in
+                gt.current_layout = layout
+                self.grab_tex = .Some(move gt)
+            }
+            .None => {}
+        }
+    }
+
+    fn restore_target_layout(inout self: Renderer2D, idx: usize, layout: i32) {
+        let t_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                t.current_layout = layout
+                self.targets[idx].texture = .Some(move t)
+            }
+            .None => {}
+        }
+    }
+
+    fn prepare_ring_frame(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        slot_idx: usize,
+        in batch: batch_mod.Batch2D,
+        in camera: ct.Camera2D,
+        target_w: u32,
+        target_h: u32,
+    ) needs Alloc fails rerr.Render2dError {
+        if slot_idx >= Vec.len(self.ring) {
+            fail rerr.Render2dError.ResourceNotFound
+        }
+
+        let batches = batch_mod.Batch2D.batches_slice(in batch)
+        let b_count = Slice.len(batches)
+
+        // Validate every batch material pipeline up front (so errors abort cleanly before render pass).
+        var any_grab = false
+        for bi in 0usize..b_count {
+            match Renderer2D.find_pipeline_handle(in self, batches[bi].material_id, batches[bi].blend_mode) {
+                .Some(_) => {}
+                .None => fail rerr.Render2dError.ResourceNotFound,
+            }
+            if batches[bi].needs_screen_grab {
+                any_grab = true
+            }
+        }
+        if any_grab {
+            Renderer2D.ensure_grab_texture(inout self, in dev, target_w, target_h)?
+        }
+
+        // Pack uniforms and upload to this ring slot's uniform buffer.
+        let t_now = self.time_sec
+        sh2d.pack_uniforms_2d(inout self.ubo_bytes, in camera, t_now, 0.0f32, 0.0f32, 0.0f32)
+        let ubo_copy = self.ubo_bytes
+        pgpu.GpuBuffer.upload_bytes(inout self.ring[slot_idx].uniform_buf, in dev, 0u64, Slice.as_view(ubo_copy.bytes)) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+
+        let verts = batch_mod.Batch2D.vertices_slice(in batch)
+        let idxs = batch_mod.Batch2D.indices_slice(in batch)
+        let v_bytes = u64.from(Slice.len(verts)) * 48u64
+        let i_bytes = u64.from(Slice.len(idxs)) * 4u64
+
+        // Grow ring slot buffers safely (waiting idle before replacing buffers).
+        if v_bytes > self.ring[slot_idx].vertex_buf.size {
+            let new_sz = next_pow2_u64_min(v_bytes, INITIAL_VERTEX_BYTES)
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            let fresh_v = pgpu.GpuDevice.create_buffer(in dev, new_sz, pgt.BufferUsage.vertex(), true) catch |pe| {
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            pgpu.GpuBuffer.destroy(inout self.ring[slot_idx].vertex_buf, in dev)
+            self.ring[slot_idx].vertex_buf = move fresh_v
+        }
+        if i_bytes > self.ring[slot_idx].index_buf.size {
+            let new_sz = next_pow2_u64_min(i_bytes, INITIAL_INDEX_BYTES)
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            let fresh_i = pgpu.GpuDevice.create_buffer(in dev, new_sz, pgt.BufferUsage.index(), true) catch |pe| {
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            pgpu.GpuBuffer.destroy(inout self.ring[slot_idx].index_buf, in dev)
+            self.ring[slot_idx].index_buf = move fresh_i
+        }
+
+        if v_bytes > 0u64 {
+            let v_len_usize = usize.trunc(v_bytes)
+            Vec.resize(inout self.vert_bytes, v_len_usize, 0u8)
+            var vm = Vec.as_mut_slice(inout self.vert_bytes)
+            for vi in 0usize..Slice.len(verts) {
+                let v = verts[vi]
+                let off = vi * 48usize
+                bin.write_f32_le(inout vm, off, v.pos_x)
+                bin.write_f32_le(inout vm, off + 4usize, v.pos_y)
+                bin.write_f32_le(inout vm, off + 8usize, v.u)
+                bin.write_f32_le(inout vm, off + 12usize, v.v)
+                bin.write_f32_le(inout vm, off + 16usize, v.r)
+                bin.write_f32_le(inout vm, off + 20usize, v.g)
+                bin.write_f32_le(inout vm, off + 24usize, v.b)
+                bin.write_f32_le(inout vm, off + 28usize, v.a)
+                bin.write_f32_le(inout vm, off + 32usize, v.param0)
+                bin.write_f32_le(inout vm, off + 36usize, v.param1)
+                bin.write_f32_le(inout vm, off + 40usize, v.param2)
+                bin.write_f32_le(inout vm, off + 44usize, v.param3)
+            }
+            let v_cpu = core.replace(inout self.vert_bytes, Vec.[u8].new())
+            pgpu.GpuBuffer.upload_bytes(inout self.ring[slot_idx].vertex_buf, in dev, 0u64, Vec.as_slice(v_cpu)) catch |pe| {
+                self.vert_bytes = move v_cpu
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            self.vert_bytes = move v_cpu
+        }
+        if i_bytes > 0u64 {
+            let i_len_usize = usize.trunc(i_bytes)
+            Vec.resize(inout self.idx_bytes, i_len_usize, 0u8)
+            var im = Vec.as_mut_slice(inout self.idx_bytes)
+            for ii in 0usize..Slice.len(idxs) {
+                bin.write_u32_le(inout im, ii * 4usize, idxs[ii])
+            }
+            let i_cpu = core.replace(inout self.idx_bytes, Vec.[u8].new())
+            pgpu.GpuBuffer.upload_bytes(inout self.ring[slot_idx].index_buf, in dev, 0u64, Vec.as_slice(i_cpu)) catch |pe| {
+                self.idx_bytes = move i_cpu
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            self.idx_bytes = move i_cpu
+        }
+
+        // Ensure descriptor pool has room for up to b_count sets (minimum 1).
+        let req_sets = if b_count == 0usize { 1u32 } else { u32.trunc(b_count) }
+        if req_sets > self.ring[slot_idx].desc_pool_cap {
+            let new_cap = u32.trunc(next_pow2_u64_min(u64.from(req_sets), u64.from(INITIAL_DESC_SETS)))
+            let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+            let fresh_pool = create_desc_pool(in dev, new_cap)?
+            vk_desc.DescriptorPool.destroy(inout self.ring[slot_idx].desc_pool, in dev.vk_device)
+            self.ring[slot_idx].desc_pool = move fresh_pool
+            self.ring[slot_idx].desc_pool_cap = new_cap
+        }
+
+        vk_desc.DescriptorPool.reset(in self.ring[slot_idx].desc_pool, in dev.vk_device) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        // Allocate and write one descriptor set per batch (binding 0 = UBO, binding 1 = texture/white/grab).
+        Vec.clear(inout self.batch_sets)
+        for bi in 0usize..b_count {
+            let ds = vk_desc.DescriptorPool.allocate(in self.ring[slot_idx].desc_pool, in dev.vk_device, in self.desc_layout) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            vk_desc.DescriptorSet.write_uniform_buffer(
+                ds,
+                in dev.vk_device,
+                0u32,
+                in self.ring[slot_idx].uniform_buf.inner,
+                0u64,
+                u64.from(sh2d.UNIFORMS_2D_BYTE_SIZE),
+            ) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+
+            if batches[bi].needs_screen_grab {
+                let gt_opt = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+                let gs_opt = core.replace(inout self.grab_sampler, Option.[pgpu.GpuTextureSampler].None)
+                match move gt_opt {
+                    .Some(gt) => match move gs_opt {
+                        .Some(gs) => {
+                            vk_desc.DescriptorSet.write_combined_image_sampler(
+                                ds,
+                                in dev.vk_device,
+                                1u32,
+                                in gt.view_h,
+                                in gs.inner,
+                                raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            ) catch |ve| {
+                                self.grab_tex = .Some(move gt)
+                                self.grab_sampler = .Some(move gs)
+                                fail rerr.Render2dError.from_vk(move ve)
+                            }
+                            self.grab_tex = .Some(move gt)
+                            self.grab_sampler = .Some(move gs)
+                        }
+                        .None => {
+                            self.grab_tex = .Some(move gt)
+                            fail rerr.Render2dError.ResourceNotFound
+                        }
+                    },
+                    .None => {
+                        self.grab_sampler = move gs_opt
+                        fail rerr.Render2dError.ResourceNotFound
+                    }
+                }
+            } else {
+                let eff_tex = match Renderer2D.resolve_texture_slot(in self, batches[bi].texture) {
+                    .Some(ti) => ti,
+                    .None => usize.from(self.white_texture.index),
+                }
+                let tx_opt = core.replace(inout self.textures[eff_tex].texture, Option.[pgpu.GpuTexture].None)
+                let sm_opt = core.replace(inout self.textures[eff_tex].sampler, Option.[pgpu.GpuTextureSampler].None)
+                match move tx_opt {
+                    .Some(tx) => match move sm_opt {
+                        .Some(sm) => {
+                            vk_desc.DescriptorSet.write_combined_image_sampler(
+                                ds,
+                                in dev.vk_device,
+                                1u32,
+                                in tx.view_h,
+                                in sm.inner,
+                                raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            ) catch |ve| {
+                                self.textures[eff_tex].texture = .Some(move tx)
+                                self.textures[eff_tex].sampler = .Some(move sm)
+                                fail rerr.Render2dError.from_vk(move ve)
+                            }
+                            self.textures[eff_tex].texture = .Some(move tx)
+                            self.textures[eff_tex].sampler = .Some(move sm)
+                        }
+                        .None => {
+                            self.textures[eff_tex].texture = .Some(move tx)
+                            fail rerr.Render2dError.ResourceNotFound
+                        }
+                    },
+                    .None => {
+                        self.textures[eff_tex].sampler = move sm_opt
+                        fail rerr.Render2dError.ResourceNotFound
+                    }
+                }
+            }
+            Vec.push(inout self.batch_sets, ds)
+        }
+    }
+
+    fn record_batches_on_target(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        move cmd_in: ppass.GpuCommandBuffer,
+        color_image: raw_h.VkImage,
+        color_view: raw_h.VkImageView,
+        color_layout_in: i32,
+        target_w: u32,
+        target_h: u32,
+        slot_idx: usize,
+        in batch: batch_mod.Batch2D,
+        clear_color: m2.Color,
+    ) -> ppass.GpuCommandBuffer needs Alloc fails rerr.Render2dError {
+        let batches = batch_mod.Batch2D.batches_slice(in batch)
+        let b_count = Slice.len(batches)
+
+        let ct_clear = ppass.ColorTarget.{
+            image: color_image,
+            view_h: color_view,
+            width: target_w,
+            height: target_h,
+            current_layout: color_layout_in,
+            load_op: pgt.LoadOp.Clear,
+            store_op: pgt.StoreOp.Store,
+            clear: pgt.ClearColor.rgba(clear_color.r, clear_color.g, clear_color.b, clear_color.a),
+        }
+        var rp = ppass.GpuCommandBuffer.begin_render_pass(move cmd_in, ct_clear, ppass.DepthTarget.none()) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+
+        if b_count > 0usize {
+            ppass.RenderPass.set_viewport(in rp, pgt.Viewport.full(target_w, target_h)) catch |pe| {
+                ppass.RenderPass.discard(move rp)
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            ppass.RenderPass.bind_vertex_buffer(in rp, 0u32, in self.ring[slot_idx].vertex_buf, 0u64) catch |pe| {
+                ppass.RenderPass.discard(move rp)
+                fail rerr.Render2dError.from_platform(pe)
+            }
+            ppass.RenderPass.bind_index_buffer(in rp, in self.ring[slot_idx].index_buf, 0u64, pgt.IndexType.Uint32) catch |pe| {
+                ppass.RenderPass.discard(move rp)
+                fail rerr.Render2dError.from_platform(pe)
+            }
+        }
+
+        var last_pipe: raw_h.VkPipeline = 0u64
+        for bi in 0usize..b_count {
+            let b = batches[bi]
+            if b.index_count == 0u32 {
+                continue
+            }
+
+            // Evaluate scissor before screen grab so clipped-out batches skip pass splitting and vkCmdCopyImage.
+            let scissor = if b.has_clip {
+                match clamp_scissor_rect(b.clip_rect, target_w, target_h) {
+                    .Some(sc) => sc,
+                    .None => { continue }
+                }
+            } else {
+                pgt.ScissorRect.full(target_w, target_h)
+            }
+
+            // If this batch needs a screen grab, end the current pass, copy color_image -> grab_tex, and reload.
+            if b.needs_screen_grab {
+                let cmd_mid = ppass.RenderPass.end(move rp) catch |pe| {
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.transition_raw_image(
+                    in cmd_mid,
+                    color_image,
+                    raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                ) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd_mid)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                let gt_opt = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+                match move gt_opt {
+                    .Some(gt_in) => {
+                        var gt = move gt_in
+                        ppass.GpuCommandBuffer.transition_texture(in cmd_mid, inout gt, raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) catch |pe| {
+                            ppass.GpuCommandBuffer.discard(move cmd_mid)
+                            self.grab_tex = .Some(move gt)
+                            fail rerr.Render2dError.from_platform(pe)
+                        }
+                        let sub = raw_st.VkImageSubresourceLayers.{
+                            aspectMask: raw_en.VK_IMAGE_ASPECT_COLOR_BIT,
+                            mipLevel: 0u32,
+                            baseArrayLayer: 0u32,
+                            layerCount: 1u32,
+                        }
+                        let region = raw_st.VkImageCopy.{
+                            srcSubresource: sub,
+                            srcOffset: raw_st.VkOffset3D.{ x: 0, y: 0, z: 0 },
+                            dstSubresource: sub,
+                            dstOffset: raw_st.VkOffset3D.{ x: 0, y: 0, z: 0 },
+                            extent: raw_st.VkExtent3D.{ width: target_w, height: target_h, depth: 1u32 },
+                        }
+                        vk_disp.DeviceDispatch.cmd_copy_image(
+                            in dev.vk_device.dispatch,
+                            cmd_mid.cmd_handle,
+                            color_image,
+                            raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            gt.image.handle,
+                            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            region,
+                        ) catch |ve| {
+                            ppass.GpuCommandBuffer.discard(move cmd_mid)
+                            self.grab_tex = .Some(move gt)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        ppass.GpuCommandBuffer.transition_texture(in cmd_mid, inout gt, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                            ppass.GpuCommandBuffer.discard(move cmd_mid)
+                            self.grab_tex = .Some(move gt)
+                            fail rerr.Render2dError.from_platform(pe)
+                        }
+                        self.grab_tex = .Some(move gt)
+                    }
+                    .None => {
+                        ppass.GpuCommandBuffer.discard(move cmd_mid)
+                        fail rerr.Render2dError.ResourceNotFound
+                    }
+                }
+                let ct_load = ppass.ColorTarget.{
+                    image: color_image,
+                    view_h: color_view,
+                    width: target_w,
+                    height: target_h,
+                    current_layout: raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    load_op: pgt.LoadOp.Load,
+                    store_op: pgt.StoreOp.Store,
+                    clear: pgt.ClearColor.black(),
+                }
+                rp = ppass.GpuCommandBuffer.begin_render_pass(move cmd_mid, ct_load, ppass.DepthTarget.none()) catch |pe| {
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.RenderPass.set_viewport(in rp, pgt.Viewport.full(target_w, target_h)) catch |pe| {
+                    ppass.RenderPass.discard(move rp)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.RenderPass.bind_vertex_buffer(in rp, 0u32, in self.ring[slot_idx].vertex_buf, 0u64) catch |pe| {
+                    ppass.RenderPass.discard(move rp)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.RenderPass.bind_index_buffer(in rp, in self.ring[slot_idx].index_buf, 0u64, pgt.IndexType.Uint32) catch |pe| {
+                    ppass.RenderPass.discard(move rp)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                last_pipe = 0u64
+            }
+
+            ppass.RenderPass.set_scissor(in rp, scissor) catch |pe| {
+                ppass.RenderPass.discard(move rp)
+                fail rerr.Render2dError.from_platform(pe)
+            }
+
+            let pipe_h = match Renderer2D.find_pipeline_handle(in self, b.material_id, b.blend_mode) {
+                .Some(h) => h,
+                .None => {
+                    ppass.RenderPass.discard(move rp)
+                    fail rerr.Render2dError.ResourceNotFound
+                }
+            }
+            if pipe_h != last_pipe {
+                vk_disp.DeviceDispatch.cmd_bind_pipeline(
+                    in dev.vk_device.dispatch,
+                    rp.cmd_handle,
+                    raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    pipe_h,
+                )
+                last_pipe = pipe_h
+            }
+
+            let ds = self.batch_sets[bi]
+            vk_rec.RecordingCmd.bind_descriptor_set(
+                in rp.rec,
+                raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                in self.pipe_layout,
+                0u32,
+                ds,
+            ) catch |ve| {
+                ppass.RenderPass.discard(move rp)
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+
+            ppass.RenderPass.draw_indexed(in rp, b.index_count, 1u32, b.index_offset, 0, 0u32)
+        }
+
+        let cmd_done = ppass.RenderPass.end(move rp) catch |pe| {
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        move cmd_done
+    }
+
+    // Renders a compiled Batch2D into an offscreen RenderTarget2D using the dedicated
+    // synchronous ring slot and transitions the target to SHADER_READ_ONLY_OPTIMAL.
+    pub fn render_to_target(
+        inout self: Renderer2D,
+        in dev: pgpu.GpuDevice,
+        target: ct.RenderTargetHandle,
+        in batch: batch_mod.Batch2D,
+        in camera: ct.Camera2D,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+        let idx = match Renderer2D.resolve_target_slot(in self, target) {
+            .Some(i) => i,
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+        let sync_idx = self.swapchain_ring_len
+        if sync_idx >= Vec.len(self.ring) {
+            fail rerr.Render2dError.ResourceNotFound
+        }
+        let tw = self.targets[idx].width
+        let th = self.targets[idx].height
+        Renderer2D.prepare_ring_frame(inout self, in dev, sync_idx, in batch, in camera, tw, th)?
+
+        let grab_orig_layout = Renderer2D.grab_texture_layout(inout self)
+        let t_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move t_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                let orig_layout = t.current_layout
+                let cmd0 = ppass.GpuCommandBuffer.begin(in dev) catch |pe| {
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                let cmd1 = Renderer2D.record_batches_on_target(
+                    inout self,
+                    in dev,
+                    move cmd0,
+                    t.image.handle,
+                    t.view_h.handle,
+                    t.current_layout,
+                    tw,
+                    th,
+                    sync_idx,
+                    in batch,
+                    clear_color,
+                ) catch |e| {
+                    t.current_layout = orig_layout
+                    Renderer2D.restore_grab_texture_layout(inout self, grab_orig_layout)
+                    self.targets[idx].texture = .Some(move t)
+                    fail move e
+                }
+                t.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                ppass.GpuCommandBuffer.transition_texture(in cmd1, inout t, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                    ppass.GpuCommandBuffer.discard(move cmd1)
+                    t.current_layout = orig_layout
+                    Renderer2D.restore_grab_texture_layout(inout self, grab_orig_layout)
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                ppass.GpuCommandBuffer.submit_and_wait(move cmd1, in dev) catch |pe| {
+                    t.current_layout = orig_layout
+                    Renderer2D.restore_grab_texture_layout(inout self, grab_orig_layout)
+                    self.targets[idx].texture = .Some(move t)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                self.targets[idx].texture = .Some(move t)
+            }
+            .None => fail rerr.Render2dError.ResourceNotFound,
+        }
+    }
+
+    // Renders a compiled Batch2D directly into an acquired Platform swapchain FrameContext and submits it.
+    // Indexes the GPU resource ring directly by frame.target.slot_index so ring slots stay strictly
+    // in phase with Platform's fence-waited swapchain slots. On any error path, cancels the frame
+    // or aborted target cleanly so no swapchain slot leaks.
+    pub fn render_to_swapchain(
+        inout self: Renderer2D,
+        inout plat: papp.Platform,
+        move frame: papp.FrameContext,
+        in batch: batch_mod.Batch2D,
+        in camera: ct.Camera2D,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+        if (self.swapchain_ring_len == 0usize) or (self.swapchain_ring_len >= Vec.len(self.ring)) {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.Render2dError.ResourceNotFound
+        }
+        let slot_idx = frame.target.slot_index % self.swapchain_ring_len
+        let fw = papp.FrameContext.width(in frame)
+        let fh = papp.FrameContext.height(in frame)
+        Renderer2D.prepare_ring_frame(inout self, in plat.gpu, slot_idx, in batch, in camera, fw, fh) catch |e| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail move e
+        }
+
+        let grab_orig_layout = Renderer2D.grab_texture_layout(inout self)
+        let (target_in, cmd0) = papp.FrameContext.into_parts(move frame)
+        let cmd1 = Renderer2D.record_batches_on_target(
+            inout self,
+            in plat.gpu,
+            move cmd0,
+            target_in.image,
+            target_in.view_h,
+            target_in.current_layout,
+            fw,
+            fh,
+            slot_idx,
+            in batch,
+            clear_color,
+        ) catch |e| {
+            Renderer2D.restore_grab_texture_layout(inout self, grab_orig_layout)
+            papp.Platform.cancel_aborted_target(inout plat, target_in)
+            fail move e
+        }
+        var updated_target = target_in
+        updated_target.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        papp.Platform.submit_frame(inout plat, papp.FrameContext.from_parts(updated_target, move cmd1)) catch |pe| {
+            Renderer2D.restore_grab_texture_layout(inout self, grab_orig_layout)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+    }
+
+    // Fullscreen-blits an offscreen RenderTarget2D onto an acquired swapchain FrameContext and submits it.
+    // Transitions the source RenderTarget2D into SHADER_READ_ONLY_OPTIMAL before sampling.
+    pub fn blit_target_to_swapchain(
+        inout self: Renderer2D,
+        inout plat: papp.Platform,
+        move frame: papp.FrameContext,
+        target: ct.RenderTargetHandle,
+    ) needs Alloc fails rerr.Render2dError {
+        let idx = match Renderer2D.resolve_target_slot(in self, target) {
+            .Some(i) => i,
+            .None => {
+                papp.Platform.cancel_frame(inout plat, move frame)
+                fail rerr.Render2dError.ResourceNotFound
+            }
+        }
+        if (self.swapchain_ring_len == 0usize) or (self.swapchain_ring_len >= Vec.len(self.ring)) {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.Render2dError.ResourceNotFound
+        }
+        let slot_idx = frame.target.slot_index % self.swapchain_ring_len
+
+        vk_desc.DescriptorPool.reset(in self.ring[slot_idx].desc_pool, in plat.gpu.vk_device) catch |ve| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let ds = vk_desc.DescriptorPool.allocate(in self.ring[slot_idx].desc_pool, in plat.gpu.vk_device, in self.desc_layout) catch |ve| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_desc.DescriptorSet.write_uniform_buffer(
+            ds,
+            in plat.gpu.vk_device,
+            0u32,
+            in self.ring[slot_idx].uniform_buf.inner,
+            0u64,
+            u64.from(sh2d.UNIFORMS_2D_BYTE_SIZE),
+        ) catch |ve| {
+            papp.Platform.cancel_frame(inout plat, move frame)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let btx_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        let bsm_opt = core.replace(inout self.targets[idx].sampler, Option.[pgpu.GpuTextureSampler].None)
+        match move btx_opt {
+            .Some(tx) => match move bsm_opt {
+                .Some(sm) => {
+                    vk_desc.DescriptorSet.write_combined_image_sampler(
+                        ds,
+                        in plat.gpu.vk_device,
+                        1u32,
+                        in tx.view_h,
+                        in sm.inner,
+                        raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    ) catch |ve| {
+                        self.targets[idx].texture = .Some(move tx)
+                        self.targets[idx].sampler = .Some(move sm)
+                        papp.Platform.cancel_frame(inout plat, move frame)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    self.targets[idx].texture = .Some(move tx)
+                    self.targets[idx].sampler = .Some(move sm)
+                }
+                .None => {
+                    self.targets[idx].texture = .Some(move tx)
+                    papp.Platform.cancel_frame(inout plat, move frame)
+                    fail rerr.Render2dError.ResourceNotFound
+                }
+            },
+            .None => {
+                self.targets[idx].sampler = move bsm_opt
+                papp.Platform.cancel_frame(inout plat, move frame)
+                fail rerr.Render2dError.ResourceNotFound
+            }
+        }
+
+        // Split frame so we can transition the RenderTarget2D into SHADER_READ_ONLY_OPTIMAL before sampling.
+        let (sc_target_in, cmd0) = papp.FrameContext.into_parts(move frame)
+        var orig_target_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+        let trans_opt = core.replace(inout self.targets[idx].texture, Option.[pgpu.GpuTexture].None)
+        match move trans_opt {
+            .Some(tx_in) => {
+                var tx = move tx_in
+                orig_target_layout = tx.current_layout
+                ppass.GpuCommandBuffer.transition_texture(in cmd0, inout tx, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |pe| {
+                    tx.current_layout = orig_target_layout
+                    self.targets[idx].texture = .Some(move tx)
+                    ppass.GpuCommandBuffer.discard(move cmd0)
+                    papp.Platform.cancel_aborted_target(inout plat, sc_target_in)
+                    fail rerr.Render2dError.from_platform(pe)
+                }
+                self.targets[idx].texture = .Some(move tx)
+            }
+            .None => {
+                ppass.GpuCommandBuffer.discard(move cmd0)
+                papp.Platform.cancel_aborted_target(inout plat, sc_target_in)
+                fail rerr.Render2dError.ResourceNotFound
+            }
+        }
+
+        let (sc_target, rp) = papp.FrameContext.begin_render_pass(
+            papp.FrameContext.from_parts(sc_target_in, move cmd0),
+            pgt.ClearColor.black(),
+        ) catch |pe| {
+            Renderer2D.restore_target_layout(inout self, idx, orig_target_layout)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target_in)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        ppass.RenderPass.set_full_viewport_and_scissor(in rp) catch |pe| {
+            ppass.RenderPass.discard(move rp)
+            Renderer2D.restore_target_layout(inout self, idx, orig_target_layout)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        vk_disp.DeviceDispatch.cmd_bind_pipeline(
+            in plat.gpu.vk_device.dispatch,
+            rp.cmd_handle,
+            raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            self.blit_pipeline.handle,
+        )
+        vk_rec.RecordingCmd.bind_descriptor_set(
+            in rp.rec,
+            raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            in self.pipe_layout,
+            0u32,
+            ds,
+        ) catch |ve| {
+            ppass.RenderPass.discard(move rp)
+            Renderer2D.restore_target_layout(inout self, idx, orig_target_layout)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        ppass.RenderPass.draw(in rp, 3u32, 1u32, 0u32, 0u32)
+        let cmd_done = ppass.RenderPass.end(move rp) catch |pe| {
+            Renderer2D.restore_target_layout(inout self, idx, orig_target_layout)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        papp.Platform.submit_frame(inout plat, papp.FrameContext.from_parts(sc_target, move cmd_done)) catch |pe| {
+            Renderer2D.restore_target_layout(inout self, idx, orig_target_layout)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+    }
+
+    // Strict LIFO teardown freeing every Vulkan handle owned by Renderer2D.
+    pub fn destroy(inout self: Renderer2D, in dev: pgpu.GpuDevice) {
+        let _ = pgpu.GpuDevice.wait_idle(in dev) catch |_| {}
+
+        for i in 0usize..Vec.len(self.custom_materials) {
+            destroy_pipeline_set(inout self.custom_materials[i], in dev)
+        }
+        Vec.clear(inout self.custom_materials)
+
+        vk_pipe.GraphicsPipeline.destroy(inout self.blit_pipeline, in dev.vk_device)
+
+        for i in 0usize..Vec.len(self.builtin_materials) {
+            destroy_pipeline_set(inout self.builtin_materials[i], in dev)
+        }
+        Vec.clear(inout self.builtin_materials)
+
+        for i in 0usize..Vec.len(self.ring) {
+            destroy_ring_slot(inout self.ring[i], in dev)
+        }
+        Vec.clear(inout self.ring)
+
+        let gs_opt = core.replace(inout self.grab_sampler, Option.[pgpu.GpuTextureSampler].None)
+        match move gs_opt {
+            .Some(s_in) => {
+                var s = move s_in
+                pgpu.GpuTextureSampler.destroy(inout s, in dev)
+            }
+            .None => {}
+        }
+        let gt_opt = core.replace(inout self.grab_tex, Option.[pgpu.GpuTexture].None)
+        match move gt_opt {
+            .Some(t_in) => {
+                var t = move t_in
+                pgpu.GpuTexture.destroy(inout t, in dev)
+            }
+            .None => {}
+        }
+
+        for i in 0usize..Vec.len(self.targets) {
+            destroy_target_slot(inout self.targets[i], in dev)
+        }
+        Vec.clear(inout self.targets)
+
+        for i in 0usize..Vec.len(self.textures) {
+            destroy_texture_slot(inout self.textures[i], in dev)
+        }
+        Vec.clear(inout self.textures)
+
+        vk_sh.ShaderModule.destroy(inout self.sh_frag_blit, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_vert_blit, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_frag_msdf, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_frag_sdf, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_frag_shape, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_frag_sprite, in dev.vk_device)
+        vk_sh.ShaderModule.destroy(inout self.sh_vert_2d, in dev.vk_device)
+        vk_pipe.PipelineLayout.destroy(inout self.pipe_layout, in dev.vk_device)
+        vk_desc.DescriptorSetLayout.destroy(inout self.desc_layout, in dev.vk_device)
+    }
+}
+
+test "renderer2d blend attachment states cover all five 2d blend modes including multiply" {
+    let a = blend_state_2d(ct.BlendMode2D.Alpha)
+    assert((a.blendEnable == raw_const.VK_TRUE) and (a.srcColorBlendFactor == raw_en.VK_BLEND_FACTOR_SRC_ALPHA))
+    let pm = blend_state_2d(ct.BlendMode2D.PremultipliedAlpha)
+    assert((pm.blendEnable == raw_const.VK_TRUE) and (pm.srcColorBlendFactor == raw_en.VK_BLEND_FACTOR_ONE))
+    let add = blend_state_2d(ct.BlendMode2D.Additive)
+    assert((add.blendEnable == raw_const.VK_TRUE) and (add.dstColorBlendFactor == raw_en.VK_BLEND_FACTOR_ONE))
+    let mul = blend_state_2d(ct.BlendMode2D.Multiply)
+    assert((mul.blendEnable == raw_const.VK_TRUE) and (mul.srcColorBlendFactor == raw_en.VK_BLEND_FACTOR_DST_COLOR))
+    assert(mul.dstColorBlendFactor == raw_en.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+    let op = blend_state_2d(ct.BlendMode2D.Opaque)
+    assert(op.blendEnable == raw_const.VK_FALSE)
+
+    // Scissor clamping rejects offscreen/zero-area rects cleanly (including fractional empty rects).
+    assert(match clamp_scissor_rect(m2.Rect.new(-20.0f32, -20.0f32, 10.0f32, 10.0f32), 64u32, 64u32) {
+        .None => true,
+        .Some(_) => false,
+    })
+    assert(match clamp_scissor_rect(m2.Rect.new(10.5f32, 10.5f32, 0.0f32, 0.0f32), 64u32, 64u32) {
+        .None => true,
+        .Some(_) => false,
+    })
+    assert(match clamp_scissor_rect(m2.Rect.new(10.5f32, 10.0f32, 0.0f32, 10.0f32), 64u32, 64u32) {
+        .None => true,
+        .Some(_) => false,
+    })
+    assert(match clamp_scissor_rect(m2.Rect.new(10.0f32, 10.5f32, 10.0f32, 0.0f32), 64u32, 64u32) {
+        .None => true,
+        .Some(_) => false,
+    })
+    assert(match clamp_scissor_rect(m2.Rect.new(-5.0f32, 10.0f32, 20.0f32, 15.0f32), 64u32, 64u32) {
+        .Some(sc) => (sc.x == 0) and (sc.y == 10) and (sc.width == 15u32) and (sc.height == 15u32),
+        .None => false,
+    })
+}

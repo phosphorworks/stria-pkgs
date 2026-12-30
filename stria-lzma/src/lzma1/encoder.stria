@@ -1,0 +1,876 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-performance spec-compliant LZMA1 encoder with hash-chain match finder and persistent state.
+
+module lzma1/encoder
+
+import core/error as lerr
+import lzma1/decoder as dec
+import lzma1/range as rc
+import std/mem as mem
+
+const HASH_BITS: u32 = 15u32
+const HASH_SIZE: usize = 32768usize
+const HASH_PRIME: u32 = 2654435761u32
+const NO_POS: u32 = 0xFFFFFFFFu32
+const MAX_MATCH_LEN: usize = 273usize
+const MAX_SKIP_INSERTS: usize = 16usize
+
+@flat
+pub struct LzmaEncodeOptions {
+    props: lerr.LzmaProps,
+    nice_len: u32,
+    max_chain: u32,
+    write_eos: bool,
+}
+
+impl LzmaEncodeOptions {
+    pub fn default_options() -> Self {
+        Self.{
+            props: lerr.LzmaProps.default_props(),
+            nice_len: 64u32,
+            max_chain: 16u32,
+            write_eos: true,
+        }
+    }
+
+    pub fn fast_options() -> Self {
+        Self.{
+            props: lerr.LzmaProps.default_props(),
+            nice_len: 32u32,
+            max_chain: 6u32,
+            write_eos: true,
+        }
+    }
+
+    pub fn balanced_options() -> Self {
+        Self.{
+            props: lerr.LzmaProps.{
+                lc: 3u8,
+                lp: 0u8,
+                pb: 2u8,
+                dict_size: 262144u32,
+            },
+            nice_len: 96u32,
+            max_chain: 24u32,
+            write_eos: true,
+        }
+    }
+}
+
+pub struct MatchFinder {
+    slots: Vec[u32],
+    prev_mask: usize,
+}
+
+impl MatchFinder {
+    pub fn new() -> Self needs Alloc {
+        Self.{
+            slots: Vec.[u32].new(),
+            prev_mask: 0usize,
+        }
+    }
+
+    pub fn reset(inout self: Self) {
+        let n = if Vec.len(self.slots) < HASH_SIZE { Vec.len(self.slots) } else { HASH_SIZE }
+        var ts = Vec.as_mut_slice(inout self.slots)
+        for i in 0usize..n {
+            ts[i] = NO_POS
+        }
+    }
+
+    pub fn configure(inout self: Self, dict_size: u32) needs Alloc {
+        let win_size = next_pow2_clamped(usize.from(dict_size))
+        let total = HASH_SIZE + win_size
+        if Vec.len(self.slots) != total {
+            Vec.clear(inout self.slots)
+            Vec.reserve(inout self.slots, total)
+            for _ in 0usize..total {
+                Vec.push(inout self.slots, NO_POS)
+            }
+        } else {
+            Self.reset(inout self)
+        }
+        self.prev_mask = win_size - 1usize
+    }
+}
+
+pub struct Lzma1EncoderState {
+    probs: Vec[u16],
+    props: lerr.LzmaProps,
+    state: usize,
+    rep0: u32,
+    rep1: u32,
+    rep2: u32,
+    rep3: u32,
+    configured: bool,
+}
+
+fn next_pow2_clamped(n: usize) -> usize {
+    var p: usize = 4096usize
+    loop {
+        if (p >= n) or (p >= 67108864usize) {
+            break
+        }
+        p = p << 1usize
+    }
+    p
+}
+
+impl Lzma1EncoderState {
+    pub fn new() -> Self needs Alloc {
+        Self.{
+            probs: Vec.[u16].new(),
+            props: lerr.LzmaProps.default_props(),
+            state: 0usize,
+            rep0: 0u32,
+            rep1: 0u32,
+            rep2: 0u32,
+            rep3: 0u32,
+            configured: false,
+        }
+    }
+
+    // Resets LZMA1 probability model, state machine, and repeat distances without reallocating.
+    pub fn reset_probs(inout self: Self) {
+        let n = Vec.len(self.probs)
+        var ps = Vec.as_mut_slice(inout self.probs)
+        for i in 0usize..n {
+            ps[i] = rc.K_PROB_INIT
+        }
+        self.state = 0usize
+        self.rep0 = 0u32
+        self.rep1 = 0u32
+        self.rep2 = 0u32
+        self.rep3 = 0u32
+    }
+
+    pub fn configure(inout self: Self, props: lerr.LzmaProps) needs Alloc fails lerr.LzmaError {
+        let p = lerr.LzmaProps.validate(in props)?
+        let lc = usize.from(p.lc)
+        let lp = usize.from(p.lp)
+        let total_probs = dec.OFF_LITERALS + (768usize << (lc + lp))
+
+        let cur_p = Vec.len(self.probs)
+        if cur_p < total_probs {
+            let add = total_probs - cur_p
+            Vec.reserve(inout self.probs, add)
+            for _ in 0usize..add {
+                Vec.push(inout self.probs, rc.K_PROB_INIT)
+            }
+        } else if cur_p > total_probs {
+            Vec.truncate(inout self.probs, total_probs)
+        }
+
+        self.props = p
+        Self.reset_probs(inout self)
+        self.configured = true
+    }
+}
+
+fn hash3(data: view [u8], pos: usize) -> usize {
+    let v = u32.from(data[pos]) ^ (u32.from(data[pos + 1usize]) << 5u32) ^ (u32.from(data[pos + 2usize]) << 10u32)
+    usize.from((v *% HASH_PRIME) >> (32u32 - HASH_BITS))
+}
+
+fn get_pos_slot(dist: u32) -> u32 {
+    if dist < 4u32 {
+        return dist
+    }
+    var v = dist
+    var msb: u32 = 0u32
+    if v >= 65536u32 {
+        v = v >> 16u32
+        msb = msb + 16u32
+    }
+    if v >= 256u32 {
+        v = v >> 8u32
+        msb = msb + 8u32
+    }
+    if v >= 16u32 {
+        v = v >> 4u32
+        msb = msb + 4u32
+    }
+    if v >= 4u32 {
+        v = v >> 2u32
+        msb = msb + 2u32
+    }
+    if v >= 2u32 {
+        msb = msb + 1u32
+    }
+    (msb << 1u32) | ((dist >> (msb - 1u32)) & 1u32)
+}
+
+fn encode_len(
+    inout enc: rc.RangeEncoder,
+    inout out: Vec[u8],
+    inout probs: view mut [u16],
+    len_base: usize,
+    pos_state: usize,
+    len_minus_2: u32,
+) needs Alloc {
+    if len_minus_2 < 8u32 {
+        rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, len_base + dec.LEN_OFF_CHOICE, 0u32)
+        rc.RangeEncoder.bit_tree_encode(
+            inout enc,
+            inout out,
+            inout probs,
+            len_base + dec.LEN_OFF_LOW + (pos_state * 8usize),
+            3u32,
+            len_minus_2,
+        )
+        return
+    }
+    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, len_base + dec.LEN_OFF_CHOICE, 1u32)
+    if len_minus_2 < 16u32 {
+        rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, len_base + dec.LEN_OFF_CHOICE2, 0u32)
+        rc.RangeEncoder.bit_tree_encode(
+            inout enc,
+            inout out,
+            inout probs,
+            len_base + dec.LEN_OFF_MID + (pos_state * 8usize),
+            3u32,
+            len_minus_2 - 8u32,
+        )
+        return
+    }
+    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, len_base + dec.LEN_OFF_CHOICE2, 1u32)
+    rc.RangeEncoder.bit_tree_encode(
+        inout enc,
+        inout out,
+        inout probs,
+        len_base + dec.LEN_OFF_HIGH,
+        8u32,
+        len_minus_2 - 16u32,
+    )
+}
+
+fn encode_distance(
+    inout enc: rc.RangeEncoder,
+    inout out: Vec[u8],
+    inout probs: view mut [u16],
+    len_minus_2: u32,
+    dist: u32,
+) needs Alloc {
+    let len_slot: usize = if len_minus_2 < 4u32 { usize.from(len_minus_2) } else { 3usize }
+    let pos_slot = get_pos_slot(dist)
+    rc.RangeEncoder.bit_tree_encode(
+        inout enc,
+        inout out,
+        inout probs,
+        dec.OFF_POS_SLOT + (len_slot * 64usize),
+        6u32,
+        pos_slot,
+    )
+    if pos_slot >= 4u32 {
+        let num_direct = (pos_slot >> 1u32) - 1u32
+        let base_dist = (2u32 | (pos_slot & 1u32)) << num_direct
+        let extra = dist - base_dist
+        if pos_slot < 14u32 {
+            let rev_base = dec.OFF_POS_SPECIAL + usize.from(base_dist - pos_slot)
+            rc.RangeEncoder.bit_tree_reverse_encode(inout enc, inout out, inout probs, rev_base, num_direct, extra)
+        } else {
+            rc.RangeEncoder.encode_direct_bits(inout enc, inout out, extra >> 4u32, num_direct - 4u32)
+            rc.RangeEncoder.bit_tree_reverse_encode(inout enc, inout out, inout probs, dec.OFF_ALIGN, 4u32, extra & 15u32)
+        }
+    }
+}
+
+fn encode_eos_marker(
+    inout enc: rc.RangeEncoder,
+    inout out: Vec[u8],
+    inout probs: view mut [u16],
+    state: usize,
+    pos_state: usize,
+) needs Alloc {
+    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_MATCH + (state * 16usize) + pos_state, 1u32)
+    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP + state, 0u32)
+    encode_len(inout enc, inout out, inout probs, dec.OFF_LEN_MATCH, pos_state, 0u32)
+    rc.RangeEncoder.bit_tree_encode(inout enc, inout out, inout probs, dec.OFF_POS_SLOT, 6u32, 63u32)
+    rc.RangeEncoder.encode_direct_bits(inout enc, inout out, 0x03FFFFFFu32, 26u32)
+    rc.RangeEncoder.bit_tree_reverse_encode(inout enc, inout out, inout probs, dec.OFF_ALIGN, 4u32, 15u32)
+}
+
+fn match_len_at(data: view [u8], pos: usize, ref_pos: usize, max_len: usize) -> usize {
+    var l: usize = 0usize
+    loop {
+        if (l >= max_len) or (data[ref_pos + l] != data[pos + l]) {
+            break
+        }
+        l = l + 1usize
+    }
+    l
+}
+
+fn update_state_literal(state: usize) -> usize {
+    if state < 4usize {
+        return 0usize
+    }
+    if state < 10usize {
+        return state - 3usize
+    }
+    state - 6usize
+}
+
+fn update_state_match(state: usize) -> usize {
+    if state < 7usize { 7usize } else { 10usize }
+}
+
+fn update_state_rep(state: usize) -> usize {
+    if state < 7usize { 8usize } else { 11usize }
+}
+
+fn update_state_short_rep(state: usize) -> usize {
+    if state < 7usize { 9usize } else { 11usize }
+}
+
+// Encodes slice data[chunk_start..chunk_end] into out using dictionary history starting at dict_start.
+// Used both for standalone LZMA1 and for multi-chunk LZMA2 encoding.
+pub fn encode_lzma1_chunk(
+    inout st: Lzma1EncoderState,
+    inout mf: MatchFinder,
+    data: view [u8],
+    dict_start: usize,
+    chunk_start: usize,
+    chunk_end: usize,
+    nice_len_opt: u32,
+    max_chain_opt: u32,
+    write_eos: bool,
+    inout out: Vec[u8],
+) needs Alloc fails lerr.LzmaError {
+    if !st.configured {
+        fail lerr.LzmaError.InvalidProps
+    }
+    if (dict_start > chunk_start) or (chunk_start > chunk_end) or (chunk_end > Slice.len(data)) {
+        fail lerr.LzmaError.InvalidData
+    }
+    if chunk_end > 0xFFFFFFFEusize {
+        fail lerr.LzmaError.LimitExceeded
+    }
+    let slen = Vec.len(mf.slots)
+    if (slen <= HASH_SIZE) or (mf.prev_mask >= (slen - HASH_SIZE)) {
+        fail lerr.LzmaError.InvalidProps
+    }
+    var enc = rc.RangeEncoder.new()
+
+    let lc = usize.from(st.props.lc)
+    let lp = usize.from(st.props.lp)
+    let pb = usize.from(st.props.pb)
+    let lp_mask = (1usize << lp) - 1usize
+    let pb_mask = (1usize << pb) - 1usize
+    let dict_size = usize.from(st.props.dict_size)
+    let nice_len = if nice_len_opt < 8u32 {
+        8usize
+    } else if nice_len_opt > 273u32 {
+        273usize
+    } else {
+        usize.from(nice_len_opt)
+    }
+    let max_chain = if max_chain_opt == 0u32 { 1u32 } else { max_chain_opt }
+
+    var probs = Vec.as_mut_slice(inout st.probs)
+    var mf_tab = Vec.as_mut_slice(inout mf.slots)
+    let prev_mask = mf.prev_mask
+
+    var state = st.state
+    var rep0 = st.rep0
+    var rep1 = st.rep1
+    var rep2 = st.rep2
+    var rep3 = st.rep3
+    var pos = chunk_start
+
+    loop {
+        if pos >= chunk_end {
+            break
+        }
+        let dict_avail = pos - dict_start
+        let rem = chunk_end - pos
+        let max_len = if rem < MAX_MATCH_LEN { rem } else { MAX_MATCH_LEN }
+        let pos_state = dict_avail & pb_mask
+
+        // Insert current position into 3-byte hash chain if at least 3 bytes remain.
+        var chain_head: u32 = NO_POS
+        if rem >= 3usize {
+            let h = hash3(data, pos)
+            chain_head = mf_tab[h]
+            mf_tab[HASH_SIZE + (pos & prev_mask)] = chain_head
+            mf_tab[h] = u32.trunc(pos)
+        }
+
+        // Check repeat distances rep0..rep3 first.
+        var best_rep_idx: usize = 4usize
+        var best_rep_len: usize = 0usize
+        var rep0_match1 = false
+
+        if (dict_avail > 0usize) and (max_len >= 1usize) {
+            let r0 = usize.from(rep0)
+            if (r0 < dict_avail) and (r0 < dict_size) {
+                let ref0 = pos - r0 - 1usize
+                if data[ref0] == data[pos] {
+                    rep0_match1 = true
+                    if max_len >= 2usize {
+                        let l0 = match_len_at(data, pos, ref0, max_len)
+                        if l0 >= 2usize {
+                            best_rep_len = l0
+                            best_rep_idx = 0usize
+                        }
+                    }
+                }
+            }
+            if (best_rep_len < nice_len) and (max_len >= 2usize) {
+                let r1 = usize.from(rep1)
+                if (r1 < dict_avail) and (r1 < dict_size) {
+                    let ref1 = pos - r1 - 1usize
+                    if (data[ref1] == data[pos]) and (data[ref1 + 1usize] == data[pos + 1usize]) {
+                        let l1 = match_len_at(data, pos, ref1, max_len)
+                        if l1 > best_rep_len {
+                            best_rep_len = l1
+                            best_rep_idx = 1usize
+                        }
+                    }
+                }
+                let r2 = usize.from(rep2)
+                if (r2 < dict_avail) and (r2 < dict_size) {
+                    let ref2 = pos - r2 - 1usize
+                    if (data[ref2] == data[pos]) and (data[ref2 + 1usize] == data[pos + 1usize]) {
+                        let l2 = match_len_at(data, pos, ref2, max_len)
+                        if l2 > best_rep_len {
+                            best_rep_len = l2
+                            best_rep_idx = 2usize
+                        }
+                    }
+                }
+                let r3 = usize.from(rep3)
+                if (r3 < dict_avail) and (r3 < dict_size) {
+                    let ref3 = pos - r3 - 1usize
+                    if (data[ref3] == data[pos]) and (data[ref3 + 1usize] == data[pos + 1usize]) {
+                        let l3 = match_len_at(data, pos, ref3, max_len)
+                        if l3 > best_rep_len {
+                            best_rep_len = l3
+                            best_rep_idx = 3usize
+                        }
+                    }
+                }
+            }
+        }
+
+        // Search hash chain for a longer normal LZ match unless rep already hit nice_len.
+        var best_len: usize = 0usize
+        var best_dist: u32 = 0u32
+        if (best_rep_len < nice_len) and (rem >= 3usize) {
+            let min_pos = if dict_avail > dict_size { pos - dict_size } else { dict_start }
+            var cand = chain_head
+            var steps: u32 = 0u32
+            let cur_b0 = data[pos]
+            var check_len: usize = if best_rep_len >= 2usize { best_rep_len } else { 2usize }
+            loop {
+                if (cand == NO_POS) or (steps >= max_chain) {
+                    break
+                }
+                let c_pos = usize.from(cand)
+                if (c_pos < min_pos) or (c_pos >= pos) {
+                    break
+                }
+                let dist_us = (pos - c_pos) - 1usize
+                if dist_us >= dict_size {
+                    break
+                }
+                // Quick end-byte and first-byte reject before scanning full match length.
+                if (check_len < max_len) and (data[c_pos + check_len] == data[pos + check_len]) and (data[c_pos] == cur_b0) {
+                    let mlen = match_len_at(data, pos, c_pos, max_len)
+                    if (mlen >= 3usize) and (mlen > best_len) {
+                        best_len = mlen
+                        best_dist = u32.trunc(dist_us)
+                        check_len = mlen
+                        if best_len >= nice_len {
+                            break
+                        }
+                    }
+                }
+                let next_c = mf_tab[HASH_SIZE + (c_pos & prev_mask)]
+                if next_c >= cand {
+                    break
+                }
+                cand = next_c
+                steps = steps + 1u32
+            }
+        }
+
+        // Decide symbol: rep match > normal match > short rep > literal.
+        var emit_step: usize = 1usize
+        if (best_rep_idx < 4usize) and ((best_rep_len + 1usize) >= best_len) {
+            // Emit repeated match.
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_MATCH + (state * 16usize) + pos_state, 1u32)
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP + state, 1u32)
+            if best_rep_idx == 0usize {
+                rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G0 + state, 0u32)
+                rc.RangeEncoder.encode_bit(
+                    inout enc,
+                    inout out,
+                    inout probs,
+                    dec.OFF_IS_REP0_LONG + (state * 16usize) + pos_state,
+                    1u32,
+                )
+            } else {
+                rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G0 + state, 1u32)
+                if best_rep_idx == 1usize {
+                    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G1 + state, 0u32)
+                    let d = rep1
+                    rep1 = rep0
+                    rep0 = d
+                } else {
+                    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G1 + state, 1u32)
+                    if best_rep_idx == 2usize {
+                        rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G2 + state, 0u32)
+                        let d = rep2
+                        rep2 = rep1
+                        rep1 = rep0
+                        rep0 = d
+                    } else {
+                        rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G2 + state, 1u32)
+                        let d = rep3
+                        rep3 = rep2
+                        rep2 = rep1
+                        rep1 = rep0
+                        rep0 = d
+                    }
+                }
+            }
+            encode_len(inout enc, inout out, inout probs, dec.OFF_LEN_REP, pos_state, u32.trunc(best_rep_len - 2usize))
+            state = update_state_rep(state)
+            emit_step = best_rep_len
+        } else if (best_len >= 4usize) or ((best_len == 3usize) and (best_dist < 4096u32)) {
+            // Emit normal LZ match.
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_MATCH + (state * 16usize) + pos_state, 1u32)
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP + state, 0u32)
+            let len_m2 = u32.trunc(best_len - 2usize)
+            encode_len(inout enc, inout out, inout probs, dec.OFF_LEN_MATCH, pos_state, len_m2)
+            encode_distance(inout enc, inout out, inout probs, len_m2, best_dist)
+            rep3 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = best_dist
+            state = update_state_match(state)
+            emit_step = best_len
+        } else if rep0_match1 {
+            // Emit 1-byte short rep.
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_MATCH + (state * 16usize) + pos_state, 1u32)
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP + state, 1u32)
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_REP_G0 + state, 0u32)
+            rc.RangeEncoder.encode_bit(
+                inout enc,
+                inout out,
+                inout probs,
+                dec.OFF_IS_REP0_LONG + (state * 16usize) + pos_state,
+                0u32,
+            )
+            state = update_state_short_rep(state)
+            emit_step = 1usize
+        } else {
+            // Emit literal byte.
+            rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, dec.OFF_IS_MATCH + (state * 16usize) + pos_state, 0u32)
+            let prev_byte: usize = if dict_avail == 0usize { 0usize } else { usize.from(data[pos - 1usize]) }
+            let lit_state = ((dict_avail & lp_mask) << lc) + (prev_byte >> (8usize - lc))
+            let lit_base = dec.OFF_LITERALS + (lit_state * 768usize)
+            let cur_b = u32.from(data[pos])
+
+            if state >= 7usize {
+                let r0_us = usize.from(rep0)
+                if (r0_us >= dict_avail) or (r0_us >= dict_size) {
+                    fail lerr.LzmaError.InvalidData
+                }
+                var match_byte = u32.from(data[pos - r0_us - 1usize])
+                var sym: u32 = 1u32
+                var bit_pos: u32 = 8u32
+                var matched = true
+                loop {
+                    if bit_pos == 0u32 {
+                        break
+                    }
+                    bit_pos = bit_pos - 1u32
+                    let bit = (cur_b >> bit_pos) & 1u32
+                    if matched {
+                        let mbit = (match_byte >> 7u32) & 1u32
+                        match_byte = (match_byte << 1u32) & 0xFFu32
+                        rc.RangeEncoder.encode_bit(
+                            inout enc,
+                            inout out,
+                            inout probs,
+                            lit_base + usize.from(((1u32 + mbit) << 8u32) + sym),
+                            bit,
+                        )
+                        if mbit != bit {
+                            matched = false
+                        }
+                    } else {
+                        rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, lit_base + usize.from(sym), bit)
+                    }
+                    sym = (sym << 1u32) | bit
+                }
+            } else {
+                var sym: u32 = 1u32
+                var bit_pos: u32 = 8u32
+                loop {
+                    if bit_pos == 0u32 {
+                        break
+                    }
+                    bit_pos = bit_pos - 1u32
+                    let bit = (cur_b >> bit_pos) & 1u32
+                    rc.RangeEncoder.encode_bit(inout enc, inout out, inout probs, lit_base + usize.from(sym), bit)
+                    sym = (sym << 1u32) | bit
+                }
+            }
+            state = update_state_literal(state)
+            emit_step = 1usize
+        }
+
+        // Insert skipped match positions into hash table (capped to keep long runs fast).
+        if emit_step > 1usize {
+            let max_ins = if (emit_step - 1usize) < MAX_SKIP_INSERTS { emit_step - 1usize } else { MAX_SKIP_INSERTS }
+            for k in 1usize..(max_ins + 1usize) {
+                let p = pos + k
+                if (p + 2usize) < chunk_end {
+                    let h = hash3(data, p)
+                    mf_tab[HASH_SIZE + (p & prev_mask)] = mf_tab[h]
+                    mf_tab[h] = u32.trunc(p)
+                }
+            }
+        }
+        pos = pos + emit_step
+    }
+
+    if write_eos {
+        let end_ps = (pos - dict_start) & pb_mask
+        encode_eos_marker(inout enc, inout out, inout probs, state, end_ps)
+    }
+    rc.RangeEncoder.flush(inout enc, inout out)
+
+    st.state = state
+    st.rep0 = rep0
+    st.rep1 = rep1
+    st.rep2 = rep2
+    st.rep3 = rep3
+}
+
+// Appends a raw LZMA1 stream directly into out without intermediate copies.
+pub fn encode_lzma1_raw_into(
+    data: view [u8],
+    opts: LzmaEncodeOptions,
+    inout out: Vec[u8],
+) needs Alloc fails lerr.LzmaError {
+    var st = Lzma1EncoderState.new()
+    Lzma1EncoderState.configure(inout st, opts.props)?
+    var mf = MatchFinder.new()
+    MatchFinder.configure(inout mf, st.props.dict_size)
+    encode_lzma1_chunk(
+        inout st,
+        inout mf,
+        data,
+        0usize,
+        0usize,
+        Slice.len(data),
+        opts.nice_len,
+        opts.max_chain,
+        opts.write_eos,
+        inout out,
+    )?
+}
+
+// Encodes data as a raw LZMA1 stream (without properties header; EOS marker controlled by opts.write_eos).
+pub fn encode_lzma1_raw(data: view [u8], opts: LzmaEncodeOptions) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let n = Slice.len(data)
+    let init_cap = if n > 64usize { (n / 2usize) + 32usize } else { 64usize }
+    var out = Vec.[u8].with_capacity(init_cap)
+    encode_lzma1_raw_into(data, opts, inout out)?
+    move out
+}
+
+// Encodes data as a raw LZMA1 stream guaranteed to end with the standard EOS marker.
+pub fn encode_lzma1_raw_eos(data: view [u8], opts: LzmaEncodeOptions) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let eos_opts = LzmaEncodeOptions.{
+        props: opts.props,
+        nice_len: opts.nice_len,
+        max_chain: opts.max_chain,
+        write_eos: true,
+    }
+    encode_lzma1_raw(data, eos_opts)?
+}
+
+// Encodes data as a 5-byte properties header followed by a raw LZMA1 stream.
+pub fn encode_lzma1_props_stream(data: view [u8], opts: LzmaEncodeOptions) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let hdr = lerr.LzmaProps.encode_5byte(in opts.props)?
+    let n = Slice.len(data)
+    let init_cap = if n > 64usize { (n / 2usize) + 37usize } else { 69usize }
+    var out = Vec.[u8].with_capacity(init_cap)
+    for i in 0usize..5usize {
+        Vec.push(inout out, hdr[i])
+    }
+    encode_lzma1_raw_into(data, opts, inout out)?
+    move out
+}
+
+test "lzma1 encoder decoder roundtrip compression ratio custom props and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(16777216usize, 4096usize)
+    with Alloc = ta {
+        let lim = lerr.LzmaLimits.default_limits()
+
+        // Build a structured 8 KiB repetitive + mixed payload.
+        var raw = Vec.[u8].with_capacity(8192usize)
+        let pat = "The quick brown fox jumps over the lazy dog. 0123456789! "
+        for i in 0usize..120usize {
+            for j in 0usize..Slice.len(pat) {
+                Vec.push(inout raw, pat[j])
+            }
+            Vec.push(inout raw, u8.trunc((i * 17usize) & 0xFFusize))
+            Vec.push(inout raw, u8.trunc((i ^ 0x5Ausize) & 0xFFusize))
+        }
+        // Append RLE run and distant match.
+        for _ in 0usize..200usize { Vec.push(inout raw, 0x7Au8) }
+        for j in 0usize..Slice.len(pat) { Vec.push(inout raw, pat[j]) }
+
+        let opts = LzmaEncodeOptions.default_options()
+        let comp_eos = encode_lzma1_raw_eos(Vec.as_slice(raw), opts) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        // Verify real compression (> 5x on this structured payload).
+        assert((Vec.len(comp_eos) * 5usize) < Vec.len(raw))
+
+        let dec_eos = dec.decode_lzma1_raw_eos(opts.props, Vec.as_slice(comp_eos), in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(dec_eos) == Vec.as_slice(raw))
+
+        // Known-size without EOS marker + custom props lc=2, lp=1, pb=1.
+        let opts_no_eos = LzmaEncodeOptions.{
+            props: lerr.LzmaProps.{ lc: 2u8, lp: 1u8, pb: 1u8, dict_size: 8192u32 },
+            nice_len: 48u32,
+            max_chain: 12u32,
+            write_eos: false,
+        }
+        let comp_raw = encode_lzma1_raw(Vec.as_slice(raw), opts_no_eos) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let dec_raw = dec.decode_lzma1_raw(opts_no_eos.props, Vec.as_slice(comp_raw), Vec.len(raw), in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(dec_raw) == Vec.as_slice(raw))
+
+        // Empty input roundtrip (EOS mode).
+        let empty = ""
+        let comp_empty = encode_lzma1_raw_eos(empty, opts) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let dec_empty = dec.decode_lzma1_raw_eos(opts.props, Vec.as_slice(comp_empty), in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(dec_empty) == 0usize)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "lzma1 encoder precondition guards and decoder flipped last byte check" {
+    let lim = lerr.LzmaLimits.default_limits()
+    let opts = LzmaEncodeOptions.{
+        props: lerr.LzmaProps.default_props(),
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    let sample = "AAAAABBBBBAAAAACCCCC"
+
+    // Unconfigured MatchFinder fails InvalidProps.
+    var st = Lzma1EncoderState.new()
+    Lzma1EncoderState.configure(inout st, opts.props) catch |_| assert(false)
+    var uninit_mf = MatchFinder.new()
+    var out = Vec.[u8].new()
+    var saw_uninit_mf = false
+    let _ = encode_lzma1_chunk(
+        inout st,
+        inout uninit_mf,
+        sample,
+        0usize,
+        0usize,
+        Slice.len(sample),
+        32u32,
+        8u32,
+        false,
+        inout out,
+    ) catch |e| {
+        saw_uninit_mf = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+    }
+    assert(saw_uninit_mf)
+
+    // Configure MatchFinder and test invalid slice bounds (dict_start > chunk_start, chunk_start > chunk_end, chunk_end > len).
+    var mf = MatchFinder.new()
+    MatchFinder.configure(inout mf, opts.props.dict_size)
+
+    var saw_bad_dict = false
+    let _ = encode_lzma1_chunk(inout st, inout mf, sample, 5usize, 4usize, 10usize, 32u32, 8u32, false, inout out) catch |e| {
+        saw_bad_dict = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidData)
+    }
+    assert(saw_bad_dict)
+
+    var saw_bad_range = false
+    let _ = encode_lzma1_chunk(inout st, inout mf, sample, 0usize, 10usize, 5usize, 32u32, 8u32, false, inout out) catch |e| {
+        saw_bad_range = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidData)
+    }
+    assert(saw_bad_range)
+
+    var saw_bad_end = false
+    let _ = encode_lzma1_chunk(inout st, inout mf, sample, 0usize, 0usize, 100usize, 32u32, 8u32, false, inout out) catch |e| {
+        saw_bad_end = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidData)
+    }
+    assert(saw_bad_end)
+
+    // Advancing dict_start without resetting st after a match (state >= 7) fails InvalidData.
+    Vec.clear(inout out)
+    encode_lzma1_chunk(inout st, inout mf, sample, 0usize, 0usize, 15usize, 32u32, 8u32, false, inout out) catch |_| {
+        assert(false)
+    }
+    assert(st.state >= 7usize)
+    var saw_bad_state_dict = false
+    let _ = encode_lzma1_chunk(inout st, inout mf, sample, 15usize, 15usize, 20usize, 32u32, 8u32, false, inout out) catch |e| {
+        saw_bad_state_dict = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidData)
+    }
+    assert(saw_bad_state_dict)
+
+    // Flipping the last byte of a no-EOS stream causes decode_lzma1_chunk(Some(n), false, false) to fail CorruptStream.
+    var comp = encode_lzma1_raw(sample, opts) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let clen = Vec.len(comp)
+    assert(clen >= 5usize)
+    var comp_mut = Vec.as_mut_slice(inout comp)
+    comp_mut[clen - 1usize] = comp_mut[clen - 1usize] ^ 0x01u8
+
+    var dec_st = dec.Lzma1State.new()
+    dec.Lzma1State.configure(inout dec_st, opts.props, in lim) catch |_| assert(false)
+    var dec_out = Vec.[u8].new()
+    var saw_flip = false
+    let _ = dec.decode_lzma1_chunk(
+        inout dec_st,
+        Vec.as_slice(comp),
+        Option.[usize].Some(Slice.len(sample)),
+        false,
+        false,
+        0usize,
+        inout dec_out,
+        in lim,
+    ) catch |e| {
+        saw_flip = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        0usize
+    }
+    assert(saw_flip)
+    assert(Vec.len(dec_out) == 0usize)
+}

@@ -4,7 +4,7 @@
 # stria-pkgs
 
 This repository provides first-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio,
-media codecs, OpenType font rendering, and GPU texture compression.
+media codecs, OpenType font rendering, GPU texture compression, and LZMA compression.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -18,6 +18,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_audio` | `stria-audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
 | `stria_font` | `stria-font/` | Active | Provides pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parsing, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlases, and text layout. |
 | `stria_bcn` | `stria-bcn/` | Active | Provides pure-Stria Khronos/D3D BC1 through BC7 texture block decoding (BC1–BC5, BC6H UF16/SF16, BC7 modes 0–7), BC1/BC3/BC4/BC5 encoding, and pixel format conversion. |
+| `stria_lzma` | `stria-lzma/` | Active | Provides pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked compression and decompression. |
 
 ## Build
 
@@ -64,6 +65,7 @@ audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-c
 codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-codecs" }
 font = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-font" }
 bcn = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-bcn" }
+lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-lzma" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
 ```
 

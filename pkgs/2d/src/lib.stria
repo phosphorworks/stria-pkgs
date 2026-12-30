@@ -1,0 +1,904 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// stria-2d: pure-Stria zero-GC 2D rendering, sprite atlas, text layout, batching,
+// and multi-frame-safe Vulkan GPU renderer library.
+
+module stria_2d
+
+import atlas/dynamic as atlas_dyn
+import atlas/packer as atlas_packer
+import atlas/types as atlas_types
+import batch/batcher as batch_mod
+import codecs/png/encoder as png_enc
+import core/error as err_mod
+import core/math as math_mod
+import core/types as types_mod
+import font/atlas/glyph as glyph_atlas
+import font/core/error as font_err
+import font/outline/font as ffont
+import font/sfnt/container as sfnt_container
+import gpu/blend as gpu_blend
+import gpu/renderer as gpu_mod
+import platform/app/platform as papp
+import platform/gpu/types as pgt
+import shaders/pipeline as sh_mod
+import text/bmfont as bmfont_mod
+import text/layout as text_layout
+import text/ttf as text_ttf
+import vulkan/raw/enums as raw_en
+import vulkan/raw/structs as raw_st
+
+pub const VERSION_MAJOR: u32 = 0u32
+pub const VERSION_MINOR: u32 = 1u32
+
+// Core re-exports
+pub type Render2dError = err_mod.Render2dError
+pub type Vec2 = math_mod.Vec2
+pub type Rect = math_mod.Rect
+pub type Color = math_mod.Color
+pub type Transform2D = math_mod.Transform2D
+pub type Mat3x2 = math_mod.Mat3x2
+pub type BlendMode2D = types_mod.BlendMode2D
+pub type NineSlice = types_mod.NineSlice
+pub type TextureHandle = types_mod.TextureHandle
+pub type RenderTargetHandle = types_mod.RenderTargetHandle
+pub type MaterialId = types_mod.MaterialId
+pub type Vertex2D = types_mod.Vertex2D
+pub type Camera2D = types_mod.Camera2D
+
+pub const MATERIAL_SPRITE: MaterialId = types_mod.MATERIAL_SPRITE
+pub const MATERIAL_SHAPE: MaterialId = types_mod.MATERIAL_SHAPE
+pub const MATERIAL_SDF_TEXT: MaterialId = types_mod.MATERIAL_SDF_TEXT
+pub const MATERIAL_MSDF_TEXT: MaterialId = types_mod.MATERIAL_MSDF_TEXT
+pub const MATERIAL_CUSTOM_BASE: MaterialId = types_mod.MATERIAL_CUSTOM_BASE
+
+pub fn framebuffer_hash_fnv1a64(rgba8: view [u8]) -> u64 {
+    types_mod.framebuffer_hash_fnv1a64(rgba8)
+}
+
+// Atlas & BMFont re-exports
+pub type SpriteRegion = atlas_types.SpriteRegion
+pub type SpriteAtlas = atlas_types.SpriteAtlas
+pub type BmFontGlyph = bmfont_mod.BmFontGlyph
+pub type BmFontKerning = bmfont_mod.BmFontKerning
+pub type BmFont = bmfont_mod.BmFont
+pub type AtlasDirtyRect = atlas_dyn.AtlasDirtyRect
+pub type DynamicAtlas = atlas_dyn.DynamicAtlas
+
+pub fn parse_texture_packer_json(
+    json_text: Str,
+    tex_w: u32,
+    tex_h: u32,
+    texture: TextureHandle,
+) -> SpriteAtlas needs Alloc fails Render2dError {
+    atlas_packer.parse_texture_packer_json(json_text, tex_w, tex_h, texture)?
+}
+
+// Text re-exports
+pub type TextAlign = text_layout.TextAlign
+pub type TextVAlign = text_layout.TextVAlign
+pub type TextStyle = text_layout.TextStyle
+pub type TtfFontSurface = text_ttf.TtfFontSurface
+pub type FontBackend = text_ttf.FontBackend
+pub type WrappedLine = text_layout.WrappedLine
+
+pub fn measure_text(inout backend: FontBackend, text: Str, in style: TextStyle) -> (f32, f32) needs Alloc {
+    text_ttf.measure_text(inout backend, text, in style)
+}
+
+// Batcher re-exports
+pub type DrawBatch = batch_mod.DrawBatch
+pub type Batch2D = batch_mod.Batch2D
+
+// Shaders re-exports
+pub type Uniforms2D = sh_mod.Uniforms2D
+pub type Uniforms2dBytes = sh_mod.Uniforms2dBytes
+
+// GPU renderer re-exports
+pub type Renderer2D = gpu_mod.Renderer2D
+pub const MAX_FRAMES_IN_FLIGHT: usize = gpu_mod.MAX_FRAMES_IN_FLIGHT
+
+pub fn blend_state_2d(mode: BlendMode2D) -> raw_st.VkPipelineColorBlendAttachmentState {
+    gpu_blend.blend_state_2d(mode)
+}
+
+// ---- Integration test helpers ----
+
+@fragment
+fn test_custom_invert_frag(
+    @location(0) uv: f32x2,
+    @location(1) color: f32x4,
+    @location(2) _params: f32x4,
+    @binding(set = 0, binding = 1) in tex: Sampler2D,
+) -> f32x4 {
+    let s = Sampler2D.sample(tex, uv)
+    f32x4.new((1.0f32 - s.r) * color.r, (1.0f32 - s.g) * color.g, (1.0f32 - s.b) * color.b, color.a)
+}
+
+fn near_u8(actual: u8, expected: u8, tol: u8) -> bool {
+    let d = if actual >= expected { actual - expected } else { expected - actual }
+    d <= tol
+}
+
+fn px_at(in fb: Vec[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+    let off = ((y * w) + x) * 4usize
+    [fb[off], fb[off + 1usize], fb[off + 2usize], fb[off + 3usize]]
+}
+
+fn ttf_u16(inout b: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout b, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout b, u8.trunc(v & 0xFFu16))
+}
+
+fn ttf_i16(inout b: Vec[u8], v: i16) needs Alloc {
+    ttf_u16(inout b, bitcast.[u16](v))
+}
+
+fn ttf_u32(inout b: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout b, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc(v & 0xFFu32))
+}
+
+// Minimal self-contained TrueType font containing solid box glyphs for 'A'(65) and 'B'(66).
+fn build_test_ttf() -> Vec[u8] needs Alloc {
+    // cmap Format 4 mapping 'A'(65)->1, 'B'(66)->2
+    var cmap = Vec.[u8].new()
+    ttf_u16(inout cmap, 0u16)
+    ttf_u16(inout cmap, 1u16)
+    ttf_u16(inout cmap, 3u16)
+    ttf_u16(inout cmap, 1u16)
+    ttf_u32(inout cmap, 12u32)
+    ttf_u16(inout cmap, 4u16)
+    ttf_u16(inout cmap, 32u16)
+    ttf_u16(inout cmap, 0u16)
+    ttf_u16(inout cmap, 4u16)
+    ttf_u16(inout cmap, 4u16)
+    ttf_u16(inout cmap, 1u16)
+    ttf_u16(inout cmap, 0u16)
+    ttf_u16(inout cmap, 66u16)
+    ttf_u16(inout cmap, 0xFFFFu16)
+    ttf_u16(inout cmap, 0u16)
+    ttf_u16(inout cmap, 65u16)
+    ttf_u16(inout cmap, 0xFFFFu16)
+    ttf_i16(inout cmap, -64i16)
+    ttf_i16(inout cmap, 1i16)
+    ttf_u16(inout cmap, 0u16)
+    ttf_u16(inout cmap, 0u16)
+
+    // glyf: glyph 0 empty; glyph 1 ('A') solid box [50..550]x[0..700]; glyph 2 ('B') solid box [50..550]x[0..700]
+    var glyf_b = Vec.[u8].new()
+    let g1_off = Vec.len(glyf_b)
+    ttf_i16(inout glyf_b, 1i16)
+    ttf_i16(inout glyf_b, 50i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 550i16)
+    ttf_i16(inout glyf_b, 700i16)
+    ttf_u16(inout glyf_b, 3u16)
+    ttf_u16(inout glyf_b, 0u16)
+    for _ in 0usize..4usize { Vec.push(inout glyf_b, 0x01u8) }
+    ttf_i16(inout glyf_b, 50i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 500i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 700i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, -700i16)
+
+    let g2_off = Vec.len(glyf_b)
+    ttf_i16(inout glyf_b, 1i16)
+    ttf_i16(inout glyf_b, 50i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 550i16)
+    ttf_i16(inout glyf_b, 700i16)
+    ttf_u16(inout glyf_b, 3u16)
+    ttf_u16(inout glyf_b, 0u16)
+    for _ in 0usize..4usize { Vec.push(inout glyf_b, 0x01u8) }
+    ttf_i16(inout glyf_b, 50i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 500i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, 700i16)
+    ttf_i16(inout glyf_b, 0i16)
+    ttf_i16(inout glyf_b, -700i16)
+    let g_end = Vec.len(glyf_b)
+
+    var head = Vec.[u8].new()
+    Vec.resize(inout head, 54usize, 0u8)
+    head[12usize] = 0x5Fu8
+    head[13usize] = 0x0Fu8
+    head[14usize] = 0x3Cu8
+    head[15usize] = 0xF5u8
+    head[18usize] = 0x03u8
+    head[19usize] = 0xE8u8 // upem = 1000
+    head[51usize] = 0u8
+
+    var hhea = Vec.[u8].new()
+    Vec.resize(inout hhea, 36usize, 0u8)
+    hhea[4usize] = 0x03u8
+    hhea[5usize] = 0x20u8 // asc = 800
+    hhea[6usize] = 0xFFu8
+    hhea[7usize] = 0x38u8 // desc = -200
+    hhea[35usize] = 3u8
+
+    var hmtx = Vec.[u8].new()
+    ttf_u16(inout hmtx, 500u16)
+    ttf_i16(inout hmtx, 0i16)
+    ttf_u16(inout hmtx, 600u16)
+    ttf_i16(inout hmtx, 50i16)
+    ttf_u16(inout hmtx, 600u16)
+    ttf_i16(inout hmtx, 50i16)
+
+    var loca = Vec.[u8].new()
+    ttf_u16(inout loca, 0u16)
+    ttf_u16(inout loca, u16.trunc(g1_off / 2usize))
+    ttf_u16(inout loca, u16.trunc(g2_off / 2usize))
+    ttf_u16(inout loca, u16.trunc(g_end / 2usize))
+
+    var maxp = Vec.[u8].new()
+    ttf_u32(inout maxp, 0x0001_0000u32)
+    ttf_u16(inout maxp, 3u16)
+
+    let tags: [u32; 7] = [
+        sfnt_container.TAG_CMAP,
+        sfnt_container.TAG_GLYF,
+        sfnt_container.TAG_HEAD,
+        sfnt_container.TAG_HHEA,
+        sfnt_container.TAG_HMTX,
+        sfnt_container.TAG_LOCA,
+        sfnt_container.TAG_MAXP,
+    ]
+    let lens: [usize; 7] = [
+        Vec.len(cmap),
+        Vec.len(glyf_b),
+        Vec.len(head),
+        Vec.len(hhea),
+        Vec.len(hmtx),
+        Vec.len(loca),
+        Vec.len(maxp),
+    ]
+    var out = Vec.[u8].new()
+    ttf_u32(inout out, sfnt_container.SFNT_TRUETYPE)
+    ttf_u16(inout out, 7u16)
+    ttf_u16(inout out, 64u16)
+    ttf_u16(inout out, 2u16)
+    ttf_u16(inout out, 48u16)
+    var cur_off: usize = 12usize + (7usize * 16usize)
+    for i in 0usize..7usize {
+        ttf_u32(inout out, tags[i])
+        ttf_u32(inout out, 0u32)
+        ttf_u32(inout out, u32.trunc(cur_off))
+        ttf_u32(inout out, u32.trunc(lens[i]))
+        cur_off = cur_off + lens[i]
+    }
+    Vec.extend_from_slice(inout out, Vec.as_slice(cmap))
+    Vec.extend_from_slice(inout out, Vec.as_slice(glyf_b))
+    Vec.extend_from_slice(inout out, Vec.as_slice(head))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hhea))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hmtx))
+    Vec.extend_from_slice(inout out, Vec.as_slice(loca))
+    Vec.extend_from_slice(inout out, Vec.as_slice(maxp))
+    move out
+}
+
+test "stria_2d version constants" {
+    assert(VERSION_MAJOR == 0u32)
+    assert(VERSION_MINOR == 1u32)
+}
+
+test "stria_2d live GPU offscreen rendering scissor clip multiply blend copy_target and png texture" {
+    let cfg = papp.PlatformConfig.headless("stria_2d_gpu_test", 128, 128)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Renderer2D.destroy(inout ren, in plat.gpu)
+
+    // 1. Encode a 4x4 bright cyan PNG via stria-codecs and load it through create_texture_from_png.
+    var png_src = Vec.[u8].with_capacity(64usize)
+    for _ in 0usize..16usize {
+        Vec.push(inout png_src, 0u8)
+        Vec.push(inout png_src, 220u8)
+        Vec.push(inout png_src, 255u8)
+        Vec.push(inout png_src, 255u8)
+    }
+    let png_bytes = png_enc.encode_png_rgba8(4u32, 4u32, Vec.as_slice(png_src)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let cyan_tex = Renderer2D.create_texture_from_png(inout ren, in plat.gpu, Vec.as_slice(png_bytes), pgt.SamplerConfig.nearest_clamp()) catch |_| {
+        assert(false)
+        TextureHandle.invalid()
+    }
+    assert(TextureHandle.is_valid(cyan_tex))
+
+    let rt_a = Renderer2D.create_render_target(inout ren, in plat.gpu, 128u32, 128u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+    let rt_b = Renderer2D.create_render_target(inout ren, in plat.gpu, 128u32, 128u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+
+    var batch = Batch2D.new()
+    let cam = Camera2D.screen_space(128.0f32, 128.0f32)
+
+    // Draw cyan sprite in top-left quadrant (0..40, 0..40).
+    Batch2D.draw_sprite(inout batch, cyan_tex, Rect.new(0.0f32, 0.0f32, 40.0f32, 40.0f32), Color.white(), BlendMode2D.Opaque)
+    // Multiply-blend a 50% gray rect over (20..40, 0..40) -> should yield ~(0, 110, 128).
+    Batch2D.set_z(inout batch, 1)
+    Batch2D.draw_rect(inout batch, Rect.new(20.0f32, 0.0f32, 20.0f32, 40.0f32), Color.rgba(0.5f32, 0.5f32, 0.5f32, 1.0f32), BlendMode2D.Multiply)
+
+    // Scissor clip test: draw a full-width bright red bar at y=60..100 clipped to x=48..80.
+    Batch2D.set_z(inout batch, 2)
+    Batch2D.push_clip(inout batch, Rect.new(48.0f32, 60.0f32, 32.0f32, 40.0f32))
+    Batch2D.draw_rect(inout batch, Rect.new(0.0f32, 60.0f32, 128.0f32, 40.0f32), Color.red(), BlendMode2D.Opaque)
+    Batch2D.pop_clip(inout batch)
+
+    Batch2D.compile(inout batch)
+    Renderer2D.render_to_target(inout ren, in plat.gpu, rt_a, in batch, in cam, Color.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)) catch |_| {
+        assert(false)
+        return
+    }
+    Renderer2D.copy_target(inout ren, in plat.gpu, rt_a, rt_b) catch |_| {
+        assert(false)
+        return
+    }
+
+    let fb_a = Renderer2D.readback_target_rgba8(inout ren, in plat.gpu, rt_a) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let fb_b = Renderer2D.readback_target_rgba8(inout ren, in plat.gpu, rt_b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(framebuffer_hash_fnv1a64(Vec.as_slice(fb_a)) == framebuffer_hash_fnv1a64(Vec.as_slice(fb_b)))
+
+    // Unmultiplied cyan at (10, 10).
+    let p_cyan = px_at(in fb_a, 128usize, 10usize, 10usize)
+    assert(near_u8(p_cyan[0usize], 0u8, 4u8) and near_u8(p_cyan[1usize], 220u8, 4u8) and near_u8(p_cyan[2usize], 255u8, 4u8))
+    // Multiply-blended cyan at (30, 10) -> ~(0, 110, 128).
+    let p_mul = px_at(in fb_a, 128usize, 30usize, 10usize)
+    assert(near_u8(p_mul[0usize], 0u8, 4u8) and near_u8(p_mul[1usize], 110u8, 6u8) and near_u8(p_mul[2usize], 128u8, 6u8))
+    // Inside scissor clip (64, 80) -> bright red; outside scissor clip (20, 80) and (100, 80) -> black clear.
+    let p_in = px_at(in fb_a, 128usize, 64usize, 80usize)
+    let p_out_l = px_at(in fb_a, 128usize, 20usize, 80usize)
+    let p_out_r = px_at(in fb_a, 128usize, 100usize, 80usize)
+    assert(near_u8(p_in[0usize], 255u8, 4u8) and near_u8(p_in[1usize], 0u8, 4u8))
+    assert(near_u8(p_out_l[0usize], 0u8, 4u8) and near_u8(p_out_r[0usize], 0u8, 4u8))
+
+    // Generational destroy invalidates old handle.
+    Renderer2D.destroy_texture(inout ren, in plat.gpu, cyan_tex)
+    assert(match Renderer2D.texture_dimensions(in ren, cyan_tex) {
+        .None => true,
+        .Some(_) => false,
+    })
+}
+
+test "stria_2d live GPU SDF and MSDF text rendering with mid-frame FontAtlas growth" {
+    let cfg = papp.PlatformConfig.headless("stria_2d_text_gpu_test", 128, 64)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Renderer2D.destroy(inout ren, in plat.gpu)
+
+    let ttf_bytes = build_test_ttf()
+    let font = ffont.Font.from_bytes(Vec.as_slice(ttf_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let lim = font_err.FontLimits.default_limits()
+
+    // Start with a tiny 32x32 MSDF atlas so packing 'A' and 'B' at 28px forces mid-frame growth.
+    var msdf_atlas = glyph_atlas.FontAtlas.with_sdf_spread(32u32, 32u32, glyph_atlas.AtlasFormat.MsdfRgb8, 1u32, 4.0f32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var msdf_tex = Renderer2D.sync_font_atlas(inout ren, in plat.gpu, inout msdf_atlas, TextureHandle.invalid()) catch |_| {
+        assert(false)
+        TextureHandle.invalid()
+    }
+
+    var sdf_atlas = glyph_atlas.FontAtlas.with_sdf_spread(64u32, 64u32, glyph_atlas.AtlasFormat.SdfR8, 1u32, 4.0f32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var sdf_tex = Renderer2D.sync_font_atlas(inout ren, in plat.gpu, inout sdf_atlas, TextureHandle.invalid()) catch |_| {
+        assert(false)
+        TextureHandle.invalid()
+    }
+
+    var batch = Batch2D.new()
+    var style = TextStyle.default(28.0f32, Color.white())
+    style.sdf_spread = 4.0f32
+    Batch2D.draw_text_ttf(inout batch, in font, inout msdf_atlas, msdf_tex, "AB", 8.0f32, 4.0f32, in style) catch |_| {
+        assert(false)
+        return
+    }
+    // Sync grown MSDF atlas to GPU and update batch texture handles if handle changed.
+    let new_msdf_tex = Renderer2D.sync_font_atlas(inout ren, in plat.gpu, inout msdf_atlas, msdf_tex) catch |_| {
+        assert(false)
+        msdf_tex
+    }
+    if !TextureHandle.eq(new_msdf_tex, msdf_tex) {
+        // Re-submit with new texture handle after growth (re-uses cached atlas entries).
+        Batch2D.begin_frame(inout batch)
+        Batch2D.draw_text_ttf(inout batch, in font, inout msdf_atlas, new_msdf_tex, "AB", 8.0f32, 4.0f32, in style) catch |_| {
+            assert(false)
+            return
+        }
+        msdf_tex = new_msdf_tex
+    }
+    assert(!glyph_atlas.FontAtlas.dirty_rect(in msdf_atlas).dirty)
+
+    Batch2D.draw_text_ttf(inout batch, in font, inout sdf_atlas, sdf_tex, "A", 72.0f32, 4.0f32, in style) catch |_| {
+        assert(false)
+        return
+    }
+    sdf_tex = Renderer2D.sync_font_atlas(inout ren, in plat.gpu, inout sdf_atlas, sdf_tex) catch |_| {
+        assert(false)
+        sdf_tex
+    }
+    Batch2D.compile(inout batch)
+
+    let rt = Renderer2D.create_render_target(inout ren, in plat.gpu, 128u32, 64u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+    let cam = Camera2D.screen_space(128.0f32, 64.0f32)
+    Renderer2D.render_to_target(inout ren, in plat.gpu, rt, in batch, in cam, Color.black()) catch |_| {
+        assert(false)
+        return
+    }
+    let fb = Renderer2D.readback_target_rgba8(inout ren, in plat.gpu, rt) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var msdf_lit: usize = 0usize
+    var sdf_lit: usize = 0usize
+    for y in 0usize..64usize {
+        for x in 0usize..64usize {
+            let p = px_at(in fb, 128usize, x, y)
+            if p[0usize] > 200u8 { msdf_lit = msdf_lit + 1usize }
+        }
+        for x in 64usize..128usize {
+            let p = px_at(in fb, 128usize, x, y)
+            if p[0usize] > 200u8 { sdf_lit = sdf_lit + 1usize }
+        }
+    }
+    assert(msdf_lit > 40usize)
+    assert(sdf_lit > 20usize)
+}
+
+test "stria_2d live GPU custom material screen_grab and multi-frame-in-flight swapchain" {
+    let cfg = papp.PlatformConfig.headless("stria_2d_swapchain_test", 64, 64)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Renderer2D.destroy(inout ren, in plat.gpu)
+
+    let mat_invert: MaterialId = MATERIAL_CUSTOM_BASE
+    Renderer2D.register_custom_fragment_material(inout ren, in plat.gpu, mat_invert, Shader.spirv(test_custom_invert_frag)) catch |_| {
+        assert(false)
+        return
+    }
+
+    var batch = Batch2D.new()
+    let cam = Camera2D.screen_space(64.0f32, 64.0f32)
+    let z4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // Render MAX_FRAMES_IN_FLIGHT + 3 consecutive swapchain frames exercising ring rotation + screen_grab.
+    let total_frames = MAX_FRAMES_IN_FLIGHT + 3usize
+    for f in 0usize..total_frames {
+        Batch2D.begin_frame(inout batch)
+        Batch2D.set_z(inout batch, 0)
+        // Base green background rect on left half.
+        Batch2D.draw_rect(inout batch, Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), Color.rgb(0.0f32, 1.0f32, 0.0f32), BlendMode2D.Opaque)
+        // Custom screen-grab invert shader on right half (32..64): inverts green (0,1,0) -> magenta (1,0,1).
+        Batch2D.set_z(inout batch, 1)
+        Batch2D.draw_custom_quad(
+            inout batch,
+            Rect.new(32.0f32, 0.0f32, 32.0f32, 64.0f32),
+            Rect.new(0.5f32, 0.0f32, 0.5f32, 1.0f32),
+            Color.white(),
+            z4,
+            mat_invert,
+            BlendMode2D.Opaque,
+            TextureHandle.invalid(),
+            true,
+        )
+        Batch2D.compile(inout batch)
+        Renderer2D.set_time(inout ren, f32.from(f) * 0.016f32)
+
+        let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move acq {
+            .Skip => { assert(false) }
+            .Ready(frame) => {
+                Renderer2D.render_to_swapchain(inout ren, inout plat, move frame, in batch, in cam, Color.black()) catch |_| {
+                    assert(false)
+                    return
+                }
+            }
+        }
+    }
+
+    let fb = papp.Platform.readback_rgba(inout plat) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let left_px = px_at(in fb, 64usize, 16usize, 32usize)
+    let right_px = px_at(in fb, 64usize, 48usize, 32usize)
+    assert(near_u8(left_px[0usize], 0u8, 4u8) and near_u8(left_px[1usize], 255u8, 4u8) and near_u8(left_px[2usize], 0u8, 4u8))
+    assert(near_u8(right_px[0usize], 255u8, 4u8) and near_u8(right_px[1usize], 0u8, 4u8) and near_u8(right_px[2usize], 255u8, 4u8))
+
+    // Error-path test: unregistered custom material must cleanly cancel_frame so a subsequent frame succeeds.
+    Batch2D.begin_frame(inout batch)
+    Batch2D.draw_custom_quad(
+        inout batch,
+        Rect.new(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+        Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        Color.white(),
+        z4,
+        MATERIAL_CUSTOM_BASE + 99u32,
+        BlendMode2D.Opaque,
+        TextureHandle.invalid(),
+        false,
+    )
+    Batch2D.compile(inout batch)
+    var saw_not_found = false
+    let acq_err = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+    match move acq_err {
+        .Skip => { assert(false) }
+        .Ready(frame) => {
+            Renderer2D.render_to_swapchain(inout ren, inout plat, move frame, in batch, in cam, Color.black()) catch |e| {
+                if Render2dError.code(move e) == 9u32 {
+                    saw_not_found = true
+                }
+            }
+        }
+    }
+    assert(saw_not_found)
+
+    // Subsequent valid frame must still acquire & render cleanly.
+    Batch2D.begin_frame(inout batch)
+    Batch2D.draw_rect(inout batch, Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), Color.blue(), BlendMode2D.Opaque)
+    Batch2D.compile(inout batch)
+    let acq_ok = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+    match move acq_ok {
+        .Skip => { assert(false) }
+        .Ready(frame) => {
+            Renderer2D.render_to_swapchain(inout ren, inout plat, move frame, in batch, in cam, Color.black()) catch |_| {
+                assert(false)
+                return
+            }
+        }
+    }
+    let fb2 = papp.Platform.readback_rgba(inout plat) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let blue_px = px_at(in fb2, 64usize, 32usize, 32usize)
+    assert(near_u8(blue_px[0usize], 0u8, 4u8) and near_u8(blue_px[1usize], 0u8, 4u8) and near_u8(blue_px[2usize], 255u8, 4u8))
+}
+
+test "stria_2d live GPU BMFont XML and Text rendering and blit_target_to_swapchain" {
+    let cfg = papp.PlatformConfig.headless("stria_2d_bmfont_gpu_test", 64, 32)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Renderer2D.destroy(inout ren, in plat.gpu)
+
+    // Create a 16x16 white page texture for the BMFont.
+    var page_px = Vec.[u8].new()
+    Vec.resize(inout page_px, 16usize * 16usize * 4usize, 255u8)
+    let page_tex = Renderer2D.create_texture_rgba8(inout ren, in plat.gpu, 16u32, 16u32, Vec.as_slice(page_px), pgt.SamplerConfig.nearest_clamp()) catch |_| {
+        assert(false)
+        TextureHandle.invalid()
+    }
+
+    let xml_fnt = "<?xml version=\"1.0\"?><font><info face=\"Box\" size=\"16\"/><common lineHeight=\"16\" base=\"14\" scaleW=\"16\" scaleH=\"16\" pages=\"1\"/><pages><page id=\"0\" file=\"p0.png\"/></pages><chars count=\"1\"><char id=\"65\" x=\"0\" y=\"0\" width=\"12\" height=\"12\" xoffset=\"0\" yoffset=\"2\" xadvance=\"14\" page=\"0\" chnl=\"15\"/></chars></font>"
+    var bmf = BmFont.parse_auto(xml_fnt) catch |_| {
+        assert(false)
+        return
+    }
+    assert(BmFont.set_page_texture(inout bmf, 0usize, page_tex))
+
+    var batch = Batch2D.new()
+    let st = TextStyle.default(16.0f32, Color.rgb(1.0f32, 0.8f32, 0.0f32))
+    Batch2D.draw_text_bmfont(inout batch, in bmf, "AA", 4.0f32, 4.0f32, in st)
+    Batch2D.compile(inout batch)
+
+    let rt = Renderer2D.create_render_target(inout ren, in plat.gpu, 64u32, 32u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+    let cam = Camera2D.screen_space(64.0f32, 32.0f32)
+    Renderer2D.render_to_target(inout ren, in plat.gpu, rt, in batch, in cam, Color.black()) catch |_| {
+        assert(false)
+        return
+    }
+
+    // Blit offscreen target to swapchain and verify golden BMFont glyph pixels.
+    let acq = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+    match move acq {
+        .Skip => { assert(false) }
+        .Ready(frame) => {
+            Renderer2D.blit_target_to_swapchain(inout ren, inout plat, move frame, rt) catch |_| {
+                assert(false)
+                return
+            }
+        }
+    }
+    let fb = papp.Platform.readback_rgba(inout plat) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let p_glyph = px_at(in fb, 64usize, 10usize, 10usize)
+    let p_bg = px_at(in fb, 64usize, 56usize, 26usize)
+    assert(near_u8(p_glyph[0usize], 255u8, 4u8) and near_u8(p_glyph[1usize], 204u8, 6u8) and near_u8(p_glyph[2usize], 0u8, 4u8))
+    assert(near_u8(p_bg[0usize], 0u8, 4u8) and near_u8(p_bg[1usize], 0u8, 4u8))
+}
+
+test "stria_2d emit_ttf_pass rolls back partial vertices on mid-string AtlasFull error" {
+    let ttf_bytes = build_test_ttf()
+    let font = ffont.Font.from_bytes(Vec.as_slice(ttf_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    // Cap max_atlas_dim at 32 so glyph 'A' (with SDF spread 4 at 24px -> ~22x27) fits,
+    // while glyph 'B' triggers AtlasFull mid-string.
+    var lim = font_err.FontLimits.default_limits()
+    lim.max_atlas_dim = 32u32
+    var tight_atlas = glyph_atlas.FontAtlas.with_sdf_spread(32u32, 32u32, glyph_atlas.AtlasFormat.SdfR8, 1u32, 4.0f32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var batch = Batch2D.new()
+    var style = TextStyle.default(24.0f32, Color.white())
+    style.sdf_spread = 4.0f32
+    let dummy_tex = TextureHandle.{ index: 1u32, generation: 1u32 }
+
+    var saw_font_err = false
+    Batch2D.draw_text_ttf(inout batch, in font, inout tight_atlas, dummy_tex, "AB", 4.0f32, 4.0f32, in style) catch |e| {
+        if Render2dError.code(move e) == 4u32 {
+            saw_font_err = true
+        }
+    }
+    assert(saw_font_err)
+    Batch2D.compile(inout batch)
+    assert(Batch2D.command_count(in batch) == 0usize)
+    assert(Batch2D.vertex_count(in batch) == 0usize)
+    assert(Batch2D.batch_count(in batch) == 0usize)
+}
+
+test "stria_2d live GPU ring slot isolation fresh target blit transition and pre-submit layout preservation" {
+    let cfg = papp.PlatformConfig.headless("stria_2d_ring_isolation_test", 64, 64)
+    var plat = papp.Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    var ren = Renderer2D.create(in plat.gpu, papp.Platform.swapchain_format(in plat)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Renderer2D.destroy(inout ren, in plat.gpu)
+
+    // 1. Direct blit_target_to_swapchain on a freshly created RenderTarget2D (layout UNDEFINED)
+    //    must transition it to SHADER_READ_ONLY_OPTIMAL cleanly.
+    let rt_fresh = Renderer2D.create_render_target(inout ren, in plat.gpu, 64u32, 64u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+    assert(match Renderer2D.target_layout(inout ren, rt_fresh) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        .None => false,
+    })
+    let acq_fresh = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+    match move acq_fresh {
+        .Skip => { assert(false) }
+        .Ready(frame) => {
+            Renderer2D.blit_target_to_swapchain(inout ren, inout plat, move frame, rt_fresh) catch |_| {
+                assert(false)
+                return
+            }
+        }
+    }
+    assert(match Renderer2D.target_layout(inout ren, rt_fresh) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .None => false,
+    })
+
+    // 2. Pre-submission failures preserve tracked current_layout cleanly.
+    let rt_small = Renderer2D.create_render_target(inout ren, in plat.gpu, 32u32, 32u32) catch |_| {
+        assert(false)
+        RenderTargetHandle.invalid()
+    }
+    var copy_dim_err = false
+    Renderer2D.copy_target(inout ren, in plat.gpu, rt_fresh, rt_small) catch |e| {
+        if Render2dError.code(move e) == 6u32 { copy_dim_err = true }
+    }
+    assert(copy_dim_err)
+    assert(match Renderer2D.target_layout(inout ren, rt_fresh) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .None => false,
+    })
+    assert(match Renderer2D.target_layout(inout ren, rt_small) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        .None => false,
+    })
+
+    let short_px: [u8; 2] = [1u8, 2u8]
+    let wt = Renderer2D.white_texture(in ren)
+    var upd_err = false
+    Renderer2D.update_texture_rgba8(inout ren, in plat.gpu, wt, Slice.as_view(short_px)) catch |e| {
+        if Render2dError.code(move e) == 6u32 { upd_err = true }
+    }
+    assert(upd_err)
+    assert(match Renderer2D.texture_layout(inout ren, wt) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .None => false,
+    })
+
+    var bad_batch = Batch2D.new()
+    let z4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    Batch2D.draw_custom_quad(
+        inout bad_batch,
+        Rect.new(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+        Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        Color.white(),
+        z4,
+        MATERIAL_CUSTOM_BASE + 77u32,
+        BlendMode2D.Opaque,
+        TextureHandle.invalid(),
+        false,
+    )
+    Batch2D.compile(inout bad_batch)
+    let cam = Camera2D.screen_space(64.0f32, 64.0f32)
+    var bad_rt_err = false
+    Renderer2D.render_to_target(inout ren, in plat.gpu, rt_small, in bad_batch, in cam, Color.black()) catch |e| {
+        if Render2dError.code(move e) == 9u32 { bad_rt_err = true }
+    }
+    assert(bad_rt_err)
+    assert(match Renderer2D.target_layout(inout ren, rt_small) {
+        .Some(lay) => lay == raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        .None => false,
+    })
+
+    // 3. Interleave swapchain slot 0, offscreen render_to_target (dedicated sync_slot),
+    //    swapchain slot 1, and blit_target_to_swapchain across MAX_FRAMES_IN_FLIGHT + 3 cycles.
+    var b_red = Batch2D.new()
+    Batch2D.draw_rect(inout b_red, Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), Color.red(), BlendMode2D.Opaque)
+    Batch2D.compile(inout b_red)
+
+    var b_green = Batch2D.new()
+    Batch2D.draw_rect(inout b_green, Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), Color.green(), BlendMode2D.Opaque)
+    Batch2D.compile(inout b_green)
+
+    var b_blue = Batch2D.new()
+    Batch2D.draw_rect(inout b_blue, Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), Color.blue(), BlendMode2D.Opaque)
+    Batch2D.compile(inout b_blue)
+
+    let cycles = MAX_FRAMES_IN_FLIGHT + 3usize
+    for _ in 0usize..cycles {
+        // Swapchain render (red)
+        let a0 = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move a0 {
+            .Skip => { assert(false) }
+            .Ready(f0) => {
+                Renderer2D.render_to_swapchain(inout ren, inout plat, move f0, in b_red, in cam, Color.black()) catch |_| {
+                    assert(false)
+                    return
+                }
+            }
+        }
+        // Interleaved offscreen render_to_target (green) on dedicated sync_slot
+        Renderer2D.render_to_target(inout ren, in plat.gpu, rt_fresh, in b_green, in cam, Color.black()) catch |_| {
+            assert(false)
+            return
+        }
+        // Swapchain render (blue)
+        let a1 = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move a1 {
+            .Skip => { assert(false) }
+            .Ready(f1) => {
+                Renderer2D.render_to_swapchain(inout ren, inout plat, move f1, in b_blue, in cam, Color.black()) catch |_| {
+                    assert(false)
+                    return
+                }
+            }
+        }
+        // Blit offscreen green target to swapchain
+        let a2 = papp.Platform.begin_frame(inout plat) catch |_| papp.FrameAcquire.Skip
+        match move a2 {
+            .Skip => { assert(false) }
+            .Ready(f2) => {
+                Renderer2D.blit_target_to_swapchain(inout ren, inout plat, move f2, rt_fresh) catch |_| {
+                    assert(false)
+                    return
+                }
+            }
+        }
+    }
+
+    let fb = papp.Platform.readback_rgba(inout plat) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let center = px_at(in fb, 64usize, 32usize, 32usize)
+    assert(near_u8(center[0usize], 0u8, 4u8) and near_u8(center[1usize], 255u8, 4u8) and near_u8(center[2usize], 0u8, 4u8))
+}

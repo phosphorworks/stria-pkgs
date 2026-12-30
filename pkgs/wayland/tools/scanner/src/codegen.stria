@@ -1,0 +1,1133 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria Wayland protocol code generator operating on stria-xml DOM trees.
+
+module codegen
+
+import error as err_mod
+import ident as ident
+import license as lic
+import std/collections/str_map as str_map
+import std/strconv as strconv
+import std/text/str as str_mod
+import xml/dom/builder as dom_builder
+import xml/dom/node as dn
+import xml/dom/query as dq
+
+pub struct ParsedProtocol {
+    mod_rel: String,
+    xml_name: String,
+    doc: dn.XmlDocument,
+}
+
+struct DeferredNewId {
+    var_name: String,
+    tag_expr: String,
+}
+
+struct EventInfo {
+    upper: String,
+    pascal: String,
+    is_destructor: bool,
+    args: Vec[u32],
+}
+
+fn req_attr(in doc: dn.XmlDocument, id: u32, name: Str) -> Str needs Alloc fails err_mod.ScannerError {
+    match dq.attr(in doc, id, name) {
+        .Some(v) => v,
+        .None => {
+            var msg = String.from_str("missing required XML attribute '")
+            String.push_str(inout msg, name)
+            String.push_str(inout msg, "' on element <")
+            String.push_str(inout msg, dn.XmlDocument.node_name(in doc, id))
+            String.push_str(inout msg, ">")
+            fail err_mod.ScannerError.from_string(move msg)
+        }
+    }
+}
+
+fn parse_u32_attr(
+    in doc: dn.XmlDocument,
+    id: u32,
+    name: Str,
+    default_val: u32,
+    required: bool,
+) -> u32 needs Alloc fails err_mod.ScannerError {
+    match dq.attr(in doc, id, name) {
+        .Some(v) => {
+            let trimmed = str_mod.trim(v)
+            let parsed = strconv.parse_u32_radix(trimmed, 10u32) catch |_| {
+                var msg = String.from_str("invalid u32 attribute '")
+                String.push_str(inout msg, name)
+                String.push_str(inout msg, "': ")
+                String.push_str(inout msg, v)
+                fail err_mod.ScannerError.from_string(move msg)
+            }
+            parsed
+        }
+        .None => {
+            if required {
+                var msg = String.from_str("missing required XML attribute '")
+                String.push_str(inout msg, name)
+                String.push_str(inout msg, "'")
+                fail err_mod.ScannerError.from_string(move msg)
+            }
+            default_val
+        }
+    }
+}
+
+fn enum_key(iface_name: Str, enum_name: Str) -> String needs Alloc {
+    var k = String.with_capacity(Slice.len(iface_name) + 1usize + Slice.len(enum_name))
+    String.push_str(inout k, iface_name)
+    String.push_str(inout k, ".")
+    String.push_str(inout k, enum_name)
+    move k
+}
+
+fn push_line(inout out: String, line: Str) needs Alloc {
+    String.push_str(inout out, line)
+    String.push_str(inout out, "\n")
+}
+
+fn push_u32_dec(inout out: String, v: u32) needs Alloc {
+    strconv.append_u64_radix(inout out, u64.from(v), 10u32, false)
+}
+
+fn push_usize_dec(inout out: String, v: usize) needs Alloc {
+    strconv.append_u64_radix(inout out, u64.trunc(v), 10u32, false)
+}
+
+// Collects every interface name declared across all parsed Wayland XML documents.
+pub fn collect_known_ifaces(in parsed: Vec[ParsedProtocol]) -> str_map.StrMap[bool] needs Alloc fails err_mod.ScannerError {
+    var known = str_map.StrMap.[bool].new()
+    for p in 0usize..Vec.len(parsed) {
+        let root_id = match dn.XmlDocument.root(in parsed[p].doc) {
+            .Some(r) => r,
+            .None => fail err_mod.ScannerError.new("parsed XML document has no root element"),
+        }
+        let ifaces = dq.children_by_name(in parsed[p].doc, root_id, "interface")
+        for i in 0usize..Vec.len(ifaces) {
+            let iname = req_attr(in parsed[p].doc, ifaces[i], "name")?
+            let _ = str_map.StrMap.insert(inout known, iname, true)
+        }
+    }
+    move known
+}
+
+fn record_enum_ref_types(
+    in doc: dn.XmlDocument,
+    iname: Str,
+    in msgs: Vec[u32],
+    inout ref_masks: str_map.StrMap[u8],
+) needs Alloc fails err_mod.ScannerError {
+    for m in 0usize..Vec.len(msgs) {
+        let args = dq.children_by_name(in doc, msgs[m], "arg")
+        for a in 0usize..Vec.len(args) {
+            match dq.attr(in doc, args[a], "enum") {
+                .Some(en_ref) => {
+                    if Slice.len(en_ref) == 0usize {
+                        continue
+                    }
+                    let arg_ty = req_attr(in doc, args[a], "type")?
+                    let bit: u8 = if arg_ty == "int" { 1u8 } else { 2u8 }
+                    if str_mod.contains(en_ref, ".") {
+                        let prev = match str_map.StrMap.get(in ref_masks, en_ref) {
+                            .Some(v) => v,
+                            .None => 0u8,
+                        }
+                        let _ = str_map.StrMap.insert(inout ref_masks, en_ref, prev | bit)
+                    } else {
+                        let key_owned = enum_key(iname, en_ref)
+                        let key_s = String.as_str(key_owned)
+                        let prev = match str_map.StrMap.get(in ref_masks, key_s) {
+                            .Some(v) => v,
+                            .None => 0u8,
+                        }
+                        let _ = str_map.StrMap.insert(inout ref_masks, key_s, prev | bit)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+// Resolves enum signedness across all parsed protocols: true means i32, false means u32.
+pub fn collect_enum_signedness(in parsed: Vec[ParsedProtocol]) -> str_map.StrMap[bool] needs Alloc fails err_mod.ScannerError {
+    var ref_masks = str_map.StrMap.[u8].new()
+    for p in 0usize..Vec.len(parsed) {
+        let root_id = match dn.XmlDocument.root(in parsed[p].doc) {
+            .Some(r) => r,
+            .None => fail err_mod.ScannerError.new("parsed XML document has no root element"),
+        }
+        let ifaces = dq.children_by_name(in parsed[p].doc, root_id, "interface")
+        for i in 0usize..Vec.len(ifaces) {
+            let iname = req_attr(in parsed[p].doc, ifaces[i], "name")?
+            let reqs = dq.children_by_name(in parsed[p].doc, ifaces[i], "request")
+            let evts = dq.children_by_name(in parsed[p].doc, ifaces[i], "event")
+            record_enum_ref_types(in parsed[p].doc, iname, in reqs, inout ref_masks)?
+            record_enum_ref_types(in parsed[p].doc, iname, in evts, inout ref_masks)?
+        }
+    }
+
+    var signedness = str_map.StrMap.[bool].new()
+    for p in 0usize..Vec.len(parsed) {
+        let root_id = match dn.XmlDocument.root(in parsed[p].doc) {
+            .Some(r) => r,
+            .None => fail err_mod.ScannerError.new("parsed XML document has no root element"),
+        }
+        let ifaces = dq.children_by_name(in parsed[p].doc, root_id, "interface")
+        for i in 0usize..Vec.len(ifaces) {
+            let iname = req_attr(in parsed[p].doc, ifaces[i], "name")?
+            let enums = dq.children_by_name(in parsed[p].doc, ifaces[i], "enum")
+            for e in 0usize..Vec.len(enums) {
+                let en_name = req_attr(in parsed[p].doc, enums[e], "name")?
+                let entries = dq.children_by_name(in parsed[p].doc, enums[e], "entry")
+                var has_neg = false
+                for j in 0usize..Vec.len(entries) {
+                    let raw_val = req_attr(in parsed[p].doc, entries[j], "value")?
+                    let v = ident.parse_int_auto(raw_val)?
+                    if v < 0i64 {
+                        has_neg = true
+                    }
+                }
+                let key_owned = enum_key(iname, en_name)
+                let key_s = String.as_str(key_owned)
+                let mask = match str_map.StrMap.get(in ref_masks, key_s) {
+                    .Some(v) => v,
+                    .None => 0u8,
+                }
+                let is_i32 = has_neg or (mask == 1u8)
+                let _ = str_map.StrMap.insert(inout signedness, key_s, is_i32)
+            }
+        }
+    }
+    move signedness
+}
+
+fn req_arg_stria_type(in doc: dn.XmlDocument, arg_id: u32) -> Str needs Alloc fails err_mod.ScannerError {
+    let t = req_attr(in doc, arg_id, "type")?
+    let allow_null = match dq.attr(in doc, arg_id, "allow-null") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    if t == "int" {
+        return "i32"
+    }
+    if t == "uint" {
+        return "u32"
+    }
+    if t == "fixed" {
+        return "wt.Fixed"
+    }
+    if t == "object" {
+        return "u32"
+    }
+    if t == "string" {
+        return if allow_null { "Option[Str]" } else { "Str" }
+    }
+    if t == "array" {
+        return "view [u8]"
+    }
+    if t == "fd" {
+        return "i32"
+    }
+    var msg = String.from_str("Unsupported req arg type: ")
+    String.push_str(inout msg, t)
+    fail err_mod.ScannerError.from_string(move msg)
+}
+
+fn evt_field_stria_type(in doc: dn.XmlDocument, arg_id: u32) -> Str needs Alloc fails err_mod.ScannerError {
+    let t = req_attr(in doc, arg_id, "type")?
+    let allow_null = match dq.attr(in doc, arg_id, "allow-null") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    if t == "int" {
+        return "i32"
+    }
+    if t == "uint" {
+        return "u32"
+    }
+    if t == "fixed" {
+        return "wt.Fixed"
+    }
+    if (t == "object") or (t == "new_id") {
+        return "u32"
+    }
+    if t == "string" {
+        return if allow_null { "Option[String]" } else { "String" }
+    }
+    if t == "array" {
+        return "Vec[u8]"
+    }
+    if t == "fd" {
+        return "i32"
+    }
+    var msg = String.from_str("Unsupported evt arg type: ")
+    String.push_str(inout msg, t)
+    fail err_mod.ScannerError.from_string(move msg)
+}
+
+fn iface_tag_expr(iface_opt: Option[Str], in known_ifaces: str_map.StrMap[bool]) -> String needs Alloc {
+    match iface_opt {
+        .Some(iname) => {
+            if (Slice.len(iname) > 0usize) and str_map.StrMap.contains(in known_ifaces, iname) {
+                let up = ident.to_upper(iname)
+                var out = String.with_capacity(9usize + String.len(up))
+                String.push_str(inout out, "wt.IFACE_")
+                String.push_str(inout out, String.as_str(up))
+                return move out
+            }
+        }
+        .None => {}
+    }
+    String.from_str("wt.IFACE_UNKNOWN")
+}
+
+fn emit_interface_consts(
+    inout body: String,
+    in doc: dn.XmlDocument,
+    iname: Str,
+    iupper: Str,
+    iver: u32,
+    in requests: Vec[u32],
+    in events: Vec[u32],
+    in enums: Vec[u32],
+    in enum_signedness: str_map.StrMap[bool],
+) needs Alloc fails err_mod.ScannerError {
+    push_line(inout body, "// ============================================================================")
+    String.push_str(inout body, "// Interface: ")
+    String.push_str(inout body, iname)
+    String.push_str(inout body, " (v")
+    push_u32_dec(inout body, iver)
+    push_line(inout body, ")")
+    push_line(inout body, "// ============================================================================")
+    push_line(inout body, "")
+
+    String.push_str(inout body, "pub const ")
+    String.push_str(inout body, iupper)
+    String.push_str(inout body, "_INTERFACE: Str = \"")
+    String.push_str(inout body, iname)
+    push_line(inout body, "\"")
+
+    String.push_str(inout body, "pub const ")
+    String.push_str(inout body, iupper)
+    String.push_str(inout body, "_VERSION: u32 = ")
+    push_u32_dec(inout body, iver)
+    push_line(inout body, "u32")
+
+    for op in 0usize..Vec.len(requests) {
+        let req_id = requests[op]
+        let rname = req_attr(in doc, req_id, "name")?
+        let rupper_owned = ident.to_upper(rname)
+        let rupper = String.as_str(rupper_owned)
+        let rsince = parse_u32_attr(in doc, req_id, "since", 1u32, false)?
+
+        String.push_str(inout body, "pub const ")
+        String.push_str(inout body, iupper)
+        String.push_str(inout body, "_REQ_")
+        String.push_str(inout body, rupper)
+        String.push_str(inout body, ": u16 = ")
+        push_usize_dec(inout body, op)
+        push_line(inout body, "u16")
+
+        if rsince > 1u32 {
+            String.push_str(inout body, "pub const ")
+            String.push_str(inout body, iupper)
+            String.push_str(inout body, "_REQ_")
+            String.push_str(inout body, rupper)
+            String.push_str(inout body, "_SINCE: u32 = ")
+            push_u32_dec(inout body, rsince)
+            push_line(inout body, "u32")
+        }
+    }
+
+    for op in 0usize..Vec.len(events) {
+        let evt_id = events[op]
+        let ename = req_attr(in doc, evt_id, "name")?
+        let eupper_owned = ident.to_upper(ename)
+        let eupper = String.as_str(eupper_owned)
+        let esince = parse_u32_attr(in doc, evt_id, "since", 1u32, false)?
+
+        String.push_str(inout body, "pub const ")
+        String.push_str(inout body, iupper)
+        String.push_str(inout body, "_EVT_")
+        String.push_str(inout body, eupper)
+        String.push_str(inout body, ": u16 = ")
+        push_usize_dec(inout body, op)
+        push_line(inout body, "u16")
+
+        if esince > 1u32 {
+            String.push_str(inout body, "pub const ")
+            String.push_str(inout body, iupper)
+            String.push_str(inout body, "_EVT_")
+            String.push_str(inout body, eupper)
+            String.push_str(inout body, "_SINCE: u32 = ")
+            push_u32_dec(inout body, esince)
+            push_line(inout body, "u32")
+        }
+    }
+
+    for e in 0usize..Vec.len(enums) {
+        let en_id = enums[e]
+        let en_name = req_attr(in doc, en_id, "name")?
+        let en_upper_owned = ident.to_upper(en_name)
+        let en_upper = String.as_str(en_upper_owned)
+        let key_owned = enum_key(iname, en_name)
+        let is_i32 = match str_map.StrMap.get(in enum_signedness, String.as_str(key_owned)) {
+            .Some(v) => v,
+            .None => false,
+        }
+        let ty_str = if is_i32 { "i32" } else { "u32" }
+        let entries = dq.children_by_name(in doc, en_id, "entry")
+        for j in 0usize..Vec.len(entries) {
+            let entry_name = req_attr(in doc, entries[j], "name")?
+            let entry_upper_owned = ident.to_upper(entry_name)
+            let raw_val = req_attr(in doc, entries[j], "value")?
+            let lit = ident.format_enum_val(raw_val, is_i32)?
+            String.push_str(inout body, "pub const ")
+            String.push_str(inout body, iupper)
+            String.push_str(inout body, "_")
+            String.push_str(inout body, en_upper)
+            String.push_str(inout body, "_")
+            String.push_str(inout body, String.as_str(entry_upper_owned))
+            String.push_str(inout body, ": ")
+            String.push_str(inout body, ty_str)
+            String.push_str(inout body, " = ")
+            push_line(inout body, String.as_str(lit))
+        }
+    }
+    push_line(inout body, "")
+}
+
+fn emit_request_fn(
+    inout body: String,
+    in doc: dn.XmlDocument,
+    iname: Str,
+    iupper: Str,
+    req_id: u32,
+    in known_ifaces: str_map.StrMap[bool],
+) needs Alloc fails err_mod.ScannerError {
+    let rname = req_attr(in doc, req_id, "name")?
+    let rupper_owned = ident.to_upper(rname)
+    let rupper = String.as_str(rupper_owned)
+    let rsince = parse_u32_attr(in doc, req_id, "since", 1u32, false)?
+    var fn_name_owned = String.with_capacity(Slice.len(iname) + 1usize + Slice.len(rname))
+    String.push_str(inout fn_name_owned, iname)
+    String.push_str(inout fn_name_owned, "_")
+    String.push_str(inout fn_name_owned, rname)
+    let fn_name = String.as_str(fn_name_owned)
+    let is_destructor = match dq.attr(in doc, req_id, "type") {
+        .Some(v) => v == "destructor",
+        .None => false,
+    }
+    let args = dq.children_by_name(in doc, req_id, "arg")
+
+    var new_id_count: usize = 0usize
+    var new_id_elem: u32 = dn.NONE_ID
+    for a in 0usize..Vec.len(args) {
+        if req_attr(in doc, args[a], "type")? == "new_id" {
+            new_id_count = new_id_count + 1usize
+            new_id_elem = args[a]
+        }
+    }
+    if new_id_count > 1usize {
+        var msg = String.from_str("Request ")
+        String.push_str(inout msg, fn_name)
+        String.push_str(inout msg, " has multiple new_id arguments")
+        fail err_mod.ScannerError.from_string(move msg)
+    }
+    let has_new_id = new_id_count == 1usize
+    let new_id_iface = if has_new_id {
+        dq.attr(in doc, new_id_elem, "interface")
+    } else {
+        Option.[Str].None
+    }
+    let has_typed_new_id = has_new_id and (match new_id_iface {
+        .Some(_) => true,
+        .None => false,
+    })
+    let has_untyped_new_id = has_new_id and (!has_typed_new_id)
+
+    String.push_str(inout body, "pub fn ")
+    String.push_str(inout body, fn_name)
+    push_line(inout body, "(")
+    push_line(inout body, "    inout conn: conn_mod.Connection,")
+    push_line(inout body, "    self_id: u32,")
+    for a in 0usize..Vec.len(args) {
+        let t = req_attr(in doc, args[a], "type")?
+        let aname_owned = ident.sanitize_ident(req_attr(in doc, args[a], "name")?, true)
+        if t == "new_id" {
+            match dq.attr(in doc, args[a], "interface") {
+                .Some(_) => {}
+                .None => {
+                    push_line(inout body, "    interface_name: Str,")
+                    push_line(inout body, "    interface_tag: u32,")
+                    push_line(inout body, "    version: u32,")
+                }
+            }
+        } else {
+            String.push_str(inout body, "    ")
+            String.push_str(inout body, String.as_str(aname_owned))
+            String.push_str(inout body, ": ")
+            String.push_str(inout body, req_arg_stria_type(in doc, args[a])?)
+            push_line(inout body, ",")
+        }
+    }
+    if has_new_id {
+        push_line(inout body, ") -> u32 needs Alloc fails conn_mod.ConnError {")
+    } else {
+        push_line(inout body, ") needs Alloc fails conn_mod.ConnError {")
+    }
+
+    if has_typed_new_id {
+        let tag_expr = iface_tag_expr(new_id_iface, in known_ifaces)
+        String.push_str(inout body, "    let parent_ver = conn_mod.Connection.check_request_target(in conn, self_id, ")
+        push_u32_dec(inout body, rsince)
+        push_line(inout body, "u32)?")
+        String.push_str(inout body, "    let new_id = conn_mod.Connection.alloc_id(inout conn, ")
+        String.push_str(inout body, String.as_str(tag_expr))
+        push_line(inout body, ", parent_ver)?")
+    } else if has_untyped_new_id {
+        String.push_str(inout body, "    let _ = conn_mod.Connection.check_request_target(in conn, self_id, ")
+        push_u32_dec(inout body, rsince)
+        push_line(inout body, "u32)?")
+        push_line(inout body, "    if version == 0u32 {")
+        push_line(inout body, "        fail conn_mod.ConnError.Wire(wt.WireError.InvalidVersion)")
+        push_line(inout body, "    }")
+        push_line(inout body, "    let new_id = conn_mod.Connection.alloc_id(inout conn, interface_tag, version)?")
+    } else {
+        String.push_str(inout body, "    let _ = conn_mod.Connection.check_request_target(in conn, self_id, ")
+        push_u32_dec(inout body, rsince)
+        push_line(inout body, "u32)?")
+    }
+
+    push_line(inout body, "    var w = wc.MsgWriter.new()")
+    String.push_str(inout body, "    let start = wc.MsgWriter.begin(inout w, self_id, ")
+    String.push_str(inout body, iupper)
+    String.push_str(inout body, "_REQ_")
+    String.push_str(inout body, rupper)
+    push_line(inout body, ")")
+
+    for a in 0usize..Vec.len(args) {
+        let t = req_attr(in doc, args[a], "type")?
+        let aname_owned = ident.sanitize_ident(req_attr(in doc, args[a], "name")?, true)
+        let aname = String.as_str(aname_owned)
+        let allow_null = match dq.attr(in doc, args[a], "allow-null") {
+            .Some(v) => v == "true",
+            .None => false,
+        }
+        if t == "int" {
+            String.push_str(inout body, "    wc.MsgWriter.put_i32(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "uint" {
+            String.push_str(inout body, "    wc.MsgWriter.put_u32(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "fixed" {
+            String.push_str(inout body, "    wc.MsgWriter.put_fixed(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "object" {
+            String.push_str(inout body, "    wc.MsgWriter.put_object(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "string" {
+            if allow_null {
+                String.push_str(inout body, "    wc.MsgWriter.put_opt_str(inout w, ")
+            } else {
+                String.push_str(inout body, "    wc.MsgWriter.put_str(inout w, ")
+            }
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "array" {
+            String.push_str(inout body, "    wc.MsgWriter.put_array(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "fd" {
+            String.push_str(inout body, "    wc.MsgWriter.put_fd(inout w, ")
+            String.push_str(inout body, aname)
+            push_line(inout body, ")")
+        } else if t == "new_id" {
+            match dq.attr(in doc, args[a], "interface") {
+                .Some(_) => push_line(inout body, "    wc.MsgWriter.put_new_id(inout w, new_id)"),
+                .None => push_line(inout body, "    wc.MsgWriter.put_new_id_untyped(inout w, interface_name, version, new_id)"),
+            }
+        }
+    }
+
+    if has_new_id {
+        String.push_str(inout body, "    wc.MsgWriter.finish(inout w, start, self_id, ")
+        String.push_str(inout body, iupper)
+        String.push_str(inout body, "_REQ_")
+        String.push_str(inout body, rupper)
+        push_line(inout body, ") catch |e| {")
+        push_line(inout body, "        conn_mod.Connection.rollback_id(inout conn, new_id)")
+        push_line(inout body, "        fail conn_mod.ConnError.Wire(e)")
+        push_line(inout body, "    }")
+        push_line(inout body, "    conn_mod.Connection.send_writer(inout conn, in w) catch |e| {")
+        push_line(inout body, "        conn_mod.Connection.rollback_id(inout conn, new_id)")
+        push_line(inout body, "        fail e")
+        push_line(inout body, "    }")
+    } else {
+        String.push_str(inout body, "    wc.MsgWriter.finish(inout w, start, self_id, ")
+        String.push_str(inout body, iupper)
+        String.push_str(inout body, "_REQ_")
+        String.push_str(inout body, rupper)
+        push_line(inout body, ") catch |e| {")
+        push_line(inout body, "        fail conn_mod.ConnError.Wire(e)")
+        push_line(inout body, "    }")
+        push_line(inout body, "    conn_mod.Connection.send_writer(inout conn, in w)?")
+    }
+
+    if is_destructor {
+        push_line(inout body, "    conn_mod.Connection.mark_destroyed(inout conn, self_id)")
+    }
+    if fn_name == "wl_fixes_destroy_registry" {
+        push_line(inout body, "    conn_mod.Connection.mark_destroyed(inout conn, registry)")
+        push_line(inout body, "    conn_mod.Connection.clear_registry_id(inout conn, registry)")
+    }
+    if has_new_id {
+        push_line(inout body, "    new_id")
+    }
+    push_line(inout body, "}")
+    push_line(inout body, "")
+}
+
+fn collect_event_infos(in doc: dn.XmlDocument, in events: Vec[u32]) -> Vec[EventInfo] needs Alloc fails err_mod.ScannerError {
+    var infos = Vec.[EventInfo].with_capacity(Vec.len(events))
+    for op in 0usize..Vec.len(events) {
+        let evt_id = events[op]
+        let ename = req_attr(in doc, evt_id, "name")?
+        let is_destructor = match dq.attr(in doc, evt_id, "type") {
+            .Some(v) => v == "destructor",
+            .None => false,
+        }
+        Vec.push(inout infos, EventInfo.{
+            upper: ident.to_upper(ename),
+            pascal: ident.to_pascal(ename),
+            is_destructor: is_destructor,
+            args: dq.children_by_name(in doc, evt_id, "arg"),
+        })
+    }
+    move infos
+}
+
+fn emit_event_types(
+    inout body: String,
+    in doc: dn.XmlDocument,
+    ipascal: Str,
+    in evt_infos: Vec[EventInfo],
+) needs Alloc fails err_mod.ScannerError {
+    for op in 0usize..Vec.len(evt_infos) {
+        let epascal = String.as_str(evt_infos[op].pascal)
+        let arg_count = Vec.len(evt_infos[op].args)
+        if arg_count > 0usize {
+            String.push_str(inout body, "pub struct ")
+            String.push_str(inout body, ipascal)
+            String.push_str(inout body, epascal)
+            push_line(inout body, "Event {")
+            for a in 0usize..arg_count {
+                let arg_id = evt_infos[op].args[a]
+                let fname = ident.sanitize_ident(req_attr(in doc, arg_id, "name")?, false)
+                String.push_str(inout body, "    ")
+                String.push_str(inout body, String.as_str(fname))
+                String.push_str(inout body, ": ")
+                String.push_str(inout body, evt_field_stria_type(in doc, arg_id)?)
+                push_line(inout body, ",")
+            }
+            push_line(inout body, "}")
+            push_line(inout body, "")
+        }
+    }
+
+    String.push_str(inout body, "pub enum ")
+    String.push_str(inout body, ipascal)
+    push_line(inout body, "Event {")
+    for op in 0usize..Vec.len(evt_infos) {
+        let epascal = String.as_str(evt_infos[op].pascal)
+        if Vec.len(evt_infos[op].args) > 0usize {
+            String.push_str(inout body, "    ")
+            String.push_str(inout body, epascal)
+            String.push_str(inout body, "(")
+            String.push_str(inout body, ipascal)
+            String.push_str(inout body, epascal)
+            push_line(inout body, "Event),")
+        } else {
+            String.push_str(inout body, "    ")
+            String.push_str(inout body, epascal)
+            push_line(inout body, ",")
+        }
+    }
+    push_line(inout body, "}")
+    push_line(inout body, "")
+}
+
+fn emit_event_decoder(
+    inout body: String,
+    in doc: dn.XmlDocument,
+    iname: Str,
+    iupper: Str,
+    ipascal: Str,
+    in evt_infos: Vec[EventInfo],
+    in known_ifaces: str_map.StrMap[bool],
+) needs Alloc fails err_mod.ScannerError {
+    String.push_str(inout body, "pub fn ")
+    String.push_str(inout body, iname)
+    push_line(inout body, "_decode_event(")
+    push_line(inout body, "    inout conn: conn_mod.Connection,")
+    push_line(inout body, "    in msg: tr.RawMessage,")
+    String.push_str(inout body, ") -> ")
+    String.push_str(inout body, ipascal)
+    push_line(inout body, "Event needs Alloc fails conn_mod.ConnError {")
+    push_line(inout body, "    var r = wc.MsgReader.new(Vec.as_slice(msg.payload))")
+
+    for op in 0usize..Vec.len(evt_infos) {
+        let eupper = String.as_str(evt_infos[op].upper)
+        let epascal = String.as_str(evt_infos[op].pascal)
+        let is_evt_destructor = evt_infos[op].is_destructor
+        let arg_count = Vec.len(evt_infos[op].args)
+        let cond = if op == 0usize { "if" } else { "} else if" }
+        String.push_str(inout body, "    ")
+        String.push_str(inout body, cond)
+        String.push_str(inout body, " msg.opcode == ")
+        String.push_str(inout body, iupper)
+        String.push_str(inout body, "_EVT_")
+        String.push_str(inout body, eupper)
+        push_line(inout body, " {")
+
+        if arg_count == 0usize {
+            push_line(inout body, "        wc.MsgReader.assert_consumed(in r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+            if is_evt_destructor {
+                push_line(inout body, "        conn_mod.Connection.mark_destroyed(inout conn, msg.object_id)")
+            }
+            String.push_str(inout body, "        return ")
+            String.push_str(inout body, ipascal)
+            String.push_str(inout body, "Event.")
+            push_line(inout body, epascal)
+        } else {
+            var deferred_new_ids = Vec.[DeferredNewId].new()
+            var deferred_fds = Vec.[String].new()
+            for a in 0usize..arg_count {
+                let arg_id = evt_infos[op].args[a]
+                let fname_owned = ident.sanitize_ident(req_attr(in doc, arg_id, "name")?, false)
+                let fname = String.as_str(fname_owned)
+                let t = req_attr(in doc, arg_id, "type")?
+                let allow_null = match dq.attr(in doc, arg_id, "allow-null") {
+                    .Some(v) => v == "true",
+                    .None => false,
+                }
+                if t == "int" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_i32(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                } else if t == "uint" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_u32(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                } else if t == "fixed" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_fixed(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                } else if t == "object" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_object(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                } else if t == "new_id" {
+                    let tag_expr = iface_tag_expr(dq.attr(in doc, arg_id, "interface"), in known_ifaces)
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_new_id(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                    String.push_str(inout body, "        if f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " < wt.SERVER_ID_MIN {")
+                    push_line(inout body, "            fail conn_mod.ConnError.Wire(wt.WireError.InvalidObjectId)")
+                    push_line(inout body, "        }")
+                    var vname = String.with_capacity(2usize + Slice.len(fname))
+                    String.push_str(inout vname, "f_")
+                    String.push_str(inout vname, fname)
+                    Vec.push(inout deferred_new_ids, DeferredNewId.{
+                        var_name: move vname,
+                        tag_expr: move tag_expr,
+                    })
+                } else if t == "string" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    if allow_null {
+                        push_line(inout body, " = wc.MsgReader.get_opt_str(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                    } else {
+                        push_line(inout body, " = wc.MsgReader.get_str(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                    }
+                } else if t == "array" {
+                    String.push_str(inout body, "        let f_")
+                    String.push_str(inout body, fname)
+                    push_line(inout body, " = wc.MsgReader.get_array(inout r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+                } else if t == "fd" {
+                    var vname = String.with_capacity(2usize + Slice.len(fname))
+                    String.push_str(inout vname, "f_")
+                    String.push_str(inout vname, fname)
+                    Vec.push(inout deferred_fds, move vname)
+                }
+            }
+
+            push_line(inout body, "        wc.MsgReader.assert_consumed(in r) catch |e| { fail conn_mod.ConnError.Wire(e) }")
+            for fi in 0usize..Vec.len(deferred_fds) {
+                String.push_str(inout body, "        let ")
+                String.push_str(inout body, String.as_str(deferred_fds[fi]))
+                push_line(inout body, " = conn_mod.Connection.pop_fd(inout conn)?")
+            }
+            if Vec.len(deferred_new_ids) > 0usize {
+                push_line(inout body, "        let p_ver = match conn_mod.Connection.lookup_object(in conn, msg.object_id) {")
+                push_line(inout body, "            .Some(e) => e.version,")
+                push_line(inout body, "            .None => 1u32,")
+                push_line(inout body, "        }")
+                for ni in 0usize..Vec.len(deferred_new_ids) {
+                    String.push_str(inout body, "        conn_mod.Connection.register_server_id(inout conn, ")
+                    String.push_str(inout body, String.as_str(deferred_new_ids[ni].var_name))
+                    String.push_str(inout body, ", ")
+                    String.push_str(inout body, String.as_str(deferred_new_ids[ni].tag_expr))
+                    push_line(inout body, ", p_ver)?")
+                }
+            }
+            if is_evt_destructor {
+                push_line(inout body, "        conn_mod.Connection.mark_destroyed(inout conn, msg.object_id)")
+            }
+            String.push_str(inout body, "        return ")
+            String.push_str(inout body, ipascal)
+            String.push_str(inout body, "Event.")
+            String.push_str(inout body, epascal)
+            String.push_str(inout body, "(")
+            String.push_str(inout body, ipascal)
+            String.push_str(inout body, epascal)
+            push_line(inout body, "Event.{")
+            for a in 0usize..arg_count {
+                let arg_id = evt_infos[op].args[a]
+                let fname_owned = ident.sanitize_ident(req_attr(in doc, arg_id, "name")?, false)
+                let fname = String.as_str(fname_owned)
+                let t = req_attr(in doc, arg_id, "type")?
+                let needs_move = (t == "string") or (t == "array")
+                String.push_str(inout body, "            ")
+                String.push_str(inout body, fname)
+                String.push_str(inout body, ": ")
+                if needs_move {
+                    String.push_str(inout body, "move f_")
+                } else {
+                    String.push_str(inout body, "f_")
+                }
+                String.push_str(inout body, fname)
+                push_line(inout body, ",")
+            }
+            push_line(inout body, "        })")
+        }
+    }
+    push_line(inout body, "    }")
+    push_line(inout body, "    let _ = r.pos")
+    push_line(inout body, "    fail conn_mod.ConnError.Wire(wt.WireError.UnknownOpcode)")
+    push_line(inout body, "}")
+    push_line(inout body, "")
+}
+
+fn emit_header(
+    inout out: String,
+    mod_rel: Str,
+    xml_name: Str,
+    proto_name: Str,
+    in lic_info: lic.LicenseInfo,
+    has_any_events: bool,
+    needs_wt: bool,
+) needs Alloc {
+    // REUSE-IgnoreStart
+    push_line(inout out, "// SPDX-FileCopyrightText: 2026 Phosphor Works Team")
+    for h in 0usize..Vec.len(lic_info.holders) {
+        String.push_str(inout out, "// SPDX-FileCopyrightText: ")
+        push_line(inout out, String.as_str(lic_info.holders[h]))
+    }
+    String.push_str(inout out, "// SPDX-License-Identifier: LGPL-2.1-or-later AND ")
+    push_line(inout out, String.as_str(lic_info.spdx))
+    // REUSE-IgnoreEnd
+    push_line(inout out, "")
+    String.push_str(inout out, "// Generated from canonical Wayland XML: ")
+    String.push_str(inout out, xml_name)
+    String.push_str(inout out, " (protocol '")
+    String.push_str(inout out, proto_name)
+    push_line(inout out, "').")
+    push_line(inout out, "// Do not edit by hand. Regenerate via pkgs/wayland/tools/scanner.")
+    push_line(inout out, "")
+    String.push_str(inout out, "module protocol/")
+    push_line(inout out, mod_rel)
+    push_line(inout out, "")
+    push_line(inout out, "import net/connection as conn_mod")
+    if has_any_events {
+        push_line(inout out, "import net/transport as tr")
+    }
+    push_line(inout out, "import wire/codec as wc")
+    if needs_wt {
+        push_line(inout out, "import wire/types as wt")
+    }
+    push_line(inout out, "")
+}
+
+// Emits a complete Stria protocol module matching the canonical Wayland XML spec.
+pub fn generate_module(
+    mod_rel: Str,
+    xml_name: Str,
+    in doc: dn.XmlDocument,
+    in known_ifaces: str_map.StrMap[bool],
+    in enum_signedness: str_map.StrMap[bool],
+) -> String needs Alloc fails err_mod.ScannerError {
+    let root_id = match dn.XmlDocument.root(in doc) {
+        .Some(r) => r,
+        .None => fail err_mod.ScannerError.new("parsed XML document has no root element"),
+    }
+    let proto_name = req_attr(in doc, root_id, "name")?
+    let lic_info = lic.extract_upstream_license_and_copyrights(in doc, root_id)?
+
+    var body = String.with_capacity(4096usize)
+    var has_any_events = false
+
+    let interfaces = dq.children_by_name(in doc, root_id, "interface")
+    for idx in 0usize..Vec.len(interfaces) {
+        let iface_id = interfaces[idx]
+        let iname = req_attr(in doc, iface_id, "name")?
+        let iver = parse_u32_attr(in doc, iface_id, "version", 1u32, true)?
+        let iupper_owned = ident.to_upper(iname)
+        let iupper = String.as_str(iupper_owned)
+        let ipascal_owned = ident.to_pascal(iname)
+        let ipascal = String.as_str(ipascal_owned)
+
+        let requests = dq.children_by_name(in doc, iface_id, "request")
+        let events = dq.children_by_name(in doc, iface_id, "event")
+        let enums = dq.children_by_name(in doc, iface_id, "enum")
+        if Vec.len(events) > 0usize {
+            has_any_events = true
+        }
+
+        emit_interface_consts(inout body, in doc, iname, iupper, iver, in requests, in events, in enums, in enum_signedness)?
+
+        for op in 0usize..Vec.len(requests) {
+            emit_request_fn(inout body, in doc, iname, iupper, requests[op], in known_ifaces)?
+        }
+
+        if Vec.len(events) > 0usize {
+            let evt_infos = collect_event_infos(in doc, in events)?
+            emit_event_types(inout body, in doc, ipascal, in evt_infos)?
+            emit_event_decoder(inout body, in doc, iname, iupper, ipascal, in evt_infos, in known_ifaces)?
+        }
+    }
+
+    let body_raw = String.as_str(body)
+    let needs_wt = str_mod.contains(body_raw, "wt.")
+    var body_end = Slice.len(body_raw)
+    loop {
+        if (body_end == 0usize) or (body_raw[body_end - 1usize] != 10u8) {
+            break
+        }
+        body_end = body_end - 1usize
+    }
+
+    var out = String.with_capacity(String.len(body) + 1024usize)
+    emit_header(inout out, mod_rel, xml_name, proto_name, in lic_info, has_any_events, needs_wt)
+    String.push_str(inout out, Slice.sub(body_raw, 0usize, body_end))
+    String.push_str(inout out, "\n")
+    move out
+}
+
+test "enum signedness handles negative entries empty enum attr and cross-interface int refs" {
+    let xml_a = "<protocol name=\"pa\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"iface_a\" version=\"1\"><enum name=\"neg_e\"><entry name=\"minus\" value=\"-1\"/><entry name=\"zero\" value=\"0\"/></enum><enum name=\"int_ref_e\"><entry name=\"a\" value=\"0\"/><entry name=\"b\" value=\"1\"/></enum><enum name=\"mixed_e\"><entry name=\"x\" value=\"0\"/></enum></interface></protocol>"
+    let xml_b = "<protocol name=\"pb\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"iface_b\" version=\"1\"><request name=\"use_enums\"><arg name=\"p0\" type=\"int\" enum=\"\"/><arg name=\"p1\" type=\"int\" enum=\"iface_a.int_ref_e\"/><arg name=\"p2\" type=\"int\" enum=\"iface_a.mixed_e\"/><arg name=\"p3\" type=\"uint\" enum=\"iface_a.mixed_e\"/></request></interface></protocol>"
+    let doc_a = dom_builder.parse_str(xml_a) catch |_| {
+        assert(false)
+        return
+    }
+    let doc_b = dom_builder.parse_str(xml_b) catch |_| {
+        assert(false)
+        return
+    }
+    var parsed = Vec.[ParsedProtocol].new()
+    Vec.push(inout parsed, ParsedProtocol.{
+        mod_rel: String.from_str("pa"),
+        xml_name: String.from_str("pa.xml"),
+        doc: move doc_a,
+    })
+    Vec.push(inout parsed, ParsedProtocol.{
+        mod_rel: String.from_str("pb"),
+        xml_name: String.from_str("pb.xml"),
+        doc: move doc_b,
+    })
+
+    let signedness = collect_enum_signedness(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    assert(match str_map.StrMap.get(in signedness, "iface_a.neg_e") {
+        .Some(v) => v,
+        .None => false,
+    })
+    assert(match str_map.StrMap.get(in signedness, "iface_a.int_ref_e") {
+        .Some(v) => v,
+        .None => false,
+    })
+    assert(match str_map.StrMap.get(in signedness, "iface_a.mixed_e") {
+        .Some(v) => !v,
+        .None => false,
+    })
+}
+
+test "codegen emits requests events new_id fd destructor allow-null and wl_fixes_destroy_registry" {
+    let xml = "<protocol name=\"sample\"><copyright>\nCopyright 2026 Example\nPermission is hereby granted, free of charge.\n</copyright><interface name=\"wl_fixes\" version=\"2\"><request name=\"destroy\" type=\"destructor\"/><request name=\"destroy_registry\" since=\"2\"><arg name=\"registry\" type=\"object\" interface=\"wl_registry\"/></request><request name=\"bind\"><arg name=\"r\" type=\"uint\"/><arg name=\"name\" type=\"string\" allow-null=\"true\"/><arg name=\"id\" type=\"new_id\"/></request><request name=\"make_child\"><arg name=\"type\" type=\"fd\"/><arg name=\"child\" type=\"new_id\" interface=\"wl_child\"/></request><event name=\"created\"><arg name=\"id\" type=\"new_id\" interface=\"wl_child\"/><arg name=\"fd\" type=\"fd\"/><arg name=\"label\" type=\"string\" allow-null=\"true\"/><arg name=\"bytes\" type=\"array\"/></event><event name=\"gone\" type=\"destructor\"/></interface><interface name=\"wl_child\" version=\"1\"><request name=\"ping\"/></interface></protocol>"
+    let doc = dom_builder.parse_str(xml) catch |_| {
+        assert(false)
+        return
+    }
+    var parsed = Vec.[ParsedProtocol].new()
+    Vec.push(inout parsed, ParsedProtocol.{
+        mod_rel: String.from_str("core"),
+        xml_name: String.from_str("sample.xml"),
+        doc: move doc,
+    })
+    let known = collect_known_ifaces(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let signedness = collect_enum_signedness(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let code_owned = generate_module("core", "sample.xml", in parsed[0].doc, in known, in signedness) catch |_| {
+        assert(false)
+        return
+    }
+    let code = String.as_str(code_owned)
+    assert(str_mod.contains(code, "// Do not edit by hand. Regenerate via pkgs/wayland/tools/scanner."))
+    assert(str_mod.contains(code, "pub const WL_FIXES_REQ_DESTROY_REGISTRY_SINCE: u32 = 2u32"))
+    assert(str_mod.contains(code, "conn_mod.Connection.mark_destroyed(inout conn, self_id)"))
+    assert(str_mod.contains(code, "conn_mod.Connection.mark_destroyed(inout conn, registry)"))
+    assert(str_mod.contains(code, "conn_mod.Connection.clear_registry_id(inout conn, registry)"))
+    assert(str_mod.contains(code, "r_arg: u32,"))
+    assert(str_mod.contains(code, "name: Option[Str],"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_opt_str(inout w, name)"))
+    assert(str_mod.contains(code, "if version == 0u32 {"))
+    assert(str_mod.contains(code, "fail conn_mod.ConnError.Wire(wt.WireError.InvalidVersion)"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_new_id_untyped(inout w, interface_name, version, new_id)"))
+    assert(str_mod.contains(code, "type_arg: i32,"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_fd(inout w, type_arg)"))
+    assert(str_mod.contains(code, "conn_mod.Connection.alloc_id(inout conn, wt.IFACE_WL_CHILD, parent_ver)?"))
+    assert(str_mod.contains(code, "if f_id < wt.SERVER_ID_MIN {"))
+    assert(str_mod.contains(code, "let f_fd = conn_mod.Connection.pop_fd(inout conn)?"))
+    assert(str_mod.contains(code, "conn_mod.Connection.register_server_id(inout conn, f_id, wt.IFACE_WL_CHILD, p_ver)?"))
+    assert(str_mod.contains(code, "label: move f_label,"))
+    assert(str_mod.contains(code, "bytes: move f_bytes,"))
+    assert(str_mod.contains(code, "conn_mod.Connection.mark_destroyed(inout conn, msg.object_id)"))
+}
+
+test "codegen covers fixed non-null string array int object events and IFACE_UNKNOWN fallback" {
+    let xml = "<protocol name=\"types\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"wl_types\" version=\"1\"><request name=\"send_all\"><arg name=\"coord\" type=\"fixed\"/><arg name=\"title\" type=\"string\"/><arg name=\"blob\" type=\"array\"/><arg name=\"ext\" type=\"new_id\" interface=\"wl_external_unknown\"/></request><event name=\"recv_all\"><arg name=\"dx\" type=\"fixed\"/><arg name=\"delta\" type=\"int\"/><arg name=\"target\" type=\"object\"/><arg name=\"title\" type=\"string\"/><arg name=\"ext\" type=\"new_id\" interface=\"wl_external_unknown\"/></event></interface></protocol>"
+    let doc = dom_builder.parse_str(xml) catch |_| {
+        assert(false)
+        return
+    }
+    var parsed = Vec.[ParsedProtocol].new()
+    Vec.push(inout parsed, ParsedProtocol.{
+        mod_rel: String.from_str("wp/types"),
+        xml_name: String.from_str("types.xml"),
+        doc: move doc,
+    })
+    let known = collect_known_ifaces(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let signedness = collect_enum_signedness(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let code_owned = generate_module("wp/types", "types.xml", in parsed[0].doc, in known, in signedness) catch |_| {
+        assert(false)
+        return
+    }
+    let code = String.as_str(code_owned)
+    assert(str_mod.contains(code, "coord: wt.Fixed,"))
+    assert(str_mod.contains(code, "title: Str,"))
+    assert(str_mod.contains(code, "blob: view [u8],"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_fixed(inout w, coord)"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_str(inout w, title)"))
+    assert(str_mod.contains(code, "wc.MsgWriter.put_array(inout w, blob)"))
+    assert(str_mod.contains(code, "conn_mod.Connection.alloc_id(inout conn, wt.IFACE_UNKNOWN, parent_ver)?"))
+    assert(str_mod.contains(code, "let f_dx = wc.MsgReader.get_fixed(inout r)"))
+    assert(str_mod.contains(code, "let f_delta = wc.MsgReader.get_i32(inout r)"))
+    assert(str_mod.contains(code, "let f_target = wc.MsgReader.get_object(inout r)"))
+    assert(str_mod.contains(code, "let f_title = wc.MsgReader.get_str(inout r)"))
+    assert(str_mod.contains(code, "conn_mod.Connection.register_server_id(inout conn, f_ext, wt.IFACE_UNKNOWN, p_ver)?"))
+}
+
+test "codegen omits unused tr and wt imports when protocol has only simple requests" {
+    let xml = "<protocol name=\"tiny\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"wl_tiny\" version=\"1\"><request name=\"nop\"><arg name=\"x\" type=\"int\"/></request></interface></protocol>"
+    let doc = dom_builder.parse_str(xml) catch |_| {
+        assert(false)
+        return
+    }
+    var parsed = Vec.[ParsedProtocol].new()
+    Vec.push(inout parsed, ParsedProtocol.{
+        mod_rel: String.from_str("wp/tiny"),
+        xml_name: String.from_str("tiny.xml"),
+        doc: move doc,
+    })
+    let known = collect_known_ifaces(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let signedness = collect_enum_signedness(in parsed) catch |_| {
+        assert(false)
+        return
+    }
+    let code_owned = generate_module("wp/tiny", "tiny.xml", in parsed[0].doc, in known, in signedness) catch |_| {
+        assert(false)
+        return
+    }
+    let code = String.as_str(code_owned)
+    assert(!str_mod.contains(code, "import net/transport as tr"))
+    assert(!str_mod.contains(code, "import wire/types as wt"))
+}
+
+test "codegen rejects multiple new_id arguments and missing required XML attributes" {
+    let xml_dup = "<protocol name=\"bad\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"wl_bad\" version=\"1\"><request name=\"two\"><arg name=\"a\" type=\"new_id\" interface=\"wl_bad\"/><arg name=\"b\" type=\"new_id\" interface=\"wl_bad\"/></request></interface></protocol>"
+    let doc_dup = dom_builder.parse_str(xml_dup) catch |_| {
+        assert(false)
+        return
+    }
+    var parsed_dup = Vec.[ParsedProtocol].new()
+    Vec.push(inout parsed_dup, ParsedProtocol.{
+        mod_rel: String.from_str("bad"),
+        xml_name: String.from_str("bad.xml"),
+        doc: move doc_dup,
+    })
+    let known = collect_known_ifaces(in parsed_dup) catch |_| {
+        assert(false)
+        return
+    }
+    let signedness = collect_enum_signedness(in parsed_dup) catch |_| {
+        assert(false)
+        return
+    }
+    var rejected_dup = false
+    let _ = generate_module("bad", "bad.xml", in parsed_dup[0].doc, in known, in signedness) catch |_| {
+        rejected_dup = true
+        String.new()
+    }
+    assert(rejected_dup)
+
+    let xml_no_ver = "<protocol name=\"bad2\"><copyright>Copyright 2026 Test\nPermission is hereby granted, free of charge.</copyright><interface name=\"wl_no_ver\"/></protocol>"
+    let doc_no_ver = dom_builder.parse_str(xml_no_ver) catch |_| {
+        assert(false)
+        return
+    }
+    var rejected_no_ver = false
+    let _ = generate_module("bad2", "bad2.xml", in doc_no_ver, in known, in signedness) catch |_| {
+        rejected_no_ver = true
+        String.new()
+    }
+    assert(rejected_no_ver)
+}

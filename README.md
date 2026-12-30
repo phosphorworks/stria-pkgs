@@ -13,7 +13,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | --- | --- | --- | --- |
 | `stria_xml` | `stria-xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
 | `stria_wayland` | `stria-wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
-| `stria_codecs` | `stria-codecs/` | Placeholder | Reserves a package slot for pure-Stria image and audio codecs. |
+| `stria_codecs` | `stria-codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
 | `stria_vulkan` | `stria-vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless rendering. |
 | `stria_audio` | `stria-audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
 
@@ -59,6 +59,7 @@ Add a package from this repository to your `stria.toml` with a pinned `git` comm
 wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-wayland" }
 vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-vulkan" }
 audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-audio" }
+codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-codecs" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
 ```
 

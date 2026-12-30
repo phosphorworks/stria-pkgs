@@ -1,0 +1,647 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Vorbis I Floor 0 (Bark-scale LSP) and Floor 1 (piecewise-linear inverse-dB) codecs.
+
+module vorbis/floor
+
+import core/bits as bits
+import core/error as cerr
+import std/math as math
+import vorbis/codebook as cb
+import vorbis/tables as vt
+
+const FLOOR1_RANGES: [i32; 4] = [256, 128, 86, 64]
+
+@flat
+struct Floor0CosScratch {
+    v: [f64; 256],
+}
+
+@flat
+struct Floor1SynthScratch {
+    final_y: [i32; 65],
+    step2_flag: [bool; 65],
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { -x } else { x }
+}
+
+fn bark(x: f64) -> f64 {
+    (13.1 * math.atan(0.00074 * x)) + (2.24 * math.atan(0.0000000185 * x * x)) + (0.0001 * x)
+}
+
+pub struct Floor0Config {
+    order: u32,
+    rate: u32,
+    bark_map_size: u32,
+    amplitude_bits: u32,
+    amplitude_offset: u32,
+    book_list: Vec[u32],
+    // Precomputed Bark maps for short (bs0/2) and long (bs1/2) half-blocks.
+    map_short: Vec[u32],
+    map_long: Vec[u32],
+}
+
+impl Floor0Config {
+    pub fn empty() -> Floor0Config needs Alloc {
+        Floor0Config.{
+            order: 0u32,
+            rate: 0u32,
+            bark_map_size: 0u32,
+            amplitude_bits: 0u32,
+            amplitude_offset: 0u32,
+            book_list: Vec.[u32].new(),
+            map_short: Vec.[u32].new(),
+            map_long: Vec.[u32].new(),
+        }
+    }
+}
+
+pub struct Floor1Config {
+    partitions: usize,
+    partition_class_list: Vec[u8],
+    class_dimensions: Vec[u8],
+    class_subclasses: Vec[u8],
+    class_masterbooks: Vec[u32],
+    // Flattened subclass books: up to 8 entries per class, -1 means unused.
+    subclass_books: Vec[i32],
+    multiplier: i32,
+    rangebits: u32,
+    x_list: Vec[i32],
+    low_neighbors: Vec[usize],
+    high_neighbors: Vec[usize],
+    sorted_order: Vec[usize],
+}
+
+impl Floor1Config {
+    pub fn empty() -> Floor1Config needs Alloc {
+        Floor1Config.{
+            partitions: 0usize,
+            partition_class_list: Vec.[u8].new(),
+            class_dimensions: Vec.[u8].new(),
+            class_subclasses: Vec.[u8].new(),
+            class_masterbooks: Vec.[u32].new(),
+            subclass_books: Vec.[i32].new(),
+            multiplier: 1,
+            rangebits: 0u32,
+            x_list: Vec.[i32].new(),
+            low_neighbors: Vec.[usize].new(),
+            high_neighbors: Vec.[usize].new(),
+            sorted_order: Vec.[usize].new(),
+        }
+    }
+}
+
+pub struct FloorConfig {
+    floor_type: u8,
+    f0: Floor0Config,
+    f1: Floor1Config,
+}
+
+pub struct FloorPacketData {
+    // True when floor is nonzero (channel carries energy).
+    nonzero: bool,
+    // Floor 0 amplitude + LSP coefficients.
+    f0_amplitude: u32,
+    f0_lsp: Vec[f32],
+    // Floor 1 decoded Y values.
+    f1_y: Vec[i32],
+}
+
+impl FloorPacketData {
+    pub fn empty() -> FloorPacketData needs Alloc {
+        FloorPacketData.{
+            nonzero: false,
+            f0_amplitude: 0u32,
+            f0_lsp: Vec.[f32].new(),
+            f1_y: Vec.[i32].new(),
+        }
+    }
+}
+
+fn build_bark_map(rate: u32, bark_map_size: u32, half_n: usize) -> Vec[u32] needs Alloc {
+    var map = Vec.[u32].with_capacity(half_n)
+    let denom = bark(0.5 * f64.from(rate))
+    let scale = if denom > 0.0 { f64.from(bark_map_size) / denom } else { 0.0 }
+    let two_n = f64.from(half_n * 2usize)
+    let max_idx = if bark_map_size > 0u32 { bark_map_size - 1u32 } else { 0u32 }
+    for i in 0usize..half_n {
+        let freq = (f64.from(rate) * f64.from(i)) / two_n
+        let fo = math.floor(bark(freq) * scale)
+        var idx: u32 = if fo < 0.0 { 0u32 } else { u32.trunc(fo) }
+        if idx > max_idx {
+            idx = max_idx
+        }
+        Vec.push(inout map, idx)
+    }
+    map
+}
+
+pub fn parse_floor(
+    inout br: bits.BitReaderLsb,
+    in codebooks: Vec[cb.Codebook],
+    bs0: usize,
+    bs1: usize,
+) -> FloorConfig needs Alloc fails cerr.CodecError {
+    let codebook_count = Vec.len(codebooks)
+    let ftype = bits.BitReaderLsb.read_bits(inout br, 16u32)?
+    if ftype == 0u32 {
+        let order = bits.BitReaderLsb.read_bits(inout br, 8u32)?
+        let rate = bits.BitReaderLsb.read_bits(inout br, 16u32)?
+        let bark_map_size = bits.BitReaderLsb.read_bits(inout br, 16u32)?
+        let amplitude_bits = bits.BitReaderLsb.read_bits(inout br, 6u32)?
+        let amplitude_offset = bits.BitReaderLsb.read_bits(inout br, 8u32)?
+        let num_books = bits.BitReaderLsb.read_bits(inout br, 4u32)? + 1u32
+        if (order == 0u32) or (rate == 0u32) or (bark_map_size == 0u32) or (amplitude_bits > 32u32) {
+            fail cerr.CodecError.InvalidHeader
+        }
+        var book_list = Vec.[u32].with_capacity(usize.from(num_books))
+        for _ in 0u32..num_books {
+            let b = bits.BitReaderLsb.read_bits(inout br, 8u32)?
+            let b_u = usize.from(b)
+            if (b_u >= codebook_count) or (codebooks[b_u].lookup_type == 0u8) or (codebooks[b_u].dimensions == 0u32) {
+                fail cerr.CodecError.InvalidHeader
+            }
+            Vec.push(inout book_list, b)
+        }
+        let map_short = build_bark_map(rate, bark_map_size, bs0 >> 1usize)
+        let map_long = build_bark_map(rate, bark_map_size, bs1 >> 1usize)
+        return FloorConfig.{
+            floor_type: 0u8,
+            f0: Floor0Config.{
+                order: order,
+                rate: rate,
+                bark_map_size: bark_map_size,
+                amplitude_bits: amplitude_bits,
+                amplitude_offset: amplitude_offset,
+                book_list: move book_list,
+                map_short: move map_short,
+                map_long: move map_long,
+            },
+            f1: Floor1Config.empty(),
+        }
+    }
+    if ftype == 1u32 {
+        let partitions = usize.from(bits.BitReaderLsb.read_bits(inout br, 5u32)?)
+        var part_class = Vec.[u8].with_capacity(partitions)
+        var max_class: i32 = -1
+        for _ in 0usize..partitions {
+            let c = u8.trunc(bits.BitReaderLsb.read_bits(inout br, 4u32)?)
+            if i32.from(c) > max_class {
+                max_class = i32.from(c)
+            }
+            Vec.push(inout part_class, c)
+        }
+        let num_classes = usize.from(max_class + 1)
+        var class_dims = Vec.[u8].with_capacity(num_classes)
+        var class_subs = Vec.[u8].with_capacity(num_classes)
+        var class_masters = Vec.[u32].with_capacity(num_classes)
+        var sub_books = Vec.[i32].new()
+        Vec.resize(inout sub_books, num_classes * 8usize, -1)
+
+        for c in 0usize..num_classes {
+            let dim = u8.trunc(bits.BitReaderLsb.read_bits(inout br, 3u32)? + 1u32)
+            let sub = u8.trunc(bits.BitReaderLsb.read_bits(inout br, 2u32)?)
+            Vec.push(inout class_dims, dim)
+            Vec.push(inout class_subs, sub)
+            if sub != 0u8 {
+                let mb = bits.BitReaderLsb.read_bits(inout br, 8u32)?
+                if usize.from(mb) >= codebook_count {
+                    fail cerr.CodecError.InvalidHeader
+                }
+                Vec.push(inout class_masters, mb)
+            } else {
+                Vec.push(inout class_masters, 0u32)
+            }
+            let sub_count = 1usize << usize.from(sub)
+            var sb_s = Vec.as_mut_slice(inout sub_books)
+            for k in 0usize..sub_count {
+                let raw = i32.trunc(bits.BitReaderLsb.read_bits(inout br, 8u32)?) - 1
+                if (raw >= 0) and (usize.from(raw) >= codebook_count) {
+                    fail cerr.CodecError.InvalidHeader
+                }
+                sb_s[(c * 8usize) + k] = raw
+            }
+        }
+
+        let multiplier = i32.trunc(bits.BitReaderLsb.read_bits(inout br, 2u32)? + 1u32)
+        let rangebits = bits.BitReaderLsb.read_bits(inout br, 4u32)?
+        var x_list = Vec.[i32].new()
+        Vec.push(inout x_list, 0)
+        Vec.push(inout x_list, i32.trunc(1u32 << rangebits))
+        for p in 0usize..partitions {
+            let c = usize.from(part_class[p])
+            let dim = usize.from(class_dims[c])
+            for _ in 0usize..dim {
+                if Vec.len(x_list) >= 65usize {
+                    fail cerr.CodecError.InvalidHeader
+                }
+                let x = i32.trunc(bits.BitReaderLsb.read_bits(inout br, rangebits)?)
+                Vec.push(inout x_list, x)
+            }
+        }
+
+        let values = Vec.len(x_list)
+        // Check uniqueness of x_list.
+        for i in 0usize..values {
+            for j in (i + 1usize)..values {
+                if x_list[i] == x_list[j] {
+                    fail cerr.CodecError.InvalidHeader
+                }
+            }
+        }
+
+        // Precompute low_neighbors and high_neighbors (Vorbis I spec 7.2.2).
+        var low_n = Vec.[usize].new()
+        Vec.resize(inout low_n, values, 0usize)
+        var high_n = Vec.[usize].new()
+        Vec.resize(inout high_n, values, 0usize)
+        var ln_s = Vec.as_mut_slice(inout low_n)
+        var hn_s = Vec.as_mut_slice(inout high_n)
+        for i in 2usize..values {
+            let xi = x_list[i]
+            var best_low_idx: usize = 0usize
+            var best_low_val: i32 = -1
+            var best_high_idx: usize = 1usize
+            var best_high_val: i32 = 0x7FFF_FFFF
+            for j in 0usize..i {
+                let xj = x_list[j]
+                if (xj < xi) and (xj > best_low_val) {
+                    best_low_val = xj
+                    best_low_idx = j
+                }
+                if (xj > xi) and (xj < best_high_val) {
+                    best_high_val = xj
+                    best_high_idx = j
+                }
+            }
+            ln_s[i] = best_low_idx
+            hn_s[i] = best_high_idx
+        }
+
+        // Precompute ascending sort permutation of x_list.
+        var order = Vec.[usize].with_capacity(values)
+        for i in 0usize..values {
+            Vec.push(inout order, i)
+        }
+        var ord_s = Vec.as_mut_slice(inout order)
+        for i in 1usize..values {
+            let key = ord_s[i]
+            let key_x = x_list[key]
+            var j = i
+            loop {
+                if (j == 0usize) or (x_list[ord_s[j - 1usize]] <= key_x) {
+                    break
+                }
+                ord_s[j] = ord_s[j - 1usize]
+                j = j - 1usize
+            }
+            ord_s[j] = key
+        }
+
+        return FloorConfig.{
+            floor_type: 1u8,
+            f0: Floor0Config.empty(),
+            f1: Floor1Config.{
+                partitions: partitions,
+                partition_class_list: move part_class,
+                class_dimensions: move class_dims,
+                class_subclasses: move class_subs,
+                class_masterbooks: move class_masters,
+                subclass_books: move sub_books,
+                multiplier: multiplier,
+                rangebits: rangebits,
+                x_list: move x_list,
+                low_neighbors: move low_n,
+                high_neighbors: move high_n,
+                sorted_order: move order,
+            },
+        }
+    }
+    fail cerr.CodecError.UnsupportedFormat
+}
+
+// Decodes a floor curve from an audio packet into reusable FloorPacketData.
+pub fn decode_floor_packet(
+    in cfg: FloorConfig,
+    in codebooks: Vec[cb.Codebook],
+    inout br: bits.BitReaderLsb,
+    inout vq_scratch: Vec[f32],
+    inout out: FloorPacketData,
+) needs Alloc fails cerr.CodecError {
+    out.nonzero = false
+    if cfg.floor_type == 0u8 {
+        let amp = bits.BitReaderLsb.read_bits_lenient(inout br, cfg.f0.amplitude_bits)
+        if bits.BitReaderLsb.is_eof(in br) or (amp == 0u32) {
+            return
+        }
+        let num_books = Vec.len(cfg.f0.book_list)
+        let book_bits = vt.ilog(i32.trunc(num_books))
+        let bidx = usize.from(bits.BitReaderLsb.read_bits_lenient(inout br, book_bits))
+        if bits.BitReaderLsb.is_eof(in br) or (bidx >= num_books) {
+            return
+        }
+        let book_num = usize.from(cfg.f0.book_list[bidx])
+        let order = usize.from(cfg.f0.order)
+        let dim = usize.from(codebooks[book_num].dimensions)
+        if (order == 0usize) or (dim == 0usize) {
+            return
+        }
+        Vec.resize(inout out.f0_lsp, order, 0.0f32)
+        if Vec.len(vq_scratch) < dim {
+            Vec.resize(inout vq_scratch, dim, 0.0f32)
+        }
+        var last: f32 = 0.0f32
+        var written: usize = 0usize
+        loop {
+            if written >= order {
+                break
+            }
+            let sym = match cb.Codebook.decode_scalar(in codebooks[book_num], inout br) {
+                .Some(s) => s,
+                .None => { return }
+            }
+            var tv_s = Slice.sub(Vec.as_mut_slice(inout vq_scratch), 0usize, dim)
+            cb.Codebook.write_vq_entry(in codebooks[book_num], sym, inout tv_s)
+            var lsp_s = Vec.as_mut_slice(inout out.f0_lsp)
+            for d in 0usize..dim {
+                if written < order {
+                    lsp_s[written] = tv_s[d] + last
+                    written = written + 1usize
+                }
+            }
+            last = out.f0_lsp[written - 1usize]
+        }
+        out.f0_amplitude = amp
+        out.nonzero = true
+        return
+    }
+    let nz = bits.BitReaderLsb.read_bits_lenient(inout br, 1u32)
+    if bits.BitReaderLsb.is_eof(in br) or (nz == 0u32) {
+        return
+    }
+    let range = FLOOR1_RANGES[usize.from(cfg.f1.multiplier - 1)]
+    let range_u = u32.trunc(range)
+    let y_bits = vt.ilog(range - 1)
+    let values = Vec.len(cfg.f1.x_list)
+    Vec.resize(inout out.f1_y, values, 0)
+    var ys = Vec.as_mut_slice(inout out.f1_y)
+    let y0_u = bits.BitReaderLsb.read_bits_lenient(inout br, y_bits)
+    let y1_u = bits.BitReaderLsb.read_bits_lenient(inout br, y_bits)
+    if bits.BitReaderLsb.is_eof(in br) {
+        return
+    }
+    if (y0_u >= range_u) or (y1_u >= range_u) {
+        fail cerr.CodecError.InvalidData
+    }
+    ys[0usize] = i32.trunc(y0_u)
+    ys[1usize] = i32.trunc(y1_u)
+    var offset: usize = 2usize
+    for p in 0usize..cfg.f1.partitions {
+        let c = usize.from(cfg.f1.partition_class_list[p])
+        let cdim = usize.from(cfg.f1.class_dimensions[c])
+        let cbits = u32.from(cfg.f1.class_subclasses[c])
+        let csub_mask = (1u32 << cbits) - 1u32
+        var cval: u32 = 0u32
+        if cbits > 0u32 {
+            let mb = usize.from(cfg.f1.class_masterbooks[c])
+            cval = match cb.Codebook.decode_scalar(in codebooks[mb], inout br) {
+                .Some(s) => s,
+                .None => { return }
+            }
+        }
+        for _ in 0usize..cdim {
+            let sub_idx = usize.from(cval & csub_mask)
+            cval = cval >> cbits
+            let book = cfg.f1.subclass_books[(c * 8usize) + sub_idx]
+            if book >= 0 {
+                let s = match cb.Codebook.decode_scalar(in codebooks[usize.from(book)], inout br) {
+                    .Some(v) => v,
+                    .None => { return }
+                }
+                if s >= range_u {
+                    fail cerr.CodecError.InvalidData
+                }
+                ys[offset] = i32.trunc(s)
+            } else {
+                ys[offset] = 0
+            }
+            offset = offset + 1usize
+        }
+    }
+    out.nonzero = true
+}
+
+fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let dy = i64.from(y1) - i64.from(y0)
+    let adx = i64.from(x1) - i64.from(x0)
+    if adx <= 0i64 {
+        return y0
+    }
+    let ady = abs_i64(dy)
+    let err_v = ady * (i64.from(x) - i64.from(x0))
+    let off = err_v / adx
+    let res = if dy < 0i64 { i64.from(y0) - off } else { i64.from(y0) + off }
+    i32.trunc(res)
+}
+
+fn clamp_db_idx(y: i64) -> usize {
+    if y < 0i64 {
+        0usize
+    } else if y > 255i64 {
+        255usize
+    } else {
+        usize.trunc(y)
+    }
+}
+
+fn render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, inout spec: view mut [f32], n: usize) {
+    let dy = i64.from(y1) - i64.from(y0)
+    let adx = i64.from(x1) - i64.from(x0)
+    if adx <= 0i64 {
+        return
+    }
+    let ady_raw = abs_i64(dy)
+    let base = dy / adx
+    let sy = if dy < 0i64 { base - 1i64 } else { base + 1i64 }
+    let ady = ady_raw - (abs_i64(base) * adx)
+    var err_v: i64 = 0i64
+    var x = i64.from(x0)
+    var y = i64.from(y0)
+    let x1_64 = i64.from(x1)
+    let n_64 = i64.trunc(u64.from(n))
+    if (x >= 0i64) and (x < n_64) {
+        spec[usize.trunc(x)] = spec[usize.trunc(x)] * vt.FLOOR1_INVERSE_DB_TABLE[clamp_db_idx(y)]
+    }
+    loop {
+        x = x + 1i64
+        if (x >= x1_64) or (x >= n_64) {
+            break
+        }
+        err_v = err_v + ady
+        if err_v >= adx {
+            err_v = err_v - adx
+            y = y + sy
+        } else {
+            y = y + base
+        }
+        if x >= 0i64 {
+            spec[usize.trunc(x)] = spec[usize.trunc(x)] * vt.FLOOR1_INVERSE_DB_TABLE[clamp_db_idx(y)]
+        }
+    }
+}
+
+// Synthesizes the decoded floor curve and multiplies it directly into spectrum[0..half_n].
+pub fn synthesize_floor_mul(
+    in cfg: FloorConfig,
+    in pkt: FloorPacketData,
+    half_n: usize,
+    is_long: bool,
+    inout spec: view mut [f32],
+) {
+    if !pkt.nonzero {
+        for i in 0usize..half_n {
+            spec[i] = 0.0f32
+        }
+        return
+    }
+    if cfg.floor_type == 0u8 {
+        let order = usize.from(cfg.f0.order)
+        let amp_denom = f64.from((1u64 << u64.from(cfg.f0.amplitude_bits)) - 1u64)
+        let amp_scale = (f64.from(pkt.f0_amplitude) * f64.from(cfg.f0.amplitude_offset)) / amp_denom
+        let amp_off = f64.from(cfg.f0.amplitude_offset)
+        let bms = f64.from(cfg.f0.bark_map_size)
+        let map = if is_long { Vec.as_slice(cfg.f0.map_long) } else { Vec.as_slice(cfg.f0.map_short) }
+        let is_odd = (order & 1usize) != 0usize
+
+        // Precompute cos(lsp[j]) once per packet.
+        var cos_box = Floor0CosScratch.{ ..zeroed }
+        let lim_ord = if order <= 256usize { order } else { 256usize }
+        for j in 0usize..lim_ord {
+            cos_box.v[j] = math.cos(f64.from(pkt.f0_lsp[j]))
+        }
+
+        var prev_map: u32 = 0xFFFF_FFFFu32
+        var prev_val: f32 = 0.0f32
+        for i in 0usize..half_n {
+            let m = map[i]
+            if m != prev_map {
+                let cos_w = math.cos((math.PI * f64.from(m)) / bms)
+                var p: f64 = 1.0
+                var q: f64 = 1.0
+                if is_odd {
+                    p = 1.0 - (cos_w * cos_w)
+                    q = 0.25
+                    var j: usize = 0usize
+                    loop {
+                        if (j + 1usize) >= lim_ord {
+                            break
+                        }
+                        let d1 = cos_box.v[j + 1usize] - cos_w
+                        p = p * (4.0 * d1 * d1)
+                        j = j + 2usize
+                    }
+                    j = 0usize
+                    loop {
+                        if j >= lim_ord {
+                            break
+                        }
+                        let d0 = cos_box.v[j] - cos_w
+                        q = q * (4.0 * d0 * d0)
+                        j = j + 2usize
+                    }
+                } else {
+                    p = (1.0 - cos_w) * 0.5
+                    q = (1.0 + cos_w) * 0.5
+                    var j: usize = 0usize
+                    loop {
+                        if (j + 1usize) >= lim_ord {
+                            break
+                        }
+                        let d0 = cos_box.v[j] - cos_w
+                        let d1 = cos_box.v[j + 1usize] - cos_w
+                        q = q * (4.0 * d0 * d0)
+                        p = p * (4.0 * d1 * d1)
+                        j = j + 2usize
+                    }
+                }
+                let denom = math.sqrt(p + q)
+                let lin = if denom > 0.0 {
+                    math.exp(0.11512925 * ((amp_scale / denom) - amp_off))
+                } else {
+                    0.0
+                }
+                prev_map = m
+                prev_val = f32.trunc(lin)
+            }
+            spec[i] = spec[i] * prev_val
+        }
+        return
+    }
+    let values = Vec.len(cfg.f1.x_list)
+    let range = FLOOR1_RANGES[usize.from(cfg.f1.multiplier - 1)]
+    var sb = Floor1SynthScratch.{ ..zeroed }
+    sb.final_y[0usize] = pkt.f1_y[0usize]
+    sb.final_y[1usize] = pkt.f1_y[1usize]
+    sb.step2_flag[0usize] = true
+    sb.step2_flag[1usize] = true
+
+    // Step 1: amplitude value synthesis (Vorbis I spec 7.2.3).
+    for i in 2usize..values {
+        let lo = cfg.f1.low_neighbors[i]
+        let hi = cfg.f1.high_neighbors[i]
+        let predicted = render_point(cfg.f1.x_list[lo], sb.final_y[lo], cfg.f1.x_list[hi], sb.final_y[hi], cfg.f1.x_list[i])
+        let val = pkt.f1_y[i]
+        let highroom = range - predicted
+        let lowroom = predicted
+        let room = if highroom < lowroom { highroom * 2 } else { lowroom * 2 }
+        if val != 0 {
+            sb.step2_flag[lo] = true
+            sb.step2_flag[hi] = true
+            sb.step2_flag[i] = true
+            if val >= room {
+                if highroom > lowroom {
+                    sb.final_y[i] = (val - lowroom) + predicted
+                } else {
+                    sb.final_y[i] = predicted - val + highroom - 1
+                }
+            } else {
+                if (val & 1) != 0 {
+                    sb.final_y[i] = predicted - ((val + 1) >> 1)
+                } else {
+                    sb.final_y[i] = predicted + (val >> 1)
+                }
+            }
+        } else {
+            sb.step2_flag[i] = false
+            sb.final_y[i] = predicted
+        }
+    }
+
+    // Step 2: piecewise-linear curve synthesis & spectrum multiplication (Vorbis I spec 7.2.4).
+    var hx: i32 = 0
+    var hy: i32 = sb.final_y[0usize] * cfg.f1.multiplier
+    for idx in 1usize..values {
+        let s = cfg.f1.sorted_order[idx]
+        if sb.step2_flag[s] {
+            let lx = cfg.f1.x_list[s]
+            let ly = sb.final_y[s] * cfg.f1.multiplier
+            render_line_mul(hx, hy, lx, ly, inout spec, half_n)
+            hx = lx
+            hy = ly
+        }
+    }
+    if hx < i32.trunc(half_n) {
+        let gain = vt.FLOOR1_INVERSE_DB_TABLE[clamp_db_idx(i64.from(hy))]
+        var x = usize.from(hx)
+        loop {
+            if x >= half_n {
+                break
+            }
+            spec[x] = spec[x] * gain
+            x = x + 1usize
+        }
+    }
+}

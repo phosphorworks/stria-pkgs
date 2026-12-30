@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// RFC 3533 Ogg page writer (OggMuxer) for deterministic framing and round-trip tests.
+
+module ogg/muxer
+
+import core/error as cerr
+import ogg/crc as ocrc
+import ogg/demuxer as demux
+import std/encoding/bin as bin
+
+fn push_u32_le(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_i64_le(inout buf: Vec[u8], v: i64) needs Alloc {
+    let u = bitcast.[u64](v)
+    push_u32_le(inout buf, u32.trunc(u & 0xFFFF_FFFFu64))
+    push_u32_le(inout buf, u32.trunc((u >> 32u64) & 0xFFFF_FFFFu64))
+}
+
+// Writes RFC 3533 OggS pages for a logical bitstream.
+pub struct OggMuxer {
+    serial_number: u32,
+    page_sequence: u32,
+    out: Vec[u8],
+}
+
+impl OggMuxer {
+    pub fn new(serial_number: u32) -> OggMuxer needs Alloc {
+        OggMuxer.{
+            serial_number: serial_number,
+            page_sequence: 0u32,
+            out: Vec.[u8].new(),
+        }
+    }
+
+    fn emit_page(
+        inout self: OggMuxer,
+        header_type: u8,
+        granule_position: i64,
+        segments: view [u8],
+        body: view [u8],
+    ) needs Alloc {
+        let start = Vec.len(self.out)
+        Vec.push(inout self.out, 79u8)
+        Vec.push(inout self.out, 103u8)
+        Vec.push(inout self.out, 103u8)
+        Vec.push(inout self.out, 83u8)
+        Vec.push(inout self.out, 0u8)
+        Vec.push(inout self.out, header_type)
+        push_i64_le(inout self.out, granule_position)
+        let serial = self.serial_number
+        let seq = self.page_sequence
+        self.page_sequence = seq + 1u32
+        push_u32_le(inout self.out, serial)
+        push_u32_le(inout self.out, seq)
+        // Placeholder CRC-32.
+        push_u32_le(inout self.out, 0u32)
+        Vec.push(inout self.out, u8.trunc(Slice.len(segments)))
+        Vec.extend_from_slice(inout self.out, segments)
+        Vec.extend_from_slice(inout self.out, body)
+
+        let page_slice = Slice.sub(Vec.as_slice(self.out), start, Vec.len(self.out))
+        let crc = ocrc.ogg_page_crc32(page_slice)
+        var ms = Vec.as_mut_slice(inout self.out)
+        bin.write_u32_le(inout ms, start + 22usize, crc)
+    }
+
+    // Writes a single packet, splitting across multiple OggS pages if it exceeds 255 segments.
+    pub fn write_packet(
+        inout self: OggMuxer,
+        packet: view [u8],
+        granule_position: i64,
+        is_bos: bool,
+        is_eos: bool,
+    ) needs Alloc {
+        let total = Slice.len(packet)
+        var pos: usize = 0usize
+        var first_page = true
+
+        loop {
+            var segs = Vec.[u8].new()
+            let chunk_start = pos
+            var finished_pkt = false
+
+            loop {
+                if Vec.len(segs) >= 255usize {
+                    break
+                }
+                let rem = total - pos
+                if rem >= 255usize {
+                    Vec.push(inout segs, 255u8)
+                    pos = pos + 255usize
+                    if (pos == total) and (Vec.len(segs) < 255usize) {
+                        // Exact multiple of 255 needs a terminating 0-byte lacing value.
+                        Vec.push(inout segs, 0u8)
+                        finished_pkt = true
+                        break
+                    }
+                } else {
+                    Vec.push(inout segs, u8.trunc(rem))
+                    pos = pos + rem
+                    finished_pkt = true
+                    break
+                }
+            }
+
+            var flags: u8 = 0u8
+            if !first_page {
+                flags = flags | demux.OGG_FLAG_CONTINUED
+            }
+            if first_page and is_bos {
+                flags = flags | demux.OGG_FLAG_BOS
+            }
+            if finished_pkt and is_eos {
+                flags = flags | demux.OGG_FLAG_EOS
+            }
+            let gran: i64 = if finished_pkt { granule_position } else { -1i64 }
+            OggMuxer.emit_page(inout self, flags, gran, Vec.as_slice(segs), Slice.sub(packet, chunk_start, pos))
+            first_page = false
+            if finished_pkt {
+                break
+            }
+        }
+    }
+
+    pub fn finish(move self: OggMuxer) -> Vec[u8] {
+        let OggMuxer { out, .. } = move self
+        out
+    }
+}
+
+test "ogg muxer demuxer small and 510-byte boundary lacing" {
+    var p1 = Vec.[u8].new()
+    for i in 0usize..510usize {
+        Vec.push(inout p1, u8.trunc((i * 7usize) & 255usize))
+    }
+    var m1 = OggMuxer.new(0x11223344u32)
+    OggMuxer.write_packet(inout m1, "header-bos", 0i64, true, false)
+    OggMuxer.write_packet(inout m1, Vec.as_slice(p1), 1024i64, false, true)
+    let stream = OggMuxer.finish(move m1)
+    let pkts = demux.demux_all_packets(Vec.as_slice(stream)) catch |_| {
+        assert(false)
+        Vec.[demux.OggPacket].new()
+    }
+    assert(Vec.len(pkts) == 2usize)
+    assert(pkts[0usize].is_bos and (!pkts[0usize].is_eos) and (pkts[0usize].chain_index == 0u32))
+    assert(Vec.as_slice(pkts[0usize].data) == "header-bos")
+    assert((Vec.len(pkts[1usize].data) == 510usize) and (pkts[1usize].granule_position == 1024i64))
+    assert(Vec.as_slice(pkts[1usize].data) == Vec.as_slice(p1))
+}
+
+test "ogg muxer demuxer multi-page 70000-byte packet and chained stream" {
+    var p2 = Vec.[u8].new()
+    for i in 0usize..70000usize {
+        Vec.push(inout p2, u8.trunc((i * 13usize + 3usize) & 255usize))
+    }
+    var m1 = OggMuxer.new(0x11223344u32)
+    OggMuxer.write_packet(inout m1, "header-bos", 0i64, true, false)
+    OggMuxer.write_packet(inout m1, Vec.as_slice(p2), 4096i64, false, true)
+    var stream = OggMuxer.finish(move m1)
+
+    var m2 = OggMuxer.new(0x55667788u32)
+    OggMuxer.write_packet(inout m2, "chain-2-only", 512i64, true, true)
+    let stream2 = OggMuxer.finish(move m2)
+    Vec.extend_from_slice(inout stream, Vec.as_slice(stream2))
+
+    let pkts = demux.demux_all_packets(Vec.as_slice(stream)) catch |_| {
+        assert(false)
+        Vec.[demux.OggPacket].new()
+    }
+    assert(Vec.len(pkts) == 3usize)
+    assert((Vec.len(pkts[1usize].data) == 70000usize) and pkts[1usize].is_eos and (pkts[1usize].granule_position == 4096i64))
+    assert(Vec.as_slice(pkts[1usize].data) == Vec.as_slice(p2))
+    assert((pkts[2usize].serial_number == 0x55667788u32) and pkts[2usize].is_bos and pkts[2usize].is_eos and (pkts[2usize].chain_index == 1u32))
+    assert(Vec.as_slice(pkts[2usize].data) == "chain-2-only")
+}
+
+test "ogg demuxer rejects corrupted crc" {
+    var m1 = OggMuxer.new(0x11223344u32)
+    OggMuxer.write_packet(inout m1, "header-bos", 0i64, true, true)
+    var bad = OggMuxer.finish(move m1)
+    var bs = Vec.as_mut_slice(inout bad)
+    bs[28usize] = bs[28usize] ^ 0xFFu8
+    var saw_crc = false
+    let _ = demux.demux_all_packets(Vec.as_slice(bad)) catch |e| {
+        saw_crc = cerr.CodecError.eq(in e, in cerr.CodecError.ChecksumMismatch)
+        Vec.[demux.OggPacket].new()
+    }
+    assert(saw_crc)
+}

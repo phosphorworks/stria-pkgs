@@ -1,0 +1,424 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full RFC 3533 Ogg page scanner and multi-stream / chained packet demuxer.
+
+module ogg/demuxer
+
+import core/error as cerr
+import ogg/crc as ocrc
+import std/core as sc
+import std/encoding/bin as bin
+
+pub const OGG_FLAG_CONTINUED: u8 = 0x01u8
+pub const OGG_FLAG_BOS: u8 = 0x02u8
+pub const OGG_FLAG_EOS: u8 = 0x04u8
+pub const MAX_OGG_STREAMS: usize = 64usize
+
+@flat
+pub struct OggPageHeader {
+    version: u8,
+    header_type: u8,
+    granule_position: i64,
+    serial_number: u32,
+    page_sequence: u32,
+    checksum: u32,
+    page_segments: u8,
+}
+
+impl OggPageHeader {
+    pub fn is_continued(in self: OggPageHeader) -> bool {
+        (self.header_type & OGG_FLAG_CONTINUED) != 0u8
+    }
+
+    pub fn is_bos(in self: OggPageHeader) -> bool {
+        (self.header_type & OGG_FLAG_BOS) != 0u8
+    }
+
+    pub fn is_eos(in self: OggPageHeader) -> bool {
+        (self.header_type & OGG_FLAG_EOS) != 0u8
+    }
+}
+
+pub struct OggPacket {
+    serial_number: u32,
+    granule_position: i64,
+    is_bos: bool,
+    is_eos: bool,
+    // Identifies which chained link in the physical stream this packet belongs to.
+    chain_index: u32,
+    data: Vec[u8],
+}
+
+struct StreamAssembly {
+    serial_number: u32,
+    chain_index: u32,
+    expected_seq: u32,
+    has_started: bool,
+    has_eos: bool,
+    in_packet: bool,
+    packet_is_bos: bool,
+    buf: Vec[u8],
+}
+
+// Streaming RFC 3533 Ogg demuxer supporting multi-page packets, multiplexed streams, and chained bitstreams.
+pub view struct OggDemuxer {
+    data: view [u8],
+    pos: usize,
+    limits: cerr.DecodeLimits,
+    streams: Vec[StreamAssembly],
+    pending: Vec[OggPacket],
+    pending_head: usize,
+    buffered_bytes: u64,
+    current_chain: u32,
+}
+
+impl OggDemuxer {
+    pub fn new(data: view [u8]) -> OggDemuxer needs Alloc {
+        OggDemuxer.with_limits(data, cerr.DecodeLimits.default_limits())
+    }
+
+    pub fn with_limits(data: view [u8], limits: cerr.DecodeLimits) -> OggDemuxer needs Alloc {
+        OggDemuxer.{
+            data: data,
+            pos: 0usize,
+            limits: limits,
+            streams: Vec.[StreamAssembly].new(),
+            pending: Vec.[OggPacket].new(),
+            pending_head: 0usize,
+            buffered_bytes: 0u64,
+            current_chain: 0u32,
+        }
+    }
+
+    fn all_streams_eos(in self: OggDemuxer) -> bool {
+        let n = Vec.len(self.streams)
+        if n == 0usize {
+            return false
+        }
+        for i in 0usize..n {
+            if !self.streams[i].has_eos {
+                return false
+            }
+        }
+        true
+    }
+
+    fn find_or_create_stream(inout self: OggDemuxer, serial: u32, is_bos: bool) -> usize needs Alloc fails cerr.CodecError {
+        if is_bos and OggDemuxer.all_streams_eos(in self) {
+            self.current_chain = self.current_chain +% 1u32
+            for i in 0usize..Vec.len(self.streams) {
+                let blen = u64.from(Vec.len(self.streams[i].buf))
+                if self.buffered_bytes >= blen {
+                    self.buffered_bytes = self.buffered_bytes - blen
+                } else {
+                    self.buffered_bytes = 0u64
+                }
+            }
+            Vec.clear(inout self.streams)
+        }
+        let n = Vec.len(self.streams)
+        for i in 0usize..n {
+            if self.streams[i].serial_number == serial {
+                return i
+            }
+        }
+        if n >= MAX_OGG_STREAMS {
+            fail cerr.CodecError.LimitExceeded
+        }
+        Vec.push(inout self.streams, StreamAssembly.{
+            serial_number: serial,
+            chain_index: self.current_chain,
+            expected_seq: 0u32,
+            has_started: false,
+            has_eos: false,
+            in_packet: false,
+            packet_is_bos: false,
+            buf: Vec.[u8].new(),
+        })
+        n
+    }
+
+    fn clear_stream_buf(inout self: OggDemuxer, sidx: usize) {
+        let blen = u64.from(Vec.len(self.streams[sidx].buf))
+        if self.buffered_bytes >= blen {
+            self.buffered_bytes = self.buffered_bytes - blen
+        } else {
+            self.buffered_bytes = 0u64
+        }
+        Vec.clear(inout self.streams[sidx].buf)
+        self.streams[sidx].in_packet = false
+        self.streams[sidx].packet_is_bos = false
+    }
+
+    fn read_next_page(inout self: OggDemuxer) -> bool needs Alloc fails cerr.CodecError {
+        let total = Slice.len(self.data)
+        if self.pos >= total {
+            return false
+        }
+        if (total - self.pos) < 27usize {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let p = self.pos
+        if (self.data[p] != 79u8) or (self.data[p + 1usize] != 103u8) or (self.data[p + 2usize] != 103u8) or (self.data[p + 3usize] != 83u8) {
+            fail cerr.CodecError.InvalidSignature
+        }
+        let version = self.data[p + 4usize]
+        if version != 0u8 {
+            fail cerr.CodecError.UnsupportedFormat
+        }
+        let header_type = self.data[p + 5usize]
+        let granule_pos = bin.read_i64_le(self.data, p + 6usize)
+        let serial = bin.read_u32_le(self.data, p + 14usize)
+        let page_seq = bin.read_u32_le(self.data, p + 18usize)
+        let expected_crc = bin.read_u32_le(self.data, p + 22usize)
+        let page_segments = usize.from(self.data[p + 26usize])
+
+        let header_len = 27usize + page_segments
+        if (total - p) < header_len {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        var body_len: usize = 0usize
+        for i in 0usize..page_segments {
+            body_len = body_len + usize.from(self.data[p + 27usize + i])
+        }
+        let page_len = header_len + body_len
+        if (total - p) < page_len {
+            fail cerr.CodecError.UnexpectedEof
+        }
+
+        let page_slice = Slice.sub(self.data, p, p + page_len)
+        if ocrc.ogg_page_crc32(page_slice) != expected_crc {
+            fail cerr.CodecError.ChecksumMismatch
+        }
+        self.pos = p + page_len
+
+        let is_cont = (header_type & OGG_FLAG_CONTINUED) != 0u8
+        let is_bos = (header_type & OGG_FLAG_BOS) != 0u8
+        let is_eos = (header_type & OGG_FLAG_EOS) != 0u8
+
+        let sidx = OggDemuxer.find_or_create_stream(inout self, serial, is_bos)?
+        if !self.streams[sidx].has_started {
+            self.streams[sidx].has_started = true
+            self.streams[sidx].expected_seq = page_seq +% 1u32
+        } else {
+            if page_seq != self.streams[sidx].expected_seq {
+                // Sequence gap: drop any in-progress packet cleanly.
+                OggDemuxer.clear_stream_buf(inout self, sidx)
+            }
+            self.streams[sidx].expected_seq = page_seq +% 1u32
+        }
+
+        var skip_orphan_cont = false
+        if is_cont {
+            if !self.streams[sidx].in_packet {
+                // Continued flag without prior unfinished packet: skip segments through first < 255.
+                OggDemuxer.clear_stream_buf(inout self, sidx)
+                skip_orphan_cont = true
+            }
+        } else {
+            if self.streams[sidx].in_packet {
+                OggDemuxer.clear_stream_buf(inout self, sidx)
+            }
+        }
+
+        // Handle 0-segment EOS page cleanly so downstream codecs still receive EOS and granule_pos.
+        if page_segments == 0usize {
+            if is_eos {
+                self.streams[sidx].has_eos = true
+                Vec.push(inout self.pending, OggPacket.{
+                    serial_number: serial,
+                    granule_position: granule_pos,
+                    is_bos: is_bos,
+                    is_eos: true,
+                    chain_index: self.streams[sidx].chain_index,
+                    data: Vec.[u8].new(),
+                })
+            }
+            return true
+        }
+
+        // Count valid completed packets on this page (excluding any skipped orphan continuation).
+        var completed_on_page: usize = 0usize
+        var scan_skip = skip_orphan_cont
+        for i in 0usize..page_segments {
+            if self.data[p + 27usize + i] < 255u8 {
+                if scan_skip {
+                    scan_skip = false
+                } else {
+                    completed_on_page = completed_on_page + 1usize
+                }
+            }
+        }
+
+        var seg_off = p + header_len
+        var completed_seen: usize = 0usize
+        for i in 0usize..page_segments {
+            let lacing = self.data[p + 27usize + i]
+            let seg_len = usize.from(lacing)
+            if skip_orphan_cont {
+                seg_off = seg_off + seg_len
+                if lacing < 255u8 {
+                    skip_orphan_cont = false
+                }
+                continue
+            }
+            if !self.streams[sidx].in_packet {
+                self.streams[sidx].in_packet = true
+                self.streams[sidx].packet_is_bos = is_bos and (completed_seen == 0usize)
+            }
+            if seg_len > 0usize {
+                let next_total = self.buffered_bytes + u64.from(seg_len)
+                let _ = cerr.DecodeLimits.validate_bytes(in self.limits, next_total)?
+                var sbuf = sc.replace(inout self.streams[sidx].buf, Vec.[u8].new())
+                Vec.extend_from_slice(inout sbuf, Slice.sub(self.data, seg_off, seg_off + seg_len))
+                self.streams[sidx].buf = move sbuf
+                self.buffered_bytes = next_total
+                seg_off = seg_off + seg_len
+            }
+            if lacing < 255u8 {
+                completed_seen = completed_seen + 1usize
+                let is_last_on_page = completed_seen == completed_on_page
+                let pkt_granule: i64 = if is_last_on_page { granule_pos } else { -1i64 }
+                let pkt_eos = is_last_on_page and is_eos
+                let pkt_data = sc.replace(inout self.streams[sidx].buf, Vec.[u8].new())
+                let pkt_bos = self.streams[sidx].packet_is_bos
+                self.streams[sidx].in_packet = false
+                self.streams[sidx].packet_is_bos = false
+                Vec.push(inout self.pending, OggPacket.{
+                    serial_number: serial,
+                    granule_position: pkt_granule,
+                    is_bos: pkt_bos,
+                    is_eos: pkt_eos,
+                    chain_index: self.streams[sidx].chain_index,
+                    data: move pkt_data,
+                })
+            }
+        }
+
+        if is_eos {
+            self.streams[sidx].has_eos = true
+            if completed_on_page == 0usize {
+                Vec.push(inout self.pending, OggPacket.{
+                    serial_number: serial,
+                    granule_position: granule_pos,
+                    is_bos: is_bos,
+                    is_eos: true,
+                    chain_index: self.streams[sidx].chain_index,
+                    data: Vec.[u8].new(),
+                })
+            }
+        }
+        true
+    }
+
+    // Returns the next complete OggPacket from any logical bitstream, or None at EOF.
+    pub fn next_packet(inout self: OggDemuxer) -> Option[OggPacket] needs Alloc fails cerr.CodecError {
+        loop {
+            if self.pending_head < Vec.len(self.pending) {
+                let idx = self.pending_head
+                self.pending_head = idx + 1usize
+                let empty_pkt = OggPacket.{
+                    serial_number: 0u32,
+                    granule_position: -1i64,
+                    is_bos: false,
+                    is_eos: false,
+                    chain_index: 0u32,
+                    data: Vec.[u8].new(),
+                }
+                let pkt = sc.replace(inout self.pending[idx], move empty_pkt)
+                let plen = u64.from(Vec.len(pkt.data))
+                if self.buffered_bytes >= plen {
+                    self.buffered_bytes = self.buffered_bytes - plen
+                } else {
+                    self.buffered_bytes = 0u64
+                }
+                if self.pending_head == Vec.len(self.pending) {
+                    Vec.clear(inout self.pending)
+                    self.pending_head = 0usize
+                }
+                return Option.[OggPacket].Some(move pkt)
+            }
+            let got_page = OggDemuxer.read_next_page(inout self)?
+            if !got_page {
+                return Option.[OggPacket].None
+            }
+        }
+    }
+}
+
+// Convenience helper that demuxes all packets in an Ogg stream within aggregate limits.max_bytes.
+pub fn demux_all_packets_with_limits(data: view [u8], limits: cerr.DecodeLimits) -> Vec[OggPacket] needs Alloc fails cerr.CodecError {
+    var d = OggDemuxer.with_limits(data, limits)
+    var out = Vec.[OggPacket].new()
+    var total_bytes: u64 = 0u64
+    loop {
+        match OggDemuxer.next_packet(inout d)? {
+            .Some(pkt) => {
+                total_bytes = total_bytes + u64.from(Vec.len(pkt.data))
+                let _ = cerr.DecodeLimits.validate_bytes(in limits, total_bytes)?
+                Vec.push(inout out, move pkt)
+            }
+            .None => { break }
+        }
+    }
+    out
+}
+
+pub fn demux_all_packets(data: view [u8]) -> Vec[OggPacket] needs Alloc fails cerr.CodecError {
+    demux_all_packets_with_limits(data, cerr.DecodeLimits.default_limits())?
+}
+
+test "ogg demuxer discards orphaned continuation and handles zero-segment eos" {
+    // Craft a single OggS page with CONTINUED flag (no prior packet), segment 1 = 3 bytes (orphan), segment 2 = 2 bytes ("ok"), EOS.
+    var page = Vec.[u8].new()
+    Vec.extend_from_slice(inout page, "OggS")
+    Vec.push(inout page, 0u8)
+    Vec.push(inout page, OGG_FLAG_CONTINUED | OGG_FLAG_EOS)
+    for _ in 0usize..8usize { Vec.push(inout page, 0u8) } // granule = 0
+    Vec.push(inout page, 1u8)
+    Vec.push(inout page, 0u8)
+    Vec.push(inout page, 0u8)
+    Vec.push(inout page, 0u8) // serial = 1
+    for _ in 0usize..8usize { Vec.push(inout page, 0u8) } // seq = 0, crc = 0
+    Vec.push(inout page, 2u8) // 2 segments
+    Vec.push(inout page, 3u8) // orphan segment < 255
+    Vec.push(inout page, 2u8) // valid packet "ok"
+    Vec.extend_from_slice(inout page, "BADok")
+    let crc1 = ocrc.ogg_page_crc32(Vec.as_slice(page))
+    var ms1 = Vec.as_mut_slice(inout page)
+    bin.write_u32_le(inout ms1, 22usize, crc1)
+
+    let pkts = demux_all_packets(Vec.as_slice(page)) catch |_| {
+        assert(false)
+        Vec.[OggPacket].new()
+    }
+    assert(Vec.len(pkts) == 1usize)
+    assert(Vec.as_slice(pkts[0usize].data) == "ok")
+    assert(pkts[0usize].is_eos)
+
+    // Craft a 0-segment EOS page with granule_position = 1234.
+    var eos0 = Vec.[u8].new()
+    Vec.extend_from_slice(inout eos0, "OggS")
+    Vec.push(inout eos0, 0u8)
+    Vec.push(inout eos0, OGG_FLAG_EOS)
+    // granule = 1234 (0x04D2)
+    Vec.push(inout eos0, 0xD2u8)
+    Vec.push(inout eos0, 0x04u8)
+    for _ in 0usize..6usize { Vec.push(inout eos0, 0u8) }
+    Vec.push(inout eos0, 7u8)
+    Vec.push(inout eos0, 0u8)
+    Vec.push(inout eos0, 0u8)
+    Vec.push(inout eos0, 0u8)
+    for _ in 0usize..8usize { Vec.push(inout eos0, 0u8) }
+    Vec.push(inout eos0, 0u8) // 0 segments
+    let crc2 = ocrc.ogg_page_crc32(Vec.as_slice(eos0))
+    var ms2 = Vec.as_mut_slice(inout eos0)
+    bin.write_u32_le(inout ms2, 22usize, crc2)
+
+    let eos_pkts = demux_all_packets(Vec.as_slice(eos0)) catch |_| {
+        assert(false)
+        Vec.[OggPacket].new()
+    }
+    assert((Vec.len(eos_pkts) == 1usize) and eos_pkts[0usize].is_eos and (eos_pkts[0usize].granule_position == 1234i64))
+}

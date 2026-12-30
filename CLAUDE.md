@@ -33,7 +33,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
 | `stria-wayland/tools/scanner/` | Pure-Stria Wayland XML protocol scanner built on `stria-xml` |
 | `stria-wayland/examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
-| `stria-codecs/` | Placeholder package for pure-Stria codecs |
+| `stria-codecs/` | Pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs |
 | `stria-vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless offscreen rendering |
 | `stria-vulkan/tools/vk_scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `stria-xml` |
 | `stria-vulkan/examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
@@ -55,6 +55,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-vulkan
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-vulkan/tools/vk_scanner
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-audio
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-codecs
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

@@ -1,0 +1,606 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria zero-libc Linux ALSA /dev/snd/pcmC*D*p ioctl playback backend.
+// Verified against Linux <sound/asound.h> x86-64 ABI struct sizes, offsets, and ioctl numbers.
+
+module backend/alsa
+
+import core/error as aerr
+import core/format as fmt
+import mixer/engine as mix_mod
+import std/core as core
+import std/os/linux as linux
+import std/sync/thread as thread
+
+// Verified Linux <sound/asound.h> PCM ioctl request codes (x86-64).
+pub const SNDRV_PCM_IOCTL_PVERSION: u64 = 0x8004_4100u64
+pub const SNDRV_PCM_IOCTL_INFO: u64 = 0x8120_4101u64
+pub const SNDRV_PCM_IOCTL_HW_REFINE: u64 = 0xC260_4110u64
+pub const SNDRV_PCM_IOCTL_HW_PARAMS: u64 = 0xC260_4111u64
+pub const SNDRV_PCM_IOCTL_HW_FREE: u64 = 0x0000_4112u64
+pub const SNDRV_PCM_IOCTL_SW_PARAMS: u64 = 0xC088_4113u64
+pub const SNDRV_PCM_IOCTL_STATUS: u64 = 0x8098_4120u64
+pub const SNDRV_PCM_IOCTL_DELAY: u64 = 0x8008_4121u64
+pub const SNDRV_PCM_IOCTL_PREPARE: u64 = 0x0000_4140u64
+pub const SNDRV_PCM_IOCTL_RESET: u64 = 0x0000_4141u64
+pub const SNDRV_PCM_IOCTL_START: u64 = 0x0000_4142u64
+pub const SNDRV_PCM_IOCTL_DROP: u64 = 0x0000_4143u64
+pub const SNDRV_PCM_IOCTL_DRAIN: u64 = 0x0000_4144u64
+pub const SNDRV_PCM_IOCTL_PAUSE: u64 = 0x4004_4145u64
+pub const SNDRV_PCM_IOCTL_RESUME: u64 = 0x0000_4147u64
+pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u64 = 0x4018_4150u64
+
+const ESTRPIPE: i32 = 86
+
+// Verified ALSA access, format, subformat, and hw_param indices.
+pub const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3u32
+pub const SNDRV_PCM_FORMAT_S16_LE: u32 = 2u32
+pub const SNDRV_PCM_FORMAT_S32_LE: u32 = 10u32
+pub const SNDRV_PCM_FORMAT_FLOAT_LE: u32 = 14u32
+pub const SNDRV_PCM_SUBFORMAT_STD: u32 = 0u32
+
+pub const HW_PARAM_ACCESS: usize = 0usize
+pub const HW_PARAM_FORMAT: usize = 1usize
+pub const HW_PARAM_SUBFORMAT: usize = 2usize
+
+// Interval indices relative to SNDRV_PCM_HW_PARAM_FIRST_INTERVAL (8).
+pub const HW_INTERVAL_SAMPLE_BITS: usize = 0usize
+pub const HW_INTERVAL_FRAME_BITS: usize = 1usize
+pub const HW_INTERVAL_CHANNELS: usize = 2usize
+pub const HW_INTERVAL_RATE: usize = 3usize
+pub const HW_INTERVAL_PERIOD_TIME: usize = 4usize
+pub const HW_INTERVAL_PERIOD_SIZE: usize = 5usize
+pub const HW_INTERVAL_PERIOD_BYTES: usize = 6usize
+pub const HW_INTERVAL_PERIODS: usize = 7usize
+pub const HW_INTERVAL_BUFFER_TIME: usize = 8usize
+pub const HW_INTERVAL_BUFFER_SIZE: usize = 9usize
+pub const HW_INTERVAL_BUFFER_BYTES: usize = 10usize
+pub const HW_INTERVAL_TICK_TIME: usize = 11usize
+
+// ---- Verified <sound/asound.h> C-ABI structs ----
+
+@flat @repr(C) @align(4)
+pub struct SndMask {
+    bits: [u32; 8],
+}
+
+static_assert(size_of.[SndMask]() == 32usize)
+
+@flat @repr(C) @align(4)
+pub struct SndInterval {
+    min: u32,
+    max: u32,
+    flags: u32,
+}
+
+static_assert(size_of.[SndInterval]() == 12usize)
+static_assert(offset_of.[SndInterval, min]() == 0usize)
+static_assert(offset_of.[SndInterval, max]() == 4usize)
+static_assert(offset_of.[SndInterval, flags]() == 8usize)
+
+@flat @repr(C) @align(8)
+pub struct SndPcmHwParams {
+    flags: u32,
+    masks: [SndMask; 3],
+    mres: [SndMask; 5],
+    intervals: [SndInterval; 12],
+    ires: [SndInterval; 9],
+    rmask: u32,
+    cmask: u32,
+    info: u32,
+    msbits: u32,
+    rate_num: u32,
+    rate_den: u32,
+    fifo_size: u64,
+    sync: [u8; 16],
+    reserved: [u8; 48],
+}
+
+static_assert(size_of.[SndPcmHwParams]() == 608usize)
+static_assert(offset_of.[SndPcmHwParams, flags]() == 0usize)
+static_assert(offset_of.[SndPcmHwParams, masks]() == 4usize)
+static_assert(offset_of.[SndPcmHwParams, mres]() == 100usize)
+static_assert(offset_of.[SndPcmHwParams, intervals]() == 260usize)
+static_assert(offset_of.[SndPcmHwParams, ires]() == 404usize)
+static_assert(offset_of.[SndPcmHwParams, rmask]() == 512usize)
+static_assert(offset_of.[SndPcmHwParams, cmask]() == 516usize)
+static_assert(offset_of.[SndPcmHwParams, info]() == 520usize)
+static_assert(offset_of.[SndPcmHwParams, msbits]() == 524usize)
+static_assert(offset_of.[SndPcmHwParams, rate_num]() == 528usize)
+static_assert(offset_of.[SndPcmHwParams, rate_den]() == 532usize)
+static_assert(offset_of.[SndPcmHwParams, fifo_size]() == 536usize)
+static_assert(offset_of.[SndPcmHwParams, sync]() == 544usize)
+static_assert(offset_of.[SndPcmHwParams, reserved]() == 560usize)
+
+@flat @repr(C) @align(8)
+pub struct SndPcmSwParams {
+    tstamp_mode: i32,
+    period_step: u32,
+    sleep_min: u32,
+    _pad0: u32,
+    avail_min: u64,
+    xfer_align: u64,
+    start_threshold: u64,
+    stop_threshold: u64,
+    silence_threshold: u64,
+    silence_size: u64,
+    boundary: u64,
+    proto: u32,
+    tstamp_type: u32,
+    reserved: [u8; 56],
+}
+
+static_assert(size_of.[SndPcmSwParams]() == 136usize)
+static_assert(offset_of.[SndPcmSwParams, tstamp_mode]() == 0usize)
+static_assert(offset_of.[SndPcmSwParams, period_step]() == 4usize)
+static_assert(offset_of.[SndPcmSwParams, sleep_min]() == 8usize)
+static_assert(offset_of.[SndPcmSwParams, avail_min]() == 16usize)
+static_assert(offset_of.[SndPcmSwParams, xfer_align]() == 24usize)
+static_assert(offset_of.[SndPcmSwParams, start_threshold]() == 32usize)
+static_assert(offset_of.[SndPcmSwParams, stop_threshold]() == 40usize)
+static_assert(offset_of.[SndPcmSwParams, silence_threshold]() == 48usize)
+static_assert(offset_of.[SndPcmSwParams, silence_size]() == 56usize)
+static_assert(offset_of.[SndPcmSwParams, boundary]() == 64usize)
+static_assert(offset_of.[SndPcmSwParams, proto]() == 72usize)
+static_assert(offset_of.[SndPcmSwParams, tstamp_type]() == 76usize)
+
+@flat @repr(C) @align(8)
+pub struct SndXferi {
+    result: i64,
+    buf: u64,
+    frames: u64,
+}
+
+static_assert(size_of.[SndXferi]() == 24usize)
+static_assert(offset_of.[SndXferi, result]() == 0usize)
+static_assert(offset_of.[SndXferi, buf]() == 8usize)
+static_assert(offset_of.[SndXferi, frames]() == 16usize)
+
+@flat @align(8)
+struct HwParamsBuf {
+    bytes: [u8; 608],
+}
+
+@flat @align(8)
+struct SwParamsBuf {
+    bytes: [u8; 136],
+}
+
+@flat @align(8)
+struct XferiBuf {
+    bytes: [u8; 24],
+}
+
+@flat @align(4)
+struct PversionBuf {
+    bytes: [u8; 4],
+}
+
+fn write_le_u32(inout b: view mut [u8], off: usize, v: u32) {
+    b[off] = u8.trunc(v & 0xFFu32)
+    b[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    b[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    b[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn read_le_u32(b: view [u8], off: usize) -> u32 {
+    u32.from(b[off]) |
+    (u32.from(b[off + 1usize]) << 8u32) |
+    (u32.from(b[off + 2usize]) << 16u32) |
+    (u32.from(b[off + 3usize]) << 24u32)
+}
+
+fn write_le_u64(inout b: view mut [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        b[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn read_le_i64(b: view [u8], off: usize) -> i64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(b[off + i]) << u64.from(i * 8usize))
+    }
+    bitcast.[i64](acc)
+}
+
+// Initializes an ALSA hw_params byte buffer to the wildcard "any" state before constraining fields.
+pub fn init_hw_params_any(inout buf: view mut [u8]) {
+    for i in 0usize..608usize {
+        buf[i] = 0u8
+    }
+    // Set all bits in the 3 masks (bytes 4..100).
+    for m in 0usize..3usize {
+        let base = 4usize + (m * 32usize)
+        for w in 0usize..8usize {
+            write_le_u32(inout buf, base + (w * 4usize), 0xFFFF_FFFFu32)
+        }
+    }
+    // Set all 12 intervals to [0, u32.MAX] (bytes 260..404).
+    for iv in 0usize..12usize {
+        let base = 260usize + (iv * 12usize)
+        write_le_u32(inout buf, base, 0u32)
+        write_le_u32(inout buf, base + 4usize, 0xFFFF_FFFFu32)
+        write_le_u32(inout buf, base + 8usize, 0u32)
+    }
+    // Request kernel refinement of all masks/intervals (rmask = ~0).
+    write_le_u32(inout buf, 512usize, 0xFFFF_FFFFu32)
+}
+
+// Constrains a mask parameter (ACCESS, FORMAT, SUBFORMAT) to a single bit value.
+pub fn hw_params_set_mask_bit(inout buf: view mut [u8], mask_idx: usize, bit: u32) {
+    let base = 4usize + (mask_idx * 32usize)
+    for w in 0usize..8usize {
+        write_le_u32(inout buf, base + (w * 4usize), 0u32)
+    }
+    let word_idx = usize.from(bit / 32u32)
+    let bit_off = bit % 32u32
+    if word_idx < 8usize {
+        write_le_u32(inout buf, base + (word_idx * 4usize), 1u32 << bit_off)
+    }
+}
+
+// Constrains an interval parameter to an exact integer range [min_v, max_v].
+pub fn hw_params_set_interval(inout buf: view mut [u8], interval_idx: usize, min_v: u32, max_v: u32) {
+    let base = 260usize + (interval_idx * 12usize)
+    write_le_u32(inout buf, base, min_v)
+    write_le_u32(inout buf, base + 4usize, max_v)
+    // integer flag = bit 2 (0x4) in snd_interval bitfield.
+    write_le_u32(inout buf, base + 8usize, 0x4u32)
+}
+
+// Reads the negotiated minimum value of an interval parameter after HW_PARAMS.
+pub fn hw_params_interval_min(buf: view [u8], interval_idx: usize) -> u32 {
+    let base = 260usize + (interval_idx * 12usize)
+    read_le_u32(buf, base)
+}
+
+// Populates an ALSA sw_params byte buffer for low-latency playback.
+pub fn build_sw_params(inout buf: view mut [u8], period_frames: u64, buffer_frames: u64, proto: u32) {
+    for i in 0usize..136usize {
+        buf[i] = 0u8
+    }
+    write_le_u32(inout buf, 4usize, 1u32) // period_step = 1
+    write_le_u64(inout buf, 16usize, period_frames) // avail_min
+    write_le_u64(inout buf, 24usize, 1u64) // xfer_align = 1
+    write_le_u64(inout buf, 32usize, period_frames) // start_threshold
+    write_le_u64(inout buf, 40usize, buffer_frames) // stop_threshold
+    write_le_u32(inout buf, 72usize, proto) // proto
+}
+
+// Opened and configured ALSA device session ready to attach a MixerEngine.
+pub struct AlsaSession {
+    fd: i32,
+    spec: fmt.AudioSpec,
+    sample_format: fmt.PcmFormat,
+}
+
+impl AlsaSession {
+    // Opens and configures device_path for spec before taking ownership of MixerEngine.
+    pub fn open(device_path: Str, spec: fmt.AudioSpec) -> AlsaSession needs Alloc fails aerr.AudioError {
+        let fd = linux.openat(linux.AT_FDCWD, device_path, linux.O_RDWR | linux.O_CLOEXEC, 0u32)
+        if fd < 0 {
+            fail aerr.AudioError.DeviceOpenFailed(String.fmt("open({}) failed ({})", device_path, fd))
+        }
+        let sample_fmt = configure_alsa_fd(fd, spec) catch |e| {
+            let _ = linux.close(fd)
+            fail e
+        }
+        AlsaSession.{
+            fd: fd,
+            spec: spec,
+            sample_format: sample_fmt,
+        }
+    }
+
+    // Closes an unattached AlsaSession and releases its file descriptor.
+    pub fn close(move session: AlsaSession) {
+        let AlsaSession { fd, .. } = move session
+        if fd >= 0 {
+            let _ = linux.close(fd)
+        }
+    }
+
+    // Attaches engine to a configured ALSA session and starts the real-time playback thread.
+    pub fn attach(
+        move session: AlsaSession,
+        move engine: mix_mod.MixerEngine,
+    ) -> AlsaOutput needs Alloc, Threads {
+        let AlsaSession { fd, spec, sample_format } = move session
+        let stop_flag = ArcBox.[Atomic[bool]].new(Atomic.[bool].new(false))
+        let stop_rt = ArcBox.clone(in stop_flag)
+        let block_frames = usize.from(spec.buffer_frames)
+        let block_samples = block_frames * usize.from(spec.channels)
+        let frame_bytes = fmt.AudioSpec.frame_bytes(in spec, sample_format)
+        let out_bytes_len = block_frames * frame_bytes
+        var eng_slot = Option.[mix_mod.MixerEngine].Some(move engine)
+
+        let worker = Thread.spawn(own || -> Option[mix_mod.MixerEngine] needs Alloc {
+            thread.set_current_name("stria-alsa-rt")
+            let taken = core.replace(inout eng_slot, Option.[mix_mod.MixerEngine].None)
+            match move taken {
+                .Some(e) => {
+                    var eng = move e
+                    var f32_buf = Vec.[f32].with_capacity(block_samples)
+                    for _ in 0usize..block_samples {
+                        Vec.push(inout f32_buf, 0.0f32)
+                    }
+                    var byte_buf = Vec.[u8].with_capacity(out_bytes_len)
+                    for _ in 0usize..out_bytes_len {
+                        Vec.push(inout byte_buf, 0u8)
+                    }
+
+                    var fatal_err = false
+                    loop {
+                        if fatal_err {
+                            break
+                        }
+                        let stopping = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                        if stopping {
+                            break
+                        }
+                        var fm = Vec.as_mut_slice(inout f32_buf)
+                        mix_mod.MixerEngine.render_block(inout eng, inout fm)
+
+                        var bm = Vec.as_mut_slice(inout byte_buf)
+                        match sample_format {
+                            .F32 => {
+                                let _ = fmt.f32_to_f32_le(Vec.as_slice(f32_buf), inout bm)
+                            }
+                            .S32Le => {
+                                let _ = fmt.f32_to_s32_le(Vec.as_slice(f32_buf), inout bm)
+                            }
+                            _ => {
+                                let _ = fmt.f32_to_s16_le(Vec.as_slice(f32_buf), inout bm)
+                            }
+                        }
+
+                        // Write all frames of this block, handling partial writes, XRUN, suspend, and fatal errors.
+                        let base_ptr = bitcast.[u64](Sys.slice_ptr(Vec.as_slice(byte_buf)))
+                        var frames_done: usize = 0usize
+                        loop {
+                            if frames_done >= block_frames {
+                                break
+                            }
+                            let stop_now = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                            if stop_now {
+                                break
+                            }
+                            let rem_frames = block_frames - frames_done
+                            let byte_off = frames_done * frame_bytes
+                            var xfer = XferiBuf.{ ..zeroed }
+                            var xm = Slice.as_mut(inout xfer.bytes)
+                            write_le_u64(inout xm, 0usize, 0u64)
+                            write_le_u64(inout xm, 8usize, base_ptr +% u64.from(byte_off))
+                            write_le_u64(inout xm, 16usize, u64.from(rem_frames))
+
+                            let rc = linux.ioctl_buf(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, inout xm)
+                            if rc == 0i64 {
+                                let written = read_le_i64(Slice.as_view(xfer.bytes), 0usize)
+                                if written > 0i64 {
+                                    let w_u = usize.trunc(written)
+                                    if w_u >= rem_frames {
+                                        frames_done = block_frames
+                                    } else {
+                                        frames_done = frames_done + w_u
+                                    }
+                                } else if written == 0i64 {
+                                    thread.sleep_ns(500_000u64)
+                                } else {
+                                    fatal_err = true
+                                    break
+                                }
+                            } else if rc == -i64.from(linux.EAGAIN) {
+                                thread.sleep_ns(500_000u64)
+                            } else if rc == -i64.from(linux.EPIPE) {
+                                // Check stop_rt before recording XRUN so AlsaOutput.stop DROP does not log a false XRUN.
+                                let stop_after = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                                if stop_after {
+                                    break
+                                }
+                                mix_mod.MixerEngine.record_underrun(in eng)
+                                if linux.ioctl_raw(fd, SNDRV_PCM_IOCTL_PREPARE, 0i64) < 0i64 {
+                                    fatal_err = true
+                                    break
+                                }
+                            } else if rc == -i64.from(ESTRPIPE) {
+                                let stop_after = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                                if stop_after {
+                                    break
+                                }
+                                let res_rc = linux.ioctl_raw(fd, SNDRV_PCM_IOCTL_RESUME, 0i64)
+                                if res_rc == -i64.from(linux.EAGAIN) {
+                                    thread.sleep_ns(1_000_000u64)
+                                } else if res_rc < 0i64 {
+                                    if linux.ioctl_raw(fd, SNDRV_PCM_IOCTL_PREPARE, 0i64) < 0i64 {
+                                        fatal_err = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                // Fatal device error (-ENODEV, -EIO, -EBADF, etc.): exit worker cleanly.
+                                fatal_err = true
+                                break
+                            }
+                        }
+                    }
+                    Option.[mix_mod.MixerEngine].Some(move eng)
+                }
+                .None => Option.[mix_mod.MixerEngine].None,
+            }
+        })
+
+        AlsaOutput.{
+            fd: fd,
+            stop_flag: move stop_flag,
+            worker: move worker,
+            sample_format: sample_format,
+        }
+    }
+}
+
+// Pure-Stria Linux ALSA playback output driven by a dedicated thread and zero libc calls.
+pub struct AlsaOutput {
+    fd: i32,
+    stop_flag: ArcBox[Atomic[bool]],
+    worker: JoinHandle[Option[mix_mod.MixerEngine]],
+    sample_format: fmt.PcmFormat,
+}
+
+// Configures an open ALSA playback fd for spec, preferring FLOAT_LE, then S32_LE, then S16_LE.
+fn configure_alsa_fd(fd: i32, spec: fmt.AudioSpec) -> fmt.PcmFormat needs Alloc fails aerr.AudioError {
+    var pv = PversionBuf.{ ..zeroed }
+    var pv_m = Slice.as_mut(inout pv.bytes)
+    let pv_rc = linux.ioctl_buf(fd, SNDRV_PCM_IOCTL_PVERSION, inout pv_m)
+    if pv_rc < 0i64 {
+        fail aerr.AudioError.DeviceConfigFailed(String.fmt("SNDRV_PCM_IOCTL_PVERSION failed ({})", pv_rc))
+    }
+    let proto = read_le_u32(Slice.as_view(pv.bytes), 0usize)
+
+    var chosen_fmt = fmt.PcmFormat.F32
+    var hw = HwParamsBuf.{ ..zeroed }
+    var ok = false
+    for attempt in 0..3 {
+        var hwm = Slice.as_mut(inout hw.bytes)
+        init_hw_params_any(inout hwm)
+        hw_params_set_mask_bit(inout hwm, HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED)
+        if attempt == 0 {
+            hw_params_set_mask_bit(inout hwm, HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_FLOAT_LE)
+            chosen_fmt = fmt.PcmFormat.F32
+        } else if attempt == 1 {
+            hw_params_set_mask_bit(inout hwm, HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S32_LE)
+            chosen_fmt = fmt.PcmFormat.S32Le
+        } else {
+            hw_params_set_mask_bit(inout hwm, HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE)
+            chosen_fmt = fmt.PcmFormat.S16Le
+        }
+        hw_params_set_mask_bit(inout hwm, HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD)
+        hw_params_set_interval(inout hwm, HW_INTERVAL_CHANNELS, u32.from(spec.channels), u32.from(spec.channels))
+        hw_params_set_interval(inout hwm, HW_INTERVAL_RATE, spec.sample_rate, spec.sample_rate)
+        hw_params_set_interval(inout hwm, HW_INTERVAL_PERIOD_SIZE, spec.buffer_frames, spec.buffer_frames * 4u32)
+        hw_params_set_interval(inout hwm, HW_INTERVAL_PERIODS, 2u32, 4u32)
+
+        let ref_rc = linux.ioctl_buf(fd, SNDRV_PCM_IOCTL_HW_REFINE, inout hwm)
+        if ref_rc >= 0i64 {
+            let set_rc = linux.ioctl_buf(fd, SNDRV_PCM_IOCTL_HW_PARAMS, inout hwm)
+            if set_rc >= 0i64 {
+                ok = true
+                break
+            }
+        }
+    }
+    if !ok {
+        fail aerr.AudioError.DeviceConfigFailed(String.from_str("SNDRV_PCM_IOCTL_HW_PARAMS failed for F32, S32_LE, and S16_LE"))
+    }
+
+    let period_sz = u64.from(hw_params_interval_min(Slice.as_view(hw.bytes), HW_INTERVAL_PERIOD_SIZE))
+    let buf_sz = u64.from(hw_params_interval_min(Slice.as_view(hw.bytes), HW_INTERVAL_BUFFER_SIZE))
+    let safe_period = if period_sz > 0u64 { period_sz } else { u64.from(spec.buffer_frames) }
+    let safe_buf = if buf_sz >= safe_period { buf_sz } else { safe_period * 2u64 }
+
+    var sw = SwParamsBuf.{ ..zeroed }
+    var swm = Slice.as_mut(inout sw.bytes)
+    build_sw_params(inout swm, safe_period, safe_buf, proto)
+    let sw_rc = linux.ioctl_buf(fd, SNDRV_PCM_IOCTL_SW_PARAMS, inout swm)
+    if sw_rc < 0i64 {
+        fail aerr.AudioError.DeviceConfigFailed(String.fmt("SNDRV_PCM_IOCTL_SW_PARAMS failed ({})", sw_rc))
+    }
+
+    let prep_rc = linux.ioctl_raw(fd, SNDRV_PCM_IOCTL_PREPARE, 0i64)
+    if prep_rc < 0i64 {
+        fail aerr.AudioError.DeviceConfigFailed(String.fmt("SNDRV_PCM_IOCTL_PREPARE failed ({})", prep_rc))
+    }
+    chosen_fmt
+}
+
+impl AlsaOutput {
+    // Probes character device nodes /dev/snd/pcmC{0..7}D{0..11}p without opening any playback stream.
+    pub fn probe_device_paths() -> Vec[String] needs Alloc {
+        var found = Vec.[String].new()
+        for card in 0..8 {
+            for dev in 0..12 {
+                let p = String.fmt("/dev/snd/pcmC{}D{}p", card, dev)
+                // stat_kind == 3 indicates a non-regular, non-directory node (character device).
+                if linux.stat_kind(String.as_str(p)) == 3 {
+                    Vec.push(inout found, move p)
+                }
+            }
+        }
+        move found
+    }
+
+    // Opens the specified Linux ALSA playback device path (e.g. "/dev/snd/pcmC0D0p") and starts RT playback.
+    pub fn start_device(
+        device_path: Str,
+        move engine: mix_mod.MixerEngine,
+    ) -> AlsaOutput needs Alloc, Threads fails aerr.AudioError {
+        let spec = mix_mod.MixerEngine.spec(in engine)
+        let session = AlsaSession.open(device_path, spec)?
+        AlsaSession.attach(move session, move engine)
+    }
+
+    // Returns the negotiated PCM sample format of this ALSA device.
+    pub fn sample_format(in out: AlsaOutput) -> fmt.PcmFormat {
+        out.sample_format
+    }
+
+    // Stops playback cleanly, drops pending kernel frames, closes the fd, and returns MixerEngine.
+    pub fn stop(move out: AlsaOutput) -> mix_mod.MixerEngine {
+        let AlsaOutput { fd, stop_flag, worker, .. } = move out
+        ArcBox.with_ref(in stop_flag, |in a| {
+            Atomic.store(a, true, .release)
+        })
+        let _ = linux.ioctl_raw(fd, SNDRV_PCM_IOCTL_DROP, 0i64)
+        let eng_opt = JoinHandle.join(move worker)
+        let _ = linux.close(fd)
+        match move eng_opt {
+            .Some(eng) => move eng,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+}
+
+test "alsa kernel struct layouts hw_params builder and sw_params builder match linux asound.h" {
+    assert(SNDRV_PCM_IOCTL_PVERSION == 0x8004_4100u64)
+    assert(SNDRV_PCM_IOCTL_HW_REFINE == 0xC260_4110u64)
+    assert(SNDRV_PCM_IOCTL_HW_PARAMS == 0xC260_4111u64)
+    assert(SNDRV_PCM_IOCTL_SW_PARAMS == 0xC088_4113u64)
+    assert(SNDRV_PCM_IOCTL_PREPARE == 0x0000_4140u64)
+    assert(SNDRV_PCM_IOCTL_DROP == 0x0000_4143u64)
+    assert(SNDRV_PCM_IOCTL_DRAIN == 0x0000_4144u64)
+    assert(SNDRV_PCM_IOCTL_RESUME == 0x0000_4147u64)
+    assert(SNDRV_PCM_IOCTL_WRITEI_FRAMES == 0x4018_4150u64)
+
+    var hw = HwParamsBuf.{ ..zeroed }
+    var hwm = Slice.as_mut(inout hw.bytes)
+    init_hw_params_any(inout hwm)
+    hw_params_set_mask_bit(inout hwm, HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED)
+    hw_params_set_mask_bit(inout hwm, HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_FLOAT_LE)
+    hw_params_set_interval(inout hwm, HW_INTERVAL_CHANNELS, 2u32, 2u32)
+    hw_params_set_interval(inout hwm, HW_INTERVAL_RATE, 48000u32, 48000u32)
+    hw_params_set_interval(inout hwm, HW_INTERVAL_PERIOD_SIZE, 256u32, 256u32)
+
+    let hv = Slice.as_view(hw.bytes)
+    assert(read_le_u32(hv, 4usize) == (1u32 << SNDRV_PCM_ACCESS_RW_INTERLEAVED))
+    assert(read_le_u32(hv, 36usize) == (1u32 << SNDRV_PCM_FORMAT_FLOAT_LE))
+    assert(hw_params_interval_min(hv, HW_INTERVAL_CHANNELS) == 2u32)
+    assert(hw_params_interval_min(hv, HW_INTERVAL_RATE) == 48000u32)
+    assert(hw_params_interval_min(hv, HW_INTERVAL_PERIOD_SIZE) == 256u32)
+    assert(read_le_u32(hv, 512usize) == 0xFFFF_FFFFu32)
+
+    var sw = SwParamsBuf.{ ..zeroed }
+    var swm = Slice.as_mut(inout sw.bytes)
+    build_sw_params(inout swm, 256u64, 1024u64, 0x0002_000Fu32)
+    let sv = Slice.as_view(sw.bytes)
+    assert(read_le_u32(sv, 4usize) == 1u32)
+    assert(read_le_u32(sv, 16usize) == 256u32)
+    assert(read_le_u32(sv, 40usize) == 1024u32)
+    assert(read_le_u32(sv, 72usize) == 0x0002_000Fu32)
+
+    // Probe character device nodes safely without opening hardware audio playback.
+    let _ = AlsaOutput.probe_device_paths()
+}

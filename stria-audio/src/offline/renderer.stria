@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Deterministic offline PCM renderer, signal metrics, and standalone RIFF/WAVE writer.
+
+module offline/renderer
+
+import core/clip as clip_mod
+import core/error as aerr
+import core/format as fmt
+import mixer/engine as mix_mod
+import mixer/voice as voice_mod
+import std/fs as fs
+import std/math as math
+
+// Audio signal measurements computed over an interleaved f32 buffer.
+@flat
+pub struct BlockMetrics {
+    rms_left: f32,
+    rms_right: f32,
+    peak_left: f32,
+    peak_right: f32,
+    zero_crossings_left: u32,
+    zero_crossings_right: u32,
+    frame_count: usize,
+}
+
+// Deterministic block-by-block offline renderer requiring zero OS audio threads or sound hardware.
+pub struct OfflineRenderer {
+    control: mix_mod.MixerControl,
+    engine: mix_mod.MixerEngine,
+}
+
+impl OfflineRenderer {
+    // Creates a deterministic OfflineRenderer from cfg.
+    pub fn new(cfg: mix_mod.MixerConfig) -> OfflineRenderer needs Alloc fails aerr.AudioError {
+        let (ctl, eng) = mix_mod.create_mixer(cfg)?
+        OfflineRenderer.{
+            control: move ctl,
+            engine: move eng,
+        }
+    }
+
+    // Renders total_frames deterministically in spec.buffer_frames blocks, returning interleaved f32 samples.
+    pub fn render_frames_f32(inout r: OfflineRenderer, total_frames: usize) -> Vec[f32] needs Alloc {
+        let spec = mix_mod.MixerEngine.spec(in r.engine)
+        let ch = usize.from(spec.channels)
+        let block_frames = usize.from(spec.buffer_frames)
+        assert((ch > 0usize) and (total_frames <= (usize.MAX / ch)))
+        var out = Vec.[f32].with_capacity(total_frames * ch)
+        var block = Vec.[f32].with_capacity(block_frames * ch)
+        for _ in 0usize..(block_frames * ch) {
+            Vec.push(inout block, 0.0f32)
+        }
+        var done: usize = 0usize
+        loop {
+            if done >= total_frames {
+                break
+            }
+            let rem = total_frames - done
+            let n = if rem < block_frames { rem } else { block_frames }
+            let sample_count = n * ch
+            var full_mut = Vec.as_mut_slice(inout block)
+            let (left_mut, _) = Slice.split_at_mut(inout full_mut, sample_count)
+            var sub_mut = move left_mut
+            mix_mod.MixerEngine.render_block(inout r.engine, inout sub_mut)
+            for i in 0usize..sample_count {
+                Vec.push(inout out, block[i])
+            }
+            done = done + n
+        }
+        move out
+    }
+
+    // Renders total_frames deterministically and converts output to interleaved signed 16-bit PCM.
+    pub fn render_frames_i16(inout r: OfflineRenderer, total_frames: usize) -> Vec[i16] needs Alloc {
+        let f32_buf = OfflineRenderer.render_frames_f32(inout r, total_frames)
+        let n = Vec.len(in f32_buf)
+        var out = Vec.[i16].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout out, fmt.f32_sample_to_i16(f32_buf[i]))
+        }
+        move out
+    }
+}
+
+// Computes RMS, peak amplitude, and zero-crossing counts over an interleaved f32 buffer.
+pub fn compute_metrics(samples: view [f32], channels: u16) -> BlockMetrics {
+    let ch = usize.from(channels)
+    if (ch == 0usize) or (Slice.len(samples) < ch) {
+        return BlockMetrics.{
+            rms_left: 0.0f32,
+            rms_right: 0.0f32,
+            peak_left: 0.0f32,
+            peak_right: 0.0f32,
+            zero_crossings_left: 0u32,
+            zero_crossings_right: 0u32,
+            frame_count: 0usize,
+        }
+    }
+    let frames = Slice.len(samples) / ch
+    var sum_sq_l: f64 = 0.0
+    var sum_sq_r: f64 = 0.0
+    var peak_l: f32 = 0.0f32
+    var peak_r: f32 = 0.0f32
+    var zc_l: u32 = 0u32
+    var zc_r: u32 = 0u32
+    var prev_l: f32 = 0.0f32
+    var prev_r: f32 = 0.0f32
+
+    for f in 0usize..frames {
+        let l = samples[f * ch]
+        let r = if ch >= 2usize { samples[(f * ch) + 1usize] } else { l }
+        let al = math.abs_f32(l)
+        let ar = math.abs_f32(r)
+        if al > peak_l {
+            peak_l = al
+        }
+        if ar > peak_r {
+            peak_r = ar
+        }
+        sum_sq_l = sum_sq_l + (f64.from(l) * f64.from(l))
+        sum_sq_r = sum_sq_r + (f64.from(r) * f64.from(r))
+        if f > 0usize {
+            if ((prev_l < 0.0f32) and (l >= 0.0f32)) or ((prev_l >= 0.0f32) and (l < 0.0f32)) {
+                zc_l = zc_l + 1u32
+            }
+            if ((prev_r < 0.0f32) and (r >= 0.0f32)) or ((prev_r >= 0.0f32) and (r < 0.0f32)) {
+                zc_r = zc_r + 1u32
+            }
+        }
+        prev_l = l
+        prev_r = r
+    }
+    let inv = 1.0 / f64.from(frames)
+    BlockMetrics.{
+        rms_left: f32.trunc(math.sqrt(sum_sq_l * inv)),
+        rms_right: f32.trunc(math.sqrt(sum_sq_r * inv)),
+        peak_left: peak_l,
+        peak_right: peak_r,
+        zero_crossings_left: zc_l,
+        zero_crossings_right: zc_r,
+        frame_count: frames,
+    }
+}
+
+fn push_u16_le(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_fourcc(inout out: Vec[u8], a: u8, b: u8, c: u8, d: u8) needs Alloc {
+    Vec.push(inout out, a)
+    Vec.push(inout out, b)
+    Vec.push(inout out, c)
+    Vec.push(inout out, d)
+}
+
+// Encodes interleaved f32 samples into a standalone RIFF/WAVE PCM16 file buffer.
+pub fn encode_wav_pcm16(
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Vec[u8] needs Alloc fails aerr.AudioError {
+    if (sample_rate < fmt.MIN_SAMPLE_RATE) or (sample_rate > fmt.MAX_SAMPLE_RATE) {
+        fail aerr.AudioError.InvalidSampleRate(sample_rate)
+    }
+    if (channels != 1u16) and (channels != 2u16) {
+        fail aerr.AudioError.InvalidChannelCount(channels)
+    }
+    let n_samples = Slice.len(samples)
+    if (n_samples % usize.from(channels)) != 0usize {
+        fail aerr.AudioError.InvalidClipData(String.from_str("WAV PCM16 sample buffer must be frame-aligned"))
+    }
+    let max_data_bytes = usize.from(u32.MAX - 36u32)
+    if n_samples > (max_data_bytes / 2usize) {
+        fail aerr.AudioError.InvalidClipData(String.from_str("WAV PCM16 payload exceeds 4 GiB RIFF limit"))
+    }
+    let data_bytes_u = n_samples * 2usize
+    let data_bytes = u32.trunc(data_bytes_u)
+    let block_align: u16 = channels * 2u16
+    let byte_rate: u32 = sample_rate * u32.from(block_align)
+    let riff_size: u32 = 36u32 + data_bytes
+
+    var out = Vec.[u8].with_capacity(44usize + data_bytes_u)
+    push_fourcc(inout out, 'R', 'I', 'F', 'F')
+    push_u32_le(inout out, riff_size)
+    push_fourcc(inout out, 'W', 'A', 'V', 'E')
+    push_fourcc(inout out, 'f', 'm', 't', ' ')
+    push_u32_le(inout out, 16u32)
+    push_u16_le(inout out, 1u16) // WAVE_FORMAT_PCM
+    push_u16_le(inout out, channels)
+    push_u32_le(inout out, sample_rate)
+    push_u32_le(inout out, byte_rate)
+    push_u16_le(inout out, block_align)
+    push_u16_le(inout out, 16u16)
+    push_fourcc(inout out, 'd', 'a', 't', 'a')
+    push_u32_le(inout out, data_bytes)
+
+    for i in 0usize..n_samples {
+        let s = bitcast.[u16](fmt.f32_sample_to_i16(samples[i]))
+        push_u16_le(inout out, s)
+    }
+    move out
+}
+
+// Encodes interleaved f32 samples into a standalone RIFF/WAVE IEEE-754 float32 file buffer.
+pub fn encode_wav_f32(
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Vec[u8] needs Alloc fails aerr.AudioError {
+    if (sample_rate < fmt.MIN_SAMPLE_RATE) or (sample_rate > fmt.MAX_SAMPLE_RATE) {
+        fail aerr.AudioError.InvalidSampleRate(sample_rate)
+    }
+    if (channels != 1u16) and (channels != 2u16) {
+        fail aerr.AudioError.InvalidChannelCount(channels)
+    }
+    let n_samples = Slice.len(samples)
+    if (n_samples % usize.from(channels)) != 0usize {
+        fail aerr.AudioError.InvalidClipData(String.from_str("WAV float32 sample buffer must be frame-aligned"))
+    }
+    let max_data_bytes = usize.from(u32.MAX - 36u32)
+    if n_samples > (max_data_bytes / 4usize) {
+        fail aerr.AudioError.InvalidClipData(String.from_str("WAV float32 payload exceeds 4 GiB RIFF limit"))
+    }
+    let data_bytes_u = n_samples * 4usize
+    let data_bytes = u32.trunc(data_bytes_u)
+    let block_align: u16 = channels * 4u16
+    let byte_rate: u32 = sample_rate * u32.from(block_align)
+    let riff_size: u32 = 36u32 + data_bytes
+
+    var out = Vec.[u8].with_capacity(44usize + data_bytes_u)
+    push_fourcc(inout out, 'R', 'I', 'F', 'F')
+    push_u32_le(inout out, riff_size)
+    push_fourcc(inout out, 'W', 'A', 'V', 'E')
+    push_fourcc(inout out, 'f', 'm', 't', ' ')
+    push_u32_le(inout out, 16u32)
+    push_u16_le(inout out, 3u16) // WAVE_FORMAT_IEEE_FLOAT
+    push_u16_le(inout out, channels)
+    push_u32_le(inout out, sample_rate)
+    push_u32_le(inout out, byte_rate)
+    push_u16_le(inout out, block_align)
+    push_u16_le(inout out, 32u16)
+    push_fourcc(inout out, 'd', 'a', 't', 'a')
+    push_u32_le(inout out, data_bytes)
+
+    for i in 0usize..n_samples {
+        let bits = bitcast.[u32](fmt.clamp_sample(samples[i]))
+        push_u32_le(inout out, bits)
+    }
+    move out
+}
+
+// Writes interleaved f32 samples to path as a standalone PCM16 WAV file.
+pub fn write_wav_pcm16(
+    path: Str,
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs Alloc fails aerr.AudioError {
+    let bytes = encode_wav_pcm16(samples, sample_rate, channels)?
+    fs.write_file(path, Vec.as_slice(bytes)) catch |_| {
+        fail aerr.AudioError.IoError(String.from_str("failed to write PCM16 WAV file"))
+    }
+}
+
+// Writes interleaved f32 samples to path as a standalone IEEE-754 float32 WAV file.
+pub fn write_wav_f32(
+    path: Str,
+    samples: view [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs Alloc fails aerr.AudioError {
+    let bytes = encode_wav_f32(samples, sample_rate, channels)?
+    fs.write_file(path, Vec.as_slice(bytes)) catch |_| {
+        fail aerr.AudioError.IoError(String.from_str("failed to write IEEE-754 float32 WAV file"))
+    }
+}
+
+fn render_deterministic_sine_run() -> Vec[f32] needs Alloc {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 8usize)
+    cfg.clip_pool_samples = 16384usize
+    var r = OfflineRenderer.new(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var src = Vec.[f32].with_capacity(1024usize)
+    for i in 0usize..1024usize {
+        let ph = (math.TAU * 440.0 * f64.from(i)) / 48000.0
+        Vec.push(inout src, f32.trunc(math.sin(ph)) * 0.5f32)
+    }
+    let clip = clip_mod.AudioClip.new(move src, 48000u32, 1u16) catch |_| {
+        assert(false)
+        loop {}
+    }
+    let cid = mix_mod.MixerControl.register_clip(inout r.control, in clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    var pp = voice_mod.PlayParams.for_clip(cid)
+    pp.looping = true
+    pp.pan = -0.35f32
+    let _ = (mix_mod.MixerControl.play(inout r.control, pp) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+    OfflineRenderer.render_frames_f32(inout r, 1024usize)
+}
+
+test "offline renderer is bit-exact across runs and emits valid pcm16 and f32 wavs" {
+    let run1 = render_deterministic_sine_run()
+    let run2 = render_deterministic_sine_run()
+    assert(Vec.len(in run1) == 2048usize)
+    assert(Vec.len(in run1) == Vec.len(in run2))
+    for i in 0usize..Vec.len(in run1) {
+        assert(bitcast.[u32](run1[i]) == bitcast.[u32](run2[i]))
+    }
+
+    let metrics = compute_metrics(Vec.as_slice(run1), 2u16)
+    assert(metrics.frame_count == 1024usize)
+    assert((metrics.rms_left > metrics.rms_right) and (metrics.peak_left > 0.25f32))
+    // 440 Hz over 1024/48000 s (~21.3 ms) completes ~9.4 cycles -> ~18-20 zero crossings.
+    assert((metrics.zero_crossings_left >= 16u32) and (metrics.zero_crossings_left <= 22u32))
+
+    let wav16 = encode_wav_pcm16(Vec.as_slice(run1), 48000u32, 2u16) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(in wav16) == (44usize + (2048usize * 2usize)))
+    assert((wav16[0usize] == 'R') and (wav16[1usize] == 'I') and (wav16[2usize] == 'F') and (wav16[3usize] == 'F'))
+    assert((wav16[8usize] == 'W') and (wav16[9usize] == 'A') and (wav16[10usize] == 'V') and (wav16[11usize] == 'E'))
+    assert((wav16[20usize] == 1u8) and (wav16[21usize] == 0u8)) // PCM format tag 1
+    assert((wav16[34usize] == 16u8) and (wav16[35usize] == 0u8)) // 16 bits/sample
+
+    let wav32 = encode_wav_f32(Vec.as_slice(run1), 48000u32, 2u16) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(in wav32) == (44usize + (2048usize * 4usize)))
+    assert((wav32[20usize] == 3u8) and (wav32[21usize] == 0u8)) // IEEE float format tag 3
+    assert((wav32[34usize] == 32u8) and (wav32[35usize] == 0u8)) // 32 bits/sample
+
+    // Odd-length stereo sample slices must be rejected cleanly.
+    let odd_stereo: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    var bad_pcm16 = false
+    let _ = (encode_wav_pcm16(Slice.as_view(odd_stereo), 48000u32, 2u16) catch |_| {
+        bad_pcm16 = true
+        Vec.[u8].new()
+    })
+    assert(bad_pcm16)
+
+    var bad_f32 = false
+    let _ = (encode_wav_f32(Slice.as_view(odd_stereo), 48000u32, 2u16) catch |_| {
+        bad_f32 = true
+        Vec.[u8].new()
+    })
+    assert(bad_f32)
+}

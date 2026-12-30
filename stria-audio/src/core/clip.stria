@@ -1,0 +1,635 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Immutable PCM audio clips and lock-free generational ClipBank with retirement reclamation.
+
+module core/clip
+
+import core/error as aerr
+import core/format as fmt
+
+pub const MAX_CLIPS: usize = 256usize
+pub const DEFAULT_CLIP_POOL_SAMPLES: usize = 524288usize
+
+// Generation-tagged handle to a registered audio clip in a ClipBank.
+@flat
+pub struct ClipId {
+    index: u32,
+    generation: u32,
+}
+
+impl ClipId {
+    // Returns the sentinel invalid ClipId.
+    @no_drop_alloc
+    pub fn invalid() -> ClipId {
+        ClipId.{ index: 0u32, generation: 0u32 }
+    }
+
+    // Returns true when id has a non-zero generation and an in-range slot index.
+    @no_drop_alloc
+    pub fn is_valid(id: ClipId) -> bool {
+        (id.generation != 0u32) and (usize.from(id.index) < MAX_CLIPS)
+    }
+
+    // Returns true when a and b refer to the same clip slot and generation.
+    @no_drop_alloc
+    pub fn eq(a: ClipId, b: ClipId) -> bool {
+        (a.index == b.index) and (a.generation == b.generation)
+    }
+}
+
+// Immutable pre-decoded interleaved f32 PCM clip with optional loop points.
+pub struct AudioClip {
+    samples: Vec[f32],
+    sample_rate: u32,
+    channels: u16,
+    frame_count: u32,
+    loop_start: u32,
+    loop_end: u32,
+}
+
+impl AudioClip {
+    // Builds a validated AudioClip whose default loop spans the full clip.
+    pub fn new(
+        move samples: Vec[f32],
+        sample_rate: u32,
+        channels: u16,
+    ) -> AudioClip needs Alloc fails aerr.AudioError {
+        if (sample_rate < fmt.MIN_SAMPLE_RATE) or (sample_rate > fmt.MAX_SAMPLE_RATE) {
+            fail aerr.AudioError.InvalidSampleRate(sample_rate)
+        }
+        if (channels != 1u16) and (channels != 2u16) {
+            fail aerr.AudioError.InvalidChannelCount(channels)
+        }
+        let total = Vec.len(in samples)
+        let ch = usize.from(channels)
+        if (total == 0usize) or ((total % ch) != 0usize) {
+            fail aerr.AudioError.InvalidClipData(String.from_str("sample buffer must be non-empty and frame-aligned"))
+        }
+        let frames_u = total / ch
+        if frames_u > usize.from(u32.MAX) {
+            fail aerr.AudioError.InvalidClipData(String.from_str("clip frame count exceeds u32 range"))
+        }
+        let frames = u32.trunc(frames_u)
+        AudioClip.{
+            samples: move samples,
+            sample_rate: sample_rate,
+            channels: channels,
+            frame_count: frames,
+            loop_start: 0u32,
+            loop_end: frames,
+        }
+    }
+
+    // Builds a validated AudioClip with explicit loop start and end frame indices.
+    pub fn with_loop(
+        move samples: Vec[f32],
+        sample_rate: u32,
+        channels: u16,
+        loop_start: u32,
+        loop_end: u32,
+    ) -> AudioClip needs Alloc fails aerr.AudioError {
+        var clip = AudioClip.new(move samples, sample_rate, channels)?
+        if (loop_end <= loop_start) or (loop_end > clip.frame_count) {
+            fail aerr.AudioError.InvalidLoopRange
+        }
+        clip.loop_start = loop_start
+        clip.loop_end = loop_end
+        move clip
+    }
+
+    // Returns the clip sample rate in Hz.
+    @no_drop_alloc
+    pub fn sample_rate(in c: AudioClip) -> u32 {
+        c.sample_rate
+    }
+
+    // Returns the clip channel count (1 or 2).
+    @no_drop_alloc
+    pub fn channels(in c: AudioClip) -> u16 {
+        c.channels
+    }
+
+    // Returns the number of multi-channel frames in c.
+    @no_drop_alloc
+    pub fn frame_count(in c: AudioClip) -> u32 {
+        c.frame_count
+    }
+
+    // Returns the inclusive loop start frame index.
+    @no_drop_alloc
+    pub fn loop_start(in c: AudioClip) -> u32 {
+        c.loop_start
+    }
+
+    // Returns the exclusive loop end frame index.
+    @no_drop_alloc
+    pub fn loop_end(in c: AudioClip) -> u32 {
+        c.loop_end
+    }
+
+    // Returns a read-only view of the interleaved f32 sample buffer.
+    @no_drop_alloc
+    pub fn samples(in c: AudioClip) -> view [f32] {
+        Vec.as_slice(c.samples)
+    }
+}
+
+// Snapshot of a clip slot's metadata read atomically by the real-time mixer.
+@flat
+pub struct ClipMeta {
+    generation: u32,
+    offset: u32,
+    frame_count: u32,
+    sample_rate: u32,
+    channels: u16,
+    loop_start: u32,
+    loop_end: u32,
+}
+
+// One atomic slot descriptor inside ClipBank.
+// The control thread writes fields with relaxed stores and publishes generation with release;
+// the real-time thread reads generation with acquire and reads fields with relaxed loads.
+pub struct ClipSlotAtomic {
+    generation: Atomic[u32],
+    offset: Atomic[u32],
+    frame_count: Atomic[u32],
+    sample_rate: Atomic[u32],
+    channels: Atomic[u32],
+    loop_start: Atomic[u32],
+    loop_end: Atomic[u32],
+}
+
+// Shared lock-free PCM clip bank read by the real-time mixer with zero allocations or locks.
+pub struct ClipBank {
+    slots: Vec[ClipSlotAtomic],
+    samples: Vec[Atomic[u32]],
+    pool_capacity: usize,
+}
+
+impl ClipBank {
+    // Allocates a pre-sized ClipBank with MAX_CLIPS slots and pool_capacity f32 sample words.
+    pub fn new(pool_capacity: usize) -> ArcBox[ClipBank] needs Alloc {
+        let max_cap = usize.from(u32.MAX)
+        let pool_cap = if pool_capacity < 1024usize {
+            1024usize
+        } else if pool_capacity > max_cap {
+            max_cap
+        } else {
+            pool_capacity
+        }
+        var slots = Vec.[ClipSlotAtomic].with_capacity(MAX_CLIPS)
+        for _ in 0usize..MAX_CLIPS {
+            Vec.push(inout slots, ClipSlotAtomic.{
+                generation: Atomic.[u32].new(0u32),
+                offset: Atomic.[u32].new(0u32),
+                frame_count: Atomic.[u32].new(0u32),
+                sample_rate: Atomic.[u32].new(0u32),
+                channels: Atomic.[u32].new(0u32),
+                loop_start: Atomic.[u32].new(0u32),
+                loop_end: Atomic.[u32].new(0u32),
+            })
+        }
+        var samples = Vec.[Atomic[u32]].with_capacity(pool_cap)
+        for _ in 0usize..pool_cap {
+            Vec.push(inout samples, Atomic.[u32].new(0u32))
+        }
+        ArcBox.[ClipBank].new(ClipBank.{
+            slots: move slots,
+            samples: move samples,
+            pool_capacity: pool_cap,
+        })
+    }
+
+    // Publishes clip data into slot_idx at slab offset with release ordering on generation.
+    pub fn publish_slot(
+        in bank: ClipBank,
+        slot_idx: usize,
+        generation: u32,
+        offset: u32,
+        in clip: AudioClip,
+    ) {
+        let src = AudioClip.samples(in clip)
+        let n = Slice.len(src)
+        let off_u = usize.from(offset)
+        for i in 0usize..n {
+            Atomic.store(bank.samples[off_u + i], bitcast.[u32](src[i]), .relaxed)
+        }
+        Atomic.store(bank.slots[slot_idx].offset, offset, .relaxed)
+        Atomic.store(bank.slots[slot_idx].frame_count, clip.frame_count, .relaxed)
+        Atomic.store(bank.slots[slot_idx].sample_rate, clip.sample_rate, .relaxed)
+        Atomic.store(bank.slots[slot_idx].channels, u32.from(clip.channels), .relaxed)
+        Atomic.store(bank.slots[slot_idx].loop_start, clip.loop_start, .relaxed)
+        Atomic.store(bank.slots[slot_idx].loop_end, clip.loop_end, .relaxed)
+        Atomic.store(bank.slots[slot_idx].generation, generation, .release)
+    }
+
+    // Clears a retired slot's published generation after the real-time thread releases it.
+    pub fn clear_slot(in bank: ClipBank, slot_idx: usize) {
+        Atomic.store(bank.slots[slot_idx].generation, 0u32, .release)
+    }
+
+    // Clears a retiring slot's generation on the real-time thread before returning it to the control thread.
+    @no_drop_alloc
+    pub fn retire_slot_rt(in bank: ClipBank, slot_idx: usize, expected_gen: u32) {
+        if slot_idx >= MAX_CLIPS {
+            return
+        }
+        let _ = Atomic.compare_exchange(
+            bank.slots[slot_idx].generation,
+            expected_gen,
+            0u32,
+            .acq_rel,
+            .acquire,
+        )
+    }
+
+    // Reads slot metadata on the real-time thread when the slot matches id.
+    @no_drop_alloc
+    pub fn read_meta(in bank: ClipBank, id: ClipId) -> Option[ClipMeta] {
+        if !ClipId.is_valid(id) {
+            return Option.[ClipMeta].None
+        }
+        let idx = usize.from(id.index)
+        let gen = Atomic.load(bank.slots[idx].generation, .acquire)
+        if gen != id.generation {
+            return Option.[ClipMeta].None
+        }
+        Option.[ClipMeta].Some(ClipMeta.{
+            generation: gen,
+            offset: Atomic.load(bank.slots[idx].offset, .relaxed),
+            frame_count: Atomic.load(bank.slots[idx].frame_count, .relaxed),
+            sample_rate: Atomic.load(bank.slots[idx].sample_rate, .relaxed),
+            channels: u16.trunc(Atomic.load(bank.slots[idx].channels, .relaxed)),
+            loop_start: Atomic.load(bank.slots[idx].loop_start, .relaxed),
+            loop_end: Atomic.load(bank.slots[idx].loop_end, .relaxed),
+        })
+    }
+
+    // Loads one f32 sample from the shared atomic sample slab with relaxed ordering.
+    @no_drop_alloc
+    pub fn load_sample(in bank: ClipBank, sample_index: usize) -> f32 {
+        bitcast.[f32](Atomic.load(bank.samples[sample_index], .relaxed))
+    }
+}
+
+// Contiguous free range in the ClipBank sample slab.
+@flat
+struct SlabRange {
+    offset: u32,
+    len: u32,
+}
+
+// Control-thread lifecycle state for a ClipBank slot.
+@flat
+enum SlotState {
+    Empty,
+    Active,
+    Retiring,
+}
+
+@flat
+struct SlotRecord {
+    state: SlotState,
+    generation: u32,
+    offset: u32,
+    len: u32,
+}
+
+// Control-thread-only allocator and slot tracker for ClipBank with coalescing free ranges.
+pub struct ClipTableControl {
+    records: Vec[SlotRecord],
+    free_ranges: Vec[SlabRange],
+    pool_capacity: u32,
+    active_count: usize,
+    retiring_count: usize,
+    used_samples: usize,
+}
+
+impl ClipTableControl {
+    // Creates a control-side tracker matching a ClipBank of pool_capacity samples.
+    pub fn new(pool_capacity: usize) -> ClipTableControl needs Alloc {
+        let max_cap = usize.from(u32.MAX)
+        let pool_cap = if pool_capacity < 1024usize {
+            1024usize
+        } else if pool_capacity > max_cap {
+            max_cap
+        } else {
+            pool_capacity
+        }
+        let cap_u32 = u32.trunc(pool_cap)
+        var records = Vec.[SlotRecord].with_capacity(MAX_CLIPS)
+        for _ in 0usize..MAX_CLIPS {
+            Vec.push(inout records, SlotRecord.{
+                state: SlotState.Empty,
+                generation: 0u32,
+                offset: 0u32,
+                len: 0u32,
+            })
+        }
+        var free_ranges = Vec.[SlabRange].with_capacity(32usize)
+        Vec.push(inout free_ranges, SlabRange.{ offset: 0u32, len: cap_u32 })
+        ClipTableControl.{
+            records: move records,
+            free_ranges: move free_ranges,
+            pool_capacity: cap_u32,
+            active_count: 0usize,
+            retiring_count: 0usize,
+            used_samples: 0usize,
+        }
+    }
+
+    // Allocates a contiguous slab range of sample_len f32 words using first-fit.
+    fn alloc_slab(inout ctl: ClipTableControl, sample_len: u32) -> Option[u32] {
+        let n = Vec.len(in ctl.free_ranges)
+        for i in 0usize..n {
+            let r = ctl.free_ranges[i]
+            if r.len >= sample_len {
+                let off = r.offset
+                if r.len == sample_len {
+                    // Shift remaining entries left to keep free_ranges sorted by offset.
+                    var j = i
+                    loop {
+                        if (j + 1usize) >= n {
+                            break
+                        }
+                        ctl.free_ranges[j] = ctl.free_ranges[j + 1usize]
+                        j = j + 1usize
+                    }
+                    let _ = Vec.pop(inout ctl.free_ranges)
+                } else {
+                    ctl.free_ranges[i] = SlabRange.{
+                        offset: r.offset + sample_len,
+                        len: r.len - sample_len,
+                    }
+                }
+                ctl.used_samples = ctl.used_samples + usize.from(sample_len)
+                return Option.[u32].Some(off)
+            }
+        }
+        Option.[u32].None
+    }
+
+    // Returns a slab range to free_ranges and coalesces adjacent free blocks.
+    fn free_slab(inout ctl: ClipTableControl, offset: u32, len: u32) needs Alloc {
+        if len == 0u32 {
+            return
+        }
+        ctl.used_samples = ctl.used_samples - usize.from(len)
+        let n = Vec.len(in ctl.free_ranges)
+        var insert_at = n
+        for i in 0usize..n {
+            if offset < ctl.free_ranges[i].offset {
+                insert_at = i
+                break
+            }
+        }
+        Vec.push(inout ctl.free_ranges, SlabRange.{ offset: offset, len: len })
+        var k = n
+        loop {
+            if k <= insert_at {
+                break
+            }
+            ctl.free_ranges[k] = ctl.free_ranges[k - 1usize]
+            k = k - 1usize
+        }
+        ctl.free_ranges[insert_at] = SlabRange.{ offset: offset, len: len }
+
+        // Coalesce any adjacent sorted ranges in a single forward pass.
+        var write_idx: usize = 0usize
+        let total = Vec.len(in ctl.free_ranges)
+        for read_idx in 1usize..total {
+            let cur = ctl.free_ranges[write_idx]
+            let nxt = ctl.free_ranges[read_idx]
+            if (cur.offset + cur.len) == nxt.offset {
+                ctl.free_ranges[write_idx] = SlabRange.{
+                    offset: cur.offset,
+                    len: cur.len + nxt.len,
+                }
+            } else {
+                write_idx = write_idx + 1usize
+                ctl.free_ranges[write_idx] = nxt
+            }
+        }
+        let target_len = write_idx + 1usize
+        loop {
+            if Vec.len(in ctl.free_ranges) <= target_len {
+                break
+            }
+            let _ = Vec.pop(inout ctl.free_ranges)
+        }
+    }
+
+    // Registers clip into bank and returns its generational ClipId.
+    pub fn register(
+        inout ctl: ClipTableControl,
+        in bank: ArcBox[ClipBank],
+        in clip: AudioClip,
+    ) -> ClipId fails aerr.AudioError {
+        let sample_len_u = Slice.len(AudioClip.samples(in clip))
+        if sample_len_u > usize.from(ctl.pool_capacity) {
+            fail aerr.AudioError.ClipTableFull
+        }
+        var found_slot: usize = MAX_CLIPS
+        for i in 0usize..MAX_CLIPS {
+            match ctl.records[i].state {
+                .Empty => {
+                    found_slot = i
+                    break
+                }
+                _ => {},
+            }
+        }
+        if found_slot >= MAX_CLIPS {
+            fail aerr.AudioError.ClipTableFull
+        }
+        let sample_len = u32.trunc(sample_len_u)
+        let offset = match ClipTableControl.alloc_slab(inout ctl, sample_len) {
+            .Some(off) => off,
+            .None => fail aerr.AudioError.ClipTableFull,
+        }
+        var next_gen = ctl.records[found_slot].generation +% 1u32
+        if next_gen == 0u32 {
+            next_gen = 1u32
+        }
+        ctl.records[found_slot] = SlotRecord.{
+            state: SlotState.Active,
+            generation: next_gen,
+            offset: offset,
+            len: sample_len,
+        }
+        ctl.active_count = ctl.active_count + 1usize
+        ArcBox.with_ref(in bank, |in b| {
+            ClipBank.publish_slot(in b, found_slot, next_gen, offset, in clip)
+        })
+        ClipId.{ index: u32.trunc(found_slot), generation: next_gen }
+    }
+
+    // Marks an active clip slot as Retiring before sending RetireClip to the real-time thread.
+    pub fn begin_retire(inout ctl: ClipTableControl, id: ClipId) fails aerr.AudioError {
+        if !ClipId.is_valid(id) {
+            fail aerr.AudioError.InvalidClipId
+        }
+        let idx = usize.from(id.index)
+        let rec = ctl.records[idx]
+        match rec.state {
+            .Active => {
+                if rec.generation != id.generation {
+                    fail aerr.AudioError.InvalidClipId
+                }
+                ctl.records[idx].state = SlotState.Retiring
+                ctl.active_count = ctl.active_count - 1usize
+                ctl.retiring_count = ctl.retiring_count + 1usize
+            }
+            _ => fail aerr.AudioError.InvalidClipId,
+        }
+    }
+
+    // Reverts a begin_retire call if pushing the RetireClip command failed.
+    pub fn cancel_retire(inout ctl: ClipTableControl, id: ClipId) {
+        if !ClipId.is_valid(id) {
+            return
+        }
+        let idx = usize.from(id.index)
+        match ctl.records[idx].state {
+            .Retiring => {
+                if ctl.records[idx].generation == id.generation {
+                    ctl.records[idx].state = SlotState.Active
+                    ctl.retiring_count = ctl.retiring_count - 1usize
+                    ctl.active_count = ctl.active_count + 1usize
+                }
+            }
+            _ => {},
+        }
+    }
+
+    // Finalizes reclamation of a slot acknowledged by the real-time thread via the retirement ring.
+    pub fn finish_retire(
+        inout ctl: ClipTableControl,
+        in bank: ArcBox[ClipBank],
+        slot_index: u32,
+    ) -> bool needs Alloc {
+        let idx = usize.from(slot_index)
+        if idx >= MAX_CLIPS {
+            return false
+        }
+        let rec = ctl.records[idx]
+        match rec.state {
+            .Retiring => {
+                ArcBox.with_ref(in bank, |in b| {
+                    ClipBank.clear_slot(in b, idx)
+                })
+                ClipTableControl.free_slab(inout ctl, rec.offset, rec.len)
+                ctl.records[idx].state = SlotState.Empty
+                ctl.records[idx].offset = 0u32
+                ctl.records[idx].len = 0u32
+                ctl.retiring_count = ctl.retiring_count - 1usize
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // Returns true when id refers to a currently Active clip with matching generation.
+    pub fn is_active(in ctl: ClipTableControl, id: ClipId) -> bool {
+        if !ClipId.is_valid(id) {
+            return false
+        }
+        let idx = usize.from(id.index)
+        let rec = ctl.records[idx]
+        match rec.state {
+            .Active => rec.generation == id.generation,
+            _ => false,
+        }
+    }
+
+    // Returns the number of currently active clips.
+    pub fn active_count(in ctl: ClipTableControl) -> usize {
+        ctl.active_count
+    }
+
+    // Returns the number of clips awaiting real-time retirement confirmation.
+    pub fn retiring_count(in ctl: ClipTableControl) -> usize {
+        ctl.retiring_count
+    }
+
+    // Returns the total f32 sample words currently occupied in the slab.
+    pub fn used_samples(in ctl: ClipTableControl) -> usize {
+        ctl.used_samples
+    }
+}
+
+test "clip creation validation and lock-free bank retirement coalescing" {
+    var samples = Vec.[f32].new()
+    for i in 0..64 {
+        Vec.push(inout samples, f32.from(i) * 0.01f32)
+    }
+    let clip = AudioClip.with_loop(move samples, 48000u32, 2u16, 4u32, 28u32) catch |_| {
+        assert(false)
+        AudioClip.{
+            samples: Vec.[f32].new(),
+            sample_rate: 48000u32,
+            channels: 2u16,
+            frame_count: 0u32,
+            loop_start: 0u32,
+            loop_end: 0u32,
+        }
+    }
+    assert(AudioClip.frame_count(in clip) == 32u32)
+    assert(AudioClip.loop_start(in clip) == 4u32)
+    assert(AudioClip.loop_end(in clip) == 28u32)
+
+    let bank = ClipBank.new(1024usize)
+    var ctl = ClipTableControl.new(1024usize)
+
+    let id1 = ClipTableControl.register(inout ctl, in bank, in clip) catch |_| {
+        assert(false)
+        ClipId.invalid()
+    }
+    let id2 = ClipTableControl.register(inout ctl, in bank, in clip) catch |_| {
+        assert(false)
+        ClipId.invalid()
+    }
+    assert(ClipId.is_valid(id1))
+    assert(ClipId.is_valid(id2))
+    assert(ClipTableControl.active_count(in ctl) == 2usize)
+    assert(ClipTableControl.used_samples(in ctl) == 128usize)
+
+    // Verify lock-free RT read sees exact metadata and sample values.
+    let meta_ok = ArcBox.with_ref(in bank, |in b| -> bool {
+        match ClipBank.read_meta(in b, id1) {
+            .Some(m) => {
+                let s0 = ClipBank.load_sample(in b, usize.from(m.offset))
+                let s10 = ClipBank.load_sample(in b, usize.from(m.offset) + 10usize)
+                (m.frame_count == 32u32) and (m.channels == 2u16) and (s0 == 0.0f32) and ((s10 > 0.099f32) and (s10 < 0.101f32))
+            }
+            .None => false,
+        }
+    })
+    assert(meta_ok)
+
+    // Retire both clips and verify slab coalesces back to 0 used samples and bumps generation.
+    let _ = (ClipTableControl.begin_retire(inout ctl, id1) catch |_| assert(false))
+    let _ = (ClipTableControl.begin_retire(inout ctl, id2) catch |_| assert(false))
+    assert(ClipTableControl.retiring_count(in ctl) == 2usize)
+    assert(ClipTableControl.finish_retire(inout ctl, in bank, id1.index))
+    assert(ClipTableControl.finish_retire(inout ctl, in bank, id2.index))
+    assert(ClipTableControl.active_count(in ctl) == 0usize)
+    assert(ClipTableControl.used_samples(in ctl) == 0usize)
+    assert(Vec.len(in ctl.free_ranges) == 1usize)
+
+    // Re-register reuses slot 0 with incremented generation; old id1 is rejected.
+    let id3 = ClipTableControl.register(inout ctl, in bank, in clip) catch |_| {
+        assert(false)
+        ClipId.invalid()
+    }
+    assert(id3.index == id1.index)
+    assert(id3.generation == (id1.generation + 1u32))
+    let stale_rejected = ArcBox.with_ref(in bank, |in b| -> bool {
+        match ClipBank.read_meta(in b, id1) {
+            .Some(_) => false,
+            .None => true,
+        }
+    })
+    assert(stale_rejected)
+}

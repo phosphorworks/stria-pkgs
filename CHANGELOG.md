@@ -19,6 +19,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-vulkan`: Pure-Stria Vulkan 1.2/1.3 dynamic `libvulkan.so.1` loader, `CFn` dispatch tables, layered GPU runtime (devices, memory, buffers, images, samplers, SPIR-V pipelines, linear command recording, sync2 barriers, dynamic rendering), WSI/DMA-BUF export helpers, and headless offscreen rendering.
 - `stria-vulkan`: Pure-Stria Khronos `vk.xml` registry scanner (`stria-vulkan/tools/vk_scanner`) built on `stria-xml`, with `--check` drift detection.
 - `stria-vulkan`: Standalone `hello_vulkan` native ELF64 Wayland and Vulkan rotating-triangle example with zero-copy DMA-BUF presentation and `wl_shm` fallback.
+- `stria-audio`: Lock-free `@no_drop_alloc` real-time PCM mixer over `SpscRing` with 128 voices, Hermite resampling, spatial DSP, phase-locked stems, and master limiter.
+- `stria-audio`: Dynamic `libpipewire-0.3.so.0` and Linux ALSA `/dev/snd/pcm*` `ioctl` backends, unified fallback facade, and deterministic offline WAV renderer.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

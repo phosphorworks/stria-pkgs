@@ -1,0 +1,441 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Adaptive quadratic and cubic Bezier flattening into pixel-space directed line segments.
+
+module raster/flatten
+
+import core/error as ferr
+import core/types as cty
+import std/math as math
+
+// One directed line segment in Y-down pixel coordinates.
+@flat
+pub struct LineSeg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+// Pixel-space bounding box of a flattened outline (Y-down coordinates).
+@flat
+pub struct PixelBounds {
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
+    empty: bool,
+}
+
+impl PixelBounds {
+    pub fn empty_box() -> Self {
+        Self.{
+            x_min: 0.0f32,
+            y_min: 0.0f32,
+            x_max: 0.0f32,
+            y_max: 0.0f32,
+            empty: true,
+        }
+    }
+
+    pub fn include(inout self: Self, x: f32, y: f32) {
+        if self.empty {
+            self.x_min = x
+            self.y_min = y
+            self.x_max = x
+            self.y_max = y
+            self.empty = false
+            return
+        }
+        if x < self.x_min {
+            self.x_min = x
+        }
+        if x > self.x_max {
+            self.x_max = x
+        }
+        if y < self.y_min {
+            self.y_min = y
+        }
+        if y > self.y_max {
+            self.y_max = y
+        }
+    }
+}
+
+const MAX_CURVE_STEPS: u32 = 64u32
+
+// Validates scale, subpx_x, path coordinate finiteness, and pre-flatten scaled bbox against FontLimits.
+pub fn validate_path_scale(
+    in path: cty.OutlinePath,
+    scale: f32,
+    subpx_x: f32,
+    in limits: ferr.FontLimits,
+) fails ferr.FontError {
+    if (!math.is_finite_f32(scale)) or (scale < 0.0f32) or (!math.is_finite_f32(subpx_x)) {
+        fail ferr.FontError.InvalidDimensions
+    }
+    let pbb = cty.OutlinePath.bounds(in path)
+    if pbb.empty or (scale == 0.0f32) {
+        return
+    }
+    if (!math.is_finite_f32(pbb.x_min)) or (!math.is_finite_f32(pbb.y_min)) or
+        (!math.is_finite_f32(pbb.x_max)) or (!math.is_finite_f32(pbb.y_max))
+    {
+        fail ferr.FontError.InvalidOutline
+    }
+    let span_x = f64.from(pbb.x_max - pbb.x_min) * f64.from(scale)
+    let span_y = f64.from(pbb.y_max - pbb.y_min) * f64.from(scale)
+    let cap_dim = f64.from(limits.max_atlas_dim) + 2.0
+    if (!math.is_finite(span_x)) or (!math.is_finite(span_y)) or (span_x > cap_dim) or (span_y > cap_dim) {
+        fail ferr.FontError.LimitExceeded
+    }
+}
+
+// Safely converts a pixel-space bounding box plus pad into (x0, y0, width, height), guarding i32 and atlas bounds.
+pub fn bounds_to_bitmap_rect(
+    in bb: PixelBounds,
+    pad: f32,
+    in limits: ferr.FontLimits,
+) -> Option[(i32, i32, u32, u32)] fails ferr.FontError {
+    if bb.empty {
+        return Option.[(i32, i32, u32, u32)].None
+    }
+    if (!math.is_finite_f32(bb.x_min)) or (!math.is_finite_f32(bb.y_min)) or
+        (!math.is_finite_f32(bb.x_max)) or (!math.is_finite_f32(bb.y_max))
+    {
+        fail ferr.FontError.InvalidOutline
+    }
+    if (!math.is_finite_f32(pad)) or (pad < 0.0f32) or (pad > f32.from(limits.max_atlas_dim)) {
+        fail ferr.FontError.InvalidDimensions
+    }
+    let pad64 = f64.from(pad)
+    let x0_f = math.floor(f64.from(bb.x_min) - pad64)
+    let y0_f = math.floor(f64.from(bb.y_min) - pad64)
+    let x1_f = math.ceil(f64.from(bb.x_max) + pad64)
+    let y1_f = math.ceil(f64.from(bb.y_max) + pad64)
+    if (!math.is_finite(x0_f)) or (!math.is_finite(y0_f)) or (!math.is_finite(x1_f)) or (!math.is_finite(y1_f)) {
+        fail ferr.FontError.LimitExceeded
+    }
+    if (x1_f <= x0_f) or (y1_f <= y0_f) {
+        return Option.[(i32, i32, u32, u32)].None
+    }
+    let w_f = x1_f - x0_f
+    let h_f = y1_f - y0_f
+    let max_d = f64.from(limits.max_atlas_dim)
+    if (w_f > max_d) or (h_f > max_d) {
+        fail ferr.FontError.LimitExceeded
+    }
+    if (x0_f < -2147483647.0) or (x0_f > 2147483647.0) or (y0_f < -2147483647.0) or (y0_f > 2147483647.0) {
+        fail ferr.FontError.LimitExceeded
+    }
+    Option.[(i32, i32, u32, u32)].Some((i32.trunc(x0_f), i32.trunc(y0_f), u32.trunc(w_f), u32.trunc(h_f)))
+}
+
+// Computes the cumulative flattened segment cap for limits.
+pub fn max_segments_for_limits(in limits: ferr.FontLimits) -> usize {
+    if limits.max_outline_points > (usize.MAX / 8usize) {
+        usize.MAX
+    } else if limits.max_outline_points < 64usize {
+        512usize
+    } else {
+        limits.max_outline_points * 8usize
+    }
+}
+
+fn push_seg_capped(
+    inout segs: Vec[LineSeg],
+    inout bbox: PixelBounds,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    max_segs: usize,
+) needs Alloc fails ferr.FontError {
+    if (!math.is_finite_f32(x0)) or (!math.is_finite_f32(y0)) or
+        (!math.is_finite_f32(x1)) or (!math.is_finite_f32(y1))
+    {
+        fail ferr.FontError.InvalidOutline
+    }
+    if (x0 == x1) and (y0 == y1) {
+        return
+    }
+    if Vec.len(segs) >= max_segs {
+        fail ferr.FontError.LimitExceeded
+    }
+    PixelBounds.include(inout bbox, x0, y0)
+    PixelBounds.include(inout bbox, x1, y1)
+    Vec.push(inout segs, LineSeg.{ x0: x0, y0: y0, x1: x1, y1: y1 })
+}
+
+// Flattens a quadratic Bezier curve using Wang's formula for subdivision count.
+fn flatten_quad(
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    tol: f32,
+    max_segs: usize,
+    inout segs: Vec[LineSeg],
+    inout bbox: PixelBounds,
+) needs Alloc fails ferr.FontError {
+    if (!math.is_finite_f32(cx)) or (!math.is_finite_f32(cy)) or
+        (!math.is_finite_f32(x1)) or (!math.is_finite_f32(y1))
+    {
+        fail ferr.FontError.InvalidOutline
+    }
+    let ddx = (x0 - (2.0f32 * cx)) + x1
+    let ddy = (y0 - (2.0f32 * cy)) + y1
+    let curve_err = math.sqrt_f32((ddx * ddx) + (ddy * ddy))
+    let safe_tol = if tol > 0.001f32 { tol } else { 0.001f32 }
+    var steps: u32 = 1u32
+    if curve_err > (4.0f32 * safe_tol) {
+        let est = math.ceil_f32(math.sqrt_f32(curve_err / (4.0f32 * safe_tol)))
+        if (!math.is_finite_f32(est)) or (est >= f32.from(MAX_CURVE_STEPS)) {
+            steps = MAX_CURVE_STEPS
+        } else if est > 1.0f32 {
+            steps = u32.trunc(est)
+        }
+    }
+    if steps <= 1u32 {
+        push_seg_capped(inout segs, inout bbox, x0, y0, x1, y1, max_segs)?
+        return
+    }
+
+    let inv_n = 1.0f32 / f32.from(steps)
+    var px = x0
+    var py = y0
+    for i in 1u32..steps {
+        let t = f32.from(i) * inv_n
+        let mt = 1.0f32 - t
+        let nx = (mt * mt * x0) + (2.0f32 * mt * t * cx) + (t * t * x1)
+        let ny = (mt * mt * y0) + (2.0f32 * mt * t * cy) + (t * t * y1)
+        push_seg_capped(inout segs, inout bbox, px, py, nx, ny, max_segs)?
+        px = nx
+        py = ny
+    }
+    push_seg_capped(inout segs, inout bbox, px, py, x1, y1, max_segs)?
+}
+
+// Flattens a cubic Bezier curve using Wang's formula for subdivision count.
+fn flatten_cubic(
+    x0: f32,
+    y0: f32,
+    c1x: f32,
+    c1y: f32,
+    c2x: f32,
+    c2y: f32,
+    x1: f32,
+    y1: f32,
+    tol: f32,
+    max_segs: usize,
+    inout segs: Vec[LineSeg],
+    inout bbox: PixelBounds,
+) needs Alloc fails ferr.FontError {
+    if (!math.is_finite_f32(c1x)) or (!math.is_finite_f32(c1y)) or
+        (!math.is_finite_f32(c2x)) or (!math.is_finite_f32(c2y)) or
+        (!math.is_finite_f32(x1)) or (!math.is_finite_f32(y1))
+    {
+        fail ferr.FontError.InvalidOutline
+    }
+    let ax = (x0 - (2.0f32 * c1x)) + c2x
+    let ay = (y0 - (2.0f32 * c1y)) + c2y
+    let bx = (c1x - (2.0f32 * c2x)) + x1
+    let by = (c1y - (2.0f32 * c2y)) + y1
+    let err_a = (ax * ax) + (ay * ay)
+    let err_b = (bx * bx) + (by * by)
+    let curve_err = math.sqrt_f32(if err_a > err_b { err_a } else { err_b })
+    let safe_tol = if tol > 0.001f32 { tol } else { 0.001f32 }
+    var steps: u32 = 1u32
+    let thresh = (4.0f32 * safe_tol) / 3.0f32
+    if curve_err > thresh {
+        let est = math.ceil_f32(math.sqrt_f32((0.75f32 * curve_err) / safe_tol))
+        if (!math.is_finite_f32(est)) or (est >= f32.from(MAX_CURVE_STEPS)) {
+            steps = MAX_CURVE_STEPS
+        } else if est > 1.0f32 {
+            steps = u32.trunc(est)
+        }
+    }
+    if steps <= 1u32 {
+        push_seg_capped(inout segs, inout bbox, x0, y0, x1, y1, max_segs)?
+        return
+    }
+
+    let inv_n = 1.0f32 / f32.from(steps)
+    var px = x0
+    var py = y0
+    for i in 1u32..steps {
+        let t = f32.from(i) * inv_n
+        let mt = 1.0f32 - t
+        let mt2 = mt * mt
+        let t2 = t * t
+        let nx = (mt2 * mt * x0) + (3.0f32 * mt2 * t * c1x) + (3.0f32 * mt * t2 * c2x) + (t2 * t * x1)
+        let ny = (mt2 * mt * y0) + (3.0f32 * mt2 * t * c1y) + (3.0f32 * mt * t2 * c2y) + (t2 * t * y1)
+        push_seg_capped(inout segs, inout bbox, px, py, nx, ny, max_segs)?
+        px = nx
+        py = ny
+    }
+    push_seg_capped(inout segs, inout bbox, px, py, x1, y1, max_segs)?
+}
+
+// Stateful cursor for feeding PathCmd values one by one into a segment vector.
+@flat
+pub struct FlattenCursor {
+    scale: f32,
+    subpx_x: f32,
+    flatness_px: f32,
+    max_segs: usize,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    open: bool,
+    bbox: PixelBounds,
+}
+
+impl FlattenCursor {
+    pub fn new(scale: f32, subpx_x: f32, flatness_px: f32, max_segs: usize) -> Self {
+        Self.{
+            scale: scale,
+            subpx_x: subpx_x,
+            flatness_px: flatness_px,
+            max_segs: max_segs,
+            start_x: 0.0f32,
+            start_y: 0.0f32,
+            cur_x: 0.0f32,
+            cur_y: 0.0f32,
+            open: false,
+            bbox: PixelBounds.empty_box(),
+        }
+    }
+
+    pub fn push_cmd(inout self: Self, cmd: cty.PathCmd, inout segs: Vec[LineSeg]) needs Alloc fails ferr.FontError {
+        let cur_x = self.cur_x
+        let cur_y = self.cur_y
+        let start_x = self.start_x
+        let start_y = self.start_y
+        let scale = self.scale
+        let subpx_x = self.subpx_x
+        let tol = self.flatness_px
+        let max_segs = self.max_segs
+        match cmd.verb {
+            .MoveTo => {
+                if self.open {
+                    push_seg_capped(inout segs, inout self.bbox, cur_x, cur_y, start_x, start_y, max_segs)?
+                }
+                let nx = (cmd.x1 * scale) + subpx_x
+                let ny = -cmd.y1 * scale
+                if (!math.is_finite_f32(nx)) or (!math.is_finite_f32(ny)) {
+                    fail ferr.FontError.InvalidOutline
+                }
+                self.start_x = nx
+                self.start_y = ny
+                self.cur_x = nx
+                self.cur_y = ny
+                self.open = true
+            },
+            .LineTo => {
+                let nx = (cmd.x1 * scale) + subpx_x
+                let ny = -cmd.y1 * scale
+                push_seg_capped(inout segs, inout self.bbox, cur_x, cur_y, nx, ny, max_segs)?
+                self.cur_x = nx
+                self.cur_y = ny
+            },
+            .QuadTo => {
+                let cx = (cmd.x1 * scale) + subpx_x
+                let cy = -cmd.y1 * scale
+                let nx = (cmd.x2 * scale) + subpx_x
+                let ny = -cmd.y2 * scale
+                flatten_quad(cur_x, cur_y, cx, cy, nx, ny, tol, max_segs, inout segs, inout self.bbox)?
+                self.cur_x = nx
+                self.cur_y = ny
+            },
+            .CubicTo => {
+                let c1x = (cmd.x1 * scale) + subpx_x
+                let c1y = -cmd.y1 * scale
+                let c2x = (cmd.x2 * scale) + subpx_x
+                let c2y = -cmd.y2 * scale
+                let nx = (cmd.x3 * scale) + subpx_x
+                let ny = -cmd.y3 * scale
+                flatten_cubic(cur_x, cur_y, c1x, c1y, c2x, c2y, nx, ny, tol, max_segs, inout segs, inout self.bbox)?
+                self.cur_x = nx
+                self.cur_y = ny
+            },
+            .Close => {
+                if self.open {
+                    push_seg_capped(inout segs, inout self.bbox, cur_x, cur_y, start_x, start_y, max_segs)?
+                    self.cur_x = start_x
+                    self.cur_y = start_y
+                    self.open = false
+                }
+            },
+        }
+    }
+
+    pub fn finish(inout self: Self, inout segs: Vec[LineSeg]) -> PixelBounds needs Alloc fails ferr.FontError {
+        if self.open {
+            let cur_x = self.cur_x
+            let cur_y = self.cur_y
+            let start_x = self.start_x
+            let start_y = self.start_y
+            let max_segs = self.max_segs
+            push_seg_capped(inout segs, inout self.bbox, cur_x, cur_y, start_x, start_y, max_segs)?
+            self.open = false
+        }
+        self.bbox
+    }
+}
+
+// Flattens path (Y-up font units) into Y-down pixel-space segments stored in segs under limits.
+pub fn flatten_outline_checked(
+    in path: cty.OutlinePath,
+    scale: f32,
+    subpx_x: f32,
+    flatness_px: f32,
+    in limits: ferr.FontLimits,
+    inout segs: Vec[LineSeg],
+) -> PixelBounds needs Alloc fails ferr.FontError {
+    Vec.clear(inout segs)
+    validate_path_scale(in path, scale, subpx_x, in limits)?
+    if (scale == 0.0f32) or cty.OutlinePath.is_empty(in path) {
+        return PixelBounds.empty_box()
+    }
+    let max_segs = max_segments_for_limits(in limits)
+    var cur = FlattenCursor.new(scale, subpx_x, flatness_px, max_segs)
+    let cmds = Vec.as_slice(path.cmds)
+    for i in 0usize..Slice.len(cmds) {
+        FlattenCursor.push_cmd(inout cur, cmds[i], inout segs)?
+    }
+    FlattenCursor.finish(inout cur, inout segs)?
+}
+
+// Flattens path using default FontLimits (returning empty box on invalid inputs).
+pub fn flatten_outline(
+    in path: cty.OutlinePath,
+    scale: f32,
+    subpx_x: f32,
+    flatness_px: f32,
+    inout segs: Vec[LineSeg],
+) -> PixelBounds needs Alloc {
+    let lim = ferr.FontLimits.default_limits()
+    flatten_outline_checked(in path, scale, subpx_x, flatness_px, in lim, inout segs) catch |_| {
+        Vec.clear(inout segs)
+        PixelBounds.empty_box()
+    }
+}
+
+test "adaptive quadratic and cubic curve flattening" {
+    var p = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout p, 0.0f32, 0.0f32)
+    cty.OutlinePath.quad_to(inout p, 500.0f32, 1000.0f32, 1000.0f32, 0.0f32)
+    cty.OutlinePath.cubic_to(inout p, 800.0f32, -400.0f32, 200.0f32, -400.0f32, 0.0f32, 0.0f32)
+    cty.OutlinePath.close(inout p)
+
+    var segs = Vec.[LineSeg].new()
+    let bb = flatten_outline(in p, 0.064f32, 0.25f32, 0.25f32, inout segs)
+    assert(!bb.empty)
+    assert(Vec.len(segs) >= 12usize)
+    assert((bb.x_min >= 0.24f32) and (bb.x_max <= 64.26f32))
+}

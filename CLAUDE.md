@@ -20,7 +20,8 @@ fit each prompt.
 
 ## Overview
 
-First-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, and media codecs.
+First-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, media codecs, and OpenType
+font rendering.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
 Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
 
@@ -38,6 +39,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-vulkan/tools/vk_scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `stria-xml` |
 | `stria-vulkan/examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
 | `stria-audio/` | Lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA `ioctl` backends, and deterministic offline renderer |
+| `stria-font/` | Pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parser, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlas, and text layout |
 | `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
 
 ## Build and test
@@ -56,6 +58,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-vulkan/tools/vk_scanner
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-audio
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-codecs
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-font
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

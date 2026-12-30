@@ -1,0 +1,923 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// TrueType loca and glyf simple and compound glyph outline extractor.
+
+module outline/glyf
+
+import core/error as ferr
+import core/types as cty
+import sfnt/container as sfnt
+import std/encoding/bin as bin
+
+// Simple glyph point flags.
+const FLAG_ON_CURVE: u8 = 0x01u8
+const FLAG_X_SHORT: u8 = 0x02u8
+const FLAG_Y_SHORT: u8 = 0x04u8
+const FLAG_REPEAT: u8 = 0x08u8
+const FLAG_X_SAME_OR_POS: u8 = 0x10u8
+const FLAG_Y_SAME_OR_POS: u8 = 0x20u8
+
+// Compound glyph component flags.
+const COMP_ARG_1_AND_2_ARE_WORDS: u16 = 0x0001u16
+const COMP_ARGS_ARE_XY_VALUES: u16 = 0x0002u16
+const COMP_WE_HAVE_A_SCALE: u16 = 0x0008u16
+const COMP_MORE_COMPONENTS: u16 = 0x0020u16
+const COMP_WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040u16
+const COMP_WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080u16
+const COMP_USE_MY_METRICS: u16 = 0x0200u16
+const COMP_SCALED_COMPONENT_OFFSET: u16 = 0x0800u16
+const COMP_UNSCALED_COMPONENT_OFFSET: u16 = 0x1000u16
+const MAX_COMPOUND_COMPONENT_VISITS: usize = 4096usize
+
+@flat
+pub struct GlyfSource {
+    loca_offset: usize,
+    loca_length: usize,
+    glyf_offset: usize,
+    glyf_length: usize,
+    num_glyphs: u16,
+    is_long_loca: bool,
+}
+
+pub fn parse_glyf_source(
+    in loca_rec: sfnt.TableRecord,
+    in glyf_rec: sfnt.TableRecord,
+    num_glyphs: u16,
+    index_to_loc_format: i16,
+) -> GlyfSource fails ferr.FontError {
+    let is_long = if index_to_loc_format == 1i16 {
+        true
+    } else if index_to_loc_format == 0i16 {
+        false
+    } else {
+        fail ferr.FontError.UnsupportedFormat
+    }
+    let entry_size: usize = if is_long { 4usize } else { 2usize }
+    let needed = (usize.from(num_glyphs) + 1usize) * entry_size
+    if needed > loca_rec.length {
+        fail ferr.FontError.InvalidTable
+    }
+    GlyfSource.{
+        loca_offset: loca_rec.offset,
+        loca_length: loca_rec.length,
+        glyf_offset: glyf_rec.offset,
+        glyf_length: glyf_rec.length,
+        num_glyphs: num_glyphs,
+        is_long_loca: is_long,
+    }
+}
+
+@flat
+struct Affine2D {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    tx: f32,
+    ty: f32,
+}
+
+impl Affine2D {
+    fn identity() -> Self {
+        Self.{ a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, tx: 0.0f32, ty: 0.0f32 }
+    }
+
+    fn apply_x(in self: Self, x: f32, y: f32) -> f32 {
+        (self.a * x) + (self.c * y) + self.tx
+    }
+
+    fn apply_y(in self: Self, x: f32, y: f32) -> f32 {
+        (self.b * x) + (self.d * y) + self.ty
+    }
+
+    fn compose(in outer: Self, in inner: Self) -> Self {
+        Self.{
+            a: (outer.a * inner.a) + (outer.c * inner.b),
+            b: (outer.b * inner.a) + (outer.d * inner.b),
+            c: (outer.a * inner.c) + (outer.c * inner.d),
+            d: (outer.b * inner.c) + (outer.d * inner.d),
+            tx: (outer.a * inner.tx) + (outer.c * inner.ty) + outer.tx,
+            ty: (outer.b * inner.tx) + (outer.d * inner.ty) + outer.ty,
+        }
+    }
+}
+
+fn read_f2dot14(data: view [u8], off: usize) -> f32 {
+    f32.from(bin.read_i16_be(data, off)) / 16384.0f32
+}
+
+fn glyph_byte_slice(font_data: view [u8], in src: GlyfSource, gid: u16) -> view [u8] fails ferr.FontError {
+    if gid >= src.num_glyphs {
+        fail ferr.FontError.InvalidGlyphId
+    }
+    let idx = usize.from(gid)
+    let start: usize = if src.is_long_loca {
+        usize.from(bin.read_u32_be(font_data, src.loca_offset + (idx * 4usize)))
+    } else {
+        usize.from(bin.read_u16_be(font_data, src.loca_offset + (idx * 2usize))) * 2usize
+    }
+    let end: usize = if src.is_long_loca {
+        usize.from(bin.read_u32_be(font_data, src.loca_offset + ((idx + 1usize) * 4usize)))
+    } else {
+        usize.from(bin.read_u16_be(font_data, src.loca_offset + ((idx + 1usize) * 2usize))) * 2usize
+    }
+    if (end < start) or (end > src.glyf_length) {
+        fail ferr.FontError.InvalidOutline
+    }
+    Slice.sub(font_data, src.glyf_offset + start, src.glyf_offset + end)
+}
+
+fn emit_contour(
+    xs: view [f32],
+    ys: view [f32],
+    on_curve: view [u8],
+    start: usize,
+    end: usize,
+    inout out: cty.OutlinePath,
+) needs Alloc {
+    if end < start {
+        return
+    }
+    let count = (end - start) + 1usize
+    if count < 2usize {
+        return
+    }
+
+    let first_on = on_curve[start] != 0u8
+    let last_on = on_curve[end] != 0u8
+
+    var start_x: f32 = 0.0f32
+    var start_y: f32 = 0.0f32
+    var iter_start: usize = start
+    var iter_end: usize = end
+
+    if first_on {
+        start_x = xs[start]
+        start_y = ys[start]
+        iter_start = start + 1usize
+        iter_end = end
+    } else if last_on {
+        start_x = xs[end]
+        start_y = ys[end]
+        iter_start = start
+        iter_end = end - 1usize
+    } else {
+        start_x = (xs[end] + xs[start]) * 0.5f32
+        start_y = (ys[end] + ys[start]) * 0.5f32
+        iter_start = start
+        iter_end = end
+    }
+
+    cty.OutlinePath.move_to(inout out, start_x, start_y)
+
+    var has_ctrl = false
+    var cx: f32 = 0.0f32
+    var cy: f32 = 0.0f32
+    var i = iter_start
+    loop {
+        if i > iter_end {
+            break
+        }
+        let px = xs[i]
+        let py = ys[i]
+        let is_on = on_curve[i] != 0u8
+        if has_ctrl {
+            if is_on {
+                cty.OutlinePath.quad_to(inout out, cx, cy, px, py)
+                has_ctrl = false
+            } else {
+                let mx = (cx + px) * 0.5f32
+                let my = (cy + py) * 0.5f32
+                cty.OutlinePath.quad_to(inout out, cx, cy, mx, my)
+                cx = px
+                cy = py
+            }
+        } else if is_on {
+            cty.OutlinePath.line_to(inout out, px, py)
+        } else {
+            cx = px
+            cy = py
+            has_ctrl = true
+        }
+        i = i + 1usize
+    }
+
+    if has_ctrl {
+        cty.OutlinePath.quad_to(inout out, cx, cy, start_x, start_y)
+    } else {
+        cty.OutlinePath.line_to(inout out, start_x, start_y)
+    }
+    cty.OutlinePath.close(inout out)
+}
+
+fn decode_simple_glyph(
+    gdata: view [u8],
+    num_contours: usize,
+    in xf: Affine2D,
+    in limits: ferr.FontLimits,
+    inout total_points: usize,
+    inout out: cty.OutlinePath,
+    inout raw_xs: Vec[f32],
+    inout raw_ys: Vec[f32],
+) needs Alloc fails ferr.FontError {
+    let n = Slice.len(gdata)
+    let end_pts_bytes = num_contours * 2usize
+    if (10usize + end_pts_bytes + 2usize) > n {
+        fail ferr.FontError.InvalidOutline
+    }
+
+    var end_pts = Vec.[usize].with_capacity(num_contours)
+    var prev_end: usize = 0usize
+    for c in 0usize..num_contours {
+        let ep = usize.from(bin.read_u16_be(gdata, 10usize + (c * 2usize)))
+        if (c > 0usize) and (ep <= prev_end) {
+            fail ferr.FontError.InvalidOutline
+        }
+        prev_end = ep
+        Vec.push(inout end_pts, ep)
+    }
+    let num_points = prev_end + 1usize
+    total_points = ferr.checked_add_usize(total_points, num_points)?
+    ferr.FontLimits.validate_outline_points(in limits, total_points)?
+
+    let instr_len_off = 10usize + end_pts_bytes
+    let instr_len = usize.from(bin.read_u16_be(gdata, instr_len_off))
+    var pos = ferr.check_bounds(n, instr_len_off + 2usize, instr_len)?
+
+    // Decode flags with RLE repeat expansion.
+    var flags = Vec.[u8].with_capacity(num_points)
+    loop {
+        if Vec.len(flags) >= num_points {
+            break
+        }
+        if pos >= n {
+            fail ferr.FontError.InvalidOutline
+        }
+        let fl = gdata[pos]
+        pos = pos + 1usize
+        Vec.push(inout flags, fl)
+        if (fl & FLAG_REPEAT) != 0u8 {
+            if pos >= n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let rep = usize.from(gdata[pos])
+            pos = pos + 1usize
+            if (Vec.len(flags) + rep) > num_points {
+                fail ferr.FontError.InvalidOutline
+            }
+            for _ in 0usize..rep {
+                Vec.push(inout flags, fl)
+            }
+        }
+    }
+
+    // Decode delta X coordinates in i64 to prevent signed 32-bit overflow.
+    var xs = Vec.[f32].with_capacity(num_points)
+    var cur_x: i64 = 0i64
+    for i in 0usize..num_points {
+        let fl = flags[i]
+        if (fl & FLAG_X_SHORT) != 0u8 {
+            if pos >= n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let dx = i64.from(gdata[pos])
+            pos = pos + 1usize
+            cur_x = if (fl & FLAG_X_SAME_OR_POS) != 0u8 { cur_x + dx } else { cur_x - dx }
+        } else if (fl & FLAG_X_SAME_OR_POS) == 0u8 {
+            if (pos + 2usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let dx = i64.from(bin.read_i16_be(gdata, pos))
+            pos = pos + 2usize
+            cur_x = cur_x + dx
+        }
+        Vec.push(inout xs, f32.trunc(f64.from(cur_x)))
+    }
+
+    // Decode delta Y coordinates in i64 to prevent signed 32-bit overflow.
+    var ys = Vec.[f32].with_capacity(num_points)
+    var cur_y: i64 = 0i64
+    for i in 0usize..num_points {
+        let fl = flags[i]
+        if (fl & FLAG_Y_SHORT) != 0u8 {
+            if pos >= n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let dy = i64.from(gdata[pos])
+            pos = pos + 1usize
+            cur_y = if (fl & FLAG_Y_SAME_OR_POS) != 0u8 { cur_y + dy } else { cur_y - dy }
+        } else if (fl & FLAG_Y_SAME_OR_POS) == 0u8 {
+            if (pos + 2usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let dy = i64.from(bin.read_i16_be(gdata, pos))
+            pos = pos + 2usize
+            cur_y = cur_y + dy
+        }
+        Vec.push(inout ys, f32.trunc(f64.from(cur_y)))
+    }
+
+    // Apply affine transform and collect on-curve flags + transformed points.
+    var txs = Vec.[f32].with_capacity(num_points)
+    var tys = Vec.[f32].with_capacity(num_points)
+    var on_curve = Vec.[u8].with_capacity(num_points)
+    for i in 0usize..num_points {
+        let rx = xs[i]
+        let ry = ys[i]
+        let tx = Affine2D.apply_x(in xf, rx, ry)
+        let ty = Affine2D.apply_y(in xf, rx, ry)
+        Vec.push(inout txs, tx)
+        Vec.push(inout tys, ty)
+        Vec.push(inout on_curve, flags[i] & FLAG_ON_CURVE)
+        Vec.push(inout raw_xs, tx)
+        Vec.push(inout raw_ys, ty)
+    }
+
+    var contour_start: usize = 0usize
+    for c in 0usize..num_contours {
+        let contour_end = end_pts[c]
+        emit_contour(
+            Vec.as_slice(txs),
+            Vec.as_slice(tys),
+            Vec.as_slice(on_curve),
+            contour_start,
+            contour_end,
+            inout out,
+        )
+        contour_start = contour_end + 1usize
+    }
+}
+
+fn extract_glyph_rec(
+    font_data: view [u8],
+    in src: GlyfSource,
+    gid: u16,
+    in xf: Affine2D,
+    depth: u32,
+    in limits: ferr.FontLimits,
+    inout total_points: usize,
+    inout component_visits: usize,
+    inout out: cty.OutlinePath,
+    inout raw_xs: Vec[f32],
+    inout raw_ys: Vec[f32],
+    inout metrics_gid: Option[cty.GlyphId],
+) needs Alloc fails ferr.FontError {
+    ferr.FontLimits.validate_compound_depth(in limits, depth)?
+    let max_visits = if limits.max_outline_points < MAX_COMPOUND_COMPONENT_VISITS {
+        limits.max_outline_points
+    } else {
+        MAX_COMPOUND_COMPONENT_VISITS
+    }
+    component_visits = ferr.checked_add_usize(component_visits, 1usize)?
+    if component_visits > max_visits {
+        fail ferr.FontError.LimitExceeded
+    }
+
+    let gdata = glyph_byte_slice(font_data, in src, gid)?
+    let n = Slice.len(gdata)
+    if n == 0usize {
+        return
+    }
+    if n < 10usize {
+        fail ferr.FontError.InvalidOutline
+    }
+    let num_contours_i16 = bin.read_i16_be(gdata, 0usize)
+    if num_contours_i16 == 0i16 {
+        return
+    }
+    if num_contours_i16 > 0i16 {
+        decode_simple_glyph(
+            gdata,
+            usize.from(num_contours_i16),
+            in xf,
+            in limits,
+            inout total_points,
+            inout out,
+            inout raw_xs,
+            inout raw_ys,
+        )?
+        return
+    }
+
+    // Compound glyph (numberOfContours < 0).
+    let compound_base = Vec.len(raw_xs)
+    var pos: usize = 10usize
+    loop {
+        if (pos + 4usize) > n {
+            fail ferr.FontError.InvalidOutline
+        }
+        let cflags = bin.read_u16_be(gdata, pos)
+        let comp_gid = bin.read_u16_be(gdata, pos + 2usize)
+        pos = pos + 4usize
+
+        if (cflags & COMP_USE_MY_METRICS) != 0u16 {
+            metrics_gid = Option.[cty.GlyphId].Some(cty.GlyphId.new(comp_gid))
+        }
+
+        let args_xy = (cflags & COMP_ARGS_ARE_XY_VALUES) != 0u16
+        var arg1: i32 = 0
+        var arg2: i32 = 0
+        if (cflags & COMP_ARG_1_AND_2_ARE_WORDS) != 0u16 {
+            if (pos + 4usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            if args_xy {
+                arg1 = i32.from(bin.read_i16_be(gdata, pos))
+                arg2 = i32.from(bin.read_i16_be(gdata, pos + 2usize))
+            } else {
+                arg1 = i32.from(bin.read_u16_be(gdata, pos))
+                arg2 = i32.from(bin.read_u16_be(gdata, pos + 2usize))
+            }
+            pos = pos + 4usize
+        } else {
+            if (pos + 2usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            if args_xy {
+                arg1 = i32.from(bitcast.[i8](gdata[pos]))
+                arg2 = i32.from(bitcast.[i8](gdata[pos + 1usize]))
+            } else {
+                arg1 = i32.from(gdata[pos])
+                arg2 = i32.from(gdata[pos + 1usize])
+            }
+            pos = pos + 2usize
+        }
+
+        var ca: f32 = 1.0f32
+        var cb: f32 = 0.0f32
+        var cc: f32 = 0.0f32
+        var cd: f32 = 1.0f32
+        if (cflags & COMP_WE_HAVE_A_SCALE) != 0u16 {
+            if (pos + 2usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            let s = read_f2dot14(gdata, pos)
+            pos = pos + 2usize
+            ca = s
+            cd = s
+        } else if (cflags & COMP_WE_HAVE_AN_X_AND_Y_SCALE) != 0u16 {
+            if (pos + 4usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            ca = read_f2dot14(gdata, pos)
+            cd = read_f2dot14(gdata, pos + 2usize)
+            pos = pos + 4usize
+        } else if (cflags & COMP_WE_HAVE_A_TWO_BY_TWO) != 0u16 {
+            if (pos + 8usize) > n {
+                fail ferr.FontError.InvalidOutline
+            }
+            ca = read_f2dot14(gdata, pos)
+            cb = read_f2dot14(gdata, pos + 2usize)
+            cc = read_f2dot14(gdata, pos + 4usize)
+            cd = read_f2dot14(gdata, pos + 6usize)
+            pos = pos + 8usize
+        }
+
+        if args_xy {
+            let fx = f32.from(arg1)
+            let fy = f32.from(arg2)
+            let use_scaled = ((cflags & COMP_SCALED_COMPONENT_OFFSET) != 0u16) and
+                ((cflags & COMP_UNSCALED_COMPONENT_OFFSET) == 0u16)
+            let tx = if use_scaled { (ca * fx) + (cc * fy) } else { fx }
+            let ty = if use_scaled { (cb * fx) + (cd * fy) } else { fy }
+            let local_xf = Affine2D.{
+                a: ca,
+                b: cb,
+                c: cc,
+                d: cd,
+                tx: tx,
+                ty: ty,
+            }
+            let combined = Affine2D.compose(in xf, in local_xf)
+            var ignored_metrics = Option.[cty.GlyphId].None
+            extract_glyph_rec(
+                font_data,
+                in src,
+                comp_gid,
+                in combined,
+                depth + 1u32,
+                in limits,
+                inout total_points,
+                inout component_visits,
+                inout out,
+                inout raw_xs,
+                inout raw_ys,
+                inout ignored_metrics,
+            )?
+        } else {
+            // Point-index attachment relative to this compound glyph's own point stream.
+            let scale_only = Affine2D.{ a: ca, b: cb, c: cc, d: cd, tx: 0.0f32, ty: 0.0f32 }
+            let scaled_xf = Affine2D.compose(in xf, in scale_only)
+            var comp_path = cty.OutlinePath.new()
+            var comp_xs = Vec.[f32].new()
+            var comp_ys = Vec.[f32].new()
+            var ignored_metrics = Option.[cty.GlyphId].None
+            extract_glyph_rec(
+                font_data,
+                in src,
+                comp_gid,
+                in scaled_xf,
+                depth + 1u32,
+                in limits,
+                inout total_points,
+                inout component_visits,
+                inout comp_path,
+                inout comp_xs,
+                inout comp_ys,
+                inout ignored_metrics,
+            )?
+            var dx: f32 = 0.0f32
+            var dy: f32 = 0.0f32
+            if (arg1 >= 0) and (arg2 >= 0) {
+                let p_idx = usize.from(arg1)
+                let c_idx = usize.from(arg2)
+                let parent_avail = Vec.len(raw_xs) - compound_base
+                if (p_idx < parent_avail) and (c_idx < Vec.len(comp_xs)) {
+                    let target_idx = compound_base + p_idx
+                    dx = raw_xs[target_idx] - comp_xs[c_idx]
+                    dy = raw_ys[target_idx] - comp_ys[c_idx]
+                }
+            }
+            // Append shifted commands and points into parent.
+            for k in 0usize..Vec.len(comp_xs) {
+                Vec.push(inout raw_xs, comp_xs[k] + dx)
+                Vec.push(inout raw_ys, comp_ys[k] + dy)
+            }
+            for k in 0usize..Vec.len(comp_path.cmds) {
+                let cmd = comp_path.cmds[k]
+                match cmd.verb {
+                    .MoveTo => cty.OutlinePath.move_to(inout out, cmd.x1 + dx, cmd.y1 + dy),
+                    .LineTo => cty.OutlinePath.line_to(inout out, cmd.x1 + dx, cmd.y1 + dy),
+                    .QuadTo => cty.OutlinePath.quad_to(inout out, cmd.x1 + dx, cmd.y1 + dy, cmd.x2 + dx, cmd.y2 + dy),
+                    .CubicTo => cty.OutlinePath.cubic_to(
+                        inout out,
+                        cmd.x1 + dx,
+                        cmd.y1 + dy,
+                        cmd.x2 + dx,
+                        cmd.y2 + dy,
+                        cmd.x3 + dx,
+                        cmd.y3 + dy,
+                    ),
+                    .Close => cty.OutlinePath.close(inout out),
+                }
+            }
+        }
+
+        if (cflags & COMP_MORE_COMPONENTS) == 0u16 {
+            break
+        }
+    }
+}
+
+// Extracts the TrueType glyph outline for gid into out, returning any USE_MY_METRICS override glyph id.
+pub fn extract_glyf_outline(
+    font_data: view [u8],
+    in src: GlyfSource,
+    gid: cty.GlyphId,
+    in limits: ferr.FontLimits,
+    inout out: cty.OutlinePath,
+) -> Option[cty.GlyphId] needs Alloc fails ferr.FontError {
+    cty.OutlinePath.clear(inout out)
+    var total_points: usize = 0usize
+    var component_visits: usize = 0usize
+    var raw_xs = Vec.[f32].new()
+    var raw_ys = Vec.[f32].new()
+    var metrics_gid = Option.[cty.GlyphId].None
+    let id_xf = Affine2D.identity()
+    extract_glyph_rec(
+        font_data,
+        in src,
+        gid.id,
+        in id_xf,
+        0u32,
+        in limits,
+        inout total_points,
+        inout component_visits,
+        inout out,
+        inout raw_xs,
+        inout raw_ys,
+        inout metrics_gid,
+    )?
+    metrics_gid
+}
+
+fn push_u16_be(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+}
+
+fn push_i16_be(inout buf: Vec[u8], v: i16) needs Alloc {
+    push_u16_be(inout buf, bitcast.[u16](v))
+}
+
+fn push_u32_be(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+}
+
+test "glyf simple implicit midpoints compound affine and cycle protection" {
+    // Glyph 0: empty
+    // Glyph 1: simple contour with 4 all-off-curve points forming a rounded diamond (tests implicit midpoints)
+    // Glyph 2: compound referencing Glyph 1 with scale 0.5 and translate (100, 50)
+    // Glyph 3: cyclic compound referencing Glyph 3 itself (must hit RecursionLimitExceeded)
+    var glyf_buf = Vec.[u8].new()
+    let g0_start = Vec.len(glyf_buf)
+    let g1_start = Vec.len(glyf_buf)
+    // Simple glyph header: numContours=1, bbox=(0,0,200,200)
+    push_i16_be(inout glyf_buf, 1i16)
+    push_i16_be(inout glyf_buf, 0i16)
+    push_i16_be(inout glyf_buf, 0i16)
+    push_i16_be(inout glyf_buf, 200i16)
+    push_i16_be(inout glyf_buf, 200i16)
+    // endPtsOfContours[0] = 3 (4 points)
+    push_u16_be(inout glyf_buf, 3u16)
+    // instructionLength = 0
+    push_u16_be(inout glyf_buf, 0u16)
+    // Flags: all 4 points off-curve, X_SHORT+Y_SHORT with repeat=3
+    // Wait: let's encode explicit flags per point for (0,0), (200,0), (200,200), (0,200) all off-curve:
+    // p0: dx=0 (X_SAME), dy=0 (Y_SAME) -> 0x30
+    // p1: dx=+200 (X_SHORT|X_POS), dy=0 (Y_SAME) -> 0x32
+    // p2: dx=0 (X_SAME), dy=+200 (Y_SHORT|Y_POS) -> 0x34
+    // p3: dx=-200 (X_SHORT), dy=0 (Y_SAME) -> 0x22
+    Vec.push(inout glyf_buf, 0x30u8)
+    Vec.push(inout glyf_buf, 0x32u8)
+    Vec.push(inout glyf_buf, 0x34u8)
+    Vec.push(inout glyf_buf, 0x22u8)
+    // X coords: p1=+200, p3=-200
+    Vec.push(inout glyf_buf, 200u8)
+    Vec.push(inout glyf_buf, 200u8)
+    // Y coords: p2=+200
+    Vec.push(inout glyf_buf, 200u8)
+    // Pad to even length
+    if (Vec.len(glyf_buf) & 1usize) != 0usize {
+        Vec.push(inout glyf_buf, 0u8)
+    }
+
+    let g2_start = Vec.len(glyf_buf)
+    // Compound glyph 2: references glyph 1 with XY words, scale 0.5 (8192 in F2Dot14), tx=100, ty=50
+    push_i16_be(inout glyf_buf, -1i16)
+    push_i16_be(inout glyf_buf, 100i16)
+    push_i16_be(inout glyf_buf, 50i16)
+    push_i16_be(inout glyf_buf, 200i16)
+    push_i16_be(inout glyf_buf, 150i16)
+    push_u16_be(
+        inout glyf_buf,
+        COMP_ARG_1_AND_2_ARE_WORDS | COMP_ARGS_ARE_XY_VALUES | COMP_WE_HAVE_A_SCALE | COMP_USE_MY_METRICS,
+    )
+    push_u16_be(inout glyf_buf, 1u16)
+    push_i16_be(inout glyf_buf, 100i16)
+    push_i16_be(inout glyf_buf, 50i16)
+    push_i16_be(inout glyf_buf, 8192i16)
+
+    let g3_start = Vec.len(glyf_buf)
+    // Cyclic compound glyph 3 referencing itself
+    push_i16_be(inout glyf_buf, -1i16)
+    push_i16_be(inout glyf_buf, 0i16)
+    push_i16_be(inout glyf_buf, 0i16)
+    push_i16_be(inout glyf_buf, 10i16)
+    push_i16_be(inout glyf_buf, 10i16)
+    push_u16_be(inout glyf_buf, COMP_ARGS_ARE_XY_VALUES)
+    push_u16_be(inout glyf_buf, 3u16)
+    Vec.push(inout glyf_buf, 0u8)
+    Vec.push(inout glyf_buf, 0u8)
+    let g4_end = Vec.len(glyf_buf)
+
+    // Build 32-bit loca after glyf
+    var buf = Vec.[u8].new()
+    Vec.extend_from_slice(inout buf, Vec.as_slice(glyf_buf))
+    let loca_off = Vec.len(buf)
+    push_u32_be(inout buf, u32.trunc(g0_start))
+    push_u32_be(inout buf, u32.trunc(g1_start))
+    push_u32_be(inout buf, u32.trunc(g2_start))
+    push_u32_be(inout buf, u32.trunc(g3_start))
+    push_u32_be(inout buf, u32.trunc(g4_end))
+
+    let src = GlyfSource.{
+        loca_offset: loca_off,
+        loca_length: 20usize,
+        glyf_offset: 0usize,
+        glyf_length: g4_end,
+        num_glyphs: 4u16,
+        is_long_loca: true,
+    }
+    let lim = ferr.FontLimits.default_limits()
+
+    var p1 = cty.OutlinePath.new()
+    let _ = extract_glyf_outline(Vec.as_slice(buf), in src, cty.GlyphId.new(1u16), in lim, inout p1) catch |_| {
+        assert(false)
+        return
+    }
+    // 1 MoveTo + 4 QuadTo + 1 Close = 6 commands
+    assert(cty.OutlinePath.len(in p1) == 6usize)
+    let bb1 = cty.OutlinePath.bounds(in p1)
+    assert((bb1.x_min == 0.0f32) and (bb1.x_max == 200.0f32))
+    assert((bb1.y_min == 0.0f32) and (bb1.y_max == 200.0f32))
+
+    var p2 = cty.OutlinePath.new()
+    let umm = extract_glyf_outline(Vec.as_slice(buf), in src, cty.GlyphId.new(2u16), in lim, inout p2) catch |_| {
+        assert(false)
+        return
+    }
+    match umm {
+        .Some(g) => assert(g.id == 1u16),
+        .None => assert(false),
+    }
+    let bb2 = cty.OutlinePath.bounds(in p2)
+    assert((bb2.x_min == 100.0f32) and (bb2.x_max == 200.0f32))
+    assert((bb2.y_min == 50.0f32) and (bb2.y_max == 150.0f32))
+
+    var p3 = cty.OutlinePath.new()
+    var hit_rec = false
+    let _ = extract_glyf_outline(Vec.as_slice(buf), in src, cty.GlyphId.new(3u16), in lim, inout p3) catch |e| {
+        hit_rec = ferr.FontError.eq(in e, in ferr.FontError.RecursionLimitExceeded)
+        Option.[cty.GlyphId].None
+    }
+    assert(hit_rec)
+}
+
+test "glyf compound dag bomb scaled offset and nested point attachment" {
+    // 1. 25-level diamond compound DAG over empty leaf glyph 0 must fail promptly with LimitExceeded.
+    var dag_glyf = Vec.[u8].new()
+    var dag_offs = Vec.[u32].new()
+    // Glyph 0: empty
+    Vec.push(inout dag_offs, 0u32)
+    // Glyphs 1..=25: each references glyph (i - 1) twice.
+    for level in 1u16..26u16 {
+        Vec.push(inout dag_offs, u32.trunc(Vec.len(dag_glyf)))
+        push_i16_be(inout dag_glyf, -1i16)
+        push_i16_be(inout dag_glyf, 0i16)
+        push_i16_be(inout dag_glyf, 0i16)
+        push_i16_be(inout dag_glyf, 10i16)
+        push_i16_be(inout dag_glyf, 10i16)
+        // Component 1 with MORE_COMPONENTS
+        push_u16_be(inout dag_glyf, COMP_ARGS_ARE_XY_VALUES | COMP_MORE_COMPONENTS)
+        push_u16_be(inout dag_glyf, level - 1u16)
+        Vec.push(inout dag_glyf, 0u8)
+        Vec.push(inout dag_glyf, 0u8)
+        // Component 2
+        push_u16_be(inout dag_glyf, COMP_ARGS_ARE_XY_VALUES)
+        push_u16_be(inout dag_glyf, level - 1u16)
+        Vec.push(inout dag_glyf, 0u8)
+        Vec.push(inout dag_glyf, 0u8)
+    }
+    Vec.push(inout dag_offs, u32.trunc(Vec.len(dag_glyf)))
+    let dag_glyf_len = Vec.len(dag_glyf)
+    let dag_loca_off = dag_glyf_len
+    for i in 0usize..Vec.len(dag_offs) {
+        push_u32_be(inout dag_glyf, dag_offs[i])
+    }
+    let dag_src = GlyfSource.{
+        loca_offset: dag_loca_off,
+        loca_length: Vec.len(dag_offs) * 4usize,
+        glyf_offset: 0usize,
+        glyf_length: dag_glyf_len,
+        num_glyphs: 26u16,
+        is_long_loca: true,
+    }
+    let lim = ferr.FontLimits.default_limits()
+    var dag_path = cty.OutlinePath.new()
+    var hit_dag_lim = false
+    let _ = extract_glyf_outline(Vec.as_slice(dag_glyf), in dag_src, cty.GlyphId.new(25u16), in lim, inout dag_path) catch |e| {
+        hit_dag_lim = ferr.FontError.eq(in e, in ferr.FontError.LimitExceeded)
+        Option.[cty.GlyphId].None
+    }
+    assert(hit_dag_lim)
+
+    // 2. COMP_SCALED_COMPONENT_OFFSET and nested matched-point attachment:
+    // Glyph 0: 2-point simple segment at (0,0)-(10,0)
+    // Glyph 1: 2-point simple segment at (100,100)-(110,100) (accent / Component A)
+    // Glyph 2: compound with scale=0.5, dx=100, dy=50, COMP_SCALED_COMPONENT_OFFSET -> shifts (0,0)-(10,0) to (50,25)-(55,25)
+    // Glyph 3: nested compound B = Glyph 0 at (500, 0) + Glyph 0 point-attached at arg1=0, arg2=0 (must attach to (500, 0), not Component A's (100, 100)!)
+    // Glyph 4: outer compound = Glyph 1 (Component A at (100,100)) + Glyph 3 (nested Compound B)
+    var gbuf = Vec.[u8].new()
+    var goffs = Vec.[u32].new()
+
+    // Glyph 0: (0,0) -> (10,0)
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    push_i16_be(inout gbuf, 1i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 10i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_u16_be(inout gbuf, 1u16)
+    push_u16_be(inout gbuf, 0u16)
+    Vec.push(inout gbuf, 0x01u8)
+    Vec.push(inout gbuf, 0x01u8)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 10i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 0i16)
+
+    // Glyph 1: (100,100) -> (110,100)
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    push_i16_be(inout gbuf, 1i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 110i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_u16_be(inout gbuf, 1u16)
+    push_u16_be(inout gbuf, 0u16)
+    Vec.push(inout gbuf, 0x01u8)
+    Vec.push(inout gbuf, 0x01u8)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 10i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 0i16)
+
+    // Glyph 2: Glyph 0 with scale=0.5 (8192), dx=100, dy=50, COMP_SCALED_COMPONENT_OFFSET -> tx=50, ty=25
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    push_i16_be(inout gbuf, -1i16)
+    push_i16_be(inout gbuf, 50i16)
+    push_i16_be(inout gbuf, 25i16)
+    push_i16_be(inout gbuf, 55i16)
+    push_i16_be(inout gbuf, 25i16)
+    push_u16_be(
+        inout gbuf,
+        COMP_ARG_1_AND_2_ARE_WORDS | COMP_ARGS_ARE_XY_VALUES | COMP_WE_HAVE_A_SCALE | COMP_SCALED_COMPONENT_OFFSET,
+    )
+    push_u16_be(inout gbuf, 0u16)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 50i16)
+    push_i16_be(inout gbuf, 8192i16)
+
+    // Glyph 3 (nested Compound B): Glyph 0 shifted to (500, 0) + Glyph 1 point-attached (arg1=0, arg2=0)
+    // Attaching Glyph 1's point 0 (100, 100) to Compound B's point 0 (500, 0) places Glyph 1 at (500, 0)-(510, 0).
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    push_i16_be(inout gbuf, -1i16)
+    push_i16_be(inout gbuf, 500i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 510i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_u16_be(inout gbuf, COMP_ARG_1_AND_2_ARE_WORDS | COMP_ARGS_ARE_XY_VALUES | COMP_MORE_COMPONENTS)
+    push_u16_be(inout gbuf, 0u16)
+    push_i16_be(inout gbuf, 500i16)
+    push_i16_be(inout gbuf, 0i16)
+    // Point attachment: ARGS_ARE_XY_VALUES=0, arg1=0, arg2=0
+    push_u16_be(inout gbuf, 0u16)
+    push_u16_be(inout gbuf, 1u16)
+    Vec.push(inout gbuf, 0u8)
+    Vec.push(inout gbuf, 0u8)
+
+    // Glyph 4 (outer compound): Component A (Glyph 1 at (100, 100)) + nested Compound B (Glyph 3)
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    push_i16_be(inout gbuf, -1i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_i16_be(inout gbuf, 0i16)
+    push_i16_be(inout gbuf, 510i16)
+    push_i16_be(inout gbuf, 100i16)
+    push_u16_be(inout gbuf, COMP_ARGS_ARE_XY_VALUES | COMP_MORE_COMPONENTS)
+    push_u16_be(inout gbuf, 1u16)
+    Vec.push(inout gbuf, 0u8)
+    Vec.push(inout gbuf, 0u8)
+    push_u16_be(inout gbuf, COMP_ARGS_ARE_XY_VALUES)
+    push_u16_be(inout gbuf, 3u16)
+    Vec.push(inout gbuf, 0u8)
+    Vec.push(inout gbuf, 0u8)
+
+    Vec.push(inout goffs, u32.trunc(Vec.len(gbuf)))
+    let glen = Vec.len(gbuf)
+    let loff = glen
+    for i in 0usize..Vec.len(goffs) {
+        push_u32_be(inout gbuf, goffs[i])
+    }
+    let src2 = GlyfSource.{
+        loca_offset: loff,
+        loca_length: Vec.len(goffs) * 4usize,
+        glyf_offset: 0usize,
+        glyf_length: glen,
+        num_glyphs: 5u16,
+        is_long_loca: true,
+    }
+
+    // Verify scaled offset: (50, 25)..(55, 25)
+    var ps = cty.OutlinePath.new()
+    let _ = extract_glyf_outline(Vec.as_slice(gbuf), in src2, cty.GlyphId.new(2u16), in lim, inout ps) catch |_| {
+        assert(false)
+        return
+    }
+    let bbs = cty.OutlinePath.bounds(in ps)
+    assert((bbs.x_min == 50.0f32) and (bbs.x_max == 55.0f32))
+    assert((bbs.y_min == 25.0f32) and (bbs.y_max == 25.0f32))
+
+    // Verify nested point attachment: last MoveTo of Glyph 4 must start at (500, 0), NOT (100, 100)!
+    var pn = cty.OutlinePath.new()
+    let _ = extract_glyf_outline(Vec.as_slice(gbuf), in src2, cty.GlyphId.new(4u16), in lim, inout pn) catch |_| {
+        assert(false)
+        return
+    }
+    var last_move_x: f32 = -1.0f32
+    var last_move_y: f32 = -1.0f32
+    for i in 0usize..Vec.len(pn.cmds) {
+        match pn.cmds[i].verb {
+            .MoveTo => {
+                last_move_x = pn.cmds[i].x1
+                last_move_y = pn.cmds[i].y1
+            },
+            _ => {},
+        }
+    }
+    assert((last_move_x == 500.0f32) and (last_move_y == 0.0f32))
+}

@@ -1,0 +1,1645 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// OpenType CFF 1.0 (Compact Font Format) table and Type 2 CharString interpreter.
+
+module outline/cff
+
+import core/error as ferr
+import core/types as cty
+import sfnt/container as sfnt
+import std/encoding/bin as bin
+import std/math as math
+
+const MAX_T2_STACK: usize = 64usize
+const MAX_DICT_OPERANDS: usize = 48usize
+const MAX_T2_OPS: usize = 65536usize
+const MAX_CFF_FD_COUNT: u32 = 256u32
+
+// Parsed CFF INDEX header locating count items inside the CFF table slice.
+@flat
+pub struct CffIndex {
+    count: u32,
+    off_size: u8,
+    offsets_start: usize,
+    data_start: usize,
+    end_offset: usize,
+}
+
+fn read_offset_n(data: view [u8], pos: usize, off_size: u8) -> usize {
+    if off_size == 1u8 {
+        return usize.from(data[pos])
+    }
+    if off_size == 2u8 {
+        return usize.from(bin.read_u16_be(data, pos))
+    }
+    if off_size == 3u8 {
+        return (usize.from(data[pos]) << 16usize) |
+        (usize.from(data[pos + 1usize]) << 8usize) |
+        usize.from(data[pos + 2usize])
+    }
+    usize.from(bin.read_u32_be(data, pos))
+}
+
+pub fn parse_index(cff: view [u8], offset: usize) -> CffIndex fails ferr.FontError {
+    let n = Slice.len(cff)
+    let _ = ferr.check_bounds(n, offset, 2usize)?
+    let count = u32.from(bin.read_u16_be(cff, offset))
+    if count == 0u32 {
+        return CffIndex.{
+            count: 0u32,
+            off_size: 0u8,
+            offsets_start: offset + 2usize,
+            data_start: offset + 2usize,
+            end_offset: offset + 2usize,
+        }
+    }
+    let _ = ferr.check_bounds(n, offset, 3usize)?
+    let off_size = cff[offset + 2usize]
+    if (off_size < 1u8) or (off_size > 4u8) {
+        fail ferr.FontError.InvalidCff
+    }
+    let offsets_start = offset + 3usize
+    let num_offsets = usize.from(count) + 1usize
+    let offsets_bytes = num_offsets * usize.from(off_size)
+    let data_start = ferr.check_bounds(n, offsets_start, offsets_bytes)?
+
+    let first_off = read_offset_n(cff, offsets_start, off_size)
+    if first_off != 1usize {
+        fail ferr.FontError.InvalidCff
+    }
+    let last_off = read_offset_n(cff, offsets_start + (usize.from(count) * usize.from(off_size)), off_size)
+    if last_off < 1usize {
+        fail ferr.FontError.InvalidCff
+    }
+    let payload_len = last_off - 1usize
+    let end_offset = ferr.check_bounds(n, data_start, payload_len)?
+    CffIndex.{
+        count: count,
+        off_size: off_size,
+        offsets_start: offsets_start,
+        data_start: data_start,
+        end_offset: end_offset,
+    }
+}
+
+impl CffIndex {
+    pub fn empty() -> Self {
+        Self.{
+            count: 0u32,
+            off_size: 0u8,
+            offsets_start: 0usize,
+            data_start: 0usize,
+            end_offset: 0usize,
+        }
+    }
+
+    pub fn get(in self: Self, cff: view [u8], idx: u32) -> view [u8] fails ferr.FontError {
+        if idx >= self.count {
+            fail ferr.FontError.InvalidCff
+        }
+        let step = usize.from(self.off_size)
+        let o0 = read_offset_n(cff, self.offsets_start + (usize.from(idx) * step), self.off_size)
+        let o1 = read_offset_n(cff, self.offsets_start + ((usize.from(idx) + 1usize) * step), self.off_size)
+        if (o0 < 1usize) or (o1 < o0) {
+            fail ferr.FontError.InvalidCff
+        }
+        let start = ferr.checked_add_usize(self.data_start, o0 - 1usize)?
+        let end = ferr.checked_add_usize(self.data_start, o1 - 1usize)?
+        if (end > self.end_offset) or (end > Slice.len(cff)) {
+            fail ferr.FontError.InvalidCff
+        }
+        Slice.sub(cff, start, end)
+    }
+
+    pub fn subr_bias(in self: Self) -> i32 {
+        if self.count < 1240u32 {
+            107
+        } else if self.count < 33900u32 {
+            1131
+        } else {
+            32768
+        }
+    }
+}
+
+// Decodes a CFF DICT BCD real operand starting after byte 30.
+fn parse_dict_bcd(dict: view [u8], inout pos: usize) -> f64 fails ferr.FontError {
+    let n = Slice.len(dict)
+    var neg = false
+    var exp_neg = false
+    var in_exp = false
+    var in_frac = false
+    var mantissa: f64 = 0.0
+    var frac_div: f64 = 1.0
+    var exp_val: i32 = 0
+
+    loop {
+        if pos >= n {
+            fail ferr.FontError.InvalidCff
+        }
+        let byte = dict[pos]
+        pos = pos + 1usize
+        let nibs: [u8; 2] = [(byte >> 4u8) & 0x0Fu8, byte & 0x0Fu8]
+        for k in 0usize..2usize {
+            let nib = nibs[k]
+            if nib == 0x0Fu8 {
+                var val = mantissa
+                if in_exp {
+                    let e = if exp_neg { -exp_val } else { exp_val }
+                    var p = e
+                    loop {
+                        if p == 0 {
+                            break
+                        }
+                        if p > 0 {
+                            val = val * 10.0
+                            p = p - 1
+                        } else {
+                            val = val * 0.1
+                            p = p + 1
+                        }
+                    }
+                }
+                let signed_val = if neg { -val } else { val }
+                if !math.is_finite(signed_val) {
+                    fail ferr.FontError.InvalidCff
+                }
+                return signed_val
+            }
+            if nib <= 9u8 {
+                let d = f64.from(nib)
+                if in_exp {
+                    if exp_val < 1000 {
+                        exp_val = (exp_val * 10) + i32.from(nib)
+                    }
+                } else if in_frac {
+                    frac_div = frac_div * 10.0
+                    mantissa = mantissa + (d / frac_div)
+                } else {
+                    mantissa = (mantissa * 10.0) + d
+                }
+            } else if nib == 0x0Au8 {
+                in_frac = true
+            } else if nib == 0x0Bu8 {
+                in_exp = true
+                exp_neg = false
+            } else if nib == 0x0Cu8 {
+                in_exp = true
+                exp_neg = true
+            } else if nib == 0x0Eu8 {
+                neg = true
+            }
+        }
+    }
+}
+
+@flat
+struct DictOperand {
+    i_val: i32,
+    f_val: f64,
+    is_real: bool,
+}
+
+fn parse_dict_number(dict: view [u8], inout pos: usize, b0: u8) -> DictOperand fails ferr.FontError {
+    let n = Slice.len(dict)
+    if (b0 >= 32u8) and (b0 <= 246u8) {
+        let v = i32.from(b0) - 139
+        return DictOperand.{ i_val: v, f_val: f64.from(v), is_real: false }
+    }
+    if (b0 >= 247u8) and (b0 <= 250u8) {
+        if pos >= n {
+            fail ferr.FontError.InvalidCff
+        }
+        let b1 = i32.from(dict[pos])
+        pos = pos + 1usize
+        let v = ((i32.from(b0) - 247) * 256) + b1 + 108
+        return DictOperand.{ i_val: v, f_val: f64.from(v), is_real: false }
+    }
+    if (b0 >= 251u8) and (b0 <= 254u8) {
+        if pos >= n {
+            fail ferr.FontError.InvalidCff
+        }
+        let b1 = i32.from(dict[pos])
+        pos = pos + 1usize
+        let v = (-(i32.from(b0) - 251) * 256) - b1 - 108
+        return DictOperand.{ i_val: v, f_val: f64.from(v), is_real: false }
+    }
+    if b0 == 28u8 {
+        if (pos + 2usize) > n {
+            fail ferr.FontError.InvalidCff
+        }
+        let v = i32.from(bin.read_i16_be(dict, pos))
+        pos = pos + 2usize
+        return DictOperand.{ i_val: v, f_val: f64.from(v), is_real: false }
+    }
+    if b0 == 29u8 {
+        if (pos + 4usize) > n {
+            fail ferr.FontError.InvalidCff
+        }
+        let v = bin.read_i32_be(dict, pos)
+        pos = pos + 4usize
+        return DictOperand.{ i_val: v, f_val: f64.from(v), is_real: false }
+    }
+    if b0 == 30u8 {
+        let fv = parse_dict_bcd(dict, inout pos)?
+        let iv = if (fv >= -2147483648.0) and (fv <= 2147483647.0) { i32.trunc(fv) } else { 0 }
+        return DictOperand.{ i_val: iv, f_val: fv, is_real: true }
+    }
+    fail ferr.FontError.InvalidCff
+}
+
+@flat
+struct PrivateInfo {
+    local_subrs: CffIndex,
+    default_width_x: f32,
+    nominal_width_x: f32,
+}
+
+impl PrivateInfo {
+    fn empty() -> Self {
+        Self.{
+            local_subrs: CffIndex.empty(),
+            default_width_x: 0.0f32,
+            nominal_width_x: 0.0f32,
+        }
+    }
+}
+
+@flat
+struct DictOps48 {
+    items: [DictOperand; 48],
+}
+
+fn parse_private_dict(cff: view [u8], priv_offset: usize, priv_size: usize) -> PrivateInfo fails ferr.FontError {
+    if priv_size == 0usize {
+        return PrivateInfo.empty()
+    }
+    let end = ferr.check_bounds(Slice.len(cff), priv_offset, priv_size)?
+    let dict = Slice.sub(cff, priv_offset, end)
+    let n = Slice.len(dict)
+
+    var ops = DictOps48.{ ..zeroed }
+    var sp: usize = 0usize
+    var pos: usize = 0usize
+    var subrs_rel: usize = 0usize
+    var has_subrs = false
+    var default_w: f32 = 0.0f32
+    var nominal_w: f32 = 0.0f32
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let b0 = dict[pos]
+        pos = pos + 1usize
+        if b0 <= 21u8 {
+            var op = u16.from(b0)
+            if b0 == 12u8 {
+                if pos >= n {
+                    fail ferr.FontError.InvalidCff
+                }
+                op = (12u16 << 8u16) | u16.from(dict[pos])
+                pos = pos + 1usize
+            }
+            if op == 19u16 {
+                if (sp < 1usize) or ops.items[0usize].is_real or (ops.items[0usize].i_val < 0) {
+                    fail ferr.FontError.InvalidCff
+                }
+                subrs_rel = usize.from(ops.items[0usize].i_val)
+                has_subrs = true
+            } else if (op == 20u16) and (sp >= 1usize) {
+                let w = f32.trunc(ops.items[0usize].f_val)
+                if !math.is_finite_f32(w) {
+                    fail ferr.FontError.InvalidCff
+                }
+                default_w = w
+            } else if (op == 21u16) and (sp >= 1usize) {
+                let w = f32.trunc(ops.items[0usize].f_val)
+                if !math.is_finite_f32(w) {
+                    fail ferr.FontError.InvalidCff
+                }
+                nominal_w = w
+            }
+            sp = 0usize
+        } else {
+            let num = parse_dict_number(dict, inout pos, b0)?
+            if sp < MAX_DICT_OPERANDS {
+                ops.items[sp] = num
+                sp = sp + 1usize
+            }
+        }
+    }
+
+    var local_subrs = CffIndex.empty()
+    if has_subrs {
+        let subrs_abs = ferr.checked_add_usize(priv_offset, subrs_rel)?
+        local_subrs = parse_index(cff, subrs_abs)?
+    }
+    PrivateInfo.{
+        local_subrs: local_subrs,
+        default_width_x: default_w,
+        nominal_width_x: nominal_w,
+    }
+}
+
+@flat
+struct TopDictInfo {
+    charstrings_offset: usize,
+    has_charstrings: bool,
+    private_size: usize,
+    private_offset: usize,
+    has_private: bool,
+    is_cid: bool,
+    fd_array_offset: usize,
+    has_fd_array: bool,
+    fd_select_offset: usize,
+    has_fd_select: bool,
+}
+
+fn parse_top_dict(dict: view [u8]) -> TopDictInfo fails ferr.FontError {
+    let n = Slice.len(dict)
+    var ops = DictOps48.{ ..zeroed }
+    var sp: usize = 0usize
+    var pos: usize = 0usize
+
+    var info = TopDictInfo.{
+        charstrings_offset: 0usize,
+        has_charstrings: false,
+        private_size: 0usize,
+        private_offset: 0usize,
+        has_private: false,
+        is_cid: false,
+        fd_array_offset: 0usize,
+        has_fd_array: false,
+        fd_select_offset: 0usize,
+        has_fd_select: false,
+    }
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let b0 = dict[pos]
+        pos = pos + 1usize
+        if b0 <= 21u8 {
+            var op = u16.from(b0)
+            if b0 == 12u8 {
+                if pos >= n {
+                    fail ferr.FontError.InvalidCff
+                }
+                op = (12u16 << 8u16) | u16.from(dict[pos])
+                pos = pos + 1usize
+            }
+            if op == 17u16 {
+                if (sp < 1usize) or ops.items[0usize].is_real or (ops.items[0usize].i_val < 0) {
+                    fail ferr.FontError.InvalidCff
+                }
+                info.charstrings_offset = usize.from(ops.items[0usize].i_val)
+                info.has_charstrings = true
+            } else if op == 18u16 {
+                if (sp < 2usize) or ops.items[0usize].is_real or ops.items[1usize].is_real or
+                    (ops.items[0usize].i_val < 0) or (ops.items[1usize].i_val < 0)
+                {
+                    fail ferr.FontError.InvalidCff
+                }
+                info.private_size = usize.from(ops.items[0usize].i_val)
+                info.private_offset = usize.from(ops.items[1usize].i_val)
+                info.has_private = true
+            } else if op == ((12u16 << 8u16) | 30u16) {
+                info.is_cid = true
+            } else if op == ((12u16 << 8u16) | 36u16) {
+                if (sp < 1usize) or ops.items[0usize].is_real or (ops.items[0usize].i_val < 0) {
+                    fail ferr.FontError.InvalidCff
+                }
+                info.fd_array_offset = usize.from(ops.items[0usize].i_val)
+                info.has_fd_array = true
+            } else if op == ((12u16 << 8u16) | 37u16) {
+                if (sp < 1usize) or ops.items[0usize].is_real or (ops.items[0usize].i_val < 0) {
+                    fail ferr.FontError.InvalidCff
+                }
+                info.fd_select_offset = usize.from(ops.items[0usize].i_val)
+                info.has_fd_select = true
+            }
+            sp = 0usize
+        } else {
+            let num = parse_dict_number(dict, inout pos, b0)?
+            if sp < MAX_DICT_OPERANDS {
+                ops.items[sp] = num
+                sp = sp + 1usize
+            }
+        }
+    }
+    info
+}
+
+// Parsed CFF 1.0 font index metadata referencing the font's CFF table slice.
+pub struct CffFont {
+    table_offset: usize,
+    table_length: usize,
+    charstrings: CffIndex,
+    global_subrs: CffIndex,
+    default_private: PrivateInfo,
+    is_cid: bool,
+    fd_select_offset: usize,
+    fd_privates: Vec[PrivateInfo],
+}
+
+pub fn parse_cff(
+    font_data: view [u8],
+    in rec: sfnt.TableRecord,
+    in limits: ferr.FontLimits,
+) -> CffFont needs Alloc fails ferr.FontError {
+    if rec.length < 4usize {
+        fail ferr.FontError.InvalidCff
+    }
+    let cff = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let major = cff[0usize]
+    let hdr_size = usize.from(cff[2usize])
+    if (major != 1u8) or (hdr_size < 4usize) or (hdr_size > Slice.len(cff)) {
+        fail ferr.FontError.InvalidCff
+    }
+
+    let name_idx = parse_index(cff, hdr_size)?
+    let top_dict_idx = parse_index(cff, name_idx.end_offset)?
+    if top_dict_idx.count == 0u32 {
+        fail ferr.FontError.InvalidCff
+    }
+    let str_idx = parse_index(cff, top_dict_idx.end_offset)?
+    let global_subrs = parse_index(cff, str_idx.end_offset)?
+
+    let top_dict_bytes = CffIndex.get(in top_dict_idx, cff, 0u32)?
+    let top = parse_top_dict(top_dict_bytes)?
+    if !top.has_charstrings {
+        fail ferr.FontError.InvalidCff
+    }
+    let charstrings = parse_index(cff, top.charstrings_offset)?
+    ferr.FontLimits.validate_glyph_count(in limits, charstrings.count)?
+
+    let default_private = if top.has_private {
+        parse_private_dict(cff, top.private_offset, top.private_size)?
+    } else {
+        PrivateInfo.empty()
+    }
+
+    var fd_privates = Vec.[PrivateInfo].new()
+    var is_cid = false
+    var fd_select_offset: usize = 0usize
+
+    if top.is_cid and top.has_fd_array and top.has_fd_select {
+        let fd_array = parse_index(cff, top.fd_array_offset)?
+        if fd_array.count > MAX_CFF_FD_COUNT {
+            fail ferr.FontError.InvalidCff
+        }
+        for i in 0u32..fd_array.count {
+            let fd_dict_bytes = CffIndex.get(in fd_array, cff, i)?
+            let fd_top = parse_top_dict(fd_dict_bytes)?
+            let p = if fd_top.has_private {
+                parse_private_dict(cff, fd_top.private_offset, fd_top.private_size)?
+            } else {
+                PrivateInfo.empty()
+            }
+            Vec.push(inout fd_privates, p)
+        }
+        is_cid = true
+        fd_select_offset = top.fd_select_offset
+    }
+
+    CffFont.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        charstrings: charstrings,
+        global_subrs: global_subrs,
+        default_private: default_private,
+        is_cid: is_cid,
+        fd_select_offset: fd_select_offset,
+        fd_privates: move fd_privates,
+    }
+}
+
+fn lookup_fd_select(cff: view [u8], fd_select_offset: usize, gid: u16) -> Option[usize] {
+    let n = Slice.len(cff)
+    if fd_select_offset >= n {
+        return Option.[usize].None
+    }
+    let fmt = cff[fd_select_offset]
+    if fmt == 0u8 {
+        let off = fd_select_offset + 1usize + usize.from(gid)
+        if off >= n {
+            return Option.[usize].None
+        }
+        return Option.[usize].Some(usize.from(cff[off]))
+    }
+    if fmt == 3u8 {
+        if (fd_select_offset + 3usize) > n {
+            return Option.[usize].None
+        }
+        let n_ranges = usize.from(bin.read_u16_be(cff, fd_select_offset + 1usize))
+        let ranges_start = fd_select_offset + 3usize
+        let sentinel_off = ranges_start + (n_ranges * 3usize)
+        if (sentinel_off + 2usize) > n {
+            return Option.[usize].None
+        }
+        let sentinel = bin.read_u16_be(cff, sentinel_off)
+        if gid >= sentinel {
+            return Option.[usize].None
+        }
+        var lo: usize = 0usize
+        var hi: usize = n_ranges
+        loop {
+            if lo >= hi {
+                return Option.[usize].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let ro = ranges_start + (mid * 3usize)
+            let first = bin.read_u16_be(cff, ro)
+            let next_first = if (mid + 1usize) < n_ranges {
+                bin.read_u16_be(cff, ro + 3usize)
+            } else {
+                sentinel
+            }
+            if gid < first {
+                hi = mid
+            } else if gid >= next_first {
+                lo = mid + 1usize
+            } else {
+                return Option.[usize].Some(usize.from(cff[ro + 2usize]))
+            }
+        }
+    }
+    Option.[usize].None
+}
+
+// Type 2 CharString VM state.
+@flat
+struct T2State {
+    stack: [f32; 64],
+    sp: usize,
+    cur_x: f32,
+    cur_y: f32,
+    has_move: bool,
+    parsed_width: bool,
+    width: f32,
+    num_stems: usize,
+    done: bool,
+    point_count: usize,
+    op_count: usize,
+}
+
+impl T2State {
+    fn new(default_w: f32) -> Self {
+        var st = Self.{ ..zeroed }
+        st.width = default_w
+        st
+    }
+
+    fn push(inout self: Self, v: f32) fails ferr.FontError {
+        if (self.sp >= MAX_T2_STACK) or (!math.is_finite_f32(v)) {
+            fail ferr.FontError.InvalidCff
+        }
+        self.stack[self.sp] = v
+        self.sp = self.sp + 1usize
+    }
+
+    fn pop(inout self: Self) -> f32 fails ferr.FontError {
+        if self.sp == 0usize {
+            fail ferr.FontError.InvalidCff
+        }
+        self.sp = self.sp - 1usize
+        self.stack[self.sp]
+    }
+
+    fn consume_width_if_needed(inout self: Self, odd_means_width: bool, nominal_w: f32) -> usize {
+        if self.parsed_width {
+            return 0usize
+        }
+        self.parsed_width = true
+        let is_odd = (self.sp & 1usize) == 1usize
+        let has_w = if odd_means_width { is_odd } else { (!is_odd) and (self.sp > 0usize) }
+        if has_w {
+            self.width = nominal_w + self.stack[0usize]
+            return 1usize
+        }
+        0usize
+    }
+
+    fn add_points(inout self: Self, n: usize, in limits: ferr.FontLimits) fails ferr.FontError {
+        self.point_count = ferr.checked_add_usize(self.point_count, n)?
+        ferr.FontLimits.validate_outline_points(in limits, self.point_count)?
+    }
+
+    fn emit_move(inout self: Self, dx: f32, dy: f32, in limits: ferr.FontLimits, inout out: cty.OutlinePath) needs Alloc fails ferr.FontError {
+        if self.has_move {
+            cty.OutlinePath.close(inout out)
+        }
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        Self.add_points(inout self, 1usize, in limits)?
+        cty.OutlinePath.move_to(inout out, self.cur_x, self.cur_y)
+        self.has_move = true
+    }
+
+    fn emit_line(inout self: Self, dx: f32, dy: f32, in limits: ferr.FontLimits, inout out: cty.OutlinePath) needs Alloc fails ferr.FontError {
+        if !self.has_move {
+            fail ferr.FontError.InvalidCff
+        }
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        Self.add_points(inout self, 1usize, in limits)?
+        cty.OutlinePath.line_to(inout out, self.cur_x, self.cur_y)
+    }
+
+    fn emit_curve(
+        inout self: Self,
+        dx1: f32,
+        dy1: f32,
+        dx2: f32,
+        dy2: f32,
+        dx3: f32,
+        dy3: f32,
+        in limits: ferr.FontLimits,
+        inout out: cty.OutlinePath,
+    ) needs Alloc fails ferr.FontError {
+        if !self.has_move {
+            fail ferr.FontError.InvalidCff
+        }
+        let c1x = self.cur_x + dx1
+        let c1y = self.cur_y + dy1
+        let c2x = c1x + dx2
+        let c2y = c1y + dy2
+        let x3 = c2x + dx3
+        let y3 = c2y + dy3
+        self.cur_x = x3
+        self.cur_y = y3
+        Self.add_points(inout self, 3usize, in limits)?
+        cty.OutlinePath.cubic_to(inout out, c1x, c1y, c2x, c2y, x3, y3)
+    }
+}
+
+fn exec_charstring(
+    cff: view [u8],
+    cs: view [u8],
+    in global_subrs: CffIndex,
+    in local_subrs: CffIndex,
+    nominal_w: f32,
+    depth: u32,
+    in limits: ferr.FontLimits,
+    inout st: T2State,
+    inout out: cty.OutlinePath,
+) needs Alloc fails ferr.FontError {
+    ferr.FontLimits.validate_cff_subr_depth(in limits, depth)?
+    let n = Slice.len(cs)
+    var pos: usize = 0usize
+
+    loop {
+        if st.done or (pos >= n) {
+            break
+        }
+        st.op_count = st.op_count + 1usize
+        if st.op_count > MAX_T2_OPS {
+            fail ferr.FontError.LimitExceeded
+        }
+        let b0 = cs[pos]
+        pos = pos + 1usize
+
+        // Operand numbers.
+        if (b0 >= 32u8) and (b0 <= 246u8) {
+            T2State.push(inout st, f32.from(i32.from(b0) - 139))?
+            continue
+        }
+        if (b0 >= 247u8) and (b0 <= 250u8) {
+            if pos >= n {
+                fail ferr.FontError.InvalidCff
+            }
+            let b1 = i32.from(cs[pos])
+            pos = pos + 1usize
+            T2State.push(inout st, f32.from(((i32.from(b0) - 247) * 256) + b1 + 108))?
+            continue
+        }
+        if (b0 >= 251u8) and (b0 <= 254u8) {
+            if pos >= n {
+                fail ferr.FontError.InvalidCff
+            }
+            let b1 = i32.from(cs[pos])
+            pos = pos + 1usize
+            T2State.push(inout st, f32.from((-(i32.from(b0) - 251) * 256) - b1 - 108))?
+            continue
+        }
+        if b0 == 28u8 {
+            if (pos + 2usize) > n {
+                fail ferr.FontError.InvalidCff
+            }
+            let v = bin.read_i16_be(cs, pos)
+            pos = pos + 2usize
+            T2State.push(inout st, f32.from(v))?
+            continue
+        }
+        if b0 == 255u8 {
+            if (pos + 4usize) > n {
+                fail ferr.FontError.InvalidCff
+            }
+            let raw = bin.read_i32_be(cs, pos)
+            pos = pos + 4usize
+            T2State.push(inout st, f32.from(raw) / 65536.0f32)?
+            continue
+        }
+
+        // Subroutines and flow control.
+        if b0 == 10u8 {
+            // callsubr
+            let raw_arg = T2State.pop(inout st)?
+            if (!math.is_finite_f32(raw_arg)) or (raw_arg < -32768.0f32) or (raw_arg > 65535.0f32) {
+                fail ferr.FontError.InvalidCff
+            }
+            let arg = i32.trunc(raw_arg)
+            let idx = arg + CffIndex.subr_bias(in local_subrs)
+            if idx < 0 {
+                fail ferr.FontError.InvalidCff
+            }
+            let sub_cs = CffIndex.get(in local_subrs, cff, u32.trunc(idx))?
+            exec_charstring(cff, sub_cs, in global_subrs, in local_subrs, nominal_w, depth + 1u32, in limits, inout st, inout out)?
+            continue
+        }
+        if b0 == 29u8 {
+            // callgsubr
+            let raw_arg = T2State.pop(inout st)?
+            if (!math.is_finite_f32(raw_arg)) or (raw_arg < -32768.0f32) or (raw_arg > 65535.0f32) {
+                fail ferr.FontError.InvalidCff
+            }
+            let arg = i32.trunc(raw_arg)
+            let idx = arg + CffIndex.subr_bias(in global_subrs)
+            if idx < 0 {
+                fail ferr.FontError.InvalidCff
+            }
+            let sub_cs = CffIndex.get(in global_subrs, cff, u32.trunc(idx))?
+            exec_charstring(cff, sub_cs, in global_subrs, in local_subrs, nominal_w, depth + 1u32, in limits, inout st, inout out)?
+            continue
+        }
+        if b0 == 11u8 {
+            // return
+            return
+        }
+        if b0 == 14u8 {
+            // endchar (reject deprecated 4/5-operand seac accent composition).
+            let base = T2State.consume_width_if_needed(inout st, true, nominal_w)
+            if (st.sp - base) >= 4usize {
+                fail ferr.FontError.UnsupportedFormat
+            }
+            if st.has_move {
+                cty.OutlinePath.close(inout out)
+                st.has_move = false
+            }
+            st.sp = 0usize
+            st.done = true
+            return
+        }
+
+        // Stem hints and hint masks.
+        if (b0 == 1u8) or (b0 == 3u8) or (b0 == 18u8) or (b0 == 23u8) {
+            let base = T2State.consume_width_if_needed(inout st, true, nominal_w)
+            st.num_stems = st.num_stems + ((st.sp - base) / 2usize)
+            st.sp = 0usize
+            continue
+        }
+        if (b0 == 19u8) or (b0 == 20u8) {
+            // hintmask / cntrmask: implicit vstem arguments followed by ceil(num_stems / 8) mask bytes.
+            let base = T2State.consume_width_if_needed(inout st, true, nominal_w)
+            st.num_stems = st.num_stems + ((st.sp - base) / 2usize)
+            st.sp = 0usize
+            let mask_bytes = (st.num_stems + 7usize) / 8usize
+            pos = ferr.check_bounds(n, pos, mask_bytes)?
+            continue
+        }
+
+        // Move operators.
+        if b0 == 21u8 {
+            // rmoveto
+            let base = T2State.consume_width_if_needed(inout st, true, nominal_w)
+            if (st.sp - base) < 2usize {
+                fail ferr.FontError.InvalidCff
+            }
+            let dx = st.stack[base]
+            let dy = st.stack[base + 1usize]
+            T2State.emit_move(inout st, dx, dy, in limits, inout out)?
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 22u8 {
+            // hmoveto
+            let base = T2State.consume_width_if_needed(inout st, false, nominal_w)
+            if (st.sp - base) < 1usize {
+                fail ferr.FontError.InvalidCff
+            }
+            let dx = st.stack[base]
+            T2State.emit_move(inout st, dx, 0.0f32, in limits, inout out)?
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 4u8 {
+            // vmoveto
+            let base = T2State.consume_width_if_needed(inout st, false, nominal_w)
+            if (st.sp - base) < 1usize {
+                fail ferr.FontError.InvalidCff
+            }
+            let dy = st.stack[base]
+            T2State.emit_move(inout st, 0.0f32, dy, in limits, inout out)?
+            st.sp = 0usize
+            continue
+        }
+
+        // Line operators.
+        if b0 == 5u8 {
+            // rlineto
+            var i: usize = 0usize
+            loop {
+                if (i + 2usize) > st.sp {
+                    break
+                }
+                let dx = st.stack[i]
+                let dy = st.stack[i + 1usize]
+                T2State.emit_line(inout st, dx, dy, in limits, inout out)?
+                i = i + 2usize
+            }
+            st.sp = 0usize
+            continue
+        }
+        if (b0 == 6u8) or (b0 == 7u8) {
+            // hlineto / vlineto
+            var horiz = b0 == 6u8
+            for i in 0usize..st.sp {
+                let d = st.stack[i]
+                if horiz {
+                    T2State.emit_line(inout st, d, 0.0f32, in limits, inout out)?
+                } else {
+                    T2State.emit_line(inout st, 0.0f32, d, in limits, inout out)?
+                }
+                horiz = !horiz
+            }
+            st.sp = 0usize
+            continue
+        }
+
+        // Curve operators.
+        if b0 == 8u8 {
+            // rrcurveto
+            var i: usize = 0usize
+            loop {
+                if (i + 6usize) > st.sp {
+                    break
+                }
+                let d0 = st.stack[i]
+                let d1 = st.stack[i + 1usize]
+                let d2 = st.stack[i + 2usize]
+                let d3 = st.stack[i + 3usize]
+                let d4 = st.stack[i + 4usize]
+                let d5 = st.stack[i + 5usize]
+                T2State.emit_curve(inout st, d0, d1, d2, d3, d4, d5, in limits, inout out)?
+                i = i + 6usize
+            }
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 24u8 {
+            // rcurveline
+            if st.sp < 8usize {
+                fail ferr.FontError.InvalidCff
+            }
+            let curves_end = st.sp - 2usize
+            var i: usize = 0usize
+            loop {
+                if (i + 6usize) > curves_end {
+                    break
+                }
+                let d0 = st.stack[i]
+                let d1 = st.stack[i + 1usize]
+                let d2 = st.stack[i + 2usize]
+                let d3 = st.stack[i + 3usize]
+                let d4 = st.stack[i + 4usize]
+                let d5 = st.stack[i + 5usize]
+                T2State.emit_curve(inout st, d0, d1, d2, d3, d4, d5, in limits, inout out)?
+                i = i + 6usize
+            }
+            let lx = st.stack[curves_end]
+            let ly = st.stack[curves_end + 1usize]
+            T2State.emit_line(inout st, lx, ly, in limits, inout out)?
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 25u8 {
+            // rlinecurve
+            if st.sp < 8usize {
+                fail ferr.FontError.InvalidCff
+            }
+            let lines_end = st.sp - 6usize
+            var i: usize = 0usize
+            loop {
+                if (i + 2usize) > lines_end {
+                    break
+                }
+                let lx = st.stack[i]
+                let ly = st.stack[i + 1usize]
+                T2State.emit_line(inout st, lx, ly, in limits, inout out)?
+                i = i + 2usize
+            }
+            let d0 = st.stack[lines_end]
+            let d1 = st.stack[lines_end + 1usize]
+            let d2 = st.stack[lines_end + 2usize]
+            let d3 = st.stack[lines_end + 3usize]
+            let d4 = st.stack[lines_end + 4usize]
+            let d5 = st.stack[lines_end + 5usize]
+            T2State.emit_curve(inout st, d0, d1, d2, d3, d4, d5, in limits, inout out)?
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 27u8 {
+            // hhcurveto
+            var i: usize = 0usize
+            var dy1: f32 = 0.0f32
+            if (st.sp & 3usize) == 1usize {
+                dy1 = st.stack[0usize]
+                i = 1usize
+            }
+            loop {
+                if (i + 4usize) > st.sp {
+                    break
+                }
+                let d0 = st.stack[i]
+                let d1 = st.stack[i + 1usize]
+                let d2 = st.stack[i + 2usize]
+                let d3 = st.stack[i + 3usize]
+                T2State.emit_curve(inout st, d0, dy1, d1, d2, d3, 0.0f32, in limits, inout out)?
+                dy1 = 0.0f32
+                i = i + 4usize
+            }
+            st.sp = 0usize
+            continue
+        }
+        if b0 == 26u8 {
+            // vvcurveto
+            var i: usize = 0usize
+            var dx1: f32 = 0.0f32
+            if (st.sp & 3usize) == 1usize {
+                dx1 = st.stack[0usize]
+                i = 1usize
+            }
+            loop {
+                if (i + 4usize) > st.sp {
+                    break
+                }
+                let d0 = st.stack[i]
+                let d1 = st.stack[i + 1usize]
+                let d2 = st.stack[i + 2usize]
+                let d3 = st.stack[i + 3usize]
+                T2State.emit_curve(inout st, dx1, d0, d1, d2, 0.0f32, d3, in limits, inout out)?
+                dx1 = 0.0f32
+                i = i + 4usize
+            }
+            st.sp = 0usize
+            continue
+        }
+        if (b0 == 31u8) or (b0 == 30u8) {
+            // hvcurveto (31) / vhcurveto (30)
+            var horiz = b0 == 31u8
+            var i: usize = 0usize
+            loop {
+                let rem = st.sp - i
+                if rem < 4usize {
+                    break
+                }
+                let is_last_five = rem == 5usize
+                let d0 = st.stack[i]
+                let d1 = st.stack[i + 1usize]
+                let d2 = st.stack[i + 2usize]
+                let d3 = st.stack[i + 3usize]
+                if horiz {
+                    let dx3 = if is_last_five { st.stack[i + 4usize] } else { 0.0f32 }
+                    T2State.emit_curve(inout st, d0, 0.0f32, d1, d2, dx3, d3, in limits, inout out)?
+                } else {
+                    let dy3 = if is_last_five { st.stack[i + 4usize] } else { 0.0f32 }
+                    T2State.emit_curve(inout st, 0.0f32, d0, d1, d2, d3, dy3, in limits, inout out)?
+                }
+                i = i + (if is_last_five { 5usize } else { 4usize })
+                horiz = !horiz
+            }
+            st.sp = 0usize
+            continue
+        }
+
+        // Two-byte escape operators (12 xx).
+        if b0 == 12u8 {
+            if pos >= n {
+                fail ferr.FontError.InvalidCff
+            }
+            let esc = cs[pos]
+            pos = pos + 1usize
+            if esc == 34u8 {
+                // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6
+                if st.sp < 7usize {
+                    fail ferr.FontError.InvalidCff
+                }
+                let s0 = st.stack[0usize]
+                let s1 = st.stack[1usize]
+                let s2 = st.stack[2usize]
+                let s3 = st.stack[3usize]
+                let s4 = st.stack[4usize]
+                let s5 = st.stack[5usize]
+                let s6 = st.stack[6usize]
+                T2State.emit_curve(inout st, s0, 0.0f32, s1, s2, s3, 0.0f32, in limits, inout out)?
+                T2State.emit_curve(inout st, s4, 0.0f32, s5, -s2, s6, 0.0f32, in limits, inout out)?
+                st.sp = 0usize
+                continue
+            }
+            if esc == 35u8 {
+                // flex: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 dx6 dy6 fd
+                if st.sp < 13usize {
+                    fail ferr.FontError.InvalidCff
+                }
+                let s0 = st.stack[0usize]
+                let s1 = st.stack[1usize]
+                let s2 = st.stack[2usize]
+                let s3 = st.stack[3usize]
+                let s4 = st.stack[4usize]
+                let s5 = st.stack[5usize]
+                let s6 = st.stack[6usize]
+                let s7 = st.stack[7usize]
+                let s8 = st.stack[8usize]
+                let s9 = st.stack[9usize]
+                let s10 = st.stack[10usize]
+                let s11 = st.stack[11usize]
+                T2State.emit_curve(inout st, s0, s1, s2, s3, s4, s5, in limits, inout out)?
+                T2State.emit_curve(inout st, s6, s7, s8, s9, s10, s11, in limits, inout out)?
+                st.sp = 0usize
+                continue
+            }
+            if esc == 36u8 {
+                // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6
+                if st.sp < 9usize {
+                    fail ferr.FontError.InvalidCff
+                }
+                let s0 = st.stack[0usize]
+                let dy1 = st.stack[1usize]
+                let s2 = st.stack[2usize]
+                let dy2 = st.stack[3usize]
+                let s4 = st.stack[4usize]
+                let s5 = st.stack[5usize]
+                let s6 = st.stack[6usize]
+                let dy5 = st.stack[7usize]
+                let s8 = st.stack[8usize]
+                T2State.emit_curve(inout st, s0, dy1, s2, dy2, s4, 0.0f32, in limits, inout out)?
+                T2State.emit_curve(inout st, s5, 0.0f32, s6, dy5, s8, -(dy1 + dy2 + dy5), in limits, inout out)?
+                st.sp = 0usize
+                continue
+            }
+            if esc == 37u8 {
+                // flex1: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6
+                if st.sp < 11usize {
+                    fail ferr.FontError.InvalidCff
+                }
+                let s0 = st.stack[0usize]
+                let s1 = st.stack[1usize]
+                let s2 = st.stack[2usize]
+                let s3 = st.stack[3usize]
+                let s4 = st.stack[4usize]
+                let s5 = st.stack[5usize]
+                let s6 = st.stack[6usize]
+                let s7 = st.stack[7usize]
+                let s8 = st.stack[8usize]
+                let s9 = st.stack[9usize]
+                let s10 = st.stack[10usize]
+                let sum_dx = s0 + s2 + s4 + s6 + s8
+                let sum_dy = s1 + s3 + s5 + s7 + s9
+                let dx6 = if math.abs_f32(sum_dx) > math.abs_f32(sum_dy) { s10 } else { -sum_dx }
+                let dy6 = if math.abs_f32(sum_dx) > math.abs_f32(sum_dy) { -sum_dy } else { s10 }
+                T2State.emit_curve(inout st, s0, s1, s2, s3, s4, s5, in limits, inout out)?
+                T2State.emit_curve(inout st, s6, s7, s8, s9, dx6, dy6, in limits, inout out)?
+                st.sp = 0usize
+                continue
+            }
+            // Arithmetic / conditional Type 2 operators (rare, handle standard subset).
+            if (esc == 9u8) and (st.sp >= 1usize) {
+                st.stack[st.sp - 1usize] = math.abs_f32(st.stack[st.sp - 1usize])
+            } else if (esc == 10u8) and (st.sp >= 2usize) {
+                let b = T2State.pop(inout st)?
+                let a = T2State.pop(inout st)?
+                T2State.push(inout st, a + b)?
+            } else if (esc == 11u8) and (st.sp >= 2usize) {
+                let b = T2State.pop(inout st)?
+                let a = T2State.pop(inout st)?
+                T2State.push(inout st, a - b)?
+            } else if (esc == 12u8) and (st.sp >= 2usize) {
+                let b = T2State.pop(inout st)?
+                let a = T2State.pop(inout st)?
+                T2State.push(inout st, if b != 0.0f32 { a / b } else { 0.0f32 })?
+            } else if (esc == 14u8) and (st.sp >= 1usize) {
+                st.stack[st.sp - 1usize] = -st.stack[st.sp - 1usize]
+            } else if (esc == 24u8) and (st.sp >= 2usize) {
+                let b = T2State.pop(inout st)?
+                let a = T2State.pop(inout st)?
+                T2State.push(inout st, a * b)?
+            } else if (esc == 26u8) and (st.sp >= 1usize) {
+                let a = T2State.pop(inout st)?
+                T2State.push(inout st, if a > 0.0f32 { math.sqrt_f32(a) } else { 0.0f32 })?
+            } else if (esc == 18u8) and (st.sp >= 1usize) {
+                let _ = T2State.pop(inout st)?
+            } else if (esc == 27u8) and (st.sp >= 1usize) {
+                let top = st.stack[st.sp - 1usize]
+                T2State.push(inout st, top)?
+            } else if (esc == 28u8) and (st.sp >= 2usize) {
+                let a = st.stack[st.sp - 1usize]
+                st.stack[st.sp - 1usize] = st.stack[st.sp - 2usize]
+                st.stack[st.sp - 2usize] = a
+            } else {
+                st.sp = 0usize
+            }
+            continue
+        }
+
+        // Unknown 1-byte operator: clear stack safely.
+        st.sp = 0usize
+    }
+}
+
+impl CffFont {
+    pub fn empty() -> Self {
+        Self.{
+            table_offset: 0usize,
+            table_length: 0usize,
+            charstrings: CffIndex.empty(),
+            global_subrs: CffIndex.empty(),
+            default_private: PrivateInfo.empty(),
+            is_cid: false,
+            fd_select_offset: 0usize,
+            fd_privates: Vec.[PrivateInfo].new(),
+        }
+    }
+
+    pub fn glyph_count(in self: Self) -> u32 {
+        self.charstrings.count
+    }
+
+    pub fn extract_outline(
+        in self: Self,
+        font_data: view [u8],
+        gid: cty.GlyphId,
+        in limits: ferr.FontLimits,
+        inout out: cty.OutlinePath,
+    ) needs Alloc fails ferr.FontError {
+        cty.OutlinePath.clear(inout out)
+        let cff = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        if u32.from(gid.id) >= self.charstrings.count {
+            fail ferr.FontError.InvalidGlyphId
+        }
+        let cs = CffIndex.get(in self.charstrings, cff, u32.from(gid.id))?
+        var priv = self.default_private
+        if self.is_cid {
+            match lookup_fd_select(cff, self.fd_select_offset, gid.id) {
+                .Some(fd) => {
+                    if fd < Vec.len(self.fd_privates) {
+                        priv = self.fd_privates[fd]
+                    }
+                },
+                .None => {},
+            }
+        }
+        var st = T2State.new(priv.default_width_x)
+        exec_charstring(
+            cff,
+            cs,
+            in self.global_subrs,
+            in priv.local_subrs,
+            priv.nominal_width_x,
+            0u32,
+            in limits,
+            inout st,
+            inout out,
+        )?
+        if st.has_move {
+            cty.OutlinePath.close(inout out)
+            st.has_move = false
+        }
+    }
+}
+
+// ---- Unit tests for CFF INDEX, DICT, Type 2 CharStrings, hintmask, and subr recursion ----
+
+fn push_u16_be(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+}
+
+fn push_cff_int(inout buf: Vec[u8], v: i32) needs Alloc {
+    if (v >= -107) and (v <= 107) {
+        Vec.push(inout buf, u8.trunc(v + 139))
+    } else if (v >= -32768) and (v <= 32767) {
+        Vec.push(inout buf, 28u8)
+        let u = bitcast.[u16](i16.trunc(v))
+        push_u16_be(inout buf, u)
+    } else {
+        Vec.push(inout buf, 29u8)
+        let u = bitcast.[u32](v)
+        Vec.push(inout buf, u8.trunc((u >> 24u32) & 0xFFu32))
+        Vec.push(inout buf, u8.trunc((u >> 16u32) & 0xFFu32))
+        Vec.push(inout buf, u8.trunc((u >> 8u32) & 0xFFu32))
+        Vec.push(inout buf, u8.trunc(u & 0xFFu32))
+    }
+}
+
+fn write_index_from_slices(inout buf: Vec[u8], slices_lens: view [usize], payload: view [u8]) needs Alloc {
+    let count = Slice.len(slices_lens)
+    push_u16_be(inout buf, u16.trunc(count))
+    if count == 0usize {
+        return
+    }
+    Vec.push(inout buf, 2u8) // 2-byte offsets
+    var off: usize = 1usize
+    push_u16_be(inout buf, u16.trunc(off))
+    for i in 0usize..count {
+        off = off + slices_lens[i]
+        push_u16_be(inout buf, u16.trunc(off))
+    }
+    Vec.extend_from_slice(inout buf, payload)
+}
+
+test "cff charstring curves hintmask global subr and recursion guard" {
+    // Build a valid CFF 1.0 table with:
+    // - 1 global subr (index 0 -> biased arg -107): hlineto(100), vlineto(100), return
+    // - 1 global subr (index 1 -> biased arg -106): calls itself (-106 callgsubr) to test recursion guard
+    // - CharString 0 (.notdef): endchar
+    // - CharString 1: hstem(0, 100), hintmask(0x80), rmoveto(10, 20), callgsubr(-107), hvcurveto(-50, -50, -50, -50), endchar
+    // - CharString 2: calls recursive subr (-106 callgsubr) endchar
+
+    // Global Subr 0: 100 hlineto 100 vlineto return
+    var gs0 = Vec.[u8].new()
+    push_cff_int(inout gs0, 100)
+    Vec.push(inout gs0, 6u8)
+    push_cff_int(inout gs0, 100)
+    Vec.push(inout gs0, 7u8)
+    Vec.push(inout gs0, 11u8)
+
+    // Global Subr 1: -106 callgsubr return
+    var gs1 = Vec.[u8].new()
+    push_cff_int(inout gs1, -106)
+    Vec.push(inout gs1, 29u8)
+    Vec.push(inout gs1, 11u8)
+
+    var gs_payload = Vec.[u8].new()
+    Vec.extend_from_slice(inout gs_payload, Vec.as_slice(gs0))
+    Vec.extend_from_slice(inout gs_payload, Vec.as_slice(gs1))
+    let gs_lens: [usize; 2] = [Vec.len(gs0), Vec.len(gs1)]
+
+    // CharString 0: endchar
+    var cs0 = Vec.[u8].new()
+    Vec.push(inout cs0, 14u8)
+
+    // CharString 1: width=500, hstem(0, 100), hintmask(1 byte 0x80), rmoveto(10, 20), callgsubr(-107), hvcurveto(-50, -50, -50, -50), endchar
+    var cs1 = Vec.[u8].new()
+    push_cff_int(inout cs1, 500)
+    push_cff_int(inout cs1, 0)
+    push_cff_int(inout cs1, 100)
+    Vec.push(inout cs1, 1u8) // hstem (consumes width + 1 stem pair)
+    Vec.push(inout cs1, 19u8) // hintmask
+    Vec.push(inout cs1, 0x80u8) // 1 mask byte for 1 stem
+    push_cff_int(inout cs1, 10)
+    push_cff_int(inout cs1, 20)
+    Vec.push(inout cs1, 21u8) // rmoveto
+    push_cff_int(inout cs1, -107)
+    Vec.push(inout cs1, 29u8) // callgsubr 0
+    push_cff_int(inout cs1, -50)
+    push_cff_int(inout cs1, -50)
+    push_cff_int(inout cs1, -50)
+    push_cff_int(inout cs1, -50)
+    Vec.push(inout cs1, 31u8) // hvcurveto
+    Vec.push(inout cs1, 14u8) // endchar
+
+    // CharString 2: -106 callgsubr endchar
+    var cs2 = Vec.[u8].new()
+    push_cff_int(inout cs2, -106)
+    Vec.push(inout cs2, 29u8)
+    Vec.push(inout cs2, 14u8)
+
+    var cs_payload = Vec.[u8].new()
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs0))
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs1))
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs2))
+    let cs_lens: [usize; 3] = [Vec.len(cs0), Vec.len(cs1), Vec.len(cs2)]
+
+    // Assemble CFF: Header(4) + NameINDEX("T") + TopDICT(patched offset) + StringINDEX(empty) + GlobalSubrINDEX + CharStringsINDEX
+    var prefix = Vec.[u8].new()
+    // Header
+    Vec.push(inout prefix, 1u8)
+    Vec.push(inout prefix, 0u8)
+    Vec.push(inout prefix, 4u8)
+    Vec.push(inout prefix, 2u8)
+    // Name INDEX: "T"
+    let name_bytes: [u8; 1] = [84u8]
+    let name_lens: [usize; 1] = [1usize]
+    write_index_from_slices(inout prefix, Slice.as_view(name_lens), Slice.as_view(name_bytes))
+
+    // Reserve fixed 6-byte Top DICT: 5-byte int (29 + 4 bytes) + op 17
+    var top_dict = Vec.[u8].new()
+    Vec.push(inout top_dict, 29u8)
+    Vec.push(inout top_dict, 0u8)
+    Vec.push(inout top_dict, 0u8)
+    Vec.push(inout top_dict, 0u8)
+    Vec.push(inout top_dict, 0u8)
+    Vec.push(inout top_dict, 17u8)
+
+    let top_lens: [usize; 1] = [Vec.len(top_dict)]
+    let top_idx_start = Vec.len(prefix)
+    write_index_from_slices(inout prefix, Slice.as_view(top_lens), Vec.as_slice(top_dict))
+    let top_payload_off = top_idx_start + 7usize // 2(count) + 1(offSize) + 4(2 offsets)
+
+    // Empty String INDEX
+    push_u16_be(inout prefix, 0u16)
+    // Global Subr INDEX
+    write_index_from_slices(inout prefix, Slice.as_view(gs_lens), Vec.as_slice(gs_payload))
+    // CharStrings INDEX offset
+    let cs_offset = Vec.len(prefix)
+    write_index_from_slices(inout prefix, Slice.as_view(cs_lens), Vec.as_slice(cs_payload))
+
+    // Patch cs_offset into Top DICT 4-byte integer at top_payload_off + 1
+    let off_u32 = u32.trunc(cs_offset)
+    prefix[top_payload_off + 1usize] = u8.trunc((off_u32 >> 24u32) & 0xFFu32)
+    prefix[top_payload_off + 2usize] = u8.trunc((off_u32 >> 16u32) & 0xFFu32)
+    prefix[top_payload_off + 3usize] = u8.trunc((off_u32 >> 8u32) & 0xFFu32)
+    prefix[top_payload_off + 4usize] = u8.trunc(off_u32 & 0xFFu32)
+
+    let rec = sfnt.TableRecord.{
+        tag: sfnt.TAG_CFF,
+        checksum: 0u32,
+        offset: 0usize,
+        length: Vec.len(prefix),
+    }
+    let lim = ferr.FontLimits.default_limits()
+    let cff_font = parse_cff(Vec.as_slice(prefix), in rec, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(CffFont.glyph_count(in cff_font) == 3u32)
+
+    var path = cty.OutlinePath.new()
+    CffFont.extract_outline(in cff_font, Vec.as_slice(prefix), cty.GlyphId.new(1u16), in lim, inout path) catch |_| {
+        assert(false)
+        return
+    }
+    // MoveTo(10,20) + LineTo(110,20) + LineTo(110,120) + CubicTo + Close = 5 commands
+    assert(cty.OutlinePath.len(in path) == 5usize)
+    let bb = cty.OutlinePath.bounds(in path)
+    assert((bb.x_min == 10.0f32) and (bb.x_max == 110.0f32))
+    assert((bb.y_min == 20.0f32) and (bb.y_max == 120.0f32))
+
+    // Recursive subr must trigger RecursionLimitExceeded
+    var rec_path = cty.OutlinePath.new()
+    var hit_rec = false
+    CffFont.extract_outline(in cff_font, Vec.as_slice(prefix), cty.GlyphId.new(2u16), in lim, inout rec_path) catch |e| {
+        hit_rec = ferr.FontError.eq(in e, in ferr.FontError.RecursionLimitExceeded)
+    }
+    assert(hit_rec)
+}
+
+test "cff dag bomb bcd overflow index bounds fdarray cap and seac rejection" {
+    let lim = ferr.FontLimits.default_limits()
+
+    // 1. CffIndex.get rejects non-monotonic / past-end_offset entries [1, 20, 2] inside a larger buffer.
+    var bad_idx = Vec.[u8].new()
+    push_u16_be(inout bad_idx, 2u16) // count = 2
+    Vec.push(inout bad_idx, 1u8) // offSize = 1
+    Vec.push(inout bad_idx, 1u8)
+    Vec.push(inout bad_idx, 20u8)
+    Vec.push(inout bad_idx, 2u8)
+    for _ in 0usize..32usize {
+        Vec.push(inout bad_idx, 0u8)
+    }
+    let idx = parse_index(Vec.as_slice(bad_idx), 0usize) catch |_| {
+        assert(false)
+        return
+    }
+    var hit_idx_err = false
+    let _ = CffIndex.get(in idx, Vec.as_slice(bad_idx), 0u32) catch |e| {
+        hit_idx_err = ferr.FontError.eq(in e, in ferr.FontError.InvalidCff)
+        Slice.sub(Vec.as_slice(bad_idx), 0usize, 0usize)
+    }
+    assert(hit_idx_err)
+
+    // 2. Top DICT with BCD 1E500 (1E 1B 50 0F) must fail with InvalidCff.
+    let bcd_overflow: [u8; 5] = [0x1Eu8, 0x1Bu8, 0x50u8, 0x0Fu8, 17u8]
+    var hit_bcd = false
+    let _ = parse_top_dict(Slice.as_view(bcd_overflow)) catch |e| {
+        hit_bcd = ferr.FontError.eq(in e, in ferr.FontError.InvalidCff)
+        TopDictInfo.{
+            charstrings_offset: 0usize,
+            has_charstrings: false,
+            private_size: 0usize,
+            private_offset: 0usize,
+            has_private: false,
+            is_cid: false,
+            fd_array_offset: 0usize,
+            has_fd_array: false,
+            fd_select_offset: 0usize,
+            has_fd_select: false,
+        }
+    }
+    assert(hit_bcd)
+
+    // 3. 16-level diamond Global Subr DAG (each subr calls next twice, leaf returns) + float overflow callgsubr + seac.
+    var gs_payload = Vec.[u8].new()
+    var gs_lens = Vec.[usize].new()
+    // Subr 0 (leaf): return
+    Vec.push(inout gs_payload, 11u8)
+    Vec.push(inout gs_lens, 1usize)
+    // Subrs 1..=15: call subr (i - 1) twice, then return. (bias = 107)
+    for level in 1..16 {
+        let start = Vec.len(gs_payload)
+        let target_arg = (level - 1) - 107
+        push_cff_int(inout gs_payload, target_arg)
+        Vec.push(inout gs_payload, 29u8)
+        push_cff_int(inout gs_payload, target_arg)
+        Vec.push(inout gs_payload, 29u8)
+        Vec.push(inout gs_payload, 11u8)
+        Vec.push(inout gs_lens, Vec.len(gs_payload) - start)
+    }
+
+    // CharString 0: calls subr 15 (15 - 107 = -92) -> 2^15 = 32768 subr calls -> exceeds MAX_T2_OPS -> LimitExceeded!
+    var cs0 = Vec.[u8].new()
+    push_cff_int(inout cs0, -92)
+    Vec.push(inout cs0, 29u8)
+    Vec.push(inout cs0, 14u8)
+
+    // CharString 1: 30000 dup mul dup mul callgsubr -> 8.1e17 -> InvalidCff!
+    var cs1 = Vec.[u8].new()
+    push_cff_int(inout cs1, 30000)
+    Vec.push(inout cs1, 12u8)
+    Vec.push(inout cs1, 27u8) // dup
+    Vec.push(inout cs1, 12u8)
+    Vec.push(inout cs1, 24u8) // mul (9e8)
+    Vec.push(inout cs1, 12u8)
+    Vec.push(inout cs1, 27u8) // dup
+    Vec.push(inout cs1, 12u8)
+    Vec.push(inout cs1, 24u8) // mul (8.1e17)
+    Vec.push(inout cs1, 29u8) // callgsubr
+    Vec.push(inout cs1, 14u8)
+
+    // CharString 2: deprecated 4-arg seac endchar -> UnsupportedFormat!
+    var cs2 = Vec.[u8].new()
+    push_cff_int(inout cs2, 0)
+    push_cff_int(inout cs2, 0)
+    push_cff_int(inout cs2, 65)
+    push_cff_int(inout cs2, 180)
+    Vec.push(inout cs2, 14u8)
+
+    var cs_payload = Vec.[u8].new()
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs0))
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs1))
+    Vec.extend_from_slice(inout cs_payload, Vec.as_slice(cs2))
+    let cs_lens: [usize; 3] = [Vec.len(cs0), Vec.len(cs1), Vec.len(cs2)]
+
+    var cff_buf = Vec.[u8].new()
+    Vec.push(inout cff_buf, 1u8)
+    Vec.push(inout cff_buf, 0u8)
+    Vec.push(inout cff_buf, 4u8)
+    Vec.push(inout cff_buf, 2u8)
+    let nm: [u8; 1] = [68u8]
+    let nm_lens: [usize; 1] = [1usize]
+    write_index_from_slices(inout cff_buf, Slice.as_view(nm_lens), Slice.as_view(nm))
+
+    var td = Vec.[u8].new()
+    Vec.push(inout td, 29u8)
+    Vec.push(inout td, 0u8)
+    Vec.push(inout td, 0u8)
+    Vec.push(inout td, 0u8)
+    Vec.push(inout td, 0u8)
+    Vec.push(inout td, 17u8)
+    let td_lens: [usize; 1] = [Vec.len(td)]
+    let td_start = Vec.len(cff_buf)
+    write_index_from_slices(inout cff_buf, Slice.as_view(td_lens), Vec.as_slice(td))
+    let td_pay = td_start + 7usize
+
+    push_u16_be(inout cff_buf, 0u16)
+    write_index_from_slices(inout cff_buf, Vec.as_slice(gs_lens), Vec.as_slice(gs_payload))
+    let cs_off = Vec.len(cff_buf)
+    write_index_from_slices(inout cff_buf, Slice.as_view(cs_lens), Vec.as_slice(cs_payload))
+    let off_u = u32.trunc(cs_off)
+    cff_buf[td_pay + 1usize] = u8.trunc((off_u >> 24u32) & 0xFFu32)
+    cff_buf[td_pay + 2usize] = u8.trunc((off_u >> 16u32) & 0xFFu32)
+    cff_buf[td_pay + 3usize] = u8.trunc((off_u >> 8u32) & 0xFFu32)
+    cff_buf[td_pay + 4usize] = u8.trunc(off_u & 0xFFu32)
+
+    let crec = sfnt.TableRecord.{ tag: sfnt.TAG_CFF, checksum: 0u32, offset: 0usize, length: Vec.len(cff_buf) }
+    // Verify FontLimits.max_glyphs rejects charstrings.count == 3 when max_glyphs == 2.
+    let tight_g = ferr.FontLimits.{
+        max_file_bytes: 67108864usize,
+        max_glyphs: 2u32,
+        max_outline_points: 65536usize,
+        max_compound_depth: 32u32,
+        max_cff_subr_depth: 16u32,
+        max_bitmap_bytes: 67108864usize,
+        max_atlas_dim: 8192u32,
+    }
+    var hit_glim = false
+    let _ = parse_cff(Vec.as_slice(cff_buf), in crec, in tight_g) catch |e| {
+        hit_glim = ferr.FontError.eq(in e, in ferr.FontError.LimitExceeded)
+        CffFont.empty()
+    }
+    assert(hit_glim)
+
+    let cf = parse_cff(Vec.as_slice(cff_buf), in crec, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var out_p = cty.OutlinePath.new()
+    var hit_dag = false
+    CffFont.extract_outline(in cf, Vec.as_slice(cff_buf), cty.GlyphId.new(0u16), in lim, inout out_p) catch |e| {
+        hit_dag = ferr.FontError.eq(in e, in ferr.FontError.LimitExceeded)
+    }
+    assert(hit_dag)
+
+    var hit_ovf = false
+    CffFont.extract_outline(in cf, Vec.as_slice(cff_buf), cty.GlyphId.new(1u16), in lim, inout out_p) catch |e| {
+        hit_ovf = ferr.FontError.eq(in e, in ferr.FontError.InvalidCff)
+    }
+    assert(hit_ovf)
+
+    var hit_seac = false
+    CffFont.extract_outline(in cf, Vec.as_slice(cff_buf), cty.GlyphId.new(2u16), in lim, inout out_p) catch |e| {
+        hit_seac = ferr.FontError.eq(in e, in ferr.FontError.UnsupportedFormat)
+    }
+    assert(hit_seac)
+
+    // 4. CID CFF with fd_array.count = 300 (> 256) fails with InvalidCff.
+    var cid_buf = Vec.[u8].new()
+    Vec.push(inout cid_buf, 1u8)
+    Vec.push(inout cid_buf, 0u8)
+    Vec.push(inout cid_buf, 4u8)
+    Vec.push(inout cid_buf, 2u8)
+    write_index_from_slices(inout cid_buf, Slice.as_view(nm_lens), Slice.as_view(nm))
+    // Top DICT: ROS (0 0 0 12 30), CharStrings (29 u32 17), FDArray (29 u32 12 36), FDSelect (29 u32 12 37)
+    var cid_td = Vec.[u8].new()
+    push_cff_int(inout cid_td, 0)
+    push_cff_int(inout cid_td, 0)
+    push_cff_int(inout cid_td, 0)
+    Vec.push(inout cid_td, 12u8)
+    Vec.push(inout cid_td, 30u8) // ROS
+    let cs_patch_rel = Vec.len(cid_td) + 1usize
+    Vec.push(inout cid_td, 29u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 17u8)
+    let fda_patch_rel = Vec.len(cid_td) + 1usize
+    Vec.push(inout cid_td, 29u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 12u8)
+    Vec.push(inout cid_td, 36u8)
+    let fds_patch_rel = Vec.len(cid_td) + 1usize
+    Vec.push(inout cid_td, 29u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 0u8)
+    Vec.push(inout cid_td, 12u8)
+    Vec.push(inout cid_td, 37u8)
+    let cid_td_lens: [usize; 1] = [Vec.len(cid_td)]
+    let cid_td_start = Vec.len(cid_buf)
+    write_index_from_slices(inout cid_buf, Slice.as_view(cid_td_lens), Vec.as_slice(cid_td))
+    let cid_td_pay = cid_td_start + 7usize
+    push_u16_be(inout cid_buf, 0u16) // String INDEX
+    push_u16_be(inout cid_buf, 0u16) // Global Subrs INDEX
+    let cid_cs_off = u32.trunc(Vec.len(cid_buf))
+    let one_cs: [u8; 1] = [14u8]
+    let one_cs_lens: [usize; 1] = [1usize]
+    write_index_from_slices(inout cid_buf, Slice.as_view(one_cs_lens), Slice.as_view(one_cs))
+    let cid_fds_off = u32.trunc(Vec.len(cid_buf))
+    Vec.push(inout cid_buf, 0u8) // FDSelect Format 0
+    Vec.push(inout cid_buf, 0u8)
+    let cid_fda_off = u32.trunc(Vec.len(cid_buf))
+    // FDArray INDEX with 300 empty items
+    push_u16_be(inout cid_buf, 300u16)
+    Vec.push(inout cid_buf, 1u8)
+    for _ in 0usize..301usize {
+        Vec.push(inout cid_buf, 1u8)
+    }
+    // Patch offsets
+    cid_buf[cid_td_pay + cs_patch_rel] = u8.trunc((cid_cs_off >> 24u32) & 0xFFu32)
+    cid_buf[cid_td_pay + cs_patch_rel + 1usize] = u8.trunc((cid_cs_off >> 16u32) & 0xFFu32)
+    cid_buf[cid_td_pay + cs_patch_rel + 2usize] = u8.trunc((cid_cs_off >> 8u32) & 0xFFu32)
+    cid_buf[cid_td_pay + cs_patch_rel + 3usize] = u8.trunc(cid_cs_off & 0xFFu32)
+    cid_buf[cid_td_pay + fda_patch_rel] = u8.trunc((cid_fda_off >> 24u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fda_patch_rel + 1usize] = u8.trunc((cid_fda_off >> 16u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fda_patch_rel + 2usize] = u8.trunc((cid_fda_off >> 8u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fda_patch_rel + 3usize] = u8.trunc(cid_fda_off & 0xFFu32)
+    cid_buf[cid_td_pay + fds_patch_rel] = u8.trunc((cid_fds_off >> 24u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fds_patch_rel + 1usize] = u8.trunc((cid_fds_off >> 16u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fds_patch_rel + 2usize] = u8.trunc((cid_fds_off >> 8u32) & 0xFFu32)
+    cid_buf[cid_td_pay + fds_patch_rel + 3usize] = u8.trunc(cid_fds_off & 0xFFu32)
+    let cid_rec = sfnt.TableRecord.{ tag: sfnt.TAG_CFF, checksum: 0u32, offset: 0usize, length: Vec.len(cid_buf) }
+    var hit_fda = false
+    let _ = parse_cff(Vec.as_slice(cid_buf), in cid_rec, in lim) catch |e| {
+        hit_fda = ferr.FontError.eq(in e, in ferr.FontError.InvalidCff)
+        CffFont.empty()
+    }
+    assert(hit_fda)
+}

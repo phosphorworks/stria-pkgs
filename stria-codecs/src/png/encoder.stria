@@ -1,0 +1,560 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// W3C PNG Third Edition and APNG encoder with adaptive scanline filtering.
+
+module png/encoder
+
+import core/error as cerr
+import core/media as media
+import png/decoder as dec
+import png/filter as flt
+import png/types as pt
+import std/compress/deflate as deflate
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+
+pub struct PngEncodeOptions {
+    color_type: pt.PngColorType,
+    bit_depth: u8,
+    filter_strategy: pt.PngFilterStrategy,
+    compression_level: u8,
+    srgb_intent: Option[u8],
+    cicp: Option[pt.PngCicp],
+    phys: Option[pt.PngPhys],
+    palette: Vec[u8],
+    palette_alpha: Vec[u8],
+    texts: Vec[pt.PngTextChunk],
+}
+
+impl PngEncodeOptions {
+    pub fn rgba8() -> PngEncodeOptions needs Alloc {
+        PngEncodeOptions.{
+            color_type: pt.PngColorType.Rgba,
+            bit_depth: 8u8,
+            filter_strategy: pt.PngFilterStrategy.Adaptive,
+            compression_level: 6u8,
+            srgb_intent: Option.[u8].None,
+            cicp: Option.[pt.PngCicp].None,
+            phys: Option.[pt.PngPhys].None,
+            palette: Vec.[u8].new(),
+            palette_alpha: Vec.[u8].new(),
+            texts: Vec.[pt.PngTextChunk].new(),
+        }
+    }
+
+    pub fn rgb8() -> PngEncodeOptions needs Alloc {
+        var o = PngEncodeOptions.rgba8()
+        o.color_type = pt.PngColorType.Rgb
+        o
+    }
+
+    pub fn gray8() -> PngEncodeOptions needs Alloc {
+        var o = PngEncodeOptions.rgba8()
+        o.color_type = pt.PngColorType.Grayscale
+        o
+    }
+
+    pub fn rgba16() -> PngEncodeOptions needs Alloc {
+        var o = PngEncodeOptions.rgba8()
+        o.bit_depth = 16u8
+        o
+    }
+}
+
+fn push_u32_be(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+}
+
+fn push_u16_be(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+}
+
+fn write_chunk(inout out: Vec[u8], tag: [u8; 4], payload: view [u8]) needs Alloc fails cerr.CodecError {
+    let plen = Slice.len(payload)
+    if u64.from(plen) > 0x7FFF_FFFFu64 {
+        fail cerr.CodecError.LimitExceeded
+    }
+    push_u32_be(inout out, u32.trunc(plen))
+    let crc_start = Vec.len(out)
+    Vec.push(inout out, tag[0])
+    Vec.push(inout out, tag[1])
+    Vec.push(inout out, tag[2])
+    Vec.push(inout out, tag[3])
+    Vec.extend_from_slice(inout out, payload)
+    let crc = crc32.ieee(Slice.sub(Vec.as_slice(out), crc_start, Vec.len(out)))
+    push_u32_be(inout out, crc)
+}
+
+fn write_ihdr_chunk(inout out: Vec[u8], width: u32, height: u32, bit_depth: u8, in color_type: pt.PngColorType) needs Alloc fails cerr.CodecError {
+    var payload = Vec.[u8].with_capacity(13usize)
+    push_u32_be(inout payload, width)
+    push_u32_be(inout payload, height)
+    Vec.push(inout payload, bit_depth)
+    Vec.push(inout payload, pt.PngColorType.to_u8(in color_type))
+    Vec.push(inout payload, 0u8)
+    Vec.push(inout payload, 0u8)
+    Vec.push(inout payload, 0u8)
+    write_chunk(inout out, [73u8, 72u8, 68u8, 82u8], Vec.as_slice(payload))?
+}
+
+fn compress_image_rows(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    raw_pixels: view [u8],
+    strategy: pt.PngFilterStrategy,
+    level: u8,
+) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    if (w == 0u32) or (h == 0u32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let row_bytes = pt.PngHeader.row_bytes_for_width(in hdr, w)
+    let raw_len = Slice.len(raw_pixels)
+    let hu = usize.from(h)
+    if ((raw_len % hu) != 0usize) or ((raw_len / hu) != row_bytes) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let bpp = pt.PngHeader.filter_bpp(in hdr)
+    var filtered = Vec.[u8].with_capacity((row_bytes + 1usize) * hu)
+    var scratch_a = Vec.[u8].new()
+    var scratch_b = Vec.[u8].new()
+    let empty = Slice.sub(raw_pixels, 0usize, 0usize)
+
+    for y in 0usize..hu {
+        let cur = Slice.sub(raw_pixels, y * row_bytes, (y + 1usize) * row_bytes)
+        if y == 0usize {
+            flt.encode_scanline(strategy, cur, empty, false, bpp, inout scratch_a, inout scratch_b, inout filtered)
+        } else {
+            let prev = Slice.sub(raw_pixels, (y - 1usize) * row_bytes, y * row_bytes)
+            flt.encode_scanline(strategy, cur, prev, true, bpp, inout scratch_a, inout scratch_b, inout filtered)
+        }
+    }
+
+    let eff_level: u8 = if level > 9u8 { 9u8 } else { level }
+    let compressed = deflate.zlib_compress_level(Vec.as_slice(filtered), eff_level) catch |_| {
+        fail cerr.CodecError.CompressionError
+    }
+    compressed
+}
+
+fn push_png_sig(inout out: Vec[u8]) needs Alloc {
+    for i in 0usize..8usize {
+        Vec.push(inout out, pt.PNG_SIGNATURE[i])
+    }
+}
+
+fn write_metadata_chunks(inout out: Vec[u8], in opts: PngEncodeOptions, in color_type: pt.PngColorType) needs Alloc fails cerr.CodecError {
+    match opts.cicp {
+        .Some(c) => {
+            if (c.matrix_coefficients != 0u8) or (c.video_full_range_flag > 1u8) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            var buf = Vec.[u8].with_capacity(4usize)
+            Vec.push(inout buf, c.color_primaries)
+            Vec.push(inout buf, c.transfer_function)
+            Vec.push(inout buf, c.matrix_coefficients)
+            Vec.push(inout buf, c.video_full_range_flag)
+            write_chunk(inout out, [99u8, 73u8, 67u8, 80u8], Vec.as_slice(buf))?
+        }
+        .None => {}
+    }
+    match opts.srgb_intent {
+        .Some(intent) => {
+            if intent > 3u8 {
+                fail cerr.CodecError.InvalidChunk
+            }
+            var buf = Vec.[u8].with_capacity(1usize)
+            Vec.push(inout buf, intent)
+            write_chunk(inout out, [115u8, 82u8, 71u8, 66u8], Vec.as_slice(buf))?
+        }
+        .None => {}
+    }
+    match opts.phys {
+        .Some(p) => {
+            if p.unit_specifier > 1u8 {
+                fail cerr.CodecError.InvalidChunk
+            }
+            var buf = Vec.[u8].with_capacity(9usize)
+            push_u32_be(inout buf, p.pixels_per_unit_x)
+            push_u32_be(inout buf, p.pixels_per_unit_y)
+            Vec.push(inout buf, p.unit_specifier)
+            write_chunk(inout out, [112u8, 72u8, 89u8, 115u8], Vec.as_slice(buf))?
+        }
+        .None => {}
+    }
+    if Vec.len(opts.palette) > 0usize {
+        match color_type {
+            .Grayscale => { fail cerr.CodecError.InvalidChunk }
+            .GrayscaleAlpha => { fail cerr.CodecError.InvalidChunk }
+            _ => {}
+        }
+        let plen = Vec.len(opts.palette)
+        if (plen > 768usize) or ((plen % 3usize) != 0usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        write_chunk(inout out, [80u8, 76u8, 84u8, 69u8], Vec.as_slice(opts.palette))?
+    }
+    if Vec.len(opts.palette_alpha) > 0usize {
+        match color_type {
+            .Rgba => { fail cerr.CodecError.InvalidChunk }
+            .GrayscaleAlpha => { fail cerr.CodecError.InvalidChunk }
+            .Grayscale => {
+                if Vec.len(opts.palette_alpha) != 2usize {
+                    fail cerr.CodecError.InvalidChunk
+                }
+            }
+            .Rgb => {
+                if Vec.len(opts.palette_alpha) != 6usize {
+                    fail cerr.CodecError.InvalidChunk
+                }
+            }
+            .Indexed => {
+                if Vec.len(opts.palette_alpha) > (Vec.len(opts.palette) / 3usize) {
+                    fail cerr.CodecError.InvalidChunk
+                }
+            }
+        }
+        write_chunk(inout out, [116u8, 82u8, 78u8, 83u8], Vec.as_slice(opts.palette_alpha))?
+    }
+    for i in 0usize..Vec.len(opts.texts) {
+        let kw = String.as_str(opts.texts[i].keyword)
+        let kw_len = Slice.len(kw)
+        if (kw_len == 0usize) or (kw_len > 79usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        for k in 0usize..kw_len {
+            if kw[k] == 0u8 {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        let txt = String.as_str(opts.texts[i].text)
+        var buf = Vec.[u8].with_capacity(kw_len + 1usize + Slice.len(txt))
+        Vec.extend_from_slice(inout buf, kw)
+        Vec.push(inout buf, 0u8)
+        Vec.extend_from_slice(inout buf, txt)
+        write_chunk(inout out, [116u8, 69u8, 88u8, 116u8], Vec.as_slice(buf))?
+    }
+}
+
+// Encodes raw pixels matching opts.color_type and opts.bit_depth into a valid PNG byte stream.
+pub fn encode_png(
+    width: u32,
+    height: u32,
+    raw_pixels: view [u8],
+    in opts: PngEncodeOptions,
+) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    if (width == 0u32) or (height == 0u32) or (width > 0x7FFF_FFFFu32) or (height > 0x7FFF_FFFFu32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    if !pt.PngColorType.is_valid_bit_depth(in opts.color_type, opts.bit_depth) {
+        fail cerr.CodecError.UnsupportedBitDepth
+    }
+    match opts.color_type {
+        .Indexed => {
+            let plen = Vec.len(opts.palette)
+            let max_entries = 1usize << usize.from(opts.bit_depth)
+            if (plen == 0usize) or (plen > (max_entries * 3usize)) or ((plen % 3usize) != 0usize) {
+                fail cerr.CodecError.InvalidHeader
+            }
+        }
+        _ => {}
+    }
+
+    let hdr = pt.PngHeader.{
+        width: width,
+        height: height,
+        bit_depth: opts.bit_depth,
+        color_type: opts.color_type,
+        interlace: pt.PngInterlaceMethod.None,
+    }
+    let compressed = compress_image_rows(in hdr, width, height, raw_pixels, opts.filter_strategy, opts.compression_level)?
+
+    var out = Vec.[u8].with_capacity(Vec.len(compressed) + 128usize)
+    push_png_sig(inout out)
+    write_ihdr_chunk(inout out, width, height, opts.bit_depth, in opts.color_type)?
+    write_metadata_chunks(inout out, in opts, in opts.color_type)?
+    write_chunk(inout out, [73u8, 68u8, 65u8, 84u8], Vec.as_slice(compressed))?
+    write_chunk(inout out, [73u8, 69u8, 78u8, 68u8], "")?
+    out
+}
+
+pub fn encode_png_rgba8(width: u32, height: u32, pixels: view [u8]) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let opts = PngEncodeOptions.rgba8()
+    encode_png(width, height, pixels, in opts)?
+}
+
+pub fn encode_png_rgb8(width: u32, height: u32, pixels: view [u8]) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let opts = PngEncodeOptions.rgb8()
+    encode_png(width, height, pixels, in opts)?
+}
+
+pub fn encode_png_gray8(width: u32, height: u32, pixels: view [u8]) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let opts = PngEncodeOptions.gray8()
+    encode_png(width, height, pixels, in opts)?
+}
+
+pub fn encode_png_rgba16(in img: media.ImageRgba16) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let count = Vec.len(img.pixels)
+    var be_bytes = Vec.[u8].with_capacity(count * 2usize)
+    let src = Vec.as_slice(img.pixels)
+    for i in 0usize..count {
+        push_u16_be(inout be_bytes, src[i])
+    }
+    let opts = PngEncodeOptions.rgba16()
+    encode_png(img.width, img.height, Vec.as_slice(be_bytes), in opts)?
+}
+
+// Encodes a multi-frame RGBA8 APNG stream.
+pub fn encode_apng(
+    width: u32,
+    height: u32,
+    num_plays: u32,
+    in frames: Vec[pt.ApngEncodeFrame],
+    in opts: PngEncodeOptions,
+) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let nf = Vec.len(frames)
+    if (width == 0u32) or (height == 0u32) or (width > 0x7FFF_FFFFu32) or (height > 0x7FFF_FFFFu32) or (nf == 0usize) or (u64.from(nf) > 0x7FFF_FFFFu64) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    if (frames[0usize].width != width) or (frames[0usize].height != height) or (frames[0usize].x_offset != 0u32) or (frames[0usize].y_offset != 0u32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+
+    let hdr = pt.PngHeader.{
+        width: width,
+        height: height,
+        bit_depth: 8u8,
+        color_type: pt.PngColorType.Rgba,
+        interlace: pt.PngInterlaceMethod.None,
+    }
+
+    var out = Vec.[u8].new()
+    push_png_sig(inout out)
+    write_ihdr_chunk(inout out, width, height, 8u8, in pt.PngColorType.Rgba)?
+
+    // acTL
+    var actl = Vec.[u8].with_capacity(8usize)
+    push_u32_be(inout actl, u32.trunc(nf))
+    push_u32_be(inout actl, num_plays)
+    write_chunk(inout out, [97u8, 99u8, 84u8, 76u8], Vec.as_slice(actl))?
+
+    write_metadata_chunks(inout out, in opts, in pt.PngColorType.Rgba)?
+
+    var seq: u32 = 0u32
+    for i in 0usize..nf {
+        let fw = frames[i].width
+        let fh = frames[i].height
+        let fx = frames[i].x_offset
+        let fy = frames[i].y_offset
+        if (fw == 0u32) or (fh == 0u32) or ((u64.from(fx) + u64.from(fw)) > u64.from(width)) or ((u64.from(fy) + u64.from(fh)) > u64.from(height)) {
+            fail cerr.CodecError.InvalidDimensions
+        }
+
+        // fcTL
+        var fctl = Vec.[u8].with_capacity(26usize)
+        push_u32_be(inout fctl, seq)
+        seq = seq + 1u32
+        push_u32_be(inout fctl, fw)
+        push_u32_be(inout fctl, fh)
+        push_u32_be(inout fctl, fx)
+        push_u32_be(inout fctl, fy)
+        push_u16_be(inout fctl, frames[i].delay_num)
+        push_u16_be(inout fctl, frames[i].delay_den)
+        Vec.push(inout fctl, pt.ApngDisposeOp.to_u8(in frames[i].dispose_op))
+        Vec.push(inout fctl, pt.ApngBlendOp.to_u8(in frames[i].blend_op))
+        write_chunk(inout out, [102u8, 99u8, 84u8, 76u8], Vec.as_slice(fctl))?
+
+        let comp = compress_image_rows(in hdr, fw, fh, Vec.as_slice(frames[i].rgba_pixels), opts.filter_strategy, opts.compression_level)?
+        if i == 0usize {
+            write_chunk(inout out, [73u8, 68u8, 65u8, 84u8], Vec.as_slice(comp))?
+        } else {
+            var fdat = Vec.[u8].with_capacity(4usize + Vec.len(comp))
+            push_u32_be(inout fdat, seq)
+            seq = seq + 1u32
+            Vec.extend_from_slice(inout fdat, Vec.as_slice(comp))
+            write_chunk(inout out, [102u8, 100u8, 65u8, 84u8], Vec.as_slice(fdat))?
+        }
+    }
+
+    write_chunk(inout out, [73u8, 69u8, 78u8, 68u8], "")?
+    out
+}
+
+test "png encode decode round trip rgba8 rgb8 gray8 rgba16 indexed metadata and apng" {
+    // 1. RGBA8 gradient with metadata chunks (cICP, sRGB, pHYs, tEXt).
+    let w: u32 = 17u32
+    let h: u32 = 13u32
+    var rgba = Vec.[u8].with_capacity(usize.from(w) * usize.from(h) * 4usize)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            Vec.push(inout rgba, u8.trunc((x * 15u32) & 255u32))
+            Vec.push(inout rgba, u8.trunc((y * 19u32) & 255u32))
+            Vec.push(inout rgba, u8.trunc(((x + y) * 7u32) & 255u32))
+            Vec.push(inout rgba, u8.trunc(128u32 + ((x * 5u32) & 127u32)))
+        }
+    }
+    var opts = PngEncodeOptions.rgba8()
+    opts.srgb_intent = Option.[u8].Some(0u8)
+    opts.cicp = Option.[pt.PngCicp].Some(pt.PngCicp.{
+        color_primaries: 9u8,
+        transfer_function: 16u8,
+        matrix_coefficients: 0u8,
+        video_full_range_flag: 1u8,
+    })
+    opts.phys = Option.[pt.PngPhys].Some(pt.PngPhys.{
+        pixels_per_unit_x: 3780u32,
+        pixels_per_unit_y: 3780u32,
+        unit_specifier: 1u8,
+    })
+    Vec.push(inout opts.texts, pt.PngTextChunk.{
+        keyword: String.from_str("Author"),
+        text: String.from_str("stria_codecs"),
+        compressed: false,
+        language_tag: String.new(),
+        translated_keyword: String.new(),
+    })
+
+    let encoded = encode_png(w, h, Vec.as_slice(rgba), in opts) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let decoded = dec.decode_png(Vec.as_slice(encoded)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((decoded.header.width == w) and (decoded.header.height == h))
+    assert(Vec.as_slice(decoded.raw_pixels) == Vec.as_slice(rgba))
+    assert(match decoded.metadata.cicp {
+        .Some(c) => (c.color_primaries == 9u8) and (c.transfer_function == 16u8) and (c.video_full_range_flag == 1u8),
+        .None => false,
+    })
+    assert(Vec.len(decoded.metadata.texts) == 1usize)
+    assert(String.as_str(decoded.metadata.texts[0usize].text) == "stria_codecs")
+
+    // 2. Indexed + tRNS round trip.
+    var iopts = PngEncodeOptions.rgba8()
+    iopts.color_type = pt.PngColorType.Indexed
+    iopts.bit_depth = 8u8
+    let pal_arr: [u8; 9] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    for i in 0usize..9usize {
+        Vec.push(inout iopts.palette, pal_arr[i])
+    }
+    Vec.push(inout iopts.palette_alpha, 0u8)
+    Vec.push(inout iopts.palette_alpha, 128u8)
+    var idx_px = Vec.[u8].new()
+    Vec.push(inout idx_px, 0u8)
+    Vec.push(inout idx_px, 1u8)
+    Vec.push(inout idx_px, 2u8)
+    Vec.push(inout idx_px, 1u8)
+    let idx_png = encode_png(2u32, 2u32, Vec.as_slice(idx_px), in iopts) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let idx_rgba = dec.decode_png_rgba8(Vec.as_slice(idx_png)) catch |_| {
+        assert(false)
+        return
+    }
+    let p0 = media.ImageRgba8.get_pixel(in idx_rgba, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    let p1 = media.ImageRgba8.get_pixel(in idx_rgba, 1u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    let p2 = media.ImageRgba8.get_pixel(in idx_rgba, 0u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((p0[0] == 255u8) and (p0[3] == 0u8))
+    assert((p1[1] == 255u8) and (p1[3] == 128u8))
+    assert((p2[2] == 255u8) and (p2[3] == 255u8))
+
+    // 3. RGBA16 round trip.
+    var img16 = media.ImageRgba16.new(2u32, 2u32) catch |_| {
+        assert(false)
+        return
+    }
+    var p16 = Vec.as_mut_slice(inout img16.pixels)
+    p16[0] = 0x1234u16
+    p16[1] = 0x5678u16
+    p16[2] = 0x9ABCu16
+    p16[3] = 0xFFFFu16
+    let enc16 = encode_png_rgba16(in img16) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let dec16 = dec.decode_png_rgba16(Vec.as_slice(enc16)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((dec16.pixels[0] == 0x1234u16) and (dec16.pixels[1] == 0x5678u16) and (dec16.pixels[2] == 0x9ABCu16))
+
+    // 4. APNG 2-frame compositing with Source and Over.
+    var f0_px = Vec.[u8].new()
+    Vec.resize(inout f0_px, 16usize, 0u8)
+    for i in 0usize..4usize {
+        var s = Vec.as_mut_slice(inout f0_px)
+        s[i * 4usize] = 200u8
+        s[(i * 4usize) + 3usize] = 255u8
+    }
+    var f1_px = Vec.[u8].new()
+    Vec.push(inout f1_px, 0u8)
+    Vec.push(inout f1_px, 0u8)
+    Vec.push(inout f1_px, 200u8)
+    Vec.push(inout f1_px, 255u8)
+    var aframes = Vec.[pt.ApngEncodeFrame].new()
+    Vec.push(inout aframes, pt.ApngEncodeFrame.{
+        width: 2u32,
+        height: 2u32,
+        x_offset: 0u32,
+        y_offset: 0u32,
+        delay_num: 1u16,
+        delay_den: 10u16,
+        dispose_op: pt.ApngDisposeOp.None,
+        blend_op: pt.ApngBlendOp.Source,
+        rgba_pixels: move f0_px,
+    })
+    Vec.push(inout aframes, pt.ApngEncodeFrame.{
+        width: 1u32,
+        height: 1u32,
+        x_offset: 1u32,
+        y_offset: 1u32,
+        delay_num: 1u16,
+        delay_den: 10u16,
+        dispose_op: pt.ApngDisposeOp.Background,
+        blend_op: pt.ApngBlendOp.Over,
+        rgba_pixels: move f1_px,
+    })
+    let aopts = PngEncodeOptions.rgba8()
+    let apng_bytes = encode_apng(2u32, 2u32, 0u32, in aframes, in aopts) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let anim = dec.decode_apng(Vec.as_slice(apng_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(anim.frames) == 2usize)
+    let af0 = media.ImageRgba8.get_pixel(in anim.frames[0usize].image, 1u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    let af1 = media.ImageRgba8.get_pixel(in anim.frames[1usize].image, 1u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    let af1_tl = media.ImageRgba8.get_pixel(in anim.frames[1usize].image, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((af0[0] == 200u8) and (af0[2] == 0u8))
+    assert((af1[0] == 0u8) and (af1[2] == 200u8))
+    assert((af1_tl[0] == 200u8) and (af1_tl[3] == 255u8))
+
+    // 5. Corrupt CRC rejection (flip a payload byte inside IHDR at offset 16).
+    var bad = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad, Vec.as_slice(encoded))
+    var bad_s = Vec.as_mut_slice(inout bad)
+    bad_s[16usize] = bad_s[16usize] ^ 0xFFu8
+    var crc_err = false
+    let _ = dec.decode_png(Vec.as_slice(bad)) catch |e| {
+        crc_err = cerr.CodecError.eq(in e, in cerr.CodecError.ChecksumMismatch)
+        pt.PngImage.{
+            header: decoded.header,
+            palette: Vec.[u8].new(),
+            has_trns: false,
+            trns: pt.PngTrns.empty(),
+            metadata: pt.PngMetadata.empty(),
+            raw_pixels: Vec.[u8].new(),
+        }
+    }
+    assert(crc_err)
+}

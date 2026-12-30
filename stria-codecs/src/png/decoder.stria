@@ -1,0 +1,1912 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full W3C PNG Third Edition (ISO/IEC 15948:2025) and APNG decoder.
+
+module png/decoder
+
+import core/error as cerr
+import core/media as media
+import png/filter as flt
+import png/types as pt
+import std/compress/deflate as deflate
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+
+const ADAM7_X0: [u32; 7] = [0u32, 4u32, 0u32, 2u32, 0u32, 1u32, 0u32]
+const ADAM7_Y0: [u32; 7] = [0u32, 0u32, 4u32, 0u32, 2u32, 0u32, 1u32]
+const ADAM7_DX: [u32; 7] = [8u32, 8u32, 4u32, 4u32, 2u32, 2u32, 1u32]
+const ADAM7_DY: [u32; 7] = [8u32, 8u32, 8u32, 4u32, 4u32, 2u32, 2u32]
+
+fn fourcc_eq(data: view [u8], off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    (data[off] == a) and (data[off + 1usize] == b) and (data[off + 2usize] == c) and (data[off + 3usize] == d)
+}
+
+fn is_ascii_letter(b: u8) -> bool {
+    ((b >= 65u8) and (b <= 90u8)) or ((b >= 97u8) and (b <= 122u8))
+}
+
+fn is_critical_chunk(first_byte: u8) -> bool {
+    (first_byte & 32u8) == 0u8
+}
+
+fn check_signature(data: view [u8]) fails cerr.CodecError {
+    if Slice.len(data) < 8usize {
+        fail cerr.CodecError.InvalidSignature
+    }
+    for i in 0usize..8usize {
+        if data[i] != pt.PNG_SIGNATURE[i] {
+            fail cerr.CodecError.InvalidSignature
+        }
+    }
+}
+
+fn parse_ihdr(chunk: view [u8]) -> pt.PngHeader fails cerr.CodecError {
+    if Slice.len(chunk) != 13usize {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let width = bin.read_u32_be(chunk, 0usize)
+    let height = bin.read_u32_be(chunk, 4usize)
+    if (width == 0u32) or (height == 0u32) or (width > 0x7FFF_FFFFu32) or (height > 0x7FFF_FFFFu32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let bit_depth = chunk[8usize]
+    let color_type = pt.PngColorType.from_u8(chunk[9usize])?
+    if !pt.PngColorType.is_valid_bit_depth(in color_type, bit_depth) {
+        fail cerr.CodecError.UnsupportedBitDepth
+    }
+    if (chunk[10usize] != 0u8) or (chunk[11usize] != 0u8) {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    let interlace = pt.PngInterlaceMethod.from_u8(chunk[12usize])?
+    pt.PngHeader.{
+        width: width,
+        height: height,
+        bit_depth: bit_depth,
+        color_type: color_type,
+        interlace: interlace,
+    }
+}
+
+fn checked_mul_u64(a: u64, b: u64) -> u64 fails cerr.CodecError {
+    if (a == 0u64) or (b == 0u64) {
+        return 0u64
+    }
+    if a > (0xFFFF_FFFF_FFFF_FFFFu64 / b) {
+        fail cerr.CodecError.LimitExceeded
+    }
+    a * b
+}
+
+fn checked_add_u64(a: u64, b: u64) -> u64 fails cerr.CodecError {
+    if a > (0xFFFF_FFFF_FFFF_FFFFu64 - b) {
+        fail cerr.CodecError.LimitExceeded
+    }
+    a + b
+}
+
+fn compute_expected_inflated_size(in hdr: pt.PngHeader, w: u32, h: u32) -> u64 fails cerr.CodecError {
+    match hdr.interlace {
+        .None => {
+            let row = u64.from(pt.PngHeader.row_bytes_for_width(in hdr, w))
+            let row_plus = checked_add_u64(row, 1u64)?
+            checked_mul_u64(row_plus, u64.from(h))?
+        }
+        .Adam7 => {
+            var total: u64 = 0u64
+            for pass in 0usize..7usize {
+                if (w > ADAM7_X0[pass]) and (h > ADAM7_Y0[pass]) {
+                    let pw = ((w - 1u32 - ADAM7_X0[pass]) / ADAM7_DX[pass]) + 1u32
+                    let ph = ((h - 1u32 - ADAM7_Y0[pass]) / ADAM7_DY[pass]) + 1u32
+                    let row = u64.from(pt.PngHeader.row_bytes_for_width(in hdr, pw))
+                    let row_plus = checked_add_u64(row, 1u64)?
+                    let pass_bytes = checked_mul_u64(row_plus, u64.from(ph))?
+                    total = checked_add_u64(total, pass_bytes)?
+                }
+            }
+            total
+        }
+    }
+}
+
+fn scale_subbyte_to_u8(val: u8, bit_depth: u8) -> u8 {
+    if bit_depth == 1u8 {
+        if val != 0u8 { 255u8 } else { 0u8 }
+    } else if bit_depth == 2u8 {
+        val * 85u8
+    } else if bit_depth == 4u8 {
+        val * 17u8
+    } else {
+        val
+    }
+}
+
+fn scale_subbyte_to_u16(val: u8, bit_depth: u8) -> u16 {
+    let b8 = scale_subbyte_to_u8(val, bit_depth)
+    (u16.from(b8) << 8u16) | u16.from(b8)
+}
+
+fn extract_subbyte_sample(row: view [u8], x: usize, bit_depth: u8) -> u8 {
+    let bd = usize.from(bit_depth)
+    let bit_pos = x * bd
+    let byte_idx = bit_pos >> 3usize
+    let shift = 8usize - bd - (bit_pos & 7usize)
+    let mask = u8.trunc((1usize << bd) - 1usize)
+    (row[byte_idx] >> u8.trunc(shift)) & mask
+}
+
+fn put_subbyte_sample(inout row: view mut [u8], x: usize, bit_depth: u8, val: u8) {
+    let bd = usize.from(bit_depth)
+    let bit_pos = x * bd
+    let byte_idx = bit_pos >> 3usize
+    let shift = 8usize - bd - (bit_pos & 7usize)
+    let mask = u8.trunc(((1usize << bd) - 1usize) << shift)
+    let cleared = row[byte_idx] & (~mask)
+    row[byte_idx] = cleared | ((val << u8.trunc(shift)) & mask)
+}
+
+// Decompresses and unfilters a PNG image stream (non-interlaced or Adam7) into packed native rows.
+fn decode_image_data(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    compressed: view [u8],
+    in limits: cerr.DecodeLimits,
+) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let expected_u64 = compute_expected_inflated_size(in hdr, w, h)?
+    let expected = cerr.DecodeLimits.validate_bytes(in limits, expected_u64)?
+    let inflated = deflate.zlib_decompress_limited(compressed, expected) catch |_| {
+        fail cerr.CodecError.CompressionError
+    }
+    if Vec.len(inflated) != expected {
+        fail cerr.CodecError.InvalidData
+    }
+
+    let row_bytes = pt.PngHeader.row_bytes_for_width(in hdr, w)
+    let raw_size_u64 = u64.from(row_bytes) * u64.from(h)
+    let raw_size = cerr.DecodeLimits.validate_bytes(in limits, raw_size_u64)?
+    var out = Vec.[u8].new()
+    Vec.resize(inout out, raw_size, 0u8)
+
+    let bpp = pt.PngHeader.filter_bpp(in hdr)
+    let src = Vec.as_slice(inflated)
+
+    match hdr.interlace {
+        .None => {
+            var prev_row = Vec.[u8].new()
+            Vec.resize(inout prev_row, row_bytes, 0u8)
+            let stride = row_bytes + 1usize
+            for y in 0usize..usize.from(h) {
+                let s_off = y * stride
+                let ftype = src[s_off]
+                let d_off = y * row_bytes
+                var out_s = Vec.as_mut_slice(inout out)
+                for x in 0usize..row_bytes {
+                    out_s[d_off + x] = src[s_off + 1usize + x]
+                }
+                var cur = Slice.sub(out_s, d_off, d_off + row_bytes)
+                let prev_s = Vec.as_slice(prev_row)
+                flt.unfilter_scanline(ftype, inout cur, prev_s, y > 0usize, bpp)?
+                var prev_m = Vec.as_mut_slice(inout prev_row)
+                for x in 0usize..row_bytes {
+                    prev_m[x] = cur[x]
+                }
+            }
+        }
+        .Adam7 => {
+            var pos: usize = 0usize
+            var prev_buf = Vec.[u8].new()
+            var cur_buf = Vec.[u8].new()
+            let ch = pt.PngColorType.channels(in hdr.color_type)
+            let px_bytes = (ch * usize.from(hdr.bit_depth)) / 8usize
+
+            for pass in 0usize..7usize {
+                if (w <= ADAM7_X0[pass]) or (h <= ADAM7_Y0[pass]) {
+                    continue
+                }
+                let pw = ((w - 1u32 - ADAM7_X0[pass]) / ADAM7_DX[pass]) + 1u32
+                let ph = ((h - 1u32 - ADAM7_Y0[pass]) / ADAM7_DY[pass]) + 1u32
+                let p_row = pt.PngHeader.row_bytes_for_width(in hdr, pw)
+                Vec.resize(inout prev_buf, p_row, 0u8)
+                Vec.resize(inout cur_buf, p_row, 0u8)
+
+                for py in 0u32..ph {
+                    let ftype = src[pos]
+                    pos = pos + 1usize
+                    var cur_m = Slice.sub(Vec.as_mut_slice(inout cur_buf), 0usize, p_row)
+                    for i in 0usize..p_row {
+                        cur_m[i] = src[pos + i]
+                    }
+                    pos = pos + p_row
+                    let prev_s = Slice.sub(Vec.as_slice(prev_buf), 0usize, p_row)
+                    flt.unfilter_scanline(ftype, inout cur_m, prev_s, py > 0u32, bpp)?
+
+                    let dst_y = usize.from(ADAM7_Y0[pass] + (py * ADAM7_DY[pass]))
+                    let dst_row_off = dst_y * row_bytes
+                    let cur_ro = Slice.sub(Vec.as_slice(cur_buf), 0usize, p_row)
+                    var out_m = Vec.as_mut_slice(inout out)
+
+                    if hdr.bit_depth < 8u8 {
+                        var dst_row = Slice.sub(out_m, dst_row_off, dst_row_off + row_bytes)
+                        for px in 0u32..pw {
+                            let v = extract_subbyte_sample(cur_ro, usize.from(px), hdr.bit_depth)
+                            let dst_x = usize.from(ADAM7_X0[pass] + (px * ADAM7_DX[pass]))
+                            put_subbyte_sample(inout dst_row, dst_x, hdr.bit_depth, v)
+                        }
+                    } else {
+                        for px in 0u32..pw {
+                            let dst_x = usize.from(ADAM7_X0[pass] + (px * ADAM7_DX[pass]))
+                            let s_off = usize.from(px) * px_bytes
+                            let d_off = dst_row_off + (dst_x * px_bytes)
+                            for k in 0usize..px_bytes {
+                                out_m[d_off + k] = cur_ro[s_off + k]
+                            }
+                        }
+                    }
+
+                    // Copy current unfiltered row into prev_buf.
+                    var prev_m = Vec.as_mut_slice(inout prev_buf)
+                    let cur_ro2 = Vec.as_slice(cur_buf)
+                    for i in 0usize..p_row {
+                        prev_m[i] = cur_ro2[i]
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn find_zero_byte(data: view [u8], start: usize) -> Option[usize] {
+    let n = Slice.len(data)
+    var i = start
+    loop {
+        if i >= n {
+            return Option.[usize].None
+        }
+        if data[i] == 0u8 {
+            return Option.[usize].Some(i)
+        }
+        i = i + 1usize
+    }
+}
+
+fn bytes_to_string(data: view [u8]) -> String needs Alloc {
+    String.from_str(data)
+}
+
+fn is_some_u8(v: Option[u8]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_u32(v: Option[u32]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_chrm(v: Option[pt.PngChrm]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_cicp(v: Option[pt.PngCicp]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_mdcv(v: Option[pt.PngMdcv]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_clli(v: Option[pt.PngClli]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_some_phys(v: Option[pt.PngPhys]) -> bool {
+    match v {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn charge_meta_bytes(inout meta_bytes: u64, add: usize, in limits: cerr.DecodeLimits) fails cerr.CodecError {
+    let next = checked_add_u64(meta_bytes, u64.from(add))?
+    let _ = cerr.DecodeLimits.validate_bytes(in limits, next)?
+    meta_bytes = next
+}
+
+fn remaining_meta_budget(meta_bytes: u64, in limits: cerr.DecodeLimits, max_cap: usize) -> usize fails cerr.CodecError {
+    let max_u64 = u64.from(limits.max_bytes)
+    if meta_bytes >= max_u64 {
+        fail cerr.CodecError.LimitExceeded
+    }
+    let rem = max_u64 - meta_bytes
+    let cap_u64 = u64.from(max_cap)
+    usize.trunc(if rem < cap_u64 { rem } else { cap_u64 })
+}
+
+fn parse_ancillary(
+    tag_bytes: view [u8],
+    payload: view [u8],
+    seen_plte: bool,
+    seen_idat: bool,
+    in limits: cerr.DecodeLimits,
+    inout meta_bytes: u64,
+    inout meta: pt.PngMetadata,
+) needs Alloc fails cerr.CodecError {
+    if fourcc_eq(tag_bytes, 0usize, 115u8, 82u8, 71u8, 66u8) {
+        // sRGB: must precede PLTE and IDAT, appear once, and never coexist with iCCP.
+        if seen_plte or seen_idat or is_some_u8(meta.srgb_intent) or meta.has_iccp or (Slice.len(payload) != 1usize) or (payload[0usize] > 3u8) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.srgb_intent = Option.[u8].Some(payload[0usize])
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 103u8, 65u8, 77u8, 65u8) {
+        // gAMA: must precede PLTE and IDAT, appear once.
+        if seen_plte or seen_idat or is_some_u32(meta.gamma) or (Slice.len(payload) != 4usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.gamma = Option.[u32].Some(bin.read_u32_be(payload, 0usize))
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 99u8, 72u8, 82u8, 77u8) {
+        // cHRM: must precede PLTE and IDAT, appear once.
+        if seen_plte or seen_idat or is_some_chrm(meta.chrm) or (Slice.len(payload) != 32usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.chrm = Option.[pt.PngChrm].Some(pt.PngChrm.{
+            white_x: bin.read_u32_be(payload, 0usize),
+            white_y: bin.read_u32_be(payload, 4usize),
+            red_x: bin.read_u32_be(payload, 8usize),
+            red_y: bin.read_u32_be(payload, 12usize),
+            green_x: bin.read_u32_be(payload, 16usize),
+            green_y: bin.read_u32_be(payload, 20usize),
+            blue_x: bin.read_u32_be(payload, 24usize),
+            blue_y: bin.read_u32_be(payload, 28usize),
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 99u8, 73u8, 67u8, 80u8) {
+        // cICP (PNG Third Edition HDR/CICP): must precede PLTE and IDAT, appear once, RGB matrix=0, full_range<=1.
+        if seen_plte or seen_idat or is_some_cicp(meta.cicp) or (Slice.len(payload) != 4usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        if (payload[2usize] != 0u8) or (payload[3usize] > 1u8) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.cicp = Option.[pt.PngCicp].Some(pt.PngCicp.{
+            color_primaries: payload[0usize],
+            transfer_function: payload[1usize],
+            matrix_coefficients: payload[2usize],
+            video_full_range_flag: payload[3usize],
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 109u8, 68u8, 67u8, 86u8) {
+        // mDCV: must precede PLTE and IDAT, appear once.
+        if seen_plte or seen_idat or is_some_mdcv(meta.mdcv) or (Slice.len(payload) != 24usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.mdcv = Option.[pt.PngMdcv].Some(pt.PngMdcv.{
+            display_primaries_rx: bin.read_u16_be(payload, 0usize),
+            display_primaries_ry: bin.read_u16_be(payload, 2usize),
+            display_primaries_gx: bin.read_u16_be(payload, 4usize),
+            display_primaries_gy: bin.read_u16_be(payload, 6usize),
+            display_primaries_bx: bin.read_u16_be(payload, 8usize),
+            display_primaries_by: bin.read_u16_be(payload, 10usize),
+            white_point_x: bin.read_u16_be(payload, 12usize),
+            white_point_y: bin.read_u16_be(payload, 14usize),
+            max_display_mastering_luminance: bin.read_u32_be(payload, 16usize),
+            min_display_mastering_luminance: bin.read_u32_be(payload, 20usize),
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 99u8, 76u8, 76u8, 73u8) {
+        // cLLI: must precede PLTE and IDAT, appear once.
+        if seen_plte or seen_idat or is_some_clli(meta.clli) or (Slice.len(payload) != 8usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.clli = Option.[pt.PngClli].Some(pt.PngClli.{
+            max_content_light_level: bin.read_u32_be(payload, 0usize),
+            max_frame_average_light_level: bin.read_u32_be(payload, 4usize),
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 112u8, 72u8, 89u8, 115u8) {
+        // pHYs: must precede IDAT, appear once, unit_specifier <= 1.
+        if seen_idat or is_some_phys(meta.phys) or (Slice.len(payload) != 9usize) or (payload[8usize] > 1u8) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        meta.phys = Option.[pt.PngPhys].Some(pt.PngPhys.{
+            pixels_per_unit_x: bin.read_u32_be(payload, 0usize),
+            pixels_per_unit_y: bin.read_u32_be(payload, 4usize),
+            unit_specifier: payload[8usize],
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 101u8, 88u8, 73u8, 102u8) {
+        // eXIf: appear once, bounded by limits.max_bytes.
+        if meta.has_exif {
+            fail cerr.CodecError.InvalidChunk
+        }
+        charge_meta_bytes(inout meta_bytes, Slice.len(payload), in limits)?
+        var ex = Vec.[u8].with_capacity(Slice.len(payload))
+        Vec.extend_from_slice(inout ex, payload)
+        meta.exif = move ex
+        meta.has_exif = true
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 105u8, 67u8, 67u8, 80u8) {
+        // iCCP: must precede PLTE and IDAT, appear once, never coexist with sRGB.
+        if seen_plte or seen_idat or meta.has_iccp or is_some_u8(meta.srgb_intent) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        let nul = match find_zero_byte(payload, 0usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        if (nul == 0usize) or (nul > 79usize) or ((nul + 2usize) > Slice.len(payload)) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        if payload[nul + 1usize] != 0u8 {
+            fail cerr.CodecError.UnsupportedFormat
+        }
+        let max_prof = remaining_meta_budget(meta_bytes, in limits, 16777216usize)?
+        let prof = deflate.zlib_decompress_limited(Slice.sub(payload, nul + 2usize, Slice.len(payload)), max_prof) catch |_| {
+            fail cerr.CodecError.CompressionError
+        }
+        charge_meta_bytes(inout meta_bytes, nul + Vec.len(prof), in limits)?
+        meta.iccp = pt.PngIccp.{
+            name: bytes_to_string(Slice.sub(payload, 0usize, nul)),
+            profile: move prof,
+        }
+        meta.has_iccp = true
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 116u8, 69u8, 88u8, 116u8) {
+        // tEXt
+        let nul = match find_zero_byte(payload, 0usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        if (nul == 0usize) or (nul > 79usize) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        charge_meta_bytes(inout meta_bytes, Slice.len(payload), in limits)?
+        Vec.push(inout meta.texts, pt.PngTextChunk.{
+            keyword: bytes_to_string(Slice.sub(payload, 0usize, nul)),
+            text: bytes_to_string(Slice.sub(payload, nul + 1usize, Slice.len(payload))),
+            compressed: false,
+            language_tag: String.new(),
+            translated_keyword: String.new(),
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 122u8, 84u8, 88u8, 116u8) {
+        // zTXt
+        let nul = match find_zero_byte(payload, 0usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        if (nul == 0usize) or (nul > 79usize) or ((nul + 2usize) > Slice.len(payload)) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        if payload[nul + 1usize] != 0u8 {
+            fail cerr.CodecError.UnsupportedFormat
+        }
+        let max_txt = remaining_meta_budget(meta_bytes, in limits, 4194304usize)?
+        let dec = deflate.zlib_decompress_limited(Slice.sub(payload, nul + 2usize, Slice.len(payload)), max_txt) catch |_| {
+            fail cerr.CodecError.CompressionError
+        }
+        charge_meta_bytes(inout meta_bytes, nul + Vec.len(dec), in limits)?
+        Vec.push(inout meta.texts, pt.PngTextChunk.{
+            keyword: bytes_to_string(Slice.sub(payload, 0usize, nul)),
+            text: bytes_to_string(Vec.as_slice(dec)),
+            compressed: true,
+            language_tag: String.new(),
+            translated_keyword: String.new(),
+        })
+        return
+    }
+    if fourcc_eq(tag_bytes, 0usize, 105u8, 84u8, 88u8, 116u8) {
+        // iTXt
+        let nul1 = match find_zero_byte(payload, 0usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        if (nul1 == 0usize) or (nul1 > 79usize) or ((nul1 + 3usize) > Slice.len(payload)) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        let comp_flag = payload[nul1 + 1usize]
+        let comp_method = payload[nul1 + 2usize]
+        let nul2 = match find_zero_byte(payload, nul1 + 3usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        let nul3 = match find_zero_byte(payload, nul2 + 1usize) {
+            .Some(idx) => idx,
+            .None => {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        let text_slice = Slice.sub(payload, nul3 + 1usize, Slice.len(payload))
+        var text_str = String.new()
+        var is_comp = false
+        if comp_flag == 1u8 {
+            if comp_method != 0u8 {
+                fail cerr.CodecError.UnsupportedFormat
+            }
+            let max_txt = remaining_meta_budget(meta_bytes, in limits, 4194304usize)?
+            let dec = deflate.zlib_decompress_limited(text_slice, max_txt) catch |_| {
+                fail cerr.CodecError.CompressionError
+            }
+            charge_meta_bytes(inout meta_bytes, nul3 + Vec.len(dec), in limits)?
+            text_str = bytes_to_string(Vec.as_slice(dec))
+            is_comp = true
+        } else if comp_flag == 0u8 {
+            charge_meta_bytes(inout meta_bytes, Slice.len(payload), in limits)?
+            text_str = bytes_to_string(text_slice)
+        } else {
+            fail cerr.CodecError.InvalidChunk
+        }
+        Vec.push(inout meta.texts, pt.PngTextChunk.{
+            keyword: bytes_to_string(Slice.sub(payload, 0usize, nul1)),
+            text: move text_str,
+            compressed: is_comp,
+            language_tag: bytes_to_string(Slice.sub(payload, nul1 + 3usize, nul2)),
+            translated_keyword: bytes_to_string(Slice.sub(payload, nul2 + 1usize, nul3)),
+        })
+    }
+}
+
+// Converts native unpacked PNG pixel rows into an ImageRgba8 buffer using caller limits.
+fn raw_to_rgba8_with_limits(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    raw: view [u8],
+    palette: view [u8],
+    has_trns: bool,
+    in trns: pt.PngTrns,
+    in limits: cerr.DecodeLimits,
+) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    if (w == 0u32) or (h == 0u32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let row_bytes = pt.PngHeader.row_bytes_for_width(in hdr, w)
+    let raw_len_u64 = u64.from(Slice.len(raw))
+    let h_u64 = u64.from(h)
+    if ((raw_len_u64 % h_u64) != 0u64) or ((raw_len_u64 / h_u64) != u64.from(row_bytes)) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let out_bytes = cerr.DecodeLimits.validate_image(in limits, w, h, 4usize)?
+    var out = Vec.[u8].new()
+    Vec.resize(inout out, out_bytes, 255u8)
+    var dst = Vec.as_mut_slice(inout out)
+    let pal_entries = Slice.len(palette) / 3usize
+
+    let trns_gray = trns.gray
+    let trns_r = trns.rgb[0]
+    let trns_g = trns.rgb[1]
+    let trns_b = trns.rgb[2]
+    let trns_pal = Vec.as_slice(trns.palette_alpha)
+    let trns_pal_len = Slice.len(trns_pal)
+
+    for y in 0usize..usize.from(h) {
+        let row = Slice.sub(raw, y * row_bytes, (y + 1usize) * row_bytes)
+        let dst_row_base = y * usize.from(w) * 4usize
+        match hdr.color_type {
+            .Grayscale => {
+                if hdr.bit_depth < 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let s = extract_subbyte_sample(row, x, hdr.bit_depth)
+                        let g = scale_subbyte_to_u8(s, hdr.bit_depth)
+                        let a: u8 = if has_trns and (u16.from(s) == trns_gray) { 0u8 } else { 255u8 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let g = row[x]
+                        let a: u8 = if has_trns and (u16.from(g) == trns_gray) { 0u8 } else { 255u8 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let g16 = bin.read_u16_be(row, x * 2usize)
+                        let g = u8.trunc(g16 >> 8u16)
+                        let a: u8 = if has_trns and (g16 == trns_gray) { 0u8 } else { 255u8 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Rgb => {
+                if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 3usize
+                        let r = row[si]
+                        let g = row[si + 1usize]
+                        let b = row[si + 2usize]
+                        let a: u8 = if has_trns and (u16.from(r) == trns_r) and (u16.from(g) == trns_g) and (u16.from(b) == trns_b) {
+                            0u8
+                        } else {
+                            255u8
+                        }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = r
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = b
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 6usize
+                        let r16 = bin.read_u16_be(row, si)
+                        let g16 = bin.read_u16_be(row, si + 2usize)
+                        let b16 = bin.read_u16_be(row, si + 4usize)
+                        let a: u8 = if has_trns and (r16 == trns_r) and (g16 == trns_g) and (b16 == trns_b) {
+                            0u8
+                        } else {
+                            255u8
+                        }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = u8.trunc(r16 >> 8u16)
+                        dst[o + 1usize] = u8.trunc(g16 >> 8u16)
+                        dst[o + 2usize] = u8.trunc(b16 >> 8u16)
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Indexed => {
+                for x in 0usize..usize.from(w) {
+                    let idx: usize = if hdr.bit_depth < 8u8 {
+                        usize.from(extract_subbyte_sample(row, x, hdr.bit_depth))
+                    } else {
+                        usize.from(row[x])
+                    }
+                    if idx >= pal_entries {
+                        fail cerr.CodecError.InvalidData
+                    }
+                    let po = idx * 3usize
+                    let a: u8 = if has_trns and (idx < trns_pal_len) { trns_pal[idx] } else { 255u8 }
+                    let o = dst_row_base + (x * 4usize)
+                    dst[o] = palette[po]
+                    dst[o + 1usize] = palette[po + 1usize]
+                    dst[o + 2usize] = palette[po + 2usize]
+                    dst[o + 3usize] = a
+                }
+            }
+            .GrayscaleAlpha => {
+                if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 2usize
+                        let g = row[si]
+                        let a = row[si + 1usize]
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 4usize
+                        let g = row[si]
+                        let a = row[si + 2usize]
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Rgba => {
+                if hdr.bit_depth == 8u8 {
+                    let row_len = usize.from(w) * 4usize
+                    for i in 0usize..row_len {
+                        dst[dst_row_base + i] = row[i]
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 8usize
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = row[si]
+                        dst[o + 1usize] = row[si + 2usize]
+                        dst[o + 2usize] = row[si + 4usize]
+                        dst[o + 3usize] = row[si + 6usize]
+                    }
+                }
+            }
+        }
+    }
+
+    media.ImageRgba8.from_pixels(w, h, move out)?
+}
+
+// Converts native unpacked PNG pixel rows into an ImageRgba8 buffer using default limits.
+pub fn raw_to_rgba8(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    raw: view [u8],
+    palette: view [u8],
+    has_trns: bool,
+    in trns: pt.PngTrns,
+) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    raw_to_rgba8_with_limits(in hdr, w, h, raw, palette, has_trns, in trns, in lim)?
+}
+
+// Converts native unpacked PNG pixel rows into an ImageRgba16 buffer using caller limits.
+fn raw_to_rgba16_with_limits(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    raw: view [u8],
+    palette: view [u8],
+    has_trns: bool,
+    in trns: pt.PngTrns,
+    in limits: cerr.DecodeLimits,
+) -> media.ImageRgba16 needs Alloc fails cerr.CodecError {
+    if (w == 0u32) or (h == 0u32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let row_bytes = pt.PngHeader.row_bytes_for_width(in hdr, w)
+    let raw_len_u64 = u64.from(Slice.len(raw))
+    let h_u64 = u64.from(h)
+    if ((raw_len_u64 % h_u64) != 0u64) or ((raw_len_u64 / h_u64) != u64.from(row_bytes)) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let out_bytes = cerr.DecodeLimits.validate_image(in limits, w, h, 8usize)?
+    let out_samples = out_bytes / 2usize
+    var out = Vec.[u16].new()
+    Vec.resize(inout out, out_samples, 65535u16)
+    var dst = Vec.as_mut_slice(inout out)
+    let pal_entries = Slice.len(palette) / 3usize
+
+    let trns_gray = trns.gray
+    let trns_r = trns.rgb[0]
+    let trns_g = trns.rgb[1]
+    let trns_b = trns.rgb[2]
+    let trns_pal = Vec.as_slice(trns.palette_alpha)
+    let trns_pal_len = Slice.len(trns_pal)
+
+    for y in 0usize..usize.from(h) {
+        let row = Slice.sub(raw, y * row_bytes, (y + 1usize) * row_bytes)
+        let dst_row_base = y * usize.from(w) * 4usize
+        match hdr.color_type {
+            .Grayscale => {
+                if hdr.bit_depth < 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let s = extract_subbyte_sample(row, x, hdr.bit_depth)
+                        let g = scale_subbyte_to_u16(s, hdr.bit_depth)
+                        let a: u16 = if has_trns and (u16.from(s) == trns_gray) { 0u16 } else { 65535u16 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let g8 = row[x]
+                        let g = (u16.from(g8) << 8u16) | u16.from(g8)
+                        let a: u16 = if has_trns and (u16.from(g8) == trns_gray) { 0u16 } else { 65535u16 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let g = bin.read_u16_be(row, x * 2usize)
+                        let a: u16 = if has_trns and (g == trns_gray) { 0u16 } else { 65535u16 }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Rgb => {
+                if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 3usize
+                        let r8 = row[si]
+                        let g8 = row[si + 1usize]
+                        let b8 = row[si + 2usize]
+                        let a: u16 = if has_trns and (u16.from(r8) == trns_r) and (u16.from(g8) == trns_g) and (u16.from(b8) == trns_b) {
+                            0u16
+                        } else {
+                            65535u16
+                        }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = (u16.from(r8) << 8u16) | u16.from(r8)
+                        dst[o + 1usize] = (u16.from(g8) << 8u16) | u16.from(g8)
+                        dst[o + 2usize] = (u16.from(b8) << 8u16) | u16.from(b8)
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 6usize
+                        let r = bin.read_u16_be(row, si)
+                        let g = bin.read_u16_be(row, si + 2usize)
+                        let b = bin.read_u16_be(row, si + 4usize)
+                        let a: u16 = if has_trns and (r == trns_r) and (g == trns_g) and (b == trns_b) {
+                            0u16
+                        } else {
+                            65535u16
+                        }
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = r
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = b
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Indexed => {
+                for x in 0usize..usize.from(w) {
+                    let idx: usize = if hdr.bit_depth < 8u8 {
+                        usize.from(extract_subbyte_sample(row, x, hdr.bit_depth))
+                    } else {
+                        usize.from(row[x])
+                    }
+                    if idx >= pal_entries {
+                        fail cerr.CodecError.InvalidData
+                    }
+                    let po = idx * 3usize
+                    let a8: u8 = if has_trns and (idx < trns_pal_len) { trns_pal[idx] } else { 255u8 }
+                    let o = dst_row_base + (x * 4usize)
+                    dst[o] = (u16.from(palette[po]) << 8u16) | u16.from(palette[po])
+                    dst[o + 1usize] = (u16.from(palette[po + 1usize]) << 8u16) | u16.from(palette[po + 1usize])
+                    dst[o + 2usize] = (u16.from(palette[po + 2usize]) << 8u16) | u16.from(palette[po + 2usize])
+                    dst[o + 3usize] = (u16.from(a8) << 8u16) | u16.from(a8)
+                }
+            }
+            .GrayscaleAlpha => {
+                if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 2usize
+                        let g = (u16.from(row[si]) << 8u16) | u16.from(row[si])
+                        let a = (u16.from(row[si + 1usize]) << 8u16) | u16.from(row[si + 1usize])
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 4usize
+                        let g = bin.read_u16_be(row, si)
+                        let a = bin.read_u16_be(row, si + 2usize)
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = g
+                        dst[o + 1usize] = g
+                        dst[o + 2usize] = g
+                        dst[o + 3usize] = a
+                    }
+                }
+            }
+            .Rgba => {
+                if hdr.bit_depth == 8u8 {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 4usize
+                        let o = dst_row_base + si
+                        dst[o] = (u16.from(row[si]) << 8u16) | u16.from(row[si])
+                        dst[o + 1usize] = (u16.from(row[si + 1usize]) << 8u16) | u16.from(row[si + 1usize])
+                        dst[o + 2usize] = (u16.from(row[si + 2usize]) << 8u16) | u16.from(row[si + 2usize])
+                        dst[o + 3usize] = (u16.from(row[si + 3usize]) << 8u16) | u16.from(row[si + 3usize])
+                    }
+                } else {
+                    for x in 0usize..usize.from(w) {
+                        let si = x * 8usize
+                        let o = dst_row_base + (x * 4usize)
+                        dst[o] = bin.read_u16_be(row, si)
+                        dst[o + 1usize] = bin.read_u16_be(row, si + 2usize)
+                        dst[o + 2usize] = bin.read_u16_be(row, si + 4usize)
+                        dst[o + 3usize] = bin.read_u16_be(row, si + 6usize)
+                    }
+                }
+            }
+        }
+    }
+
+    media.ImageRgba16.from_pixels(w, h, move out)?
+}
+
+// Converts native unpacked PNG pixel rows into an ImageRgba16 buffer using default limits.
+pub fn raw_to_rgba16(
+    in hdr: pt.PngHeader,
+    w: u32,
+    h: u32,
+    raw: view [u8],
+    palette: view [u8],
+    has_trns: bool,
+    in trns: pt.PngTrns,
+) -> media.ImageRgba16 needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    raw_to_rgba16_with_limits(in hdr, w, h, raw, palette, has_trns, in trns, in lim)?
+}
+
+// Converts a decoded PngImage to ImageRgba8.
+pub fn image_to_rgba8(in img: pt.PngImage) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    raw_to_rgba8(
+        in img.header,
+        img.header.width,
+        img.header.height,
+        Vec.as_slice(img.raw_pixels),
+        Vec.as_slice(img.palette),
+        img.has_trns,
+        in img.trns,
+    )?
+}
+
+// Converts a decoded PngImage to ImageRgba16.
+pub fn image_to_rgba16(in img: pt.PngImage) -> media.ImageRgba16 needs Alloc fails cerr.CodecError {
+    raw_to_rgba16(
+        in img.header,
+        img.header.width,
+        img.header.height,
+        Vec.as_slice(img.raw_pixels),
+        Vec.as_slice(img.palette),
+        img.has_trns,
+        in img.trns,
+    )?
+}
+
+// Decodes a complete PNG byte stream with custom limits, returning native PngImage.
+pub fn decode_png_with_limits(data: view [u8], in limits: cerr.DecodeLimits) -> pt.PngImage needs Alloc fails cerr.CodecError {
+    check_signature(data)?
+    let n = Slice.len(data)
+    var pos: usize = 8usize
+    var seen_ihdr = false
+    var seen_plte = false
+    var seen_trns = false
+    var seen_idat = false
+    var idat_ended = false
+    var seen_iend = false
+
+    var header = pt.PngHeader.{
+        width: 0u32,
+        height: 0u32,
+        bit_depth: 8u8,
+        color_type: pt.PngColorType.Rgba,
+        interlace: pt.PngInterlaceMethod.None,
+    }
+    var palette = Vec.[u8].new()
+    var trns = pt.PngTrns.empty()
+    var meta = pt.PngMetadata.empty()
+    var meta_bytes: u64 = 0u64
+    var idat_buf = Vec.[u8].new()
+
+    loop {
+        if pos >= n {
+            break
+        }
+        if (n - pos) < 12usize {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let chunk_len_u32 = bin.read_u32_be(data, pos)
+        if chunk_len_u32 > 0x7FFF_FFFFu32 {
+            fail cerr.CodecError.InvalidChunk
+        }
+        let chunk_len = usize.from(chunk_len_u32)
+        if (n - pos - 12usize) < chunk_len {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let type_off = pos + 4usize
+        for k in 0usize..4usize {
+            if !is_ascii_letter(data[type_off + k]) {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        let payload_off = pos + 8usize
+        let crc_off = payload_off + chunk_len
+        let expected_crc = bin.read_u32_be(data, crc_off)
+        let actual_crc = crc32.ieee(Slice.sub(data, type_off, crc_off))
+        if actual_crc != expected_crc {
+            fail cerr.CodecError.ChecksumMismatch
+        }
+        let tag = Slice.sub(data, type_off, payload_off)
+        let payload = Slice.sub(data, payload_off, crc_off)
+        pos = crc_off + 4usize
+
+        if !seen_ihdr {
+            if !fourcc_eq(tag, 0usize, 73u8, 72u8, 68u8, 82u8) {
+                fail cerr.CodecError.InvalidHeader
+            }
+            header = parse_ihdr(payload)?
+            let _ = cerr.DecodeLimits.validate_image(in limits, header.width, header.height, 4usize)?
+            seen_ihdr = true
+            continue
+        }
+
+        if fourcc_eq(tag, 0usize, 73u8, 72u8, 68u8, 82u8) {
+            // Duplicate IHDR
+            fail cerr.CodecError.InvalidChunk
+        } else if fourcc_eq(tag, 0usize, 80u8, 76u8, 84u8, 69u8) {
+            // PLTE
+            if seen_plte or seen_idat or seen_trns {
+                fail cerr.CodecError.InvalidChunk
+            }
+            match header.color_type {
+                .Grayscale => { fail cerr.CodecError.InvalidChunk }
+                .GrayscaleAlpha => { fail cerr.CodecError.InvalidChunk }
+                _ => {}
+            }
+            if (chunk_len == 0usize) or (chunk_len > 768usize) or ((chunk_len % 3usize) != 0usize) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            match header.color_type {
+                .Indexed => {
+                    let max_entries = 1usize << usize.from(header.bit_depth)
+                    if (chunk_len / 3usize) > max_entries {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                }
+                _ => {}
+            }
+            Vec.extend_from_slice(inout palette, payload)
+            seen_plte = true
+        } else if fourcc_eq(tag, 0usize, 116u8, 82u8, 78u8, 83u8) {
+            // tRNS
+            if seen_trns or seen_idat {
+                fail cerr.CodecError.InvalidChunk
+            }
+            var t = pt.PngTrns.empty()
+            match header.color_type {
+                .Grayscale => {
+                    if chunk_len != 2usize {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                    t.gray = bin.read_u16_be(payload, 0usize)
+                }
+                .Rgb => {
+                    if chunk_len != 6usize {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                    t.rgb = [
+                        bin.read_u16_be(payload, 0usize),
+                        bin.read_u16_be(payload, 2usize),
+                        bin.read_u16_be(payload, 4usize),
+                    ]
+                }
+                .Indexed => {
+                    if (!seen_plte) or (chunk_len == 0usize) or (chunk_len > (Vec.len(palette) / 3usize)) {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                    Vec.extend_from_slice(inout t.palette_alpha, payload)
+                }
+                _ => {
+                    fail cerr.CodecError.InvalidChunk
+                }
+            }
+            trns = move t
+            seen_trns = true
+        } else if fourcc_eq(tag, 0usize, 73u8, 68u8, 65u8, 84u8) {
+            // IDAT
+            if idat_ended {
+                fail cerr.CodecError.InvalidChunk
+            }
+            seen_idat = true
+            let next_len = u64.from(Vec.len(idat_buf)) + u64.from(chunk_len)
+            let _ = cerr.DecodeLimits.validate_bytes(in limits, next_len)?
+            Vec.extend_from_slice(inout idat_buf, payload)
+        } else if fourcc_eq(tag, 0usize, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            if chunk_len != 0usize {
+                fail cerr.CodecError.InvalidChunk
+            }
+            seen_iend = true
+            break
+        } else {
+            if seen_idat {
+                idat_ended = true
+            }
+            if is_critical_chunk(tag[0usize]) {
+                fail cerr.CodecError.UnsupportedFormat
+            }
+            parse_ancillary(tag, payload, seen_plte, seen_idat, in limits, inout meta_bytes, inout meta)?
+        }
+    }
+
+    if (!seen_ihdr) or (!seen_idat) or (!seen_iend) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    match header.color_type {
+        .Indexed => {
+            if !seen_plte {
+                fail cerr.CodecError.InvalidHeader
+            }
+        }
+        _ => {}
+    }
+
+    let raw_pixels = decode_image_data(in header, header.width, header.height, Vec.as_slice(idat_buf), in limits)?
+    pt.PngImage.{
+        header: header,
+        palette: move palette,
+        has_trns: seen_trns,
+        trns: move trns,
+        metadata: move meta,
+        raw_pixels: move raw_pixels,
+    }
+}
+
+pub fn decode_png(data: view [u8]) -> pt.PngImage needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_png_with_limits(data, in lim)?
+}
+
+pub fn decode_png_rgba8_with_limits(data: view [u8], in limits: cerr.DecodeLimits) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let img = decode_png_with_limits(data, in limits)?
+    raw_to_rgba8_with_limits(
+        in img.header,
+        img.header.width,
+        img.header.height,
+        Vec.as_slice(img.raw_pixels),
+        Vec.as_slice(img.palette),
+        img.has_trns,
+        in img.trns,
+        in limits,
+    )?
+}
+
+pub fn decode_png_rgba8(data: view [u8]) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_png_rgba8_with_limits(data, in lim)?
+}
+
+pub fn decode_png_rgba16_with_limits(data: view [u8], in limits: cerr.DecodeLimits) -> media.ImageRgba16 needs Alloc fails cerr.CodecError {
+    let img = decode_png_with_limits(data, in limits)?
+    raw_to_rgba16_with_limits(
+        in img.header,
+        img.header.width,
+        img.header.height,
+        Vec.as_slice(img.raw_pixels),
+        Vec.as_slice(img.palette),
+        img.has_trns,
+        in img.trns,
+        in limits,
+    )?
+}
+
+pub fn decode_png_rgba16(data: view [u8]) -> media.ImageRgba16 needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_png_rgba16_with_limits(data, in lim)?
+}
+
+fn parse_fctl(payload: view [u8], img_w: u32, img_h: u32) -> pt.ApngFrameControl fails cerr.CodecError {
+    if Slice.len(payload) != 26usize {
+        fail cerr.CodecError.InvalidChunk
+    }
+    let seq = bin.read_u32_be(payload, 0usize)
+    let w = bin.read_u32_be(payload, 4usize)
+    let h = bin.read_u32_be(payload, 8usize)
+    let x_off = bin.read_u32_be(payload, 12usize)
+    let y_off = bin.read_u32_be(payload, 16usize)
+    let delay_num = bin.read_u16_be(payload, 20usize)
+    let delay_den = bin.read_u16_be(payload, 22usize)
+    let dispose_op = pt.ApngDisposeOp.from_u8(payload[24usize])?
+    let blend_op = pt.ApngBlendOp.from_u8(payload[25usize])?
+
+    if (w == 0u32) or (h == 0u32) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    if (u64.from(x_off) + u64.from(w)) > u64.from(img_w) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    if (u64.from(y_off) + u64.from(h)) > u64.from(img_h) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+
+    pt.ApngFrameControl.{
+        sequence_number: seq,
+        width: w,
+        height: h,
+        x_offset: x_off,
+        y_offset: y_off,
+        delay_num: delay_num,
+        delay_den: delay_den,
+        dispose_op: dispose_op,
+        blend_op: blend_op,
+    }
+}
+
+fn blend_over_pixel(dr: u8, dg: u8, db: u8, da: u8, sr: u8, sg: u8, sb: u8, sa: u8) -> [u8; 4] {
+    if sa == 255u8 {
+        return [sr, sg, sb, 255u8]
+    }
+    if sa == 0u8 {
+        return [dr, dg, db, da]
+    }
+    if da == 0u8 {
+        return [sr, sg, sb, sa]
+    }
+    let saf = f64.from(sa) / 255.0
+    let daf = f64.from(da) / 255.0
+    let out_a = saf + (daf * (1.0 - saf))
+    if out_a <= 0.0 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let w_dst = daf * (1.0 - saf)
+    let r = ((f64.from(sr) * saf) + (f64.from(dr) * w_dst)) / out_a
+    let g = ((f64.from(sg) * saf) + (f64.from(dg) * w_dst)) / out_a
+    let b = ((f64.from(sb) * saf) + (f64.from(db) * w_dst)) / out_a
+    let a = out_a * 255.0
+    [
+        u8.trunc(i32.trunc(r + 0.5)),
+        u8.trunc(i32.trunc(g + 0.5)),
+        u8.trunc(i32.trunc(b + 0.5)),
+        u8.trunc(i32.trunc(a + 0.5)),
+    ]
+}
+
+fn composite_apng_frame(
+    canvas_w: u32,
+    inout canvas: Vec[u8],
+    in fctl: pt.ApngFrameControl,
+    in sub_img: media.ImageRgba8,
+    frame_index: usize,
+) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    // Save prior canvas if dispose_op is Previous and this is not frame 0.
+    var saved = Vec.[u8].new()
+    let save_prev = match fctl.dispose_op {
+        .Previous => frame_index > 0usize,
+        _ => false,
+    }
+    if save_prev {
+        Vec.extend_from_slice(inout saved, Vec.as_slice(canvas))
+    }
+
+    let sub_px = Vec.as_slice(sub_img.pixels)
+    var dst = Vec.as_mut_slice(inout canvas)
+    let cw = usize.from(canvas_w)
+    let fw = usize.from(fctl.width)
+    let fh = usize.from(fctl.height)
+    let ox = usize.from(fctl.x_offset)
+    let oy = usize.from(fctl.y_offset)
+
+    match fctl.blend_op {
+        .Source => {
+            for y in 0usize..fh {
+                let s_row = y * fw * 4usize
+                let d_row = (((oy + y) * cw) + ox) * 4usize
+                for i in 0usize..(fw * 4usize) {
+                    dst[d_row + i] = sub_px[s_row + i]
+                }
+            }
+        }
+        .Over => {
+            for y in 0usize..fh {
+                let s_row = y * fw * 4usize
+                let d_row = (((oy + y) * cw) + ox) * 4usize
+                for x in 0usize..fw {
+                    let si = s_row + (x * 4usize)
+                    let di = d_row + (x * 4usize)
+                    let px = blend_over_pixel(
+                        dst[di], dst[di + 1usize], dst[di + 2usize], dst[di + 3usize],
+                        sub_px[si], sub_px[si + 1usize], sub_px[si + 2usize], sub_px[si + 3usize],
+                    )
+                    dst[di] = px[0]
+                    dst[di + 1usize] = px[1]
+                    dst[di + 2usize] = px[2]
+                    dst[di + 3usize] = px[3]
+                }
+            }
+        }
+    }
+
+    // Snapshot composited frame.
+    var snap = Vec.[u8].with_capacity(Vec.len(canvas))
+    Vec.extend_from_slice(inout snap, Vec.as_slice(canvas))
+    let canvas_h = u32.trunc(Vec.len(canvas) / (cw * 4usize))
+    let out_img = media.ImageRgba8.from_pixels(canvas_w, canvas_h, move snap)?
+
+    // Apply dispose operation for the next frame.
+    match fctl.dispose_op {
+        .None => {}
+        .Background => {
+            var d2 = Vec.as_mut_slice(inout canvas)
+            for y in 0usize..fh {
+                let d_row = (((oy + y) * cw) + ox) * 4usize
+                for i in 0usize..(fw * 4usize) {
+                    d2[d_row + i] = 0u8
+                }
+            }
+        }
+        .Previous => {
+            if frame_index == 0usize {
+                var d2 = Vec.as_mut_slice(inout canvas)
+                for y in 0usize..fh {
+                    let d_row = (((oy + y) * cw) + ox) * 4usize
+                    for i in 0usize..(fw * 4usize) {
+                        d2[d_row + i] = 0u8
+                    }
+                }
+            } else {
+                canvas = move saved
+            }
+        }
+    }
+
+    out_img
+}
+
+// Decodes an APNG (or static PNG as a 1-frame animation) with full dispose/blend compositing.
+pub fn decode_apng_with_limits(data: view [u8], in limits: cerr.DecodeLimits) -> pt.ApngAnimation needs Alloc fails cerr.CodecError {
+    check_signature(data)?
+    let n = Slice.len(data)
+    var pos: usize = 8usize
+
+    var seen_ihdr = false
+    var seen_plte = false
+    var seen_trns = false
+    var seen_actl = false
+    var seen_idat = false
+    var idat_ended = false
+    var seen_iend = false
+
+    var header = pt.PngHeader.{
+        width: 0u32,
+        height: 0u32,
+        bit_depth: 8u8,
+        color_type: pt.PngColorType.Rgba,
+        interlace: pt.PngInterlaceMethod.None,
+    }
+    var palette = Vec.[u8].new()
+    var trns = pt.PngTrns.empty()
+    var meta = pt.PngMetadata.empty()
+    var meta_bytes: u64 = 0u64
+    var expected_num_frames: u32 = 1u32
+    var num_plays: u32 = 0u32
+    var canvas_bytes: usize = 0usize
+
+    var next_seq: u32 = 0u32
+    var has_pending_fctl = false
+    var pending_fctl = pt.ApngFrameControl.{
+        sequence_number: 0u32,
+        width: 0u32,
+        height: 0u32,
+        x_offset: 0u32,
+        y_offset: 0u32,
+        delay_num: 0u16,
+        delay_den: 100u16,
+        dispose_op: pt.ApngDisposeOp.None,
+        blend_op: pt.ApngBlendOp.Source,
+    }
+    var cur_frame_data = Vec.[u8].new()
+    var idat_is_frame0 = false
+    var idat_buf = Vec.[u8].new()
+
+    var canvas = Vec.[u8].new()
+    var frames = Vec.[pt.ApngFrame].new()
+
+    loop {
+        if pos >= n {
+            break
+        }
+        if (n - pos) < 12usize {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let chunk_len_u32 = bin.read_u32_be(data, pos)
+        if chunk_len_u32 > 0x7FFF_FFFFu32 {
+            fail cerr.CodecError.InvalidChunk
+        }
+        let chunk_len = usize.from(chunk_len_u32)
+        if (n - pos - 12usize) < chunk_len {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let type_off = pos + 4usize
+        for k in 0usize..4usize {
+            if !is_ascii_letter(data[type_off + k]) {
+                fail cerr.CodecError.InvalidChunk
+            }
+        }
+        let payload_off = pos + 8usize
+        let crc_off = payload_off + chunk_len
+        let expected_crc = bin.read_u32_be(data, crc_off)
+        if crc32.ieee(Slice.sub(data, type_off, crc_off)) != expected_crc {
+            fail cerr.CodecError.ChecksumMismatch
+        }
+        let tag = Slice.sub(data, type_off, payload_off)
+        let payload = Slice.sub(data, payload_off, crc_off)
+        pos = crc_off + 4usize
+
+        if !seen_ihdr {
+            if !fourcc_eq(tag, 0usize, 73u8, 72u8, 68u8, 82u8) {
+                fail cerr.CodecError.InvalidHeader
+            }
+            header = parse_ihdr(payload)?
+            canvas_bytes = cerr.DecodeLimits.validate_image(in limits, header.width, header.height, 4usize)?
+            Vec.resize(inout canvas, canvas_bytes, 0u8)
+            seen_ihdr = true
+            continue
+        }
+
+        if fourcc_eq(tag, 0usize, 97u8, 99u8, 84u8, 76u8) {
+            // acTL
+            if seen_actl or seen_idat or (chunk_len != 8usize) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            expected_num_frames = bin.read_u32_be(payload, 0usize)
+            num_plays = bin.read_u32_be(payload, 4usize)
+            if (expected_num_frames == 0u32) or (expected_num_frames > 0x7FFF_FFFFu32) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            if u64.from(expected_num_frames) > (u64.from(limits.max_bytes) / u64.from(canvas_bytes)) {
+                fail cerr.CodecError.LimitExceeded
+            }
+            seen_actl = true
+        } else if fourcc_eq(tag, 0usize, 102u8, 99u8, 84u8, 76u8) {
+            // fcTL
+            if !seen_actl {
+                fail cerr.CodecError.InvalidChunk
+            }
+            if seen_idat {
+                idat_ended = true
+            }
+            // Flush previous accumulated frame if any.
+            if has_pending_fctl {
+                if Vec.len(cur_frame_data) == 0usize {
+                    fail cerr.CodecError.InvalidChunk
+                }
+                if Vec.len(frames) >= usize.from(expected_num_frames) {
+                    fail cerr.CodecError.InvalidChunk
+                }
+                if u64.from(Vec.len(frames) + 1usize) > (u64.from(limits.max_bytes) / u64.from(canvas_bytes)) {
+                    fail cerr.CodecError.LimitExceeded
+                }
+                let raw = decode_image_data(in header, pending_fctl.width, pending_fctl.height, Vec.as_slice(cur_frame_data), in limits)?
+                let sub = raw_to_rgba8_with_limits(in header, pending_fctl.width, pending_fctl.height, Vec.as_slice(raw), Vec.as_slice(palette), seen_trns, in trns, in limits)?
+                let comp = composite_apng_frame(header.width, inout canvas, in pending_fctl, in sub, Vec.len(frames))?
+                Vec.push(inout frames, pt.ApngFrame.{ control: pending_fctl, image: move comp })
+                Vec.clear(inout cur_frame_data)
+                idat_is_frame0 = false
+            }
+            let fc = parse_fctl(payload, header.width, header.height)?
+            if fc.sequence_number != next_seq {
+                fail cerr.CodecError.InvalidChunk
+            }
+            next_seq = next_seq + 1u32
+            if !seen_idat {
+                if (fc.width != header.width) or (fc.height != header.height) or (fc.x_offset != 0u32) or (fc.y_offset != 0u32) {
+                    fail cerr.CodecError.InvalidDimensions
+                }
+                idat_is_frame0 = true
+            }
+            pending_fctl = fc
+            has_pending_fctl = true
+        } else if fourcc_eq(tag, 0usize, 102u8, 100u8, 65u8, 84u8) {
+            // fdAT
+            if (!seen_actl) or (!has_pending_fctl) or (!seen_idat) or idat_is_frame0 or (chunk_len < 4usize) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            idat_ended = true
+            let seq = bin.read_u32_be(payload, 0usize)
+            if seq != next_seq {
+                fail cerr.CodecError.InvalidChunk
+            }
+            next_seq = next_seq + 1u32
+            let fdat_slice = Slice.sub(payload, 4usize, chunk_len)
+            let _ = cerr.DecodeLimits.validate_bytes(in limits, u64.from(Vec.len(cur_frame_data)) + u64.from(Slice.len(fdat_slice)))?
+            Vec.extend_from_slice(inout cur_frame_data, fdat_slice)
+        } else if fourcc_eq(tag, 0usize, 80u8, 76u8, 84u8, 69u8) {
+            if seen_plte or seen_idat or seen_trns {
+                fail cerr.CodecError.InvalidChunk
+            }
+            match header.color_type {
+                .Grayscale => { fail cerr.CodecError.InvalidChunk }
+                .GrayscaleAlpha => { fail cerr.CodecError.InvalidChunk }
+                _ => {}
+            }
+            if (chunk_len == 0usize) or (chunk_len > 768usize) or ((chunk_len % 3usize) != 0usize) {
+                fail cerr.CodecError.InvalidChunk
+            }
+            match header.color_type {
+                .Indexed => {
+                    let max_entries = 1usize << usize.from(header.bit_depth)
+                    if (chunk_len / 3usize) > max_entries {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                }
+                _ => {}
+            }
+            Vec.extend_from_slice(inout palette, payload)
+            seen_plte = true
+        } else if fourcc_eq(tag, 0usize, 116u8, 82u8, 78u8, 83u8) {
+            if seen_trns or seen_idat {
+                fail cerr.CodecError.InvalidChunk
+            }
+            var t = pt.PngTrns.empty()
+            match header.color_type {
+                .Grayscale => {
+                    if chunk_len != 2usize { fail cerr.CodecError.InvalidChunk }
+                    t.gray = bin.read_u16_be(payload, 0usize)
+                }
+                .Rgb => {
+                    if chunk_len != 6usize { fail cerr.CodecError.InvalidChunk }
+                    t.rgb = [bin.read_u16_be(payload, 0usize), bin.read_u16_be(payload, 2usize), bin.read_u16_be(payload, 4usize)]
+                }
+                .Indexed => {
+                    if (!seen_plte) or (chunk_len == 0usize) or (chunk_len > (Vec.len(palette) / 3usize)) {
+                        fail cerr.CodecError.InvalidChunk
+                    }
+                    Vec.extend_from_slice(inout t.palette_alpha, payload)
+                }
+                _ => { fail cerr.CodecError.InvalidChunk }
+            }
+            trns = move t
+            seen_trns = true
+        } else if fourcc_eq(tag, 0usize, 73u8, 68u8, 65u8, 84u8) {
+            if idat_ended {
+                fail cerr.CodecError.InvalidChunk
+            }
+            seen_idat = true
+            let _ = cerr.DecodeLimits.validate_bytes(in limits, u64.from(Vec.len(idat_buf)) + u64.from(chunk_len))?
+            Vec.extend_from_slice(inout idat_buf, payload)
+            if idat_is_frame0 {
+                Vec.extend_from_slice(inout cur_frame_data, payload)
+            }
+        } else if fourcc_eq(tag, 0usize, 73u8, 69u8, 78u8, 68u8) {
+            if chunk_len != 0usize {
+                fail cerr.CodecError.InvalidChunk
+            }
+            seen_iend = true
+            break
+        } else {
+            if seen_idat {
+                idat_ended = true
+            }
+            if is_critical_chunk(tag[0usize]) {
+                fail cerr.CodecError.UnsupportedFormat
+            }
+            parse_ancillary(tag, payload, seen_plte, seen_idat, in limits, inout meta_bytes, inout meta)?
+        }
+    }
+
+    if (!seen_ihdr) or (!seen_idat) or (!seen_iend) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    match header.color_type {
+        .Indexed => {
+            if !seen_plte {
+                fail cerr.CodecError.InvalidHeader
+            }
+        }
+        _ => {}
+    }
+
+    if !seen_actl {
+        // Static PNG fallback: return single frame.
+        let raw = decode_image_data(in header, header.width, header.height, Vec.as_slice(idat_buf), in limits)?
+        let img = raw_to_rgba8_with_limits(in header, header.width, header.height, Vec.as_slice(raw), Vec.as_slice(palette), seen_trns, in trns, in limits)?
+        let fc = pt.ApngFrameControl.{
+            sequence_number: 0u32,
+            width: header.width,
+            height: header.height,
+            x_offset: 0u32,
+            y_offset: 0u32,
+            delay_num: 0u16,
+            delay_den: 100u16,
+            dispose_op: pt.ApngDisposeOp.None,
+            blend_op: pt.ApngBlendOp.Source,
+        }
+        Vec.push(inout frames, pt.ApngFrame.{ control: fc, image: move img })
+        return pt.ApngAnimation.{
+            width: header.width,
+            height: header.height,
+            num_plays: 0u32,
+            metadata: move meta,
+            frames: move frames,
+        }
+    }
+
+    // Flush final APNG frame.
+    if has_pending_fctl {
+        if Vec.len(cur_frame_data) == 0usize {
+            fail cerr.CodecError.InvalidChunk
+        }
+        if Vec.len(frames) >= usize.from(expected_num_frames) {
+            fail cerr.CodecError.InvalidChunk
+        }
+        if u64.from(Vec.len(frames) + 1usize) > (u64.from(limits.max_bytes) / u64.from(canvas_bytes)) {
+            fail cerr.CodecError.LimitExceeded
+        }
+        let raw = decode_image_data(in header, pending_fctl.width, pending_fctl.height, Vec.as_slice(cur_frame_data), in limits)?
+        let sub = raw_to_rgba8_with_limits(in header, pending_fctl.width, pending_fctl.height, Vec.as_slice(raw), Vec.as_slice(palette), seen_trns, in trns, in limits)?
+        let comp = composite_apng_frame(header.width, inout canvas, in pending_fctl, in sub, Vec.len(frames))?
+        Vec.push(inout frames, pt.ApngFrame.{ control: pending_fctl, image: move comp })
+    }
+
+    if Vec.len(frames) != usize.from(expected_num_frames) {
+        fail cerr.CodecError.InvalidChunk
+    }
+
+    pt.ApngAnimation.{
+        width: header.width,
+        height: header.height,
+        num_plays: num_plays,
+        metadata: move meta,
+        frames: move frames,
+    }
+}
+
+pub fn decode_apng(data: view [u8]) -> pt.ApngAnimation needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_apng_with_limits(data, in lim)?
+}
+
+fn push_test_u32_be(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+fn push_test_chunk(inout out: Vec[u8], a: u8, b: u8, c: u8, d: u8, payload: view [u8]) needs Alloc {
+    push_test_u32_be(inout out, u32.trunc(Slice.len(payload)))
+    let start = Vec.len(out)
+    Vec.push(inout out, a)
+    Vec.push(inout out, b)
+    Vec.push(inout out, c)
+    Vec.push(inout out, d)
+    Vec.extend_from_slice(inout out, payload)
+    let crc = crc32.ieee(Slice.sub(Vec.as_slice(out), start, Vec.len(out)))
+    push_test_u32_be(inout out, crc)
+}
+
+fn start_test_png(w: u32, h: u32, bd: u8, ct: u8, interlace: u8) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].new()
+    for i in 0usize..8usize {
+        Vec.push(inout out, pt.PNG_SIGNATURE[i])
+    }
+    var ihdr = Vec.[u8].with_capacity(13usize)
+    push_test_u32_be(inout ihdr, w)
+    push_test_u32_be(inout ihdr, h)
+    Vec.push(inout ihdr, bd)
+    Vec.push(inout ihdr, ct)
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, interlace)
+    push_test_chunk(inout out, 73u8, 72u8, 68u8, 82u8, Vec.as_slice(ihdr))
+    out
+}
+
+test "png sub-byte grayscale 1/2/4-bit trns and adam7 interlaced decoding" {
+    // 1. Grayscale 1-bit with tRNS (gray=0 transparent) + 4 pixels [0, 1, 0, 1] -> 0b0101_0000 = 0x50.
+    var p1 = start_test_png(4u32, 1u32, 1u8, 0u8, 0u8)
+    var trns1 = Vec.[u8].new()
+    Vec.push(inout trns1, 0u8)
+    Vec.push(inout trns1, 0u8)
+    push_test_chunk(inout p1, 116u8, 82u8, 78u8, 83u8, Vec.as_slice(trns1))
+    var raw1 = Vec.[u8].new()
+    Vec.push(inout raw1, 0u8)
+    Vec.push(inout raw1, 0x50u8)
+    let z1 = deflate.zlib_compress(Vec.as_slice(raw1))
+    push_test_chunk(inout p1, 73u8, 68u8, 65u8, 84u8, Vec.as_slice(z1))
+    push_test_chunk(inout p1, 73u8, 69u8, 78u8, 68u8, "")
+
+    let g1 = decode_png_rgba8(Vec.as_slice(p1)) catch |_| {
+        assert(false)
+        return
+    }
+    let px0 = media.ImageRgba8.get_pixel(in g1, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    let px1 = media.ImageRgba8.get_pixel(in g1, 1u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((px0[0] == 0u8) and (px0[3] == 0u8))
+    assert((px1[0] == 255u8) and (px1[3] == 255u8))
+
+    // 2. Grayscale 2-bit: [0, 1, 2, 3] = 0b00_01_10_11 = 0x1B -> [0, 85, 170, 255].
+    var p2 = start_test_png(4u32, 1u32, 2u8, 0u8, 0u8)
+    var raw2 = Vec.[u8].new()
+    Vec.push(inout raw2, 0u8)
+    Vec.push(inout raw2, 0x1Bu8)
+    let z2 = deflate.zlib_compress(Vec.as_slice(raw2))
+    push_test_chunk(inout p2, 73u8, 68u8, 65u8, 84u8, Vec.as_slice(z2))
+    push_test_chunk(inout p2, 73u8, 69u8, 78u8, 68u8, "")
+    let g2 = decode_png_rgba8(Vec.as_slice(p2)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((media.ImageRgba8.get_pixel(in g2, 1u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 85u8)
+    assert((media.ImageRgba8.get_pixel(in g2, 2u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 170u8)
+
+    // 3. Grayscale 4-bit: [3, 15] = 0x3F -> [51, 255].
+    var p4 = start_test_png(2u32, 1u32, 4u8, 0u8, 0u8)
+    var raw4 = Vec.[u8].new()
+    Vec.push(inout raw4, 0u8)
+    Vec.push(inout raw4, 0x3Fu8)
+    let z4 = deflate.zlib_compress(Vec.as_slice(raw4))
+    push_test_chunk(inout p4, 73u8, 68u8, 65u8, 84u8, Vec.as_slice(z4))
+    push_test_chunk(inout p4, 73u8, 69u8, 78u8, 68u8, "")
+    let g4 = decode_png_rgba8(Vec.as_slice(p4)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((media.ImageRgba8.get_pixel(in g4, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 51u8)
+    assert((media.ImageRgba8.get_pixel(in g4, 1u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 255u8)
+
+    // 4. Adam7 interlaced 3x2 RGBA8 + gAMA + cLLI + eXIf + zTXt + iTXt chunks.
+    var pa = start_test_png(3u32, 2u32, 8u8, 6u8, 1u8)
+    var gama = Vec.[u8].new()
+    push_test_u32_be(inout gama, 45455u32)
+    push_test_chunk(inout pa, 103u8, 65u8, 77u8, 65u8, Vec.as_slice(gama))
+    var clli = Vec.[u8].new()
+    push_test_u32_be(inout clli, 10000000u32)
+    push_test_u32_be(inout clli, 4000000u32)
+    push_test_chunk(inout pa, 99u8, 76u8, 76u8, 73u8, Vec.as_slice(clli))
+    push_test_chunk(inout pa, 101u8, 88u8, 73u8, 102u8, "II*\x00")
+    // zTXt
+    var ztxt = Vec.[u8].new()
+    Vec.extend_from_slice(inout ztxt, "Note")
+    Vec.push(inout ztxt, 0u8)
+    Vec.push(inout ztxt, 0u8)
+    let zt_body = deflate.zlib_compress("compressed-note")
+    Vec.extend_from_slice(inout ztxt, Vec.as_slice(zt_body))
+    push_test_chunk(inout pa, 122u8, 84u8, 88u8, 116u8, Vec.as_slice(ztxt))
+    // Adam7 passes for 3x2:
+    // Pass 0 (0,0,8,8): (0,0) = [10,20,30,255]
+    // Pass 1..2: empty
+    // Pass 3 (2,0,4,4): (2,0) = [70,80,90,255]
+    // Pass 4: empty
+    // Pass 5 (1,0,2,2): (1,0) = [40,50,60,255]
+    // Pass 6 (0,1,1,2): (0,1)=[1,2,3,255], (1,1)=[4,5,6,255], (2,1)=[7,8,9,255]
+    var a7 = Vec.[u8].new()
+    // Pass 0
+    Vec.push(inout a7, 0u8)
+    Vec.push(inout a7, 10u8)
+    Vec.push(inout a7, 20u8)
+    Vec.push(inout a7, 30u8)
+    Vec.push(inout a7, 255u8)
+    // Pass 3
+    Vec.push(inout a7, 0u8)
+    Vec.push(inout a7, 70u8)
+    Vec.push(inout a7, 80u8)
+    Vec.push(inout a7, 90u8)
+    Vec.push(inout a7, 255u8)
+    // Pass 5
+    Vec.push(inout a7, 0u8)
+    Vec.push(inout a7, 40u8)
+    Vec.push(inout a7, 50u8)
+    Vec.push(inout a7, 60u8)
+    Vec.push(inout a7, 255u8)
+    // Pass 6
+    Vec.push(inout a7, 0u8)
+    Vec.push(inout a7, 1u8)
+    Vec.push(inout a7, 2u8)
+    Vec.push(inout a7, 3u8)
+    Vec.push(inout a7, 255u8)
+    Vec.push(inout a7, 4u8)
+    Vec.push(inout a7, 5u8)
+    Vec.push(inout a7, 6u8)
+    Vec.push(inout a7, 255u8)
+    Vec.push(inout a7, 7u8)
+    Vec.push(inout a7, 8u8)
+    Vec.push(inout a7, 9u8)
+    Vec.push(inout a7, 255u8)
+    let za = deflate.zlib_compress(Vec.as_slice(a7))
+    push_test_chunk(inout pa, 73u8, 68u8, 65u8, 84u8, Vec.as_slice(za))
+    push_test_chunk(inout pa, 73u8, 69u8, 78u8, 68u8, "")
+
+    let da = decode_png(Vec.as_slice(pa)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(match da.metadata.gamma { .Some(v) => v == 45455u32, .None => false })
+    assert(match da.metadata.clli { .Some(c) => c.max_content_light_level == 10000000u32, .None => false })
+    assert(da.metadata.has_exif and (Vec.len(da.metadata.exif) == 4usize))
+    assert((Vec.len(da.metadata.texts) == 1usize) and (String.as_str(da.metadata.texts[0usize].text) == "compressed-note"))
+    let da_rgba = image_to_rgba8(in da) catch |_| {
+        assert(false)
+        return
+    }
+    assert((media.ImageRgba8.get_pixel(in da_rgba, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 10u8)
+    assert((media.ImageRgba8.get_pixel(in da_rgba, 1u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 40u8)
+    assert((media.ImageRgba8.get_pixel(in da_rgba, 2u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 70u8)
+    assert((media.ImageRgba8.get_pixel(in da_rgba, 2u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8])[0] == 7u8)
+
+    // 5. Decompression-bomb limit rejection.
+    let bomb = start_test_png(10000u32, 10000u32, 8u8, 6u8, 0u8)
+    let tight = cerr.DecodeLimits.with_caps(1024u32, 1024u32, 1048576u64, 4194304usize)
+    var hit_limit = false
+    let _ = decode_png_with_limits(Vec.as_slice(bomb), in tight) catch |e| {
+        hit_limit = cerr.CodecError.eq(in e, in cerr.CodecError.LimitExceeded)
+        pt.PngImage.{
+            header: da.header,
+            palette: Vec.[u8].new(),
+            has_trns: false,
+            trns: pt.PngTrns.empty(),
+            metadata: pt.PngMetadata.empty(),
+            raw_pixels: Vec.[u8].new(),
+        }
+    }
+    assert(hit_limit)
+}
+
+test "apng frame memory bomb and ancillary chunk ordering guards" {
+    // 1. APNG exceeding limits.max_bytes across total frames must fail with LimitExceeded.
+    var apng_bomb = start_test_png(32u32, 32u32, 8u8, 6u8, 0u8)
+    // canvas_bytes = 32 * 32 * 4 = 4096. 100 frames require 409600 bytes, exceeding the 16384 limit.
+    var actl = Vec.[u8].new()
+    push_test_u32_be(inout actl, 100u32)
+    push_test_u32_be(inout actl, 0u32)
+    push_test_chunk(inout apng_bomb, 97u8, 99u8, 84u8, 76u8, Vec.as_slice(actl))
+    let lim = cerr.DecodeLimits.with_caps(1024u32, 1024u32, 1048576u64, 16384usize)
+    var apng_limit_hit = false
+    let _ = decode_apng_with_limits(Vec.as_slice(apng_bomb), in lim) catch |e| {
+        apng_limit_hit = cerr.CodecError.eq(in e, in cerr.CodecError.LimitExceeded)
+        pt.ApngAnimation.{
+            width: 0u32,
+            height: 0u32,
+            num_plays: 0u32,
+            metadata: pt.PngMetadata.empty(),
+            frames: Vec.[pt.ApngFrame].new(),
+        }
+    }
+    assert(apng_limit_hit)
+
+    // 2. Invalid cICP matrix_coefficients != 0 rejected.
+    var bad_cicp = start_test_png(1u32, 1u32, 8u8, 6u8, 0u8)
+    var cicp_pay = Vec.[u8].new()
+    Vec.push(inout cicp_pay, 1u8)
+    Vec.push(inout cicp_pay, 13u8)
+    Vec.push(inout cicp_pay, 1u8)
+    Vec.push(inout cicp_pay, 1u8)
+    push_test_chunk(inout bad_cicp, 99u8, 73u8, 67u8, 80u8, Vec.as_slice(cicp_pay))
+    var cicp_bad = false
+    let _ = decode_png(Vec.as_slice(bad_cicp)) catch |e| {
+        cicp_bad = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidChunk)
+        pt.PngImage.{
+            header: pt.PngHeader.{ width: 1u32, height: 1u32, bit_depth: 8u8, color_type: pt.PngColorType.Rgba, interlace: pt.PngInterlaceMethod.None },
+            palette: Vec.[u8].new(),
+            has_trns: false,
+            trns: pt.PngTrns.empty(),
+            metadata: pt.PngMetadata.empty(),
+            raw_pixels: Vec.[u8].new(),
+        }
+    }
+    assert(cicp_bad)
+}

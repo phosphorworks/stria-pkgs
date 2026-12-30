@@ -1,0 +1,1071 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full Xiph.org Vorbis I streaming packet decoder and Ogg Vorbis container decoder.
+
+module vorbis/decoder
+
+import core/bits as bits
+import core/error as cerr
+import core/media as media
+import ogg/crc as ocrc
+import ogg/demuxer as ogg
+import std/core as sc
+import std/encoding/base64 as b64
+import std/encoding/bin as bin
+import std/math as math
+import vorbis/codebook as cb
+import vorbis/floor as flr
+import vorbis/imdct as imdct
+import vorbis/residue as res
+import vorbis/tables as vt
+
+@flat
+pub struct VorbisIdent {
+    channels: u16,
+    sample_rate: u32,
+    bitrate_max: i32,
+    bitrate_nominal: i32,
+    bitrate_min: i32,
+    blocksize_0: usize,
+    blocksize_1: usize,
+}
+
+pub struct VorbisComments {
+    vendor: String,
+    comments: Vec[String],
+}
+
+@flat
+struct CouplingStep {
+    magnitude: usize,
+    angle: usize,
+}
+
+struct MappingConfig {
+    submaps: usize,
+    coupling: Vec[CouplingStep],
+    mux: Vec[usize],
+    submap_floors: Vec[usize],
+    submap_residues: Vec[usize],
+}
+
+@flat
+struct PacketChScratch {
+    no_residue: [bool; 256],
+}
+
+@flat
+struct ModeConfig {
+    blockflag: bool,
+    mapping: usize,
+}
+
+// Streaming Vorbis I packet decoder usable directly from Ogg Vorbis or FSB5 containers.
+pub struct VorbisDecoder {
+    ident: VorbisIdent,
+    comments: VorbisComments,
+    limits: cerr.DecodeLimits,
+    codebooks: Vec[cb.Codebook],
+    floors: Vec[flr.FloorConfig],
+    residues: Vec[res.ResidueConfig],
+    mappings: Vec[MappingConfig],
+    modes: Vec[ModeConfig],
+    mode_bits: u32,
+    imdct_short: imdct.ImdctPlan,
+    imdct_long: imdct.ImdctPlan,
+    win_short: Vec[f32],
+    win_long: Vec[f32],
+    // Overlap-add state across consecutive audio packets.
+    has_prev: bool,
+    prev_n: usize,
+    // Flat [channels * (bs1 / 2)] right-half overlap buffer from previous packet.
+    prev_right: Vec[f32],
+    // Reusable zero-alloc per-packet scratch buffers.
+    spectra: Vec[f32],
+    floor_pkts: Vec[flr.FloorPacketData],
+    imdct_buf: Vec[f32],
+    imdct_out: Vec[f32],
+    class_scratch: Vec[u32],
+    vq_scratch: Vec[f32],
+    ch_list: Vec[usize],
+    dnd_list: Vec[bool],
+}
+
+pub struct VorbisFile {
+    audio: media.AudioPcmF32,
+    comments: VorbisComments,
+}
+
+fn check_vorbis_magic(data: view [u8], expected_type: u8) fails cerr.CodecError {
+    if Slice.len(data) < 7usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    if (data[0usize] != expected_type) or
+        (data[1usize] != 118u8) or
+        (data[2usize] != 111u8) or
+        (data[3usize] != 114u8) or
+        (data[4usize] != 98u8) or
+        (data[5usize] != 105u8) or
+        (data[6usize] != 115u8)
+    {
+        fail cerr.CodecError.InvalidSignature
+    }
+}
+
+fn bytes_to_string(data: view [u8]) -> String needs Alloc {
+    String.from_str(data)
+}
+
+// Parses Vorbis I Identification header (packet type 1).
+pub fn parse_ident_header(packet: view [u8]) -> VorbisIdent fails cerr.CodecError {
+    check_vorbis_magic(packet, 1u8)?
+    if Slice.len(packet) < 30usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let version = bin.read_u32_le(packet, 7usize)
+    if version != 0u32 {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    let channels = u16.from(packet[11usize])
+    let sample_rate = bin.read_u32_le(packet, 12usize)
+    let bitrate_max = bin.read_i32_le(packet, 16usize)
+    let bitrate_nominal = bin.read_i32_le(packet, 20usize)
+    let bitrate_min = bin.read_i32_le(packet, 24usize)
+    let bs_byte = packet[28usize]
+    let exp0 = bs_byte & 0x0Fu8
+    let exp1 = (bs_byte >> 4u8) & 0x0Fu8
+    let framing = packet[29usize] & 1u8
+
+    if (channels == 0u16) or (sample_rate == 0u32) or (framing == 0u8) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    if (exp0 < 6u8) or (exp0 > 13u8) or (exp1 < 6u8) or (exp1 > 13u8) or (exp0 > exp1) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    VorbisIdent.{
+        channels: channels,
+        sample_rate: sample_rate,
+        bitrate_max: bitrate_max,
+        bitrate_nominal: bitrate_nominal,
+        bitrate_min: bitrate_min,
+        blocksize_0: 1usize << usize.from(exp0),
+        blocksize_1: 1usize << usize.from(exp1),
+    }
+}
+
+// Parses Vorbis I Comment header (packet type 3).
+pub fn parse_comment_header(packet: view [u8]) -> VorbisComments needs Alloc fails cerr.CodecError {
+    check_vorbis_magic(packet, 3u8)?
+    let n = Slice.len(packet)
+    var pos: usize = 7usize
+    if (n - pos) < 4usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let vendor_len = usize.from(bin.read_u32_le(packet, pos))
+    pos = pos + 4usize
+    if (n - pos) < vendor_len {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let vendor = bytes_to_string(Slice.sub(packet, pos, pos + vendor_len))
+    pos = pos + vendor_len
+
+    if (n - pos) < 4usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let count = usize.from(bin.read_u32_le(packet, pos))
+    pos = pos + 4usize
+    if count > 65536usize {
+        fail cerr.CodecError.LimitExceeded
+    }
+    if ((n - pos) / 4usize) < count {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    var comments = Vec.[String].with_capacity(count)
+    for _ in 0usize..count {
+        if (n - pos) < 4usize {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let clen = usize.from(bin.read_u32_le(packet, pos))
+        pos = pos + 4usize
+        if (n - pos) < clen {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        Vec.push(inout comments, bytes_to_string(Slice.sub(packet, pos, pos + clen)))
+        pos = pos + clen
+    }
+    if (n - pos) < 1usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    if (packet[pos] & 1u8) == 0u8 {
+        fail cerr.CodecError.InvalidHeader
+    }
+    VorbisComments.{ vendor: move vendor, comments: move comments }
+}
+
+impl VorbisDecoder {
+    // Constructs a VorbisDecoder from the 3 mandatory Vorbis I header packets with default limits.
+    pub fn from_headers(
+        ident_pkt: view [u8],
+        comment_pkt: view [u8],
+        setup_pkt: view [u8],
+    ) -> VorbisDecoder needs Alloc fails cerr.CodecError {
+        let lim = cerr.DecodeLimits.default_limits()
+        VorbisDecoder.from_headers_with_limits(ident_pkt, comment_pkt, setup_pkt, in lim)?
+    }
+
+    // Constructs a VorbisDecoder from the 3 mandatory Vorbis I header packets under explicit limits.
+    pub fn from_headers_with_limits(
+        ident_pkt: view [u8],
+        comment_pkt: view [u8],
+        setup_pkt: view [u8],
+        in limits: cerr.DecodeLimits,
+    ) -> VorbisDecoder needs Alloc fails cerr.CodecError {
+        let ident = parse_ident_header(ident_pkt)?
+        let comments = parse_comment_header(comment_pkt)?
+        check_vorbis_magic(setup_pkt, 5u8)?
+
+        var br = bits.BitReaderLsb.new(Slice.sub(setup_pkt, 7usize, Slice.len(setup_pkt)))
+        var mem_used: u64 = 0u64
+
+        // 1. Codebooks
+        let cb_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 8u32)? + 1u32)
+        var codebooks = Vec.[cb.Codebook].with_capacity(cb_count)
+        for _ in 0usize..cb_count {
+            Vec.push(inout codebooks, cb.Codebook.parse_with_limits(inout br, in limits, inout mem_used)?)
+        }
+
+        // 2. Time-domain transforms (Vorbis I: all must be 0).
+        let time_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 6u32)? + 1u32)
+        for _ in 0usize..time_count {
+            if bits.BitReaderLsb.read_bits(inout br, 16u32)? != 0u32 {
+                fail cerr.CodecError.InvalidHeader
+            }
+        }
+
+        // 3. Floors
+        let floor_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 6u32)? + 1u32)
+        var floors = Vec.[flr.FloorConfig].with_capacity(floor_count)
+        for _ in 0usize..floor_count {
+            Vec.push(inout floors, flr.parse_floor(inout br, in codebooks, ident.blocksize_0, ident.blocksize_1)?)
+        }
+
+        // 4. Residues
+        let res_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 6u32)? + 1u32)
+        var residues = Vec.[res.ResidueConfig].with_capacity(res_count)
+        for _ in 0usize..res_count {
+            Vec.push(inout residues, res.parse_residue(inout br, in codebooks)?)
+        }
+
+        // 5. Mappings
+        let ch_count = usize.from(ident.channels)
+        let ch_bits = vt.ilog(i32.trunc(ch_count - 1usize))
+        let map_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 6u32)? + 1u32)
+        var mappings = Vec.[MappingConfig].with_capacity(map_count)
+        for _ in 0usize..map_count {
+            if bits.BitReaderLsb.read_bits(inout br, 16u32)? != 0u32 {
+                fail cerr.CodecError.UnsupportedFormat
+            }
+            let has_submaps = bits.BitReaderLsb.read_bool(inout br)?
+            let submaps: usize = if has_submaps {
+                usize.from(bits.BitReaderLsb.read_bits(inout br, 4u32)? + 1u32)
+            } else {
+                1usize
+            }
+            var coupling = Vec.[CouplingStep].new()
+            let has_polar = bits.BitReaderLsb.read_bool(inout br)?
+            if has_polar {
+                let csteps = usize.from(bits.BitReaderLsb.read_bits(inout br, 8u32)? + 1u32)
+                for _ in 0usize..csteps {
+                    let mag = usize.from(bits.BitReaderLsb.read_bits(inout br, ch_bits)?)
+                    let ang = usize.from(bits.BitReaderLsb.read_bits(inout br, ch_bits)?)
+                    if (mag == ang) or (mag >= ch_count) or (ang >= ch_count) {
+                        fail cerr.CodecError.InvalidHeader
+                    }
+                    Vec.push(inout coupling, CouplingStep.{ magnitude: mag, angle: ang })
+                }
+            }
+            if bits.BitReaderLsb.read_bits(inout br, 2u32)? != 0u32 {
+                fail cerr.CodecError.InvalidHeader
+            }
+            var mux = Vec.[usize].new()
+            Vec.resize(inout mux, ch_count, 0usize)
+            if submaps > 1usize {
+                var ms = Vec.as_mut_slice(inout mux)
+                for c in 0usize..ch_count {
+                    let m = usize.from(bits.BitReaderLsb.read_bits(inout br, 4u32)?)
+                    if m >= submaps {
+                        fail cerr.CodecError.InvalidHeader
+                    }
+                    ms[c] = m
+                }
+            }
+            var sm_floors = Vec.[usize].with_capacity(submaps)
+            var sm_residues = Vec.[usize].with_capacity(submaps)
+            for _ in 0usize..submaps {
+                let _ = bits.BitReaderLsb.read_bits(inout br, 8u32)? // unused time placeholder
+                let fl = usize.from(bits.BitReaderLsb.read_bits(inout br, 8u32)?)
+                let rs = usize.from(bits.BitReaderLsb.read_bits(inout br, 8u32)?)
+                if (fl >= floor_count) or (rs >= res_count) {
+                    fail cerr.CodecError.InvalidHeader
+                }
+                Vec.push(inout sm_floors, fl)
+                Vec.push(inout sm_residues, rs)
+            }
+            Vec.push(inout mappings, MappingConfig.{
+                submaps: submaps,
+                coupling: move coupling,
+                mux: move mux,
+                submap_floors: move sm_floors,
+                submap_residues: move sm_residues,
+            })
+        }
+
+        // 6. Modes
+        let mode_count = usize.from(bits.BitReaderLsb.read_bits(inout br, 6u32)? + 1u32)
+        var modes = Vec.[ModeConfig].with_capacity(mode_count)
+        for _ in 0usize..mode_count {
+            let blockflag = bits.BitReaderLsb.read_bool(inout br)?
+            let windowtype = bits.BitReaderLsb.read_bits(inout br, 16u32)?
+            let transformtype = bits.BitReaderLsb.read_bits(inout br, 16u32)?
+            let mapping = usize.from(bits.BitReaderLsb.read_bits(inout br, 8u32)?)
+            if (windowtype != 0u32) or (transformtype != 0u32) or (mapping >= map_count) {
+                fail cerr.CodecError.InvalidHeader
+            }
+            Vec.push(inout modes, ModeConfig.{ blockflag: blockflag, mapping: mapping })
+        }
+
+        // Framing bit must be 1.
+        if !bits.BitReaderLsb.read_bool(inout br)? {
+            fail cerr.CodecError.InvalidHeader
+        }
+
+        let mode_bits = vt.ilog(i32.trunc(mode_count - 1usize))
+        let bs0 = ident.blocksize_0
+        let bs1 = ident.blocksize_1
+        let half1 = bs1 >> 1usize
+
+        // Charge decoder working buffers and IMDCT plans against DecodeLimits before allocation.
+        let scratch_bytes =
+        (u64.from(ch_count) * u64.from(half1) * 8u64) +
+        (u64.from(ch_count) * u64.from(bs1) * 4u64) +
+        (u64.from(bs0 + bs1) * 20u64) +
+        (u64.from(ch_count) * 16u64)
+        let max_cap = u64.from(limits.max_bytes)
+        if (mem_used > max_cap) or (scratch_bytes > (max_cap - mem_used)) {
+            fail cerr.CodecError.LimitExceeded
+        }
+
+        var prev_right = Vec.[f32].new()
+        Vec.resize(inout prev_right, ch_count * half1, 0.0f32)
+        var spectra = Vec.[f32].new()
+        Vec.resize(inout spectra, ch_count * half1, 0.0f32)
+        var floor_pkts = Vec.[flr.FloorPacketData].with_capacity(ch_count)
+        for _ in 0usize..ch_count {
+            Vec.push(inout floor_pkts, flr.FloorPacketData.empty())
+        }
+        var imdct_buf = Vec.[f32].new()
+        Vec.resize(inout imdct_buf, (bs1 >> 2usize) * 2usize, 0.0f32)
+        var imdct_out = Vec.[f32].new()
+        Vec.resize(inout imdct_out, ch_count * bs1, 0.0f32)
+        var ch_list = Vec.[usize].new()
+        Vec.resize(inout ch_list, ch_count, 0usize)
+        var dnd_list = Vec.[bool].new()
+        Vec.resize(inout dnd_list, ch_count, false)
+
+        VorbisDecoder.{
+            ident: ident,
+            comments: move comments,
+            limits: limits,
+            codebooks: move codebooks,
+            floors: move floors,
+            residues: move residues,
+            mappings: move mappings,
+            modes: move modes,
+            mode_bits: mode_bits,
+            imdct_short: imdct.ImdctPlan.new(bs0),
+            imdct_long: imdct.ImdctPlan.new(bs1),
+            win_short: vt.build_vorbis_window(bs0 >> 1usize),
+            win_long: vt.build_vorbis_window(bs1 >> 1usize),
+            has_prev: false,
+            prev_n: 0usize,
+            prev_right: move prev_right,
+            spectra: move spectra,
+            floor_pkts: move floor_pkts,
+            imdct_buf: move imdct_buf,
+            imdct_out: move imdct_out,
+            class_scratch: Vec.[u32].new(),
+            vq_scratch: Vec.[f32].new(),
+            ch_list: move ch_list,
+            dnd_list: move dnd_list,
+        }
+    }
+
+    pub fn reset_overlap(inout self: VorbisDecoder) {
+        self.has_prev = false
+        self.prev_n = 0usize
+        var pr = Vec.as_mut_slice(inout self.prev_right)
+        for i in 0usize..Slice.len(pr) {
+            pr[i] = 0.0f32
+        }
+    }
+
+    pub fn sample_rate(in self: VorbisDecoder) -> u32 {
+        self.ident.sample_rate
+    }
+
+    pub fn channels(in self: VorbisDecoder) -> u16 {
+        self.ident.channels
+    }
+
+    // Decodes a single Vorbis I audio packet and appends interleaved f32 PCM samples to out_pcm.
+    // Returns the number of PCM frames produced by this packet.
+    pub fn decode_packet(
+        inout self: VorbisDecoder,
+        packet: view [u8],
+        inout out_pcm: Vec[f32],
+    ) -> usize needs Alloc fails cerr.CodecError {
+        if Slice.len(packet) == 0usize {
+            return 0usize
+        }
+        var br = bits.BitReaderLsb.new(packet)
+        let pkt_type = bits.BitReaderLsb.read_bits(inout br, 1u32)?
+        if pkt_type != 0u32 {
+            // Non-audio packet; ignore per Vorbis I spec.
+            return 0usize
+        }
+        let mode_idx = usize.from(bits.BitReaderLsb.read_bits(inout br, self.mode_bits)?)
+        if mode_idx >= Vec.len(self.modes) {
+            fail cerr.CodecError.InvalidData
+        }
+        let is_long = self.modes[mode_idx].blockflag
+        let mapping_idx = self.modes[mode_idx].mapping
+        let bs0 = self.ident.blocksize_0
+        let bs1 = self.ident.blocksize_1
+        let n = if is_long { bs1 } else { bs0 }
+        let half_n = n >> 1usize
+        let ch_count = usize.from(self.ident.channels)
+
+        var prev_win_flag = false
+        var next_win_flag = false
+        if is_long {
+            prev_win_flag = bits.BitReaderLsb.read_bool(inout br)?
+            next_win_flag = bits.BitReaderLsb.read_bool(inout br)?
+        }
+
+        // Swap reusable scratch buffers into independent local variables (O(1) pointer move, zero alloc).
+        var spectra = sc.replace(inout self.spectra, Vec.[f32].new())
+        var floor_pkts = sc.replace(inout self.floor_pkts, Vec.[flr.FloorPacketData].new())
+        var imdct_buf = sc.replace(inout self.imdct_buf, Vec.[f32].new())
+        var imdct_out = sc.replace(inout self.imdct_out, Vec.[f32].new())
+        var class_scratch = sc.replace(inout self.class_scratch, Vec.[u32].new())
+        var vq_scratch = sc.replace(inout self.vq_scratch, Vec.[f32].new())
+        var ch_list = sc.replace(inout self.ch_list, Vec.[usize].new())
+        var dnd_list = sc.replace(inout self.dnd_list, Vec.[bool].new())
+
+        // 1. Floor decode for each channel.
+        var pscratch = PacketChScratch.{ ..zeroed }
+        for c in 0usize..ch_count {
+            let submap = self.mappings[mapping_idx].mux[c]
+            let floor_idx = self.mappings[mapping_idx].submap_floors[submap]
+            var fp = sc.replace(inout floor_pkts[c], flr.FloorPacketData.empty())
+            flr.decode_floor_packet(
+                in self.floors[floor_idx],
+                in self.codebooks,
+                inout br,
+                inout vq_scratch,
+                inout fp,
+            ) catch |e| {
+                floor_pkts[c] = move fp
+                self.spectra = move spectra
+                self.floor_pkts = move floor_pkts
+                self.imdct_buf = move imdct_buf
+                self.imdct_out = move imdct_out
+                self.class_scratch = move class_scratch
+                self.vq_scratch = move vq_scratch
+                self.ch_list = move ch_list
+                self.dnd_list = move dnd_list
+                fail e
+            }
+            pscratch.no_residue[c] = !fp.nonzero
+            floor_pkts[c] = move fp
+        }
+
+        // 2. Nonzero vector propagation across polar coupling pairs.
+        let csteps = Vec.len(self.mappings[mapping_idx].coupling)
+        for s in 0usize..csteps {
+            let mag = self.mappings[mapping_idx].coupling[s].magnitude
+            let ang = self.mappings[mapping_idx].coupling[s].angle
+            if (!pscratch.no_residue[mag]) or (!pscratch.no_residue[ang]) {
+                pscratch.no_residue[mag] = false
+                pscratch.no_residue[ang] = false
+            }
+        }
+
+        // Zero active spectrum buffer [ch_count * half_n].
+        var sp_s = Vec.as_mut_slice(inout spectra)
+        for i in 0usize..(ch_count * half_n) {
+            sp_s[i] = 0.0f32
+        }
+
+        // 3. Residue decode per submap.
+        let submaps = self.mappings[mapping_idx].submaps
+        for sm in 0usize..submaps {
+            var sm_ch: usize = 0usize
+            var cl_m = Vec.as_mut_slice(inout ch_list)
+            var dl_m = Vec.as_mut_slice(inout dnd_list)
+            for c in 0usize..ch_count {
+                if self.mappings[mapping_idx].mux[c] == sm {
+                    cl_m[sm_ch] = c
+                    dl_m[sm_ch] = pscratch.no_residue[c]
+                    sm_ch = sm_ch + 1usize
+                }
+            }
+            if sm_ch > 0usize {
+                let res_idx = self.mappings[mapping_idx].submap_residues[sm]
+                var sp_mut = Vec.as_mut_slice(inout spectra)
+                res.decode_residue(
+                    in self.residues[res_idx],
+                    in self.codebooks,
+                    in self.limits,
+                    inout br,
+                    half_n,
+                    Slice.sub(Vec.as_slice(ch_list), 0usize, sm_ch),
+                    Slice.sub(Vec.as_slice(dnd_list), 0usize, sm_ch),
+                    inout sp_mut,
+                    inout class_scratch,
+                    inout vq_scratch,
+                ) catch |e| {
+                    self.spectra = move spectra
+                    self.floor_pkts = move floor_pkts
+                    self.imdct_buf = move imdct_buf
+                    self.imdct_out = move imdct_out
+                    self.class_scratch = move class_scratch
+                    self.vq_scratch = move vq_scratch
+                    self.ch_list = move ch_list
+                    self.dnd_list = move dnd_list
+                    fail e
+                }
+            }
+        }
+
+        // 4. Inverse polar channel coupling (in reverse order).
+        var sp_c = Vec.as_mut_slice(inout spectra)
+        var s_rev = csteps
+        loop {
+            if s_rev == 0usize {
+                break
+            }
+            s_rev = s_rev - 1usize
+            let m_base = self.mappings[mapping_idx].coupling[s_rev].magnitude * half_n
+            let a_base = self.mappings[mapping_idx].coupling[s_rev].angle * half_n
+            for i in 0usize..half_n {
+                let m = sp_c[m_base + i]
+                let a = sp_c[a_base + i]
+                if m > 0.0f32 {
+                    if a > 0.0f32 {
+                        sp_c[a_base + i] = m - a
+                    } else {
+                        sp_c[a_base + i] = m
+                        sp_c[m_base + i] = m + a
+                    }
+                } else {
+                    if a > 0.0f32 {
+                        sp_c[a_base + i] = m + a
+                    } else {
+                        sp_c[a_base + i] = m
+                        sp_c[m_base + i] = m - a
+                    }
+                }
+            }
+        }
+
+        // 5. Dot-product floor synthesis + O(N log N) IMDCT + Vorbis slope windowing per channel.
+        let left_start: usize = if is_long and (!prev_win_flag) { (n >> 2usize) - (bs0 >> 2usize) } else { 0usize }
+        let left_end: usize = if is_long and (!prev_win_flag) { (n >> 2usize) + (bs0 >> 2usize) } else { half_n }
+        let right_start: usize = if is_long and (!next_win_flag) { ((n * 3usize) >> 2usize) - (bs0 >> 2usize) } else { half_n }
+        let right_end: usize = if is_long and (!next_win_flag) { ((n * 3usize) >> 2usize) + (bs0 >> 2usize) } else { n }
+        let use_long_left = is_long and prev_win_flag
+        let use_long_right = is_long and next_win_flag
+
+        for c in 0usize..ch_count {
+            let submap = self.mappings[mapping_idx].mux[c]
+            let floor_idx = self.mappings[mapping_idx].submap_floors[submap]
+            var ch_spec = Slice.sub(Vec.as_mut_slice(inout spectra), c * half_n, (c + 1usize) * half_n)
+            flr.synthesize_floor_mul(in self.floors[floor_idx], in floor_pkts[c], half_n, is_long, inout ch_spec)
+
+            let spec_ro = Slice.sub(Vec.as_slice(spectra), c * half_n, (c + 1usize) * half_n)
+            var ibuf_s = Vec.as_mut_slice(inout imdct_buf)
+            var ch_out = Slice.sub(Vec.as_mut_slice(inout imdct_out), c * n, (c + 1usize) * n)
+            if is_long {
+                imdct.ImdctPlan.inverse(in self.imdct_long, spec_ro, inout ibuf_s, inout ch_out)
+            } else {
+                imdct.ImdctPlan.inverse(in self.imdct_short, spec_ro, inout ibuf_s, inout ch_out)
+            }
+
+            // Apply asymmetric/symmetric Vorbis slope window.
+            for i in 0usize..left_start {
+                ch_out[i] = 0.0f32
+            }
+            let w_left = if use_long_left { Vec.as_slice(self.win_long) } else { Vec.as_slice(self.win_short) }
+            for i in left_start..left_end {
+                ch_out[i] = ch_out[i] * w_left[i - left_start]
+            }
+            let w_right = if use_long_right { Vec.as_slice(self.win_long) } else { Vec.as_slice(self.win_short) }
+            for i in right_start..right_end {
+                ch_out[i] = ch_out[i] * w_right[(right_end - 1usize) - i]
+            }
+            for i in right_end..n {
+                ch_out[i] = 0.0f32
+            }
+        }
+
+        // 6. Overlap-add with previous packet's right half and emit interleaved f32 PCM.
+        let half1 = bs1 >> 1usize
+        var produced_frames: usize = 0usize
+        if self.has_prev {
+            let prev_n = self.prev_n
+            let prev_half = prev_n >> 1usize
+            let out_frames = (prev_half + half_n) >> 1usize
+            produced_frames = out_frames
+
+            let prev_ro = Vec.as_slice(self.prev_right)
+            let cur_ro = Vec.as_slice(imdct_out)
+            if prev_n == n {
+                for i in 0usize..out_frames {
+                    for c in 0usize..ch_count {
+                        let v = prev_ro[(c * half1) + i] + cur_ro[(c * n) + i]
+                        Vec.push(inout out_pcm, v)
+                    }
+                }
+            } else if prev_n > n {
+                // Long -> Short transition.
+                let lead = (prev_n - n) >> 2usize
+                for i in 0usize..lead {
+                    for c in 0usize..ch_count {
+                        Vec.push(inout out_pcm, prev_ro[(c * half1) + i])
+                    }
+                }
+                for i in 0usize..half_n {
+                    for c in 0usize..ch_count {
+                        let v = prev_ro[(c * half1) + lead + i] + cur_ro[(c * n) + i]
+                        Vec.push(inout out_pcm, v)
+                    }
+                }
+            } else {
+                // Short -> Long transition.
+                let lead = (n - prev_n) >> 2usize
+                for i in 0usize..prev_half {
+                    for c in 0usize..ch_count {
+                        let v = prev_ro[(c * half1) + i] + cur_ro[(c * n) + lead + i]
+                        Vec.push(inout out_pcm, v)
+                    }
+                }
+                for i in (lead + prev_half)..half_n {
+                    for c in 0usize..ch_count {
+                        Vec.push(inout out_pcm, cur_ro[(c * n) + i])
+                    }
+                }
+            }
+        }
+
+        // Save current right half into prev_right for the next packet.
+        var pr_mut = Vec.as_mut_slice(inout self.prev_right)
+        let cur_ro2 = Vec.as_slice(imdct_out)
+        for c in 0usize..ch_count {
+            let dst_base = c * half1
+            let src_base = (c * n) + half_n
+            for i in 0usize..half_n {
+                pr_mut[dst_base + i] = cur_ro2[src_base + i]
+            }
+        }
+        self.has_prev = true
+        self.prev_n = n
+
+        // Restore reusable scratch buffers.
+        self.spectra = move spectra
+        self.floor_pkts = move floor_pkts
+        self.imdct_buf = move imdct_buf
+        self.imdct_out = move imdct_out
+        self.class_scratch = move class_scratch
+        self.vq_scratch = move vq_scratch
+        self.ch_list = move ch_list
+        self.dnd_list = move dnd_list
+        produced_frames
+    }
+}
+
+// High-level Ogg Vorbis file decoder returning interleaved f32 PCM and Vorbis comments.
+pub fn decode_ogg_vorbis_with_limits(data: view [u8], limits: cerr.DecodeLimits) -> VorbisFile needs Alloc fails cerr.CodecError {
+    var demux = ogg.OggDemuxer.with_limits(data, limits)
+
+    // Find first Vorbis BOS packet (identification header).
+    var vorbis_serial: u32 = 0u32
+    var ident_pkt = Vec.[u8].new()
+    var found_bos = false
+    loop {
+        match ogg.OggDemuxer.next_packet(inout demux)? {
+            .Some(pkt) => {
+                if pkt.is_bos and (Vec.len(pkt.data) >= 7usize) and
+                    (pkt.data[0usize] == 1u8) and
+                    (pkt.data[1usize] == 118u8) and
+                    (pkt.data[2usize] == 111u8) and
+                    (pkt.data[3usize] == 114u8) and
+                    (pkt.data[4usize] == 98u8) and
+                    (pkt.data[5usize] == 105u8) and
+                    (pkt.data[6usize] == 115u8)
+                {
+                    vorbis_serial = pkt.serial_number
+                    let ogg.OggPacket { data: pdata, .. } = move pkt
+                    ident_pkt = move pdata
+                    found_bos = true
+                    break
+                }
+            }
+            .None => { break }
+        }
+    }
+    if !found_bos {
+        fail cerr.CodecError.InvalidSignature
+    }
+
+    // Read comment header (packet 2) and setup header (packet 3) for this logical stream.
+    var comment_pkt = Vec.[u8].new()
+    var setup_pkt = Vec.[u8].new()
+    var have_comment = false
+    var have_setup = false
+    loop {
+        if have_comment and have_setup {
+            break
+        }
+        match ogg.OggDemuxer.next_packet(inout demux)? {
+            .Some(pkt) => {
+                if pkt.serial_number != vorbis_serial {
+                    continue
+                }
+                if !have_comment {
+                    let ogg.OggPacket { data: pdata, .. } = move pkt
+                    comment_pkt = move pdata
+                    have_comment = true
+                } else {
+                    let ogg.OggPacket { data: pdata, .. } = move pkt
+                    setup_pkt = move pdata
+                    have_setup = true
+                }
+            }
+            .None => { fail cerr.CodecError.UnexpectedEof }
+        }
+    }
+
+    var dec = VorbisDecoder.from_headers_with_limits(
+        Vec.as_slice(ident_pkt),
+        Vec.as_slice(comment_pkt),
+        Vec.as_slice(setup_pkt),
+        in limits,
+    )?
+    let sample_rate = dec.ident.sample_rate
+    let channels = dec.ident.channels
+    let ch_u = usize.from(channels)
+    let max_pkt_bytes = u64.from(dec.ident.blocksize_1 >> 1usize) * u64.from(ch_u) * 4u64
+
+    var out_pcm = Vec.[f32].new()
+    var eos_granule: i64 = -1i64
+    var eos_seen = false
+
+    loop {
+        match ogg.OggDemuxer.next_packet(inout demux)? {
+            .Some(pkt) => {
+                if pkt.serial_number != vorbis_serial {
+                    continue
+                }
+                let cur_bytes_pre = u64.from(Vec.len(out_pcm)) * 4u64
+                if (cur_bytes_pre > u64.from(limits.max_bytes)) or
+                    (max_pkt_bytes > (u64.from(limits.max_bytes) - cur_bytes_pre))
+                {
+                    fail cerr.CodecError.LimitExceeded
+                }
+                let _ = VorbisDecoder.decode_packet(inout dec, Vec.as_slice(pkt.data), inout out_pcm)?
+                let cur_bytes = u64.from(Vec.len(out_pcm)) * 4u64
+                let _ = cerr.DecodeLimits.validate_bytes(in limits, cur_bytes)?
+                if pkt.is_eos {
+                    eos_granule = pkt.granule_position
+                    eos_seen = true
+                    break
+                }
+            }
+            .None => { break }
+        }
+    }
+
+    // Apply Vorbis I EOS granule trimming only when the EOS page itself carries a valid granule.
+    if eos_seen and (eos_granule >= 0i64) {
+        let target_frames_u64 = u64.trunc(eos_granule)
+        let cur_frames_u64 = u64.from(Vec.len(out_pcm) / ch_u)
+        if target_frames_u64 < cur_frames_u64 {
+            let target_samples = usize.trunc(target_frames_u64) * ch_u
+            Vec.resize(inout out_pcm, target_samples, 0.0f32)
+        }
+    }
+
+    let VorbisDecoder { comments, .. } = move dec
+    VorbisFile.{
+        audio: media.AudioPcmF32.with_samples(sample_rate, channels, move out_pcm),
+        comments: move comments,
+    }
+}
+
+pub fn decode_ogg_vorbis(data: view [u8]) -> VorbisFile needs Alloc fails cerr.CodecError {
+    decode_ogg_vorbis_with_limits(data, cerr.DecodeLimits.default_limits())?
+}
+
+fn push_golden_b64_part(inout dst: String, part: Str) needs Alloc {
+    String.push_str(inout dst, part)
+}
+
+// Returns a deterministic 48 kHz stereo coupled + transient Ogg Vorbis I golden test stream.
+fn golden_stereo_vorbis_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(6400usize)
+    push_golden_b64_part(inout s, "T2dnUwACAAAAAAAAAACE3gsVAAAAAIS1iwwBHgF2b3JiaXMAAAAAAoC7AAAAAAAAgLUBAAAAAAC4AU9nZ1MAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "hN4LFQEAAAAYKxcDEUD///////////////////8HA3ZvcmJpcw0AAABMYXZmNjMuMTYuMTAwAQAAAB8AAABlbmNvZGVyPUxh")
+    push_golden_b64_part(inout s, "dmM2My4yNC4xMDAgbGlidm9yYmlzAQV2b3JiaXMlQkNWAQBAAAAkcxgqRqVzFoQQGkJQGeMcQs5r7BlCTBGCHDJMW8slc5Ah")
+    push_golden_b64_part(inout s, "pKBCiFsogdCQVQAAQAAAh0F4FISKQQghhCU9WJKDJz0IIYSIOXgUhGlBCCGEEEIIIYQQQgghhEU5aJKDJ0EIHYTjMDgMg+U4")
+    push_golden_b64_part(inout s, "+ByERTlYEIMnQegghA9CuJqDrDkIIYQkNUhQgwY56ByEwiwoioLEMLgWhAQ1KIyC5DDI1IMLQoiag0k1+BqEZ0F4FoRpQQgh")
+    push_golden_b64_part(inout s, "hCRBSJCDBkHIGIRGQViSgwY5uBSEy0GoGoQqOQgfhCA0ZBUAkAAAoKIoiqIoChAasgoAyAAAEEBRFMdxHMmRHMmxHAsIDVkF")
+    push_golden_b64_part(inout s, "AAABAAgAAKBIiqRIjuRIkiRZkiVZkiVZkuaJqizLsizLsizLMhAasgoASAAAUFEMRXEUBwgNWQUAZAAACKA4iqVYiqVoiueI")
+    push_golden_b64_part(inout s, "jgiEhqwCAIAAAAQAABA0Q1M8R5REz1RV17Zt27Zt27Zt27Zt27ZtW5ZlGQgNWQUAQAAAENJpZqkGiDADGQZCQ1YBAAgAAIAR")
+    push_golden_b64_part(inout s, "ijDEgNCQVQAAQAAAgBhKDqIJrTnfnOOgWQ6aSrE5HZxItXmSm4q5Oeecc87J5pwxzjnnnKKcWQyaCa0555zEoFkKmgmtOeec")
+    push_golden_b64_part(inout s, "J7F50JoqrTnnnHHO6WCcEcY555wmrXmQmo21OeecBa1pjppLsTnnnEi5eVKbS7U555xzzjnnnHPOOeec6sXpHJwTzjnnnKi9")
+    push_golden_b64_part(inout s, "uZab0MU555xPxunenBDOOeecc84555xzzjnnnCA0ZBUAAAQAQBCGjWHcKQjS52ggRhFiGjLpQffoMAkag5xC6tHoaKSUOggl")
+    push_golden_b64_part(inout s, "lXFSSicIDVkFAAACAEAIIYUUUkghhRRSSCGFFGKIIYYYcsopp6CCSiqpqKKMMssss8wyyyyzzDrsrLMOOwwxxBBDK63EUlNt")
+    push_golden_b64_part(inout s, "NdZYa+4555qDtFZaa621UkoppZRSCkJDVgEAIAAABEIGGWSQUUghhRRiiCmnnHIKKqiA0JBVAAAgAIAAAAAAT/Ic0REd0REd")
+    push_golden_b64_part(inout s, "0REd0REd0fEczxElURIlURIt0zI101NFVXVl15Z1Wbd9W9iFXfd93fd93fh1YViWZVmWZVmWZVmWZVmWZVmWIDRkFQAAAgAA")
+    push_golden_b64_part(inout s, "IIQQQkghhRRSSCnGGHPMOegklBAIDVkFAAACAAgAAABwFEdxHMmRHEmyJEvSJM3SLE/zNE8TPVEURdM0VdEVXVE3bVE2ZdM1")
+    push_golden_b64_part(inout s, "XVM2XVVWbVeWbVu2dduXZdv3fd/3fd/3fd/3fd/3fV0HQkNWAQASAAA6kiMpkiIpkuM4jiRJQGjIKgBABgBAAACK4iiO4ziS")
+    push_golden_b64_part(inout s, "JEmSJWmSZ3mWqJma6ZmeKqpAaMgqAAAQAEAAAAAAAACKpniKqXiKqHiO6IiSaJmWqKmaK8qm7Lqu67qu67qu67qu67qu67qu")
+    push_golden_b64_part(inout s, "67qu67qu67qu67qu67qu67quC4SGrAIAJAAAdCRHciRHUiRFUiRHcoDQkFUAgAwAgAAAHMMxJEVyLMvSNE/zNE8TPdETPdNT")
+    push_golden_b64_part(inout s, "RVd0gdCQVQAAIACAAAAAAAAADMmwFMvRHE0SJdVSLVVTLdVSRdVTVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_golden_b64_part(inout s, "TdM0TRMIDVkJAJABAJAQUy0txpoJiyRi0mqroGMMUuylsUgqZ7W3yjGFGLVeGoeUURB7qSRjikHMLaTQKSat1lRChRSkmGMq")
+    push_golden_b64_part(inout s, "FVIOUiA0ZIUAEJoB4HAcQLIsQLIsAAAAAAAAAJA0DdA8D7A0DwAAAAAAAAAkTQMsTwM0zwMAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQNI0QPM8QPM8AAAAAAAAANA8D/A8EfBE")
+    push_golden_b64_part(inout s, "EQAAAAAAAAAszwM00QM8UQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAQNI0QPM8QPM8AAAAAAAAALA8D/BEEdA8EQAAAAAAAAAszwM8UQQ80QMAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAABAAABDgAAAQYCEUGrIiAIgTAHBIEiQJkgTNA0iWBU2DpsE0AZJlQdOgaTBNAAAAAAAAAAAA")
+    push_golden_b64_part(inout s, "ACRNg6ZB0yCKAEnToGnQNIgiAAAAAAAAAAAAAJKmQdOgaRBFgKRp0DRoGkQRAAAAAAAAAAAAAM80IYoQRZgmwDNNiCJEEaYJ")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAABhwAAAIMKEMFBqyIgCIEwBwOIplAQCA4ziWBQAAjuNYFgAAWJYligAAYFmaKAIA")
+    push_golden_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAGHAAAAgw")
+    push_golden_b64_part(inout s, "oQwUGrISAIgCAHAoimUBx7Es4DiWBSTJsgCWBdA8gKYBRBEACAAAKHAAAAiwQVNicYBCQ1YCAFEAAAbFsSxNE0WSpGmaJ4ok")
+    push_golden_b64_part(inout s, "SdM8TxRpmud5nmnC8zzPNCGKomiaEEVRNE2YpmmqKjBNVRUAAFDgAAAQYIOmxOIAhYasBABCAgAcimJZmuZ5nieKpqmaJEnT")
+    push_golden_b64_part(inout s, "PE8URdE0TVNVSZKmeZ4oiqJpmqaqsixN8zxRFEXTVFVVhaZ5niiKommqqurC8zxPFEXRNFXVdeF5nieKomiaquq6EEVRNE3T")
+    push_golden_b64_part(inout s, "VE1VdV0giqZpmqqqqq4LRE8UTVNVXdd1geeJommqqqu6LhBN01RVVXVdWQaYpmmqquvKMkBVVdV1XVeWAaqqqq7rurIMUFXX")
+    push_golden_b64_part(inout s, "dV1ZlmUAruu6sizLAgAADhwAAAKMoJOMKouw0YQLD0ChISsCgCgAAMAYphRTyjAmIaQQGsYkhBRCJiWl0lKqIKRSUikVhFRK")
+    push_golden_b64_part(inout s, "KiWjlFJqKVUQUimplApCKiWVUgAA2IEDANiBhVBoyEoAIA8AgDBGKcYYc04ipBRjzjknEVKKMeeck0ox5pxzzkkpGXPMOeek")
+    push_golden_b64_part(inout s, "lM4555xzUkrmnHPOOSmlc84555yUUkrnnHNOSiklhM5BJ6WU0jnnnBMAAFTgAAAQYKPI5gQjQYWGrAQAUgEADI5jWZrmeaJo")
+    push_golden_b64_part(inout s, "mpYkaZrneZ4omqYmSZrmeZ4niqrJ8zxPFEXRNFWV53meKIqiaaoq1xVF0zRNVVVdsiyKpmmaquq6ME3TVFXXdV2Ypmmqquu6")
+    push_golden_b64_part(inout s, "LmxbVVXVdWUZtq2qquq6sgxc13Vl2ZaBLLuu7NqyAADwBAcAoAIbVkc4KRoLLDRkJQCQAQBAGIOQQgghZRBCCiGElFIICQAA")
+    push_golden_b64_part(inout s, "GHAAAAgwoQwUGrISAEgFAACMsdZaa6211kBnrbXWWmutgMxaa6211lprrbXWWmuttdZSa6211lprrbXWWmuttdZaa6211lpr")
+    push_golden_b64_part(inout s, "rbXWWmuttdZaa6211lprrbXWWmuttdZaa6211lprLaWUUkoppZRSSimllFJKKaWUUkoFAPpVOAD4P9iwOsJJ0VhgoSErAYBw")
+    push_golden_b64_part(inout s, "AADAGKUYcwxCKaVUCDHmnHRUWouxQogx5ySk1FpsxXPOQSghldZiLJ5zDkIpKcVWY1EphFJSSi22WItKoaOSUkqt1ViMMamk")
+    push_golden_b64_part(inout s, "1lqLrcZijEkptNRaizEWI2xNqbXYaquxGGNrKi20GGOMxQhfZGwtptpqDcYII1ssLdVaazDGGN1bi6W2mosxPvjaUiwx1lwA")
+    push_golden_b64_part(inout s, "AHeDAwBEgo0zrCSdFY4GFxqyEgAICQAgEFKKMcYYc84556RSjDnmnHMOQgihVIoxxpxzDkIIIZSMMeaccxBCCCGEUkrGnHMQ")
+    push_golden_b64_part(inout s, "QgghhJBS6pxzEEIIIYQQSimdcw5CCCGEEEIppYMQQgghhBBKKKWkFEIIIYQQQgippJRCCCGEUkIoIZWUUgghhBBCKSWklFIK")
+    push_golden_b64_part(inout s, "IYRSQgihhJRSSimFEEIIpZSSUkoppRJKCSWEElIpKaUUSgghlFJKSimlVEoJoYQSSiklpZRSSiGEEEopBQAAHDgAAAQYQScZ")
+    push_golden_b64_part(inout s, "VRZhowkXHoBCQ1YCAGQAAJCilFIpLUWCIqUYpBhLRhVzUFqKqHIMUs2pUs4g5iSWiDGElJNUMuYUQgxC6hx1TCkGLZUYQsYY")
+    push_golden_b64_part(inout s, "pNhyS6FzDgAAAEEAgICQAAADBAUzAMDgAOFzEHQCBEcbAIAgRGaIRMNCcHhQCRARUwFAYoJCLgBUWFykXVxAlwEu6OKuAyEE")
+    push_golden_b64_part(inout s, "IQhBLA6ggAQcnHDDE294wg1O0CkqdSAAAAAAAAwA8AAAkFwAERHRzGFkaGxwdHh8gISIjJAIAAAAAAAXAHwAACQlQERENHMY")
+    push_golden_b64_part(inout s, "GRobHB0eHyAhIiMkAQCAAAIAAAAAIIAABAQEAAAAAAACAAAABARPZ2dTAARgCQAAAAAAAITeCxUCAAAAFhB6VQs3JCIiJCIk")
+    push_golden_b64_part(inout s, "NzOZ24TtS7zYxoM2lKOs/Dgurl9fvHknmoYpEIDE8dc+7V0WrwrCtqNXoyXI0IHC5695/LhGP+qwRBV876s5e4DjvTr55PsH")
+    push_golden_b64_part(inout s, "AAAAAAAAAN6LZTBwY9b2LwWx6d1dk12Eb+s9u4DjvTrLxOFX95vjP930AQAAAAAAgMnq2b923j63jO+rM7uF4706S684Vm+e")
+    push_golden_b64_part(inout s, "f+dj6xoAAAAAAAC+75B3PEmlAYTvqzm7geG9Wmxi1O8BAAAAAAAAAB6v3aD822t6nWhmZNaaAXzvqzM7gOO9Osvk+9X909Vv")
+    push_golden_b64_part(inout s, "31xrAAAAAAAAEA6Sz9s91gOM76sxe4TjvTp5VwfHAwAAAAAAAABPOtz/DR4tejit9cMhKQB87Vx7Q5v3W0v59wEaVeeJweef")
+    push_golden_b64_part(inout s, "TWBW9F/MWacqjatuNU21GkIvslUovH59PD6Oj04Z7K+qKRQAdO9b2rHY/HhDefnpOzwAjQIAgKf2nU7E72MfeLOQudLjII6q")
+    push_golden_b64_part(inout s, "7dHVuLS8LlpdKBTIhYE+mpk+gyt/v3cfG95QU8xET+wpAF4T52ckfr9QU/wBT8+fff50PGSrff0+xQDAywAAwIBKpcJiAAAA")
+    push_golden_b64_part(inout s, "AAAAAAAAAPL7h2Dlctx8Woz7v2v2AQB4fQBwH/n0wWarzj0607lTkaIqdZXDh3l7XTJet2Ggms1FYWTG6Pf7MwUACwsAFnPt")
+    push_golden_b64_part(inout s, "wi7ztvv73puLuXaZN3vsMheDxVy7sAAA/ihuQ5+CivP4eLN6Q814KV7Eh+APrJ/BrT/vUFNTM048fvabjz1XH5phN9afe52W")
+    push_golden_b64_part(inout s, "oNLUjKiqCACAEAAAAPYWxyTHbe2Z3ePB67er6YZ+3kjd+lTRqX56h9Iqx7BseXo5fkIDb2ntXJcdL1Ny51rBLG5tcqfwIdcK")
+    push_golden_b64_part(inout s, "ZqfwJieCWezdaWFNRS6tHbeCdArLOBKkU1jGLQtrSkZrp5fxYrS21gUvU8uK1k4v48XIkSCdwjJuBSP2m5wIZrEPciIsvdOB")
+    push_golden_b64_part(inout s, "6+m7TGzvtH49h9LZA4f6nRPjtH5oIWMAHBkA")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+test "vorbis golden stereo coupled transient conformance against reference pcm" {
+    let ogg_bytes = golden_stereo_vorbis_bytes()
+    assert(Vec.len(ogg_bytes) == 4779usize)
+    let vf = decode_ogg_vorbis(Vec.as_slice(ogg_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((vf.audio.sample_rate == 48000u32) and (vf.audio.channels == 2u16))
+    assert(Vec.len(vf.audio.samples) == 4800usize)
+    assert(Vec.len(vf.comments.comments) == 1usize)
+    // Verify decoded samples against reference libvorbis IEEE-754 PCM within 1e-5.
+    assert(math.approx_eq_f32(vf.audio.samples[100usize], 0.1038865f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[101usize], -0.1929021f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[500usize], 0.3826686f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[501usize], -0.2044910f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[1820usize], 0.0343961f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[1821usize], -0.5338907f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[3000usize], -0.4058857f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[3001usize], 0.0109531f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[4500usize], -0.2854518f32, 1.0e-5f32))
+    assert(math.approx_eq_f32(vf.audio.samples[4501usize], 0.4038454f32, 1.0e-5f32))
+}
+
+test "vorbis rejects malformed identification headers" {
+    var bad_sig = false
+    let _ = parse_ident_header("notvorbis") catch |e| {
+        bad_sig = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidSignature)
+        VorbisIdent.{ channels: 0u16, sample_rate: 0u32, bitrate_max: 0, bitrate_nominal: 0, bitrate_min: 0, blocksize_0: 0usize, blocksize_1: 0usize }
+    }
+    assert(bad_sig)
+
+    var bad_empty = false
+    let _ = decode_ogg_vorbis("OggS") catch |_| {
+        bad_empty = true
+        VorbisFile.{
+            audio: media.AudioPcmF32.new(0u32, 0u16),
+            comments: VorbisComments.{ vendor: String.new(), comments: Vec.[String].new() },
+        }
+    }
+    assert(bad_empty)
+}
+
+test "vorbis setup limits lookup_type 0 residue guard and eos granule overflow safety" {
+    // 1. Setup header exceeding tight DecodeLimits must fail LimitExceeded before allocating.
+    let ogg_bytes = golden_stereo_vorbis_bytes()
+    let tight = cerr.DecodeLimits.with_caps(64u32, 64u32, 1024u64, 4096usize)
+    var hit_limit = false
+    let _ = decode_ogg_vorbis_with_limits(Vec.as_slice(ogg_bytes), tight) catch |e| {
+        hit_limit = cerr.CodecError.eq(in e, in cerr.CodecError.LimitExceeded)
+        VorbisFile.{
+            audio: media.AudioPcmF32.new(0u32, 0u16),
+            comments: VorbisComments.{ vendor: String.new(), comments: Vec.[String].new() },
+        }
+    }
+    assert(hit_limit)
+
+    // 2. Residue referencing a lookup_type == 0 codebook must fail InvalidHeader.
+    var cbw = bits.BitWriterLsb.new()
+    bits.BitWriterLsb.write_bits(inout cbw, 0x564342u32, 24u32)
+    bits.BitWriterLsb.write_bits(inout cbw, 2u32, 16u32) // dim = 2
+    bits.BitWriterLsb.write_bits(inout cbw, 2u32, 24u32) // entries = 2
+    bits.BitWriterLsb.write_bits(inout cbw, 1u32, 1u32) // ordered
+    bits.BitWriterLsb.write_bits(inout cbw, 0u32, 5u32) // cur_len = 1
+    bits.BitWriterLsb.write_bits(inout cbw, 2u32, 2u32) // count = 2
+    bits.BitWriterLsb.write_bits(inout cbw, 0u32, 4u32) // lookup_type = 0
+    let cb_bytes = bits.BitWriterLsb.finish(move cbw)
+    var cb_br = bits.BitReaderLsb.new(Vec.as_slice(cb_bytes))
+    let book0 = cb.Codebook.parse(inout cb_br) catch |_| {
+        assert(false)
+        return
+    }
+    var books = Vec.[cb.Codebook].new()
+    Vec.push(inout books, move book0)
+
+    var rw = bits.BitWriterLsb.new()
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 16u32) // res_type = 0
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 24u32) // begin = 0
+    bits.BitWriterLsb.write_bits(inout rw, 64u32, 24u32) // end = 64
+    bits.BitWriterLsb.write_bits(inout rw, 15u32, 24u32) // partition_size = 16
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 6u32) // classifications = 1
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 8u32) // classbook = 0
+    bits.BitWriterLsb.write_bits(inout rw, 1u32, 3u32) // cascade low = 0b001
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 1u32) // has_high = false
+    bits.BitWriterLsb.write_bits(inout rw, 0u32, 8u32) // pass 0 book = 0 (lookup_type == 0!)
+    let res_bytes = bits.BitWriterLsb.finish(move rw)
+    var rbr = bits.BitReaderLsb.new(Vec.as_slice(res_bytes))
+    var rejected_res = false
+    let _ = res.parse_residue(inout rbr, in books) catch |e| {
+        rejected_res = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidHeader)
+        res.ResidueConfig.{
+            res_type: 0u16,
+            begin: 0u32,
+            end: 0u32,
+            partition_size: 1u32,
+            classifications: 1u32,
+            classbook: 0u32,
+            books: Vec.[i32].new(),
+        }
+    }
+    assert(rejected_res)
+
+    // 3. Floor 0 referencing a lookup_type == 0 codebook must also fail InvalidHeader.
+    var fw = bits.BitWriterLsb.new()
+    bits.BitWriterLsb.write_bits(inout fw, 0u32, 16u32) // floor_type = 0
+    bits.BitWriterLsb.write_bits(inout fw, 8u32, 8u32) // order = 8
+    bits.BitWriterLsb.write_bits(inout fw, 44100u32, 16u32) // rate
+    bits.BitWriterLsb.write_bits(inout fw, 64u32, 16u32) // bark_map_size
+    bits.BitWriterLsb.write_bits(inout fw, 6u32, 6u32) // amplitude_bits
+    bits.BitWriterLsb.write_bits(inout fw, 60u32, 8u32) // amplitude_offset
+    bits.BitWriterLsb.write_bits(inout fw, 0u32, 4u32) // num_books = 1
+    bits.BitWriterLsb.write_bits(inout fw, 0u32, 8u32) // book 0 (lookup_type == 0!)
+    let flr_bytes = bits.BitWriterLsb.finish(move fw)
+    var fbr = bits.BitReaderLsb.new(Vec.as_slice(flr_bytes))
+    var rejected_f0 = false
+    let _ = flr.parse_floor(inout fbr, in books, 256usize, 2048usize) catch |e| {
+        rejected_f0 = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidHeader)
+        flr.FloorConfig.{ floor_type: 0u8, f0: flr.Floor0Config.empty(), f1: flr.Floor1Config.empty() }
+    }
+    assert(rejected_f0)
+
+    // 4. EOS granule_position = i64::MAX must not overflow usize multiplication or truncate audio.
+    var patched = golden_stereo_vorbis_bytes()
+    // Find last OggS page header (the EOS page).
+    let plen = Vec.len(patched)
+    var eos_off: usize = 0usize
+    var p: usize = 0usize
+    loop {
+        if (p + 27usize) > plen {
+            break
+        }
+        if (patched[p] == 79u8) and (patched[p + 1usize] == 103u8) and (patched[p + 2usize] == 103u8) and (patched[p + 3usize] == 83u8) {
+            if (patched[p + 5usize] & 4u8) != 0u8 {
+                eos_off = p
+            }
+            let nsegs = usize.from(patched[p + 26usize])
+            var body_len: usize = 0usize
+            for s in 0usize..nsegs {
+                body_len = body_len + usize.from(patched[p + 27usize + s])
+            }
+            p = p + 27usize + nsegs + body_len
+        } else {
+            p = p + 1usize
+        }
+    }
+    assert(eos_off > 0usize)
+    let page_end = plen
+    var ps = Vec.as_mut_slice(inout patched)
+    // Set granule_position to 0x7FFF_FFFF_FFFF_FFFF (i64::MAX) in little-endian.
+    ps[eos_off + 6usize] = 0xFFu8
+    ps[eos_off + 7usize] = 0xFFu8
+    ps[eos_off + 8usize] = 0xFFu8
+    ps[eos_off + 9usize] = 0xFFu8
+    ps[eos_off + 10usize] = 0xFFu8
+    ps[eos_off + 11usize] = 0xFFu8
+    ps[eos_off + 12usize] = 0xFFu8
+    ps[eos_off + 13usize] = 0x7Fu8
+    // Zero CRC field and recompute Ogg CRC-32 for the patched EOS page.
+    ps[eos_off + 22usize] = 0u8
+    ps[eos_off + 23usize] = 0u8
+    ps[eos_off + 24usize] = 0u8
+    ps[eos_off + 25usize] = 0u8
+    let new_crc = ocrc.ogg_crc32(Slice.sub(Vec.as_slice(patched), eos_off, page_end))
+    var ps2 = Vec.as_mut_slice(inout patched)
+    ps2[eos_off + 22usize] = u8.trunc(new_crc & 0xFFu32)
+    ps2[eos_off + 23usize] = u8.trunc((new_crc >> 8u32) & 0xFFu32)
+    ps2[eos_off + 24usize] = u8.trunc((new_crc >> 16u32) & 0xFFu32)
+    ps2[eos_off + 25usize] = u8.trunc((new_crc >> 24u32) & 0xFFu32)
+
+    let vf_max = decode_ogg_vorbis(Vec.as_slice(patched)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(vf_max.audio.samples) >= 4800usize)
+}

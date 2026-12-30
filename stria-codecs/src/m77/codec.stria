@@ -1,0 +1,700 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Planar room-camera image codec (m77) and multi-screen pack container (m77pack).
+
+module m77/codec
+
+import core/error as cerr
+import core/media as media
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+
+pub const M77_DEFAULT_WIDTH: u32 = 1400u32
+pub const M77_DEFAULT_HEIGHT: u32 = 800u32
+pub const M77_MAX_LAYERS: u8 = 30u8
+pub const M77_MAX_PALETTE_ENTRIES: usize = 256usize
+
+const M77S_HEADER_SIZE: usize = 28usize
+const M77P_HEADER_SIZE: usize = 16usize
+const M77P_ENTRY_SIZE: usize = 28usize
+
+@flat
+pub enum M77Compression {
+    Raw,
+    Rle,
+    DeltaRle,
+}
+
+impl M77Compression {
+    pub fn from_u8(v: u8) -> M77Compression fails cerr.CodecError {
+        if v == 0u8 {
+            return M77Compression.Raw
+        }
+        if v == 1u8 {
+            return M77Compression.Rle
+        }
+        if v == 2u8 {
+            return M77Compression.DeltaRle
+        }
+        fail cerr.CodecError.UnsupportedFormat
+    }
+
+    pub fn to_u8(in self: M77Compression) -> u8 {
+        match self {
+            .Raw => 0u8,
+            .Rle => 1u8,
+            .DeltaRle => 2u8,
+        }
+    }
+}
+
+// Planar palette-indexed room-camera screen storing up to 30 layers.
+pub struct M77Screen {
+    width: u32,
+    height: u32,
+    layer_count: u8,
+    // Palette stored as tightly packed RGBA8 quadruples (palette_entries * 4 bytes).
+    palette: Vec[u8],
+    // Planar byte storage: layer_count * width * height bytes.
+    planes: Vec[u8],
+}
+
+impl M77Screen {
+    pub fn new(width: u32, height: u32, layer_count: u8) -> M77Screen needs Alloc fails cerr.CodecError {
+        if (layer_count == 0u8) or (layer_count > M77_MAX_LAYERS) {
+            fail cerr.CodecError.InvalidHeader
+        }
+        let lim = cerr.DecodeLimits.default_limits()
+        let plane_bytes = cerr.DecodeLimits.validate_image(in lim, width, height, usize.from(layer_count))?
+        var planes = Vec.[u8].new()
+        Vec.resize(inout planes, plane_bytes, 0u8)
+        M77Screen.{
+            width: width,
+            height: height,
+            layer_count: layer_count,
+            palette: Vec.[u8].new(),
+            planes: move planes,
+        }
+    }
+
+    pub fn plane_size(in self: M77Screen) -> usize {
+        usize.from(self.width) * usize.from(self.height)
+    }
+
+    pub fn layer_slice(in self: M77Screen, layer: u8) -> view [u8] fails cerr.CodecError {
+        if layer >= self.layer_count {
+            fail cerr.CodecError.IndexOutOfRange
+        }
+        let psz = M77Screen.plane_size(in self)
+        let start = usize.from(layer) * psz
+        Slice.sub(Vec.as_slice(self.planes), start, start + psz)
+    }
+
+    pub fn set_pixel(inout self: M77Screen, layer: u8, x: u32, y: u32, index: u8) fails cerr.CodecError {
+        if (layer >= self.layer_count) or (x >= self.width) or (y >= self.height) {
+            fail cerr.CodecError.IndexOutOfRange
+        }
+        let psz = usize.from(self.width) * usize.from(self.height)
+        let off = (usize.from(layer) * psz) + (usize.from(y) * usize.from(self.width)) + usize.from(x)
+        var s = Vec.as_mut_slice(inout self.planes)
+        s[off] = index
+    }
+
+    pub fn get_pixel(in self: M77Screen, layer: u8, x: u32, y: u32) -> u8 fails cerr.CodecError {
+        if (layer >= self.layer_count) or (x >= self.width) or (y >= self.height) {
+            fail cerr.CodecError.IndexOutOfRange
+        }
+        let psz = usize.from(self.width) * usize.from(self.height)
+        let off = (usize.from(layer) * psz) + (usize.from(y) * usize.from(self.width)) + usize.from(x)
+        self.planes[off]
+    }
+}
+
+fn push_u16_le(inout buf: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout buf, u8.trunc(v & 0xFFu16))
+    Vec.push(inout buf, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32_le(inout buf: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout buf, u8.trunc(v & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout buf, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_u64_le(inout buf: Vec[u8], v: u64) needs Alloc {
+    push_u32_le(inout buf, u32.trunc(v & 0xFFFF_FFFFu64))
+    push_u32_le(inout buf, u32.trunc((v >> 32u64) & 0xFFFF_FFFFu64))
+}
+
+// Fast PackBits-style byte RLE encoder:
+// - Control byte 0x80..=0xFF: repeat next byte (ctrl - 0x80) + 3 times (3..=130).
+// - Control byte 0x00..=0x7F: copy next (ctrl + 1) literal bytes (1..=128).
+fn rle_encode_bytes(src: view [u8], inout out: Vec[u8]) needs Alloc {
+    let n = Slice.len(src)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        // Check for a run of at least 3 identical bytes.
+        let b = src[i]
+        var run: usize = 1usize
+        loop {
+            if ((i + run) >= n) or (run >= 130usize) or (src[i + run] != b) {
+                break
+            }
+            run = run + 1usize
+        }
+        if run >= 3usize {
+            Vec.push(inout out, u8.trunc(0x80usize + (run - 3usize)))
+            Vec.push(inout out, b)
+            i = i + run
+        } else {
+            let lit_start = i
+            var lit_len: usize = 0usize
+            loop {
+                if (i >= n) or (lit_len >= 128usize) {
+                    break
+                }
+                if ((i + 2usize) < n) and (src[i] == src[i + 1usize]) and (src[i] == src[i + 2usize]) {
+                    break
+                }
+                i = i + 1usize
+                lit_len = lit_len + 1usize
+            }
+            Vec.push(inout out, u8.trunc(lit_len - 1usize))
+            Vec.extend_from_slice(inout out, Slice.sub(src, lit_start, lit_start + lit_len))
+        }
+    }
+}
+
+// Bounds-checked PackBits-style RLE decoder into a pre-sized destination slice.
+fn rle_decode_bytes(src: view [u8], inout dst: view mut [u8]) fails cerr.CodecError {
+    let src_len = Slice.len(src)
+    let dst_len = Slice.len(dst)
+    var si: usize = 0usize
+    var di: usize = 0usize
+    loop {
+        if di >= dst_len {
+            break
+        }
+        if si >= src_len {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let ctrl = src[si]
+        si = si + 1usize
+        if (ctrl & 0x80u8) != 0u8 {
+            if si >= src_len {
+                fail cerr.CodecError.UnexpectedEof
+            }
+            let val = src[si]
+            si = si + 1usize
+            let count = usize.from(ctrl & 0x7Fu8) + 3usize
+            if count > (dst_len - di) {
+                fail cerr.CodecError.InvalidData
+            }
+            for _ in 0usize..count {
+                dst[di] = val
+                di = di + 1usize
+            }
+        } else {
+            let count = usize.from(ctrl) + 1usize
+            if (count > (src_len - si)) or (count > (dst_len - di)) {
+                fail cerr.CodecError.InvalidData
+            }
+            for _ in 0usize..count {
+                dst[di] = src[si]
+                di = di + 1usize
+                si = si + 1usize
+            }
+        }
+    }
+    if si != src_len {
+        fail cerr.CodecError.InvalidData
+    }
+}
+
+// Encodes a single M77Screen into a framed M77S byte buffer.
+pub fn encode_m77_screen(in screen: M77Screen, compression: M77Compression) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    if (screen.width == 0u32) or (screen.height == 0u32) or (screen.layer_count == 0u8) or (screen.layer_count > M77_MAX_LAYERS) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let pal_bytes = Vec.len(screen.palette)
+    if ((pal_bytes % 4usize) != 0usize) or ((pal_bytes / 4usize) > M77_MAX_PALETTE_ENTRIES) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let plane_bytes_u64 = u64.from(screen.width) * u64.from(screen.height)
+    let actual_planes_u64 = u64.from(Vec.len(screen.planes))
+    let lc_u64 = u64.from(screen.layer_count)
+    if ((actual_planes_u64 % lc_u64) != 0u64) or ((actual_planes_u64 / lc_u64) != plane_bytes_u64) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let plane_bytes = usize.trunc(plane_bytes_u64)
+    let expected_planes = Vec.len(screen.planes)
+
+    var payload = Vec.[u8].new()
+    let raw_planes = Vec.as_slice(screen.planes)
+    match compression {
+        .Raw => {
+            Vec.extend_from_slice(inout payload, raw_planes)
+        }
+        .Rle => {
+            rle_encode_bytes(raw_planes, inout payload)
+        }
+        .DeltaRle => {
+            // Row-XOR delta per plane followed by RLE.
+            var delta = Vec.[u8].new()
+            Vec.resize(inout delta, expected_planes, 0u8)
+            var d = Vec.as_mut_slice(inout delta)
+            let w = usize.from(screen.width)
+            let h = usize.from(screen.height)
+            for layer in 0usize..usize.from(screen.layer_count) {
+                let p_off = layer * plane_bytes
+                for x in 0usize..w {
+                    d[p_off + x] = raw_planes[p_off + x]
+                }
+                for y in 1usize..h {
+                    let row = p_off + (y * w)
+                    let prev = p_off + ((y - 1usize) * w)
+                    for x in 0usize..w {
+                        d[row + x] = raw_planes[row + x] ^ raw_planes[prev + x]
+                    }
+                }
+            }
+            rle_encode_bytes(Vec.as_slice(delta), inout payload)
+        }
+    }
+
+    if u64.from(Vec.len(payload)) > 0xFFFF_FFFFu64 {
+        fail cerr.CodecError.LimitExceeded
+    }
+    let payload_crc = crc32.ieee(Vec.as_slice(payload))
+    var out = Vec.[u8].with_capacity(M77S_HEADER_SIZE + pal_bytes + Vec.len(payload))
+    // Magic "M77S"
+    Vec.push(inout out, 77u8)
+    Vec.push(inout out, 55u8)
+    Vec.push(inout out, 55u8)
+    Vec.push(inout out, 83u8)
+    push_u16_le(inout out, 1u16)
+    Vec.push(inout out, M77Compression.to_u8(in compression))
+    Vec.push(inout out, screen.layer_count)
+    push_u32_le(inout out, screen.width)
+    push_u32_le(inout out, screen.height)
+    push_u16_le(inout out, u16.trunc(pal_bytes / 4usize))
+    push_u16_le(inout out, 0u16)
+    push_u32_le(inout out, u32.trunc(Vec.len(payload)))
+    push_u32_le(inout out, payload_crc)
+    Vec.extend_from_slice(inout out, Vec.as_slice(screen.palette))
+    Vec.extend_from_slice(inout out, Vec.as_slice(payload))
+    out
+}
+
+// Decodes an M77S screen buffer with decompression-bomb safety limits.
+pub fn decode_m77_screen_with_limits(data: view [u8], in limits: cerr.DecodeLimits) -> M77Screen needs Alloc fails cerr.CodecError {
+    let n = Slice.len(data)
+    if n < M77S_HEADER_SIZE {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    if (data[0usize] != 77u8) or (data[1usize] != 55u8) or (data[2usize] != 55u8) or (data[3usize] != 83u8) {
+        fail cerr.CodecError.InvalidSignature
+    }
+    let version = bin.read_u16_le(data, 4usize)
+    if version != 1u16 {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    let comp = M77Compression.from_u8(data[6usize])?
+    let layer_count = data[7usize]
+    if (layer_count == 0u8) or (layer_count > M77_MAX_LAYERS) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let width = bin.read_u32_le(data, 8usize)
+    let height = bin.read_u32_le(data, 12usize)
+    let pal_entries = usize.from(bin.read_u16_le(data, 16usize))
+    if pal_entries > M77_MAX_PALETTE_ENTRIES {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let payload_len = usize.from(bin.read_u32_le(data, 20usize))
+    let expected_crc = bin.read_u32_le(data, 24usize)
+
+    let total_plane_bytes = cerr.DecodeLimits.validate_image(in limits, width, height, usize.from(layer_count))?
+    let pal_bytes = pal_entries * 4usize
+    if (n - M77S_HEADER_SIZE) < pal_bytes {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let payload_off = M77S_HEADER_SIZE + pal_bytes
+    if (n - payload_off) < payload_len {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let payload = Slice.sub(data, payload_off, payload_off + payload_len)
+    if crc32.ieee(payload) != expected_crc {
+        fail cerr.CodecError.ChecksumMismatch
+    }
+
+    var palette = Vec.[u8].with_capacity(pal_bytes)
+    Vec.extend_from_slice(inout palette, Slice.sub(data, M77S_HEADER_SIZE, payload_off))
+
+    var planes = Vec.[u8].new()
+    Vec.resize(inout planes, total_plane_bytes, 0u8)
+    var dst = Vec.as_mut_slice(inout planes)
+
+    match comp {
+        .Raw => {
+            if payload_len != total_plane_bytes {
+                fail cerr.CodecError.InvalidData
+            }
+            for i in 0usize..total_plane_bytes {
+                dst[i] = payload[i]
+            }
+        }
+        .Rle => {
+            rle_decode_bytes(payload, inout dst)?
+        }
+        .DeltaRle => {
+            rle_decode_bytes(payload, inout dst)?
+            let w = usize.from(width)
+            let h = usize.from(height)
+            let psz = w * h
+            for layer in 0usize..usize.from(layer_count) {
+                let p_off = layer * psz
+                for y in 1usize..h {
+                    let row = p_off + (y * w)
+                    let prev = p_off + ((y - 1usize) * w)
+                    for x in 0usize..w {
+                        dst[row + x] = dst[row + x] ^ dst[prev + x]
+                    }
+                }
+            }
+        }
+    }
+
+    M77Screen.{
+        width: width,
+        height: height,
+        layer_count: layer_count,
+        palette: move palette,
+        planes: move planes,
+    }
+}
+
+pub fn decode_m77_screen(data: view [u8]) -> M77Screen needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_m77_screen_with_limits(data, in lim)?
+}
+
+// Composites planar layers bottom-to-top into an RGBA8 image using the screen's palette.
+// Pixels whose palette alpha byte is zero remain transparent.
+pub fn composite_m77_rgba8(in screen: M77Screen) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    if (screen.width == 0u32) or (screen.height == 0u32) or (screen.layer_count == 0u8) or (screen.layer_count > M77_MAX_LAYERS) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let pal_entries = Vec.len(screen.palette) / 4usize
+    if pal_entries == 0usize {
+        fail cerr.CodecError.InvalidHeader
+    }
+    let lim = cerr.DecodeLimits.default_limits()
+    let out_bytes = cerr.DecodeLimits.validate_image(in lim, screen.width, screen.height, 4usize)?
+    let px_count_u64 = u64.from(screen.width) * u64.from(screen.height)
+    let actual_planes_u64 = u64.from(Vec.len(screen.planes))
+    let lc_u64 = u64.from(screen.layer_count)
+    if ((actual_planes_u64 % lc_u64) != 0u64) or ((actual_planes_u64 / lc_u64) != px_count_u64) {
+        fail cerr.CodecError.InvalidDimensions
+    }
+    let px_count = usize.trunc(px_count_u64)
+    var out = Vec.[u8].new()
+    Vec.resize(inout out, out_bytes, 0u8)
+    var dst = Vec.as_mut_slice(inout out)
+    let pal = Vec.as_slice(screen.palette)
+    let planes = Vec.as_slice(screen.planes)
+
+    for layer in 0usize..usize.from(screen.layer_count) {
+        let base = layer * px_count
+        for i in 0usize..px_count {
+            let idx = usize.from(planes[base + i])
+            if idx >= pal_entries {
+                continue
+            }
+            let po = idx * 4usize
+            let a = pal[po + 3usize]
+            if a == 0u8 {
+                continue
+            }
+            let o = i * 4usize
+            dst[o] = pal[po]
+            dst[o + 1usize] = pal[po + 1usize]
+            dst[o + 2usize] = pal[po + 2usize]
+            dst[o + 3usize] = a
+        }
+    }
+    media.ImageRgba8.from_pixels(screen.width, screen.height, move out)?
+}
+
+// Index entry inside an M77P screen pack container (screens.m77pack).
+@flat
+pub struct M77PackEntry {
+    screen_id: u32,
+    offset: u64,
+    size: u32,
+    width: u32,
+    height: u32,
+    crc32: u32,
+}
+
+// Zero-copy random-access reader for M77P multi-screen pack files.
+pub view struct M77PackView {
+    data: view [u8],
+    screen_count: u32,
+}
+
+impl M77PackView {
+    pub fn open(data: view [u8]) -> M77PackView fails cerr.CodecError {
+        let n = Slice.len(data)
+        if n < M77P_HEADER_SIZE {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        if (data[0usize] != 77u8) or (data[1usize] != 55u8) or (data[2usize] != 55u8) or (data[3usize] != 80u8) {
+            fail cerr.CodecError.InvalidSignature
+        }
+        let version = bin.read_u16_le(data, 4usize)
+        if version != 1u16 {
+            fail cerr.CodecError.UnsupportedFormat
+        }
+        let count = bin.read_u32_le(data, 8usize)
+        let expected_hdr_crc = bin.read_u32_le(data, 12usize)
+        let table_bytes = u64.from(count) * u64.from(M77P_ENTRY_SIZE)
+        if (u64.from(M77P_HEADER_SIZE) + table_bytes) > u64.from(n) {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let index_end = M77P_HEADER_SIZE + usize.trunc(table_bytes)
+        let actual_crc = crc32.ieee(Slice.sub(data, M77P_HEADER_SIZE, index_end))
+        if actual_crc != expected_hdr_crc {
+            fail cerr.CodecError.ChecksumMismatch
+        }
+        M77PackView.{ data: data, screen_count: count }
+    }
+
+    pub fn count(in self: M77PackView) -> u32 {
+        self.screen_count
+    }
+
+    pub fn entry(in self: M77PackView, index: u32) -> M77PackEntry fails cerr.CodecError {
+        if index >= self.screen_count {
+            fail cerr.CodecError.IndexOutOfRange
+        }
+        let off = M77P_HEADER_SIZE + (usize.from(index) * M77P_ENTRY_SIZE)
+        M77PackEntry.{
+            screen_id: bin.read_u32_le(self.data, off),
+            offset: bin.read_u64_le(self.data, off + 4usize),
+            size: bin.read_u32_le(self.data, off + 12usize),
+            width: bin.read_u32_le(self.data, off + 16usize),
+            height: bin.read_u32_le(self.data, off + 20usize),
+            crc32: bin.read_u32_le(self.data, off + 24usize),
+        }
+    }
+
+    pub fn find_by_id(in self: M77PackView, screen_id: u32) -> Option[u32] {
+        for i in 0u32..self.screen_count {
+            let e = M77PackView.entry(in self, i) catch |_| {
+                return Option.[u32].None
+            }
+            if e.screen_id == screen_id {
+                return Option.[u32].Some(i)
+            }
+        }
+        Option.[u32].None
+    }
+
+    // Decodes a single screen at index in O(1) seek time without touching other screens.
+    pub fn decode_screen_with_limits(in self: M77PackView, index: u32, in limits: cerr.DecodeLimits) -> M77Screen needs Alloc fails cerr.CodecError {
+        let e = M77PackView.entry(in self, index)?
+        let total = u64.from(Slice.len(self.data))
+        if (e.offset > total) or (u64.from(e.size) > (total - e.offset)) {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let start = usize.trunc(e.offset)
+        let end = start + usize.from(e.size)
+        let slice = Slice.sub(self.data, start, end)
+        if crc32.ieee(slice) != e.crc32 {
+            fail cerr.CodecError.ChecksumMismatch
+        }
+        let scr = decode_m77_screen_with_limits(slice, in limits)?
+        if (scr.width != e.width) or (scr.height != e.height) {
+            fail cerr.CodecError.InvalidDimensions
+        }
+        scr
+    }
+
+    pub fn decode_screen(in self: M77PackView, index: u32) -> M77Screen needs Alloc fails cerr.CodecError {
+        let lim = cerr.DecodeLimits.default_limits()
+        M77PackView.decode_screen_with_limits(in self, index, in lim)?
+    }
+}
+
+// Packs multiple M77Screen images into an indexed M77P container.
+pub fn encode_m77_pack(
+    in screens: Vec[M77Screen],
+    in screen_ids: Vec[u32],
+    compression: M77Compression,
+) -> Vec[u8] needs Alloc fails cerr.CodecError {
+    let count = Vec.len(screens)
+    if count != Vec.len(screen_ids) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    if u64.from(count) > 0xFFFF_FFFFu64 {
+        fail cerr.CodecError.LimitExceeded
+    }
+    var blobs = Vec.[Vec[u8]].with_capacity(count)
+    var entries = Vec.[M77PackEntry].with_capacity(count)
+    let data_base = u64.from(M77P_HEADER_SIZE) + (u64.from(count) * u64.from(M77P_ENTRY_SIZE))
+    var cur_off = data_base
+
+    for i in 0usize..count {
+        let blob = encode_m77_screen(in screens[i], compression)?
+        let blen = Vec.len(blob)
+        if u64.from(blen) > 0xFFFF_FFFFu64 {
+            fail cerr.CodecError.LimitExceeded
+        }
+        let bcrc = crc32.ieee(Vec.as_slice(blob))
+        Vec.push(inout entries, M77PackEntry.{
+            screen_id: screen_ids[i],
+            offset: cur_off,
+            size: u32.trunc(blen),
+            width: screens[i].width,
+            height: screens[i].height,
+            crc32: bcrc,
+        })
+        cur_off = cur_off + u64.from(blen)
+        Vec.push(inout blobs, move blob)
+    }
+
+    var index_buf = Vec.[u8].with_capacity(count * M77P_ENTRY_SIZE)
+    for i in 0usize..count {
+        push_u32_le(inout index_buf, entries[i].screen_id)
+        push_u64_le(inout index_buf, entries[i].offset)
+        push_u32_le(inout index_buf, entries[i].size)
+        push_u32_le(inout index_buf, entries[i].width)
+        push_u32_le(inout index_buf, entries[i].height)
+        push_u32_le(inout index_buf, entries[i].crc32)
+    }
+    let idx_crc = crc32.ieee(Vec.as_slice(index_buf))
+
+    var out = Vec.[u8].with_capacity(usize.trunc(cur_off))
+    Vec.push(inout out, 77u8)
+    Vec.push(inout out, 55u8)
+    Vec.push(inout out, 55u8)
+    Vec.push(inout out, 80u8)
+    push_u16_le(inout out, 1u16)
+    push_u16_le(inout out, 0u16)
+    push_u32_le(inout out, u32.trunc(count))
+    push_u32_le(inout out, idx_crc)
+    Vec.extend_from_slice(inout out, Vec.as_slice(index_buf))
+    for i in 0usize..count {
+        Vec.extend_from_slice(inout out, Vec.as_slice(blobs[i]))
+    }
+    out
+}
+
+test "m77 1400x800 30-layer round trip pack lookup and error guards" {
+    // Full 1400x800 room-camera screen with 30 planar layers.
+    var scr = M77Screen.new(M77_DEFAULT_WIDTH, M77_DEFAULT_HEIGHT, 30u8) catch |_| {
+        assert(false)
+        return
+    }
+    let p_arr: [u8; 12] = [0u8, 0u8, 0u8, 0u8, 255u8, 64u8, 32u8, 255u8, 32u8, 128u8, 255u8, 255u8]
+    for i in 0usize..12usize {
+        Vec.push(inout scr.palette, p_arr[i])
+    }
+    M77Screen.set_pixel(inout scr, 0u8, 0u32, 0u32, 1u8) catch |_| assert(false)
+    M77Screen.set_pixel(inout scr, 15u8, 700u32, 400u32, 2u8) catch |_| assert(false)
+    M77Screen.set_pixel(inout scr, 29u8, 1399u32, 799u32, 1u8) catch |_| assert(false)
+
+    // Test RLE and DeltaRle round trips.
+    let enc_rle = encode_m77_screen(in scr, M77Compression.Rle) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    // Sparse 30-layer 1400x800 screen (33.6 MB raw) must compress heavily.
+    assert(Vec.len(enc_rle) < 1000000usize)
+    let dec_rle = decode_m77_screen(Vec.as_slice(enc_rle)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((dec_rle.width == 1400u32) and (dec_rle.height == 800u32) and (dec_rle.layer_count == 30u8))
+    assert((M77Screen.get_pixel(in dec_rle, 0u8, 0u32, 0u32) catch |_| 0u8) == 1u8)
+    assert((M77Screen.get_pixel(in dec_rle, 15u8, 700u32, 400u32) catch |_| 0u8) == 2u8)
+    assert((M77Screen.get_pixel(in dec_rle, 29u8, 1399u32, 799u32) catch |_| 0u8) == 1u8)
+
+    // Small DeltaRle + composite check.
+    var s1 = M77Screen.new(8u32, 4u32, 2u8) catch |_| {
+        assert(false)
+        return
+    }
+    let p1_arr: [u8; 12] = [0u8, 0u8, 0u8, 0u8, 10u8, 20u8, 30u8, 255u8, 200u8, 100u8, 50u8, 255u8]
+    for i in 0usize..12usize {
+        Vec.push(inout s1.palette, p1_arr[i])
+    }
+    M77Screen.set_pixel(inout s1, 0u8, 2u32, 1u32, 1u8) catch |_| assert(false)
+    M77Screen.set_pixel(inout s1, 1u8, 2u32, 1u32, 2u8) catch |_| assert(false)
+
+    var s2 = M77Screen.new(4u32, 4u32, 1u8) catch |_| {
+        assert(false)
+        return
+    }
+    let p2_arr: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 99u8, 88u8, 77u8, 255u8]
+    for i in 0usize..8usize {
+        Vec.push(inout s2.palette, p2_arr[i])
+    }
+    M77Screen.set_pixel(inout s2, 0u8, 1u32, 2u32, 1u8) catch |_| assert(false)
+
+    var screens = Vec.[M77Screen].new()
+    Vec.push(inout screens, move s1)
+    Vec.push(inout screens, move s2)
+    var ids = Vec.[u32].new()
+    Vec.push(inout ids, 101u32)
+    Vec.push(inout ids, 202u32)
+
+    let pack_bytes = encode_m77_pack(in screens, in ids, M77Compression.DeltaRle) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let pv = M77PackView.open(Vec.as_slice(pack_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(M77PackView.count(in pv) == 2u32)
+    assert(match M77PackView.find_by_id(in pv, 202u32) {
+        .Some(idx) => idx == 1u32,
+        .None => false,
+    })
+    let loaded0 = M77PackView.decode_screen(in pv, 0u32) catch |_| {
+        assert(false)
+        return
+    }
+    let comp_img = composite_m77_rgba8(in loaded0) catch |_| {
+        assert(false)
+        return
+    }
+    let cpx = media.ImageRgba8.get_pixel(in comp_img, 2u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((cpx[0] == 200u8) and (cpx[1] == 100u8) and (cpx[2] == 50u8))
+
+    // Reject truncated and corrupted streams.
+    var trunc_ok = false
+    let _ = decode_m77_screen(Slice.sub(Vec.as_slice(enc_rle), 0usize, 10usize)) catch |_| {
+        trunc_ok = true
+        M77Screen.{ width: 0u32, height: 0u32, layer_count: 0u8, palette: Vec.[u8].new(), planes: Vec.[u8].new() }
+    }
+    assert(trunc_ok)
+
+    var corrupt = Vec.[u8].new()
+    Vec.extend_from_slice(inout corrupt, Vec.as_slice(enc_rle))
+    let last_i = Vec.len(corrupt) - 1usize
+    var cs = Vec.as_mut_slice(inout corrupt)
+    cs[last_i] = cs[last_i] ^ 0x55u8
+    var crc_ok = false
+    let _ = decode_m77_screen(Vec.as_slice(corrupt)) catch |e| {
+        crc_ok = cerr.CodecError.eq(in e, in cerr.CodecError.ChecksumMismatch)
+        M77Screen.{ width: 0u32, height: 0u32, layer_count: 0u8, palette: Vec.[u8].new(), planes: Vec.[u8].new() }
+    }
+    assert(crc_ok)
+}

@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-Wayland headless swapchain presenter backed by reusable Vulkan OffscreenTargets,
+// reusable per-slot command buffers and fences, and optional CPU RGBA8 readback.
+
+module platform/headless
+
+import core/error as perr
+import gpu/device as gdev
+import gpu/pass as gpass
+import gpu/types as gt
+import platform/window as pwin
+import vulkan/commands/pool as vk_pool
+import vulkan/commands/sync as vk_sync
+import vulkan/headless/target as vk_target
+import vulkan/raw/enums as raw_en
+
+struct HeadlessSlot {
+    target: vk_target.OffscreenTarget,
+    cmd: vk_pool.CommandBuffer,
+    fence: vk_sync.Fence,
+    submitted: bool,
+    current_layout: i32,
+}
+
+pub struct HeadlessPresenter {
+    slots: Vec[HeadlessSlot],
+    cursor: usize,
+    last_rendered_slot: usize,
+    has_rendered: bool,
+    width: u32,
+    height: u32,
+    format: gt.TextureFormat,
+}
+
+fn destroy_headless_slots(inout slots: Vec[HeadlessSlot], in gpu: gdev.GpuDevice) {
+    loop {
+        match Vec.pop(inout slots) {
+            .None => {
+                break
+            }
+            .Some(slot_in) => {
+                var s = move slot_in
+                vk_sync.Fence.destroy(inout s.fence, in gpu.vk_device)
+                vk_pool.CommandBuffer.free(inout s.cmd, in gpu.vk_device)
+                vk_target.OffscreenTarget.destroy(inout s.target, in gpu.vk_device)
+            }
+        }
+    }
+}
+
+fn allocate_headless_slots(
+    in gpu: gdev.GpuDevice,
+    width: u32,
+    height: u32,
+    count: usize,
+) -> Vec[HeadlessSlot] needs Alloc fails perr.PlatformError {
+    var slots = Vec.[HeadlessSlot].with_capacity(count)
+    for _ in 0usize..count {
+        var target = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, width, height) catch |e| {
+            destroy_headless_slots(inout slots, in gpu)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        var cmd = vk_pool.CommandPool.allocate_primary(in gpu.cmd_pool, in gpu.vk_device) catch |e| {
+            vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+            destroy_headless_slots(inout slots, in gpu)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        let fence = vk_sync.Fence.create(in gpu.vk_device, true) catch |e| {
+            vk_pool.CommandBuffer.free(inout cmd, in gpu.vk_device)
+            vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+            destroy_headless_slots(inout slots, in gpu)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        Vec.push(inout slots, HeadlessSlot.{
+            target: move target,
+            cmd: move cmd,
+            fence: move fence,
+            submitted: false,
+            current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        })
+    }
+    move slots
+}
+
+impl HeadlessPresenter {
+    pub fn create(in gpu: gdev.GpuDevice, width: u32, height: u32) -> HeadlessPresenter needs Alloc fails perr.PlatformError {
+        if (width == 0u32) or (height == 0u32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let slot_count = usize.from(gpu.max_frames_in_flight)
+        let safe_slots = if slot_count < 1usize { 1usize } else { slot_count }
+        let slots = allocate_headless_slots(in gpu, width, height, safe_slots)?
+        HeadlessPresenter.{
+            slots: move slots,
+            cursor: 0usize,
+            last_rendered_slot: 0usize,
+            has_rendered: false,
+            width: width,
+            height: height,
+            format: gt.TextureFormat.Rgba8Unorm,
+        }
+    }
+
+    pub fn format(in p: HeadlessPresenter) -> gt.TextureFormat {
+        p.format
+    }
+
+    pub fn resize(inout p: HeadlessPresenter, in gpu: gdev.GpuDevice, width: u32, height: u32) needs Alloc fails perr.PlatformError {
+        if (width == 0u32) or (height == 0u32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if (width == p.width) and (height == p.height) {
+            return
+        }
+        gdev.GpuDevice.wait_idle(in gpu)?
+        let count = Vec.len(p.slots)
+        let fresh = allocate_headless_slots(in gpu, width, height, count)?
+        destroy_headless_slots(inout p.slots, in gpu)
+        p.slots = move fresh
+        p.cursor = 0usize
+        p.last_rendered_slot = 0usize
+        p.has_rendered = false
+        p.width = width
+        p.height = height
+    }
+
+    // Acquires the next reusable headless swapchain slot and begins its command buffer (zero alloc).
+    pub fn acquire(
+        inout p: HeadlessPresenter,
+        in gpu: gdev.GpuDevice,
+    ) -> (pwin.SwapchainFrame, gpass.GpuCommandBuffer) fails perr.PlatformError {
+        let count = Vec.len(p.slots)
+        if count == 0usize {
+            fail perr.PlatformError.InvalidState
+        }
+        let idx = p.cursor % count
+        p.cursor = (p.cursor + 1usize) % count
+
+        if p.slots[idx].submitted {
+            vk_sync.Fence.wait(in p.slots[idx].fence, in gpu.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
+                fail perr.PlatformError.from_vk(move e)
+            }
+            p.slots[idx].submitted = false
+        }
+
+        let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in p.slots[idx].cmd)?
+        let frame = pwin.SwapchainFrame.{
+            slot_index: idx,
+            image: p.slots[idx].target.image.handle,
+            view_h: p.slots[idx].target.view_h.handle,
+            width: p.width,
+            height: p.height,
+            format: p.format,
+            current_layout: p.slots[idx].current_layout,
+        }
+        (frame, move cmd)
+    }
+
+    // Submits the recorded frame command buffer on the slot's reusable fence (zero alloc).
+    pub fn submit(
+        inout p: HeadlessPresenter,
+        in gpu: gdev.GpuDevice,
+        frame: pwin.SwapchainFrame,
+        move cmd: gpass.GpuCommandBuffer,
+    ) fails perr.PlatformError {
+        let idx = frame.slot_index
+        if (idx >= Vec.len(p.slots)) or (frame.image != p.slots[idx].target.image.handle) {
+            gpass.GpuCommandBuffer.discard(move cmd)
+            fail perr.PlatformError.OutOfDate
+        }
+        gpass.GpuCommandBuffer.submit(move cmd, in gpu, in p.slots[idx].fence)?
+        p.slots[idx].submitted = true
+        p.slots[idx].current_layout = frame.current_layout
+        p.last_rendered_slot = idx
+        p.has_rendered = true
+    }
+
+    // Cancels an acquired frame and resets its reusable command buffer.
+    pub fn cancel(
+        inout p: HeadlessPresenter,
+        _frame: pwin.SwapchainFrame,
+        move cmd: gpass.GpuCommandBuffer,
+    ) {
+        gpass.GpuCommandBuffer.discard(move cmd)
+        let _ = p.cursor
+    }
+
+    // Reads back the most recently rendered frame as tightly packed RGBA8 pixels.
+    pub fn readback_rgba(inout p: HeadlessPresenter, in gpu: gdev.GpuDevice) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        if !p.has_rendered {
+            fail perr.PlatformError.InvalidState
+        }
+        let idx = p.last_rendered_slot
+        if p.slots[idx].submitted {
+            vk_sync.Fence.wait(in p.slots[idx].fence, in gpu.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
+                fail perr.PlatformError.from_vk(move e)
+            }
+            p.slots[idx].submitted = false
+        }
+        let layout = p.slots[idx].current_layout
+        let pixels = vk_target.OffscreenTarget.readback_rgba(
+            inout p.slots[idx].target,
+            in gpu.vk_device,
+            in gpu.cmd_pool,
+            layout,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        p.slots[idx].current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        move pixels
+    }
+
+    pub fn destroy(inout p: HeadlessPresenter, in gpu: gdev.GpuDevice) {
+        let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
+        destroy_headless_slots(inout p.slots, in gpu)
+        p.cursor = 0usize
+        p.last_rendered_slot = 0usize
+        p.has_rendered = false
+        p.width = 0u32
+        p.height = 0u32
+    }
+}

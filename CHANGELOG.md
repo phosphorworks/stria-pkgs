@@ -29,6 +29,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-lzma`: Pure-Stria LZMA1 raw, `.lzma` Alone (exact-size and EOS streaming), and XZ LZMA2 chunked encoder and decoder verified against `liblzma`.
 - `stria-unity`: Pure-Stria UnityFS v6 to v8, `UnityRaw`, and `UnityWeb` bundle reader with lazy LZ4 and `stria-lzma` decompression.
 - `stria-unity`: Pure-Stria SerializedFile v9 to v22+ TypeTree reader and `Texture2D` (via `stria-bcn`), `AudioClip`, `TextAsset`, `Sprite`, and `AssetBundle` extractors.
+- `stria-platform`: Pure-Stria SDL3-style window, `EventQueue`, zero-allocation `InputState`, `FrameTimer`, `FixedStep`, and `AudioEngine` platform shell.
+- `stria-platform`: `SDL_GPU`-style `GpuDevice` with `linear` copy, render, and compute passes, DMA-BUF/`wl_shm`/headless presenters, and `hello_platform` example.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

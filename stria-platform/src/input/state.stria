@@ -1,0 +1,639 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-allocation frame-coherent InputState tracking 512 keys, mouse state,
+// modifiers, up to 8 gamepads with deadzone helpers, and inline UTF-8 text input.
+
+module input/state
+
+import input/types as it
+import std/math/scalar as scalar
+
+pub const MAX_GAMEPADS: usize = 8usize
+pub const TEXT_SCRATCH_CAP: usize = 256usize
+
+// Applies a symmetric axial deadzone in [0, 1) and rescales the active range to [-1, 1].
+pub fn apply_axial_deadzone(value: f32, deadzone: f32) -> f32 {
+    if !scalar.is_finite_f32(value) {
+        return 0.0f32
+    }
+    let dz = if !scalar.is_finite_f32(deadzone) {
+        0.0f32
+    } else if deadzone < 0.0f32 {
+        0.0f32
+    } else {
+        deadzone
+    }
+    if dz >= 0.999f32 {
+        return 0.0f32
+    }
+    let abs_v = if value < 0.0f32 { -value } else { value }
+    if dz <= 0.0f32 {
+        let clamped0 = if abs_v > 1.0f32 { 1.0f32 } else { abs_v }
+        return if value < 0.0f32 { -clamped0 } else { clamped0 }
+    }
+    if abs_v <= dz {
+        return 0.0f32
+    }
+    let scaled = (abs_v - dz) / (1.0f32 - dz)
+    let clamped = if scaled > 1.0f32 { 1.0f32 } else { scaled }
+    if value < 0.0f32 { -clamped } else { clamped }
+}
+
+// Applies a radial deadzone to a 2D analog stick vector with overflow-safe norm rescaling.
+pub fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    if (!scalar.is_finite_f32(x)) or (!scalar.is_finite_f32(y)) {
+        return (0.0f32, 0.0f32)
+    }
+    let dz = if !scalar.is_finite_f32(deadzone) {
+        0.0f32
+    } else if deadzone < 0.0f32 {
+        0.0f32
+    } else {
+        deadzone
+    }
+    if dz >= 0.999f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let ax = if x < 0.0f32 { -x } else { x }
+    let ay = if y < 0.0f32 { -y } else { y }
+    let m = if ax > ay { ax } else { ay }
+    if !(m > 0.0f32) {
+        return (0.0f32, 0.0f32)
+    }
+    let sx = x / m
+    let sy = y / m
+    let smag = f32.sqrt((sx * sx) + (sy * sy))
+    if !(smag > 0.0f32) {
+        return (0.0f32, 0.0f32)
+    }
+    let ux = sx / smag
+    let uy = sy / smag
+    let mag = m * smag
+    if !scalar.is_finite_f32(mag) {
+        return (ux, uy)
+    }
+    if dz <= 0.0f32 {
+        let clamped0 = if mag > 1.0f32 { 1.0f32 } else { mag }
+        return (ux * clamped0, uy * clamped0)
+    }
+    if mag <= dz {
+        return (0.0f32, 0.0f32)
+    }
+    let norm_mag = (mag - dz) / (1.0f32 - dz)
+    let clamped_mag = if norm_mag > 1.0f32 { 1.0f32 } else { norm_mag }
+    (ux * clamped_mag, uy * clamped_mag)
+}
+
+@flat
+pub struct GamepadSlot {
+    connected: bool,
+    id: u32,
+    buttons_curr: u32,
+    buttons_pressed: u32,
+    buttons_released: u32,
+    axes: [f32; 6],
+}
+
+impl GamepadSlot {
+    pub fn empty() -> GamepadSlot {
+        GamepadSlot.{ ..zeroed }
+    }
+}
+
+// Completely @flat zero-allocation input snapshot updated once per frame from Event stream.
+@flat
+pub struct InputState {
+    keys_curr: [u64; 8],
+    keys_pressed: [u64; 8],
+    keys_released: [u64; 8],
+    mouse_curr: u32,
+    mouse_pressed: u32,
+    mouse_released: u32,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    wheel_x: f32,
+    wheel_y: f32,
+    mouse_inside: bool,
+    has_mouse_pos: bool,
+    mods: it.KeyMods,
+    gamepads: [GamepadSlot; 8],
+    text_buf: [u8; 256],
+    text_len: usize,
+}
+
+fn bit_is_set(words: view [u64], code: u32) -> bool {
+    let idx = usize.from(code)
+    if idx >= it.MAX_KEY_CODES {
+        return false
+    }
+    let word = idx >> 6usize
+    let bit = u64.from(1u32) << u64.from(code & 63u32)
+    (words[word] & bit) != 0u64
+}
+
+impl InputState {
+    pub fn new() -> InputState {
+        var s = InputState.{ ..zeroed }
+        for i in 0usize..TEXT_SCRATCH_CAP {
+            s.text_buf[i] = 0u8
+        }
+        s
+    }
+
+    // Clears per-frame edge bitmasks, pointer/wheel deltas, and the text input buffer.
+    pub fn begin_frame(inout s: InputState) {
+        for i in 0usize..8usize {
+            s.keys_pressed[i] = 0u64
+            s.keys_released[i] = 0u64
+        }
+        s.mouse_pressed = 0u32
+        s.mouse_released = 0u32
+        s.mouse_dx = 0.0f32
+        s.mouse_dy = 0.0f32
+        s.wheel_x = 0.0f32
+        s.wheel_y = 0.0f32
+        s.text_len = 0usize
+        for i in 0usize..MAX_GAMEPADS {
+            s.gamepads[i].buttons_pressed = 0u32
+            s.gamepads[i].buttons_released = 0u32
+        }
+    }
+
+    fn set_key(inout s: InputState, code: u32, down: bool, repeat: bool) {
+        let idx = usize.from(code)
+        if idx >= it.MAX_KEY_CODES {
+            return
+        }
+        let word = idx >> 6usize
+        let mask = 1u64 << u64.from(code & 63u32)
+        let was_down = (s.keys_curr[word] & mask) != 0u64
+        if down {
+            if (!was_down) and (!repeat) {
+                s.keys_pressed[word] = s.keys_pressed[word] | mask
+            }
+            s.keys_curr[word] = s.keys_curr[word] | mask
+        } else {
+            if was_down {
+                s.keys_released[word] = s.keys_released[word] | mask
+            }
+            s.keys_curr[word] = s.keys_curr[word] & (~mask)
+        }
+    }
+
+    fn find_or_assign_gamepad(inout s: InputState, id: u32) -> Option[usize] {
+        for i in 0usize..MAX_GAMEPADS {
+            if s.gamepads[i].connected and (s.gamepads[i].id == id) {
+                return .Some(i)
+            }
+        }
+        for i in 0usize..MAX_GAMEPADS {
+            if !s.gamepads[i].connected {
+                s.gamepads[i] = GamepadSlot.empty()
+                s.gamepads[i].connected = true
+                s.gamepads[i].id = id
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    fn find_gamepad(in s: InputState, id: u32) -> Option[usize] {
+        for i in 0usize..MAX_GAMEPADS {
+            if s.gamepads[i].connected and (s.gamepads[i].id == id) {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    // Updates InputState from a single typed Event with zero heap allocations.
+    pub fn apply_event(inout s: InputState, in ev: it.Event) {
+        match ev {
+            .KeyDown(k) => {
+                InputState.set_key(inout s, k.key.raw, true, k.repeat)
+                s.mods = k.mods
+            }
+            .KeyUp(k) => {
+                InputState.set_key(inout s, k.key.raw, false, false)
+                s.mods = k.mods
+            }
+            .TextInput(tp) => {
+                let n = it.TextInputPayload.len(tp)
+                if (s.text_len + n) <= TEXT_SCRATCH_CAP {
+                    for i in 0usize..n {
+                        s.text_buf[s.text_len + i] = tp.bytes[i]
+                    }
+                    s.text_len = s.text_len + n
+                }
+            }
+            .MouseMoved(m) => {
+                if s.has_mouse_pos {
+                    let dx = if (m.dx != 0.0f32) or (m.dy != 0.0f32) { m.dx } else { m.x - s.mouse_x }
+                    let dy = if (m.dx != 0.0f32) or (m.dy != 0.0f32) { m.dy } else { m.y - s.mouse_y }
+                    s.mouse_dx = s.mouse_dx + dx
+                    s.mouse_dy = s.mouse_dy + dy
+                } else {
+                    s.mouse_dx = s.mouse_dx + m.dx
+                    s.mouse_dy = s.mouse_dy + m.dy
+                    s.has_mouse_pos = true
+                }
+                s.mouse_x = m.x
+                s.mouse_y = m.y
+            }
+            .MouseButtonDown(mb) => {
+                let bit = it.MouseButton.bit(mb.button)
+                if (s.mouse_curr & bit) == 0u32 {
+                    s.mouse_pressed = s.mouse_pressed | bit
+                }
+                s.mouse_curr = s.mouse_curr | bit
+                s.mouse_x = mb.x
+                s.mouse_y = mb.y
+                s.has_mouse_pos = true
+            }
+            .MouseButtonUp(mb) => {
+                let bit = it.MouseButton.bit(mb.button)
+                if (s.mouse_curr & bit) != 0u32 {
+                    s.mouse_released = s.mouse_released | bit
+                }
+                s.mouse_curr = s.mouse_curr & (~bit)
+                s.mouse_x = mb.x
+                s.mouse_y = mb.y
+                s.has_mouse_pos = true
+            }
+            .MouseWheel(mw) => {
+                s.wheel_x = s.wheel_x + mw.dx
+                s.wheel_y = s.wheel_y + mw.dy
+            }
+            .MouseEntered(x, y) => {
+                s.mouse_inside = true
+                s.mouse_x = x
+                s.mouse_y = y
+                s.has_mouse_pos = true
+            }
+            .MouseLeft => {
+                s.mouse_inside = false
+            }
+            .WindowFocusLost => {
+                for i in 0usize..8usize {
+                    s.keys_released[i] = s.keys_released[i] | s.keys_curr[i]
+                    s.keys_curr[i] = 0u64
+                }
+                s.mouse_released = s.mouse_released | s.mouse_curr
+                s.mouse_curr = 0u32
+                s.mods = it.KeyMods.empty()
+            }
+            .GamepadAdded(gid) => {
+                let _ = InputState.find_or_assign_gamepad(inout s, gid)
+            }
+            .GamepadRemoved(gid) => {
+                match InputState.find_gamepad(in s, gid) {
+                    .Some(slot) => {
+                        s.gamepads[slot] = GamepadSlot.empty()
+                    }
+                    .None => {}
+                }
+            }
+            .GamepadButtonDown(gb) => {
+                match InputState.find_or_assign_gamepad(inout s, gb.gamepad_id) {
+                    .Some(slot) => {
+                        let bit = it.GamepadButton.bit(gb.button)
+                        if (s.gamepads[slot].buttons_curr & bit) == 0u32 {
+                            s.gamepads[slot].buttons_pressed = s.gamepads[slot].buttons_pressed | bit
+                        }
+                        s.gamepads[slot].buttons_curr = s.gamepads[slot].buttons_curr | bit
+                    }
+                    .None => {}
+                }
+            }
+            .GamepadButtonUp(gb) => {
+                match InputState.find_gamepad(in s, gb.gamepad_id) {
+                    .Some(slot) => {
+                        let bit = it.GamepadButton.bit(gb.button)
+                        if (s.gamepads[slot].buttons_curr & bit) != 0u32 {
+                            s.gamepads[slot].buttons_released = s.gamepads[slot].buttons_released | bit
+                        }
+                        s.gamepads[slot].buttons_curr = s.gamepads[slot].buttons_curr & (~bit)
+                    }
+                    .None => {}
+                }
+            }
+            .GamepadAxisMotion(ga) => {
+                match InputState.find_or_assign_gamepad(inout s, ga.gamepad_id) {
+                    .Some(slot) => {
+                        let aidx = it.GamepadAxis.index(ga.axis)
+                        s.gamepads[slot].axes[aidx] = ga.value
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Keyboard queries ----
+
+    pub fn is_key_down(in s: InputState, key: u32) -> bool {
+        bit_is_set(Slice.as_view(s.keys_curr), key)
+    }
+
+    pub fn is_key_pressed(in s: InputState, key: u32) -> bool {
+        bit_is_set(Slice.as_view(s.keys_pressed), key)
+    }
+
+    pub fn is_key_released(in s: InputState, key: u32) -> bool {
+        bit_is_set(Slice.as_view(s.keys_released), key)
+    }
+
+    pub fn modifiers(in s: InputState) -> it.KeyMods {
+        s.mods
+    }
+
+    pub fn text_len(in s: InputState) -> usize {
+        s.text_len
+    }
+
+    pub fn text_byte(in s: InputState, idx: usize) -> u8 {
+        if idx >= s.text_len {
+            return 0u8
+        }
+        s.text_buf[idx]
+    }
+
+    pub fn text_eq(in s: InputState, expected: Str) -> bool {
+        if s.text_len != Slice.len(expected) {
+            return false
+        }
+        for i in 0usize..s.text_len {
+            if s.text_buf[i] != expected[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    // Borrows the current frame's UTF-8 text input buffer (inout guarantees pointer pass into caller storage).
+    pub fn text_input(inout s: InputState) -> Str {
+        Slice.sub(Slice.as_view(s.text_buf), 0usize, s.text_len)
+    }
+
+    pub fn text_to_string(in s: InputState) -> String needs Alloc {
+        String.from_str(Slice.sub(Slice.as_view(s.text_buf), 0usize, s.text_len))
+    }
+
+    // ---- Mouse queries ----
+
+    pub fn is_mouse_down(in s: InputState, btn: it.MouseButton) -> bool {
+        (s.mouse_curr & it.MouseButton.bit(btn)) != 0u32
+    }
+
+    pub fn is_mouse_pressed(in s: InputState, btn: it.MouseButton) -> bool {
+        (s.mouse_pressed & it.MouseButton.bit(btn)) != 0u32
+    }
+
+    pub fn is_mouse_released(in s: InputState, btn: it.MouseButton) -> bool {
+        (s.mouse_released & it.MouseButton.bit(btn)) != 0u32
+    }
+
+    pub fn mouse_x(in s: InputState) -> f32 {
+        s.mouse_x
+    }
+
+    pub fn mouse_y(in s: InputState) -> f32 {
+        s.mouse_y
+    }
+
+    pub fn mouse_dx(in s: InputState) -> f32 {
+        s.mouse_dx
+    }
+
+    pub fn mouse_dy(in s: InputState) -> f32 {
+        s.mouse_dy
+    }
+
+    pub fn wheel_x(in s: InputState) -> f32 {
+        s.wheel_x
+    }
+
+    pub fn wheel_y(in s: InputState) -> f32 {
+        s.wheel_y
+    }
+
+    pub fn mouse_inside(in s: InputState) -> bool {
+        s.mouse_inside
+    }
+
+    // ---- Gamepad queries ----
+
+    pub fn gamepad_connected(in s: InputState, idx: usize) -> bool {
+        if idx >= MAX_GAMEPADS {
+            return false
+        }
+        s.gamepads[idx].connected
+    }
+
+    pub fn gamepad_count(in s: InputState) -> usize {
+        var count: usize = 0usize
+        for i in 0usize..MAX_GAMEPADS {
+            if s.gamepads[i].connected {
+                count = count + 1usize
+            }
+        }
+        count
+    }
+
+    pub fn is_gamepad_down(in s: InputState, idx: usize, btn: it.GamepadButton) -> bool {
+        if (idx >= MAX_GAMEPADS) or (!s.gamepads[idx].connected) {
+            return false
+        }
+        (s.gamepads[idx].buttons_curr & it.GamepadButton.bit(btn)) != 0u32
+    }
+
+    pub fn is_gamepad_down_by_id(in s: InputState, gid: u32, btn: it.GamepadButton) -> bool {
+        match InputState.find_gamepad(in s, gid) {
+            .Some(slot) => (s.gamepads[slot].buttons_curr & it.GamepadButton.bit(btn)) != 0u32,
+            .None => false,
+        }
+    }
+
+    pub fn is_gamepad_pressed(in s: InputState, idx: usize, btn: it.GamepadButton) -> bool {
+        if (idx >= MAX_GAMEPADS) or (!s.gamepads[idx].connected) {
+            return false
+        }
+        (s.gamepads[idx].buttons_pressed & it.GamepadButton.bit(btn)) != 0u32
+    }
+
+    pub fn is_gamepad_released(in s: InputState, idx: usize, btn: it.GamepadButton) -> bool {
+        if (idx >= MAX_GAMEPADS) or (!s.gamepads[idx].connected) {
+            return false
+        }
+        (s.gamepads[idx].buttons_released & it.GamepadButton.bit(btn)) != 0u32
+    }
+
+    pub fn gamepad_axis(in s: InputState, idx: usize, axis: it.GamepadAxis) -> f32 {
+        if (idx >= MAX_GAMEPADS) or (!s.gamepads[idx].connected) {
+            return 0.0f32
+        }
+        s.gamepads[idx].axes[it.GamepadAxis.index(axis)]
+    }
+
+    pub fn gamepad_axis_deadzoned(in s: InputState, idx: usize, axis: it.GamepadAxis, deadzone: f32) -> f32 {
+        apply_axial_deadzone(InputState.gamepad_axis(in s, idx, axis), deadzone)
+    }
+
+    pub fn gamepad_stick(in s: InputState, idx: usize, left: bool, deadzone: f32) -> (f32, f32) {
+        if (idx >= MAX_GAMEPADS) or (!s.gamepads[idx].connected) {
+            return (0.0f32, 0.0f32)
+        }
+        let x = if left { s.gamepads[idx].axes[0usize] } else { s.gamepads[idx].axes[2usize] }
+        let y = if left { s.gamepads[idx].axes[1usize] } else { s.gamepads[idx].axes[3usize] }
+        apply_radial_deadzone(x, y, deadzone)
+    }
+}
+
+test "input state keyboard mouse text and gamepad edges and deadzones" {
+    var inp = InputState.new()
+    InputState.begin_frame(inout inp)
+
+    // Frame 1: key down, mouse button down, move, text input, gamepad button + stick.
+    let kd = it.Event.KeyDown(it.KeyEventData.{
+        key: it.KeyCode.from_raw(it.KEY_W),
+        keysym: 119u32,
+        mods: it.KeyMods.from_bits(it.MOD_SHIFT),
+        repeat: false,
+        timestamp_ms: 10u32,
+    })
+    InputState.apply_event(inout inp, in kd)
+    let ti = it.Event.TextInput(it.TextInputPayload.from_str("Hi"))
+    InputState.apply_event(inout inp, in ti)
+    let m1 = it.Event.MouseMoved(it.MouseMoveData.{ x: 100.0f32, y: 200.0f32, dx: 5.0f32, dy: -3.0f32, timestamp_ms: 11u32 })
+    InputState.apply_event(inout inp, in m1)
+    let mb = it.Event.MouseButtonDown(it.MouseButtonData.{ button: it.MouseButton.Left, x: 100.0f32, y: 200.0f32, timestamp_ms: 12u32 })
+    InputState.apply_event(inout inp, in mb)
+    let mw = it.Event.MouseWheel(it.MouseWheelData.{ dx: 0.0f32, dy: 2.5f32, timestamp_ms: 13u32 })
+    InputState.apply_event(inout inp, in mw)
+    let ga = it.Event.GamepadAdded(7u32)
+    InputState.apply_event(inout inp, in ga)
+    let gbd = it.Event.GamepadButtonDown(it.GamepadButtonData.{ gamepad_id: 7u32, button: it.GamepadButton.South })
+    InputState.apply_event(inout inp, in gbd)
+    let gax = it.Event.GamepadAxisMotion(it.GamepadAxisData.{ gamepad_id: 7u32, axis: it.GamepadAxis.LeftX, value: 0.6f32 })
+    InputState.apply_event(inout inp, in gax)
+
+    assert(InputState.is_key_down(in inp, it.KEY_W))
+    assert(InputState.is_key_pressed(in inp, it.KEY_W))
+    assert(!InputState.is_key_released(in inp, it.KEY_W))
+    assert(it.KeyMods.shift(InputState.modifiers(in inp)))
+    assert(InputState.text_eq(in inp, "Hi"))
+    assert(InputState.text_input(inout inp) == "Hi")
+    assert(InputState.is_mouse_pressed(in inp, it.MouseButton.Left))
+    assert((InputState.mouse_x(in inp) == 100.0f32) and (InputState.mouse_dx(in inp) == 5.0f32))
+    assert(InputState.wheel_y(in inp) == 2.5f32)
+    assert(InputState.gamepad_connected(in inp, 0usize))
+    assert(InputState.is_gamepad_pressed(in inp, 0usize, it.GamepadButton.South))
+    let (sx, sy) = InputState.gamepad_stick(in inp, 0usize, true, 0.2f32)
+    assert((sx > 0.49f32) and (sx < 0.51f32) and (sy == 0.0f32))
+
+    // Frame 2: held key stays down and is no longer pressed. Release sets the released edge.
+    InputState.begin_frame(inout inp)
+    assert(InputState.is_key_down(in inp, it.KEY_W))
+    assert(!InputState.is_key_pressed(in inp, it.KEY_W))
+    assert(InputState.text_len(in inp) == 0usize)
+    assert(InputState.text_input(inout inp) == "")
+    assert((InputState.mouse_dx(in inp) == 0.0f32) and (InputState.wheel_y(in inp) == 0.0f32))
+    let ku = it.Event.KeyUp(it.KeyEventData.{
+        key: it.KeyCode.from_raw(it.KEY_W),
+        keysym: 119u32,
+        mods: it.KeyMods.empty(),
+        repeat: false,
+        timestamp_ms: 20u32,
+    })
+    InputState.apply_event(inout inp, in ku)
+    assert(InputState.is_key_released(in inp, it.KEY_W))
+    assert(!InputState.is_key_down(in inp, it.KEY_W))
+
+    // Frame 3: same-frame press and release preserves both edges for key, mouse, and gamepad.
+    InputState.begin_frame(inout inp)
+    let kd_a = it.Event.KeyDown(it.KeyEventData.{
+        key: it.KeyCode.from_raw(it.KEY_A),
+        keysym: 97u32,
+        mods: it.KeyMods.empty(),
+        repeat: false,
+        timestamp_ms: 30u32,
+    })
+    let ku_a = it.Event.KeyUp(it.KeyEventData.{
+        key: it.KeyCode.from_raw(it.KEY_A),
+        keysym: 97u32,
+        mods: it.KeyMods.empty(),
+        repeat: false,
+        timestamp_ms: 31u32,
+    })
+    InputState.apply_event(inout inp, in kd_a)
+    InputState.apply_event(inout inp, in ku_a)
+    assert(InputState.is_key_pressed(in inp, it.KEY_A))
+    assert(InputState.is_key_released(in inp, it.KEY_A))
+    assert(!InputState.is_key_down(in inp, it.KEY_A))
+
+    // Repeat KeyDown does not set pressed edge.
+    let kd_rep = it.Event.KeyDown(it.KeyEventData.{
+        key: it.KeyCode.from_raw(it.KEY_D),
+        keysym: 100u32,
+        mods: it.KeyMods.empty(),
+        repeat: true,
+        timestamp_ms: 32u32,
+    })
+    InputState.apply_event(inout inp, in kd_rep)
+    assert(InputState.is_key_down(in inp, it.KEY_D))
+    assert(!InputState.is_key_pressed(in inp, it.KEY_D))
+
+    // Same-frame mouse right press + release.
+    let mrd = it.Event.MouseButtonDown(it.MouseButtonData.{ button: it.MouseButton.Right, x: 1.0f32, y: 1.0f32, timestamp_ms: 33u32 })
+    let mru = it.Event.MouseButtonUp(it.MouseButtonData.{ button: it.MouseButton.Right, x: 1.0f32, y: 1.0f32, timestamp_ms: 34u32 })
+    InputState.apply_event(inout inp, in mrd)
+    InputState.apply_event(inout inp, in mru)
+    assert(InputState.is_mouse_pressed(in inp, it.MouseButton.Right))
+    assert(InputState.is_mouse_released(in inp, it.MouseButton.Right))
+    assert(!InputState.is_mouse_down(in inp, it.MouseButton.Right))
+
+    // Same-frame gamepad East press + release.
+    let ged = it.Event.GamepadButtonDown(it.GamepadButtonData.{ gamepad_id: 7u32, button: it.GamepadButton.East })
+    let geu = it.Event.GamepadButtonUp(it.GamepadButtonData.{ gamepad_id: 7u32, button: it.GamepadButton.East })
+    InputState.apply_event(inout inp, in ged)
+    InputState.apply_event(inout inp, in geu)
+    assert(InputState.is_gamepad_pressed(in inp, 0usize, it.GamepadButton.East))
+    assert(InputState.is_gamepad_released(in inp, 0usize, it.GamepadButton.East))
+    assert(!InputState.is_gamepad_down(in inp, 0usize, it.GamepadButton.East))
+
+    // Focus loss releases held keys and mouse buttons.
+    let fl = it.Event.WindowFocusLost
+    InputState.apply_event(inout inp, in fl)
+    assert(InputState.is_key_released(in inp, it.KEY_D))
+    assert(InputState.is_mouse_released(in inp, it.MouseButton.Left))
+    assert(!InputState.is_key_down(in inp, it.KEY_D))
+    assert(!InputState.is_mouse_down(in inp, it.MouseButton.Left))
+
+    // Deadzones guard NaN, Inf, zero vectors, and extreme magnitudes without overflow.
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    let pos_inf = bitcast.[f32](0x7F80_0000u32)
+    let neg_inf = bitcast.[f32](0xFF80_0000u32)
+    assert(apply_axial_deadzone(nan, 0.1f32) == 0.0f32)
+    assert(apply_axial_deadzone(pos_inf, 0.1f32) == 0.0f32)
+    assert(apply_axial_deadzone(neg_inf, 0.1f32) == 0.0f32)
+    assert(apply_axial_deadzone(0.5f32, nan) == 0.5f32)
+
+    let (dx0, dy0) = apply_radial_deadzone(0.05f32, 0.05f32, 0.15f32)
+    assert((dx0 == 0.0f32) and (dy0 == 0.0f32))
+    let (nx, ny) = apply_radial_deadzone(nan, 0.5f32, 0.1f32)
+    assert((nx == 0.0f32) and (ny == 0.0f32))
+    let (ix, iy) = apply_radial_deadzone(pos_inf, neg_inf, 0.1f32)
+    assert((ix == 0.0f32) and (iy == 0.0f32))
+    let (zx, zy) = apply_radial_deadzone(0.0f32, 0.0f32, nan)
+    assert((zx == 0.0f32) and (zy == 0.0f32))
+    let (zx2, zy2) = apply_radial_deadzone(0.0f32, 0.0f32, -0.5f32)
+    assert((zx2 == 0.0f32) and (zy2 == 0.0f32))
+    let (zx3, zy3) = apply_radial_deadzone(0.0f32, 0.0f32, 1.0f32)
+    assert((zx3 == 0.0f32) and (zy3 == 0.0f32))
+    let (hx, hy) = apply_radial_deadzone(1.0e20f32, 0.0f32, 0.1f32)
+    assert((hx > 0.999f32) and (hx < 1.001f32) and (hy == 0.0f32))
+}

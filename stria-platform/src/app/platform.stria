@@ -1,0 +1,699 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Owned SDL3-style Platform facade combining Window, GpuDevice, swapchain presentation
+// (Wayland DMA-BUF / wl_shm or Headless), EventQueue, InputState, FrameTimer, AudioEngine,
+// explicit frame loop, and callback-driven run_loop.
+
+module app/platform
+
+import audio/engine as aeng
+import core/error as perr
+import core/time as ctime
+import gpu/device as gdev
+import gpu/pass as gpass
+import gpu/types as gt
+import input/state as istate
+import input/types as it
+import platform/headless as phead
+import platform/wayland as pwl
+import platform/window as pwin
+import std/core as core
+import vulkan/raw/enums as raw_en
+
+// Top-level configuration for Platform.create.
+pub struct PlatformConfig {
+    window: pwin.WindowConfig,
+    gpu: gt.GpuConfig,
+    audio: aeng.AudioConfig,
+    enable_audio: bool,
+    event_queue_capacity: usize,
+    max_dt_sec: f64,
+}
+
+impl PlatformConfig {
+    pub fn default(title: Str, width: i32, height: i32) -> PlatformConfig needs Alloc {
+        PlatformConfig.{
+            window: pwin.WindowConfig.default(title, width, height),
+            gpu: gt.GpuConfig.default(title),
+            audio: aeng.AudioConfig.default(),
+            enable_audio: false,
+            event_queue_capacity: it.DEFAULT_EVENT_QUEUE_CAP,
+            max_dt_sec: 0.1,
+        }
+    }
+
+    pub fn headless(title: Str, width: i32, height: i32) -> PlatformConfig needs Alloc {
+        PlatformConfig.{
+            window: pwin.WindowConfig.headless(title, width, height),
+            gpu: gt.GpuConfig.default(title),
+            audio: aeng.AudioConfig.headless(),
+            enable_audio: false,
+            event_queue_capacity: it.DEFAULT_EVENT_QUEUE_CAP,
+            max_dt_sec: 0.1,
+        }
+    }
+}
+
+// Acquired frame context pairing the swapchain target with a linear GpuCommandBuffer.
+// Every FrameContext returned by begin_frame must be passed to submit_frame or cancel_frame.
+pub linear struct FrameContext {
+    target: pwin.SwapchainFrame,
+    cmd: gpass.GpuCommandBuffer,
+}
+
+// Result of Platform.begin_frame (linear so acquired FrameContext can never be dropped silently).
+pub linear enum FrameAcquire {
+    Ready(FrameContext),
+    Skip,
+}
+
+impl FrameContext {
+    pub fn width(in f: FrameContext) -> u32 {
+        f.target.width
+    }
+
+    pub fn height(in f: FrameContext) -> u32 {
+        f.target.height
+    }
+
+    pub fn format(in f: FrameContext) -> gt.TextureFormat {
+        f.target.format
+    }
+
+    // Builds a clearing ColorTarget for this frame's swapchain image.
+    pub fn color_target_clear(in f: FrameContext, clear: gt.ClearColor) -> gpass.ColorTarget {
+        gpass.ColorTarget.{
+            image: f.target.image,
+            view_h: f.target.view_h,
+            width: f.target.width,
+            height: f.target.height,
+            current_layout: f.target.current_layout,
+            load_op: gt.LoadOp.Clear,
+            store_op: gt.StoreOp.Store,
+            clear: clear,
+        }
+    }
+
+    // Builds a loading ColorTarget (preserving prior contents) for multi-pass rendering.
+    pub fn color_target_load(in f: FrameContext) -> gpass.ColorTarget {
+        gpass.ColorTarget.{
+            image: f.target.image,
+            view_h: f.target.view_h,
+            width: f.target.width,
+            height: f.target.height,
+            current_layout: f.target.current_layout,
+            load_op: gt.LoadOp.Load,
+            store_op: gt.StoreOp.Store,
+            clear: gt.ClearColor.black(),
+        }
+    }
+
+    // Opens a linear RenderPass clearing this frame's swapchain image, updating the tracked layout.
+    pub fn begin_render_pass(
+        move f: FrameContext,
+        clear: gt.ClearColor,
+    ) -> (pwin.SwapchainFrame, gpass.RenderPass) needs Alloc fails perr.PlatformError {
+        let ct = FrameContext.color_target_clear(in f, clear)
+        let FrameContext { target, cmd } = move f
+        let rp = gpass.GpuCommandBuffer.begin_render_pass(move cmd, ct, gpass.DepthTarget.none())?
+        var updated = target
+        updated.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        (updated, move rp)
+    }
+
+    // Opens a linear RenderPass preserving existing swapchain contents (LoadOp.Load) for multi-pass rendering.
+    pub fn begin_render_pass_load(
+        move f: FrameContext,
+    ) -> (pwin.SwapchainFrame, gpass.RenderPass) needs Alloc fails perr.PlatformError {
+        let ct = FrameContext.color_target_load(in f)
+        let FrameContext { target, cmd } = move f
+        let rp = gpass.GpuCommandBuffer.begin_render_pass(move cmd, ct, gpass.DepthTarget.none())?
+        var updated = target
+        updated.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        (updated, move rp)
+    }
+
+    // Opens a linear RenderPass onto this frame's swapchain image paired with a depth texture.
+    pub fn begin_render_pass_with_depth(
+        move f: FrameContext,
+        clear: gt.ClearColor,
+        inout depth_tex: gdev.GpuTexture,
+        depth_clear: gt.DepthClear,
+    ) -> (pwin.SwapchainFrame, gpass.RenderPass) needs Alloc fails perr.PlatformError {
+        let ct = FrameContext.color_target_clear(in f, clear)
+        let dt = gpass.DepthTarget.from_texture_clear(in depth_tex, depth_clear)
+        let FrameContext { target, cmd } = move f
+        let rp = gpass.GpuCommandBuffer.begin_render_pass(move cmd, ct, dt)?
+        depth_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        var updated = target
+        updated.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        (updated, move rp)
+    }
+
+    // Recombines SwapchainFrame and GpuCommandBuffer after ending a pass.
+    pub fn from_parts(target: pwin.SwapchainFrame, move cmd: gpass.GpuCommandBuffer) -> FrameContext {
+        FrameContext.{ target: target, cmd: move cmd }
+    }
+
+    // Splits FrameContext into its SwapchainFrame and linear GpuCommandBuffer for multi-pass recording.
+    pub fn into_parts(move f: FrameContext) -> (pwin.SwapchainFrame, gpass.GpuCommandBuffer) {
+        let FrameContext { target, cmd } = move f
+        (target, move cmd)
+    }
+}
+
+// Control flow returned by callback hooks in Platform.run_loop and Platform.run_callbacks.
+@flat
+pub enum LoopControl {
+    Continue,
+    Quit,
+}
+
+// Named callback function types for SDL3-style PlatformCallbacks and run_loop.
+pub type EventCallback[S] = fn(inout Platform, inout S, in it.Event) -> LoopControl needs Alloc
+pub type UpdateCallback[S] = fn(inout Platform, inout S, f64) -> LoopControl needs Alloc
+pub type RenderCallback[S] = fn(inout Platform, inout S) -> LoopControl needs Alloc fails perr.PlatformError
+pub type QuitCallback[S] = fn(inout Platform, inout S) needs Alloc
+
+// SDL3-style bundled callback hooks passed to Platform.run_callbacks.
+pub view struct PlatformCallbacks[S] {
+    on_event: EventCallback[S],
+    on_update: UpdateCallback[S],
+    on_render: RenderCallback[S],
+    on_quit: QuitCallback[S],
+}
+
+enum ActivePresenter {
+    Headless(phead.HeadlessPresenter),
+    Wayland(pwl.WaylandPresenter),
+    None,
+}
+
+fn destroy_active_presenter(move pres: ActivePresenter, in gpu: gdev.GpuDevice) needs Alloc {
+    match move pres {
+        .Headless(hp_in) => {
+            var hp = move hp_in
+            phead.HeadlessPresenter.destroy(inout hp, in gpu)
+        }
+        .Wayland(wp_in) => {
+            var wp = move wp_in
+            pwl.WaylandPresenter.destroy(inout wp, in gpu)
+        }
+        .None => {}
+    }
+}
+
+// Zero-global-state owned application platform facade.
+pub struct Platform {
+    window: pwin.Window,
+    gpu: gdev.GpuDevice,
+    presenter: ActivePresenter,
+    audio: Option[aeng.AudioEngine],
+    events: it.EventQueue,
+    input: istate.InputState,
+    timer: ctime.FrameTimer,
+    swapchain_format: gt.TextureFormat,
+    should_quit: bool,
+}
+
+impl Platform {
+    // Creates a threadless headless Platform (ideal for offscreen rendering, CI, and unit tests).
+    pub fn create_headless(in cfg: PlatformConfig) -> Platform needs Alloc fails perr.PlatformError {
+        var gpu = gdev.GpuDevice.create(in cfg.gpu)?
+        let w = if cfg.window.width > 0 { u32.trunc(cfg.window.width) } else { 640u32 }
+        let h = if cfg.window.height > 0 { u32.trunc(cfg.window.height) } else { 480u32 }
+        var hp = phead.HeadlessPresenter.create(in gpu, w, h) catch |e| {
+            gdev.GpuDevice.destroy(inout gpu)
+            fail e
+        }
+        let sc_fmt = phead.HeadlessPresenter.format(in hp)
+
+        let audio_opt = if cfg.enable_audio {
+            let ae = aeng.AudioEngine.create_headless(in cfg.audio) catch |e| {
+                phead.HeadlessPresenter.destroy(inout hp, in gpu)
+                gdev.GpuDevice.destroy(inout gpu)
+                fail e
+            }
+            Option.[aeng.AudioEngine].Some(move ae)
+        } else {
+            Option.[aeng.AudioEngine].None
+        }
+
+        let win = pwin.Window.new(in cfg.window, pwin.PlatformBackendKind.Headless, pwin.PresentPath.HeadlessOffscreen)
+        Platform.{
+            window: move win,
+            gpu: move gpu,
+            presenter: ActivePresenter.Headless(move hp),
+            audio: move audio_opt,
+            events: it.EventQueue.with_capacity(cfg.event_queue_capacity, it.OverflowPolicy.DropOldest),
+            input: istate.InputState.new(),
+            timer: ctime.FrameTimer.new(cfg.max_dt_sec),
+            swapchain_format: sc_fmt,
+            should_quit: false,
+        }
+    }
+
+    // Creates a Platform supporting Auto (Wayland -> Headless fallback), Wayland, or Headless backends.
+    pub fn create(in cfg: PlatformConfig) -> Platform needs Alloc, Threads fails perr.PlatformError {
+        var gpu = gdev.GpuDevice.create(in cfg.gpu)?
+
+        var presenter = ActivePresenter.None
+        var active_backend = pwin.PlatformBackendKind.Headless
+        var present_path = pwin.PresentPath.HeadlessOffscreen
+        var sc_fmt = gt.TextureFormat.Rgba8Unorm
+
+        match cfg.window.backend {
+            .Wayland => {
+                let wp = pwl.WaylandPresenter.create(in cfg.window, in gpu) catch |e| {
+                    gdev.GpuDevice.destroy(inout gpu)
+                    fail e
+                }
+                active_backend = pwin.PlatformBackendKind.Wayland
+                present_path = pwl.WaylandPresenter.present_path(in wp)
+                sc_fmt = pwl.WaylandPresenter.format(in wp)
+                presenter = ActivePresenter.Wayland(move wp)
+            }
+            .Auto => {
+                let maybe_wp = pwl.WaylandPresenter.create(in cfg.window, in gpu) catch |_| {
+                    let w = if cfg.window.width > 0 { u32.trunc(cfg.window.width) } else { 640u32 }
+                    let h = if cfg.window.height > 0 { u32.trunc(cfg.window.height) } else { 480u32 }
+                    var hp = phead.HeadlessPresenter.create(in gpu, w, h) catch |he| {
+                        gdev.GpuDevice.destroy(inout gpu)
+                        fail he
+                    }
+                    let hp_fmt = phead.HeadlessPresenter.format(in hp)
+                    let audio_opt = if cfg.enable_audio {
+                        let ae = aeng.AudioEngine.create(in cfg.audio) catch |ae_err| {
+                            phead.HeadlessPresenter.destroy(inout hp, in gpu)
+                            gdev.GpuDevice.destroy(inout gpu)
+                            fail ae_err
+                        }
+                        Option.[aeng.AudioEngine].Some(move ae)
+                    } else {
+                        Option.[aeng.AudioEngine].None
+                    }
+                    let win = pwin.Window.new(in cfg.window, pwin.PlatformBackendKind.Headless, pwin.PresentPath.HeadlessOffscreen)
+                    return Platform.{
+                        window: move win,
+                        gpu: move gpu,
+                        presenter: ActivePresenter.Headless(move hp),
+                        audio: move audio_opt,
+                        events: it.EventQueue.with_capacity(cfg.event_queue_capacity, it.OverflowPolicy.DropOldest),
+                        input: istate.InputState.new(),
+                        timer: ctime.FrameTimer.new(cfg.max_dt_sec),
+                        swapchain_format: hp_fmt,
+                        should_quit: false,
+                    }
+                }
+                active_backend = pwin.PlatformBackendKind.Wayland
+                present_path = pwl.WaylandPresenter.present_path(in maybe_wp)
+                sc_fmt = pwl.WaylandPresenter.format(in maybe_wp)
+                presenter = ActivePresenter.Wayland(move maybe_wp)
+            }
+            .Headless => {
+                let w = if cfg.window.width > 0 { u32.trunc(cfg.window.width) } else { 640u32 }
+                let h = if cfg.window.height > 0 { u32.trunc(cfg.window.height) } else { 480u32 }
+                let hp = phead.HeadlessPresenter.create(in gpu, w, h) catch |e| {
+                    gdev.GpuDevice.destroy(inout gpu)
+                    fail e
+                }
+                sc_fmt = phead.HeadlessPresenter.format(in hp)
+                presenter = ActivePresenter.Headless(move hp)
+            }
+        }
+
+        let audio_opt = if cfg.enable_audio {
+            let ae = aeng.AudioEngine.create(in cfg.audio) catch |e| {
+                destroy_active_presenter(move presenter, in gpu)
+                gdev.GpuDevice.destroy(inout gpu)
+                fail e
+            }
+            Option.[aeng.AudioEngine].Some(move ae)
+        } else {
+            Option.[aeng.AudioEngine].None
+        }
+
+        var win = pwin.Window.new(in cfg.window, active_backend, present_path)
+        let taken_sync = core.replace(inout presenter, ActivePresenter.None)
+        match move taken_sync {
+            .Wayland(wp) => {
+                pwl.WaylandPresenter.sync_initial_window(in wp, inout win)
+                let _ = core.replace(inout presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout presenter, move other)
+            }
+        }
+        let init_quit = win.close_requested
+        Platform.{
+            window: move win,
+            gpu: move gpu,
+            presenter: move presenter,
+            audio: move audio_opt,
+            events: it.EventQueue.with_capacity(cfg.event_queue_capacity, it.OverflowPolicy.DropOldest),
+            input: istate.InputState.new(),
+            timer: ctime.FrameTimer.new(cfg.max_dt_sec),
+            swapchain_format: sc_fmt,
+            should_quit: init_quit,
+        }
+    }
+
+    pub fn swapchain_format(in p: Platform) -> gt.TextureFormat {
+        p.swapchain_format
+    }
+
+    pub fn is_wayland(in p: Platform) -> bool {
+        match p.window.backend {
+            .Wayland => true,
+            _ => false,
+        }
+    }
+
+    pub fn should_quit(in p: Platform) -> bool {
+        p.should_quit or p.window.close_requested
+    }
+
+    pub fn request_quit(inout p: Platform) {
+        p.should_quit = true
+        it.EventQueue.push(inout p.events, it.Event.Quit)
+    }
+
+    pub fn set_title(inout p: Platform, title: Str) needs Alloc fails perr.PlatformError {
+        p.window.title = String.from_str(title)
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_title(inout wp, title) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    pub fn set_fullscreen(inout p: Platform, fullscreen: bool) needs Alloc fails perr.PlatformError {
+        p.window.fullscreen = fullscreen
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_fullscreen(inout wp, fullscreen) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    // Injects a synthetic event into the queue and updates InputState (useful for testing/replays).
+    pub fn push_event(inout p: Platform, ev: it.Event) {
+        it.EventQueue.push(inout p.events, ev)
+        istate.InputState.apply_event(inout p.input, in ev)
+        match ev {
+            .Quit | .WindowCloseRequested => {
+                p.should_quit = true
+            }
+            _ => {}
+        }
+    }
+
+    // Advances InputState frame edges and polls platform/input events (non-blocking by default).
+    pub fn poll_events(inout p: Platform) needs Alloc fails perr.PlatformError {
+        Platform.poll_events_timeout(inout p, 0)?
+    }
+
+    pub fn poll_events_timeout(inout p: Platform, timeout_ms: i32) needs Alloc fails perr.PlatformError {
+        istate.InputState.begin_frame(inout p.input)
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                var events = core.replace(inout p.events, it.EventQueue.empty_placeholder())
+                var inp = p.input
+                pwl.WaylandPresenter.poll_events(inout wp, inout p.window, inout events, inout inp, timeout_ms) catch |e| {
+                    let _ = core.replace(inout p.events, move events)
+                    p.input = inp
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    match e {
+                        .SurfaceLost => {
+                            p.should_quit = true
+                            it.EventQueue.push(inout p.events, it.Event.Quit)
+                            return
+                        }
+                        other => fail other,
+                    }
+                }
+                let _ = core.replace(inout p.events, move events)
+                p.input = inp
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+        if p.window.close_requested {
+            p.should_quit = true
+        }
+    }
+
+    pub fn next_event(inout p: Platform) -> Option[it.Event] {
+        it.EventQueue.poll(inout p.events)
+    }
+
+    // Resizes headless swapchain explicitly (Wayland resizes automatically from compositor configure).
+    pub fn resize_headless(inout p: Platform, width: u32, height: u32) needs Alloc fails perr.PlatformError {
+        if (width == 0u32) or (height == 0u32) or (width > 0x7FFF_FFFFu32) or (height > 0x7FFF_FFFFu32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hp_in) => {
+                var hp = move hp_in
+                phead.HeadlessPresenter.resize(inout hp, in p.gpu, width, height) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                p.window.width = i32.trunc(width)
+                p.window.height = i32.trunc(height)
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+                fail perr.PlatformError.Unsupported
+            }
+        }
+    }
+
+    // Acquires the next swapchain frame and begins recording its linear GpuCommandBuffer.
+    pub fn begin_frame(inout p: Platform) -> FrameAcquire needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hp_in) => {
+                var hp = move hp_in
+                let (target, cmd) = phead.HeadlessPresenter.acquire(inout hp, in p.gpu) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                FrameAcquire.Ready(FrameContext.{ target: target, cmd: move cmd })
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                let acq = pwl.WaylandPresenter.acquire(inout wp, in p.gpu, in p.window) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                match move acq {
+                    .Skip => FrameAcquire.Skip,
+                    .Ready(target, cmd) => FrameAcquire.Ready(FrameContext.{ target: target, cmd: move cmd }),
+                }
+            }
+            .None => fail perr.PlatformError.InvalidState,
+        }
+    }
+
+    // Submits and presents a FrameContext, advancing FrameTimer.
+    pub fn submit_frame(inout p: Platform, move frame: FrameContext) needs Alloc fails perr.PlatformError {
+        let FrameContext { target, cmd } = move frame
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hp_in) => {
+                var hp = move hp_in
+                phead.HeadlessPresenter.submit(inout hp, in p.gpu, target, move cmd) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.submit_and_present(inout wp, in p.gpu, target, move cmd) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+                fail perr.PlatformError.InvalidState
+            }
+        }
+        let _ = ctime.FrameTimer.tick(inout p.timer)
+    }
+
+    // Cancels an acquired FrameContext without presenting, resetting commands and releasing its slot.
+    pub fn cancel_frame(inout p: Platform, move frame: FrameContext) {
+        let FrameContext { target, cmd } = move frame
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hp_in) => {
+                var hp = move hp_in
+                phead.HeadlessPresenter.cancel(inout hp, target, move cmd)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.cancel(inout wp, target, move cmd)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+            }
+        }
+    }
+
+    // Reads back the last rendered headless frame as tightly packed RGBA8 pixels.
+    pub fn readback_rgba(inout p: Platform) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hp_in) => {
+                var hp = move hp_in
+                let pixels = phead.HeadlessPresenter.readback_rgba(inout hp, in p.gpu) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                move pixels
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+                fail perr.PlatformError.Unsupported
+            }
+        }
+    }
+
+    // Runs an SDL3-style callback-driven application loop until quit or max_frames (0 = unlimited).
+    pub fn run_loop[S](
+        inout p: Platform,
+        inout state: S,
+        on_event: EventCallback[S],
+        on_update: UpdateCallback[S],
+        on_render: RenderCallback[S],
+        on_quit: QuitCallback[S],
+        max_frames: u64,
+    ) needs Alloc fails perr.PlatformError {
+        var rendered: u64 = 0u64
+        loop {
+            if Platform.should_quit(in p) {
+                break
+            }
+            if (max_frames > 0u64) and (rendered >= max_frames) {
+                break
+            }
+            Platform.poll_events(inout p) catch |e| {
+                on_quit(inout p, inout state)
+                fail e
+            }
+            var stop_req = false
+            loop {
+                match Platform.next_event(inout p) {
+                    .None => {
+                        break
+                    }
+                    .Some(ev) => {
+                        match on_event(inout p, inout state, in ev) {
+                            .Quit => {
+                                stop_req = true
+                                break
+                            }
+                            .Continue => {}
+                        }
+                    }
+                }
+            }
+            if stop_req or Platform.should_quit(in p) {
+                break
+            }
+
+            let dt = ctime.FrameTimer.dt_sec(in p.timer)
+            match on_update(inout p, inout state, dt) {
+                .Quit => {
+                    break
+                }
+                .Continue => {}
+            }
+            if Platform.should_quit(in p) {
+                break
+            }
+
+            let render_ctrl = on_render(inout p, inout state) catch |e| {
+                on_quit(inout p, inout state)
+                fail e
+            }
+            match render_ctrl {
+                .Quit => {
+                    rendered = rendered + 1u64
+                    break
+                }
+                .Continue => {
+                    rendered = rendered + 1u64
+                }
+            }
+        }
+        on_quit(inout p, inout state)
+    }
+
+    // Runs an SDL3-style callback-driven application loop using a bundled PlatformCallbacks struct.
+    pub fn run_callbacks[S](
+        inout p: Platform,
+        inout state: S,
+        callbacks: PlatformCallbacks[S],
+        max_frames: u64,
+    ) needs Alloc fails perr.PlatformError {
+        Platform.run_loop.[S](
+            inout p,
+            inout state,
+            callbacks.on_event,
+            callbacks.on_update,
+            callbacks.on_render,
+            callbacks.on_quit,
+            max_frames,
+        )?
+    }
+
+    pub fn destroy(inout p: Platform) needs Alloc {
+        let _ = gdev.GpuDevice.wait_idle(in p.gpu) catch |_| {}
+        let audio_taken = core.replace(inout p.audio, Option.[aeng.AudioEngine].None)
+        match move audio_taken {
+            .Some(ae_in) => {
+                var ae = move ae_in
+                aeng.AudioEngine.destroy(inout ae)
+            }
+            .None => {}
+        }
+        let pres_taken = core.replace(inout p.presenter, ActivePresenter.None)
+        destroy_active_presenter(move pres_taken, in p.gpu)
+        gdev.GpuDevice.destroy(inout p.gpu)
+    }
+}

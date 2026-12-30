@@ -25,6 +25,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-codecs`: Pure-Stria Ogg RFC 3533 demuxer/muxer, Vorbis I decoder with O(N log N) FFT IMDCT, and FMOD FSB5 Vorbis packet rebuilder.
 - `stria-font`: Pure-Stria OpenType 1.9 (`glyf` simple/compound and CFF Type 2 including CID-keyed `FDArray`/`FDSelect`) and TTC parser with `cmap` 0/4/6/10/12/13/14, `kern`, and `GPOS` PairPos kerning.
 - `stria-font`: Analytic coverage, SDF, and MSDF glyph rasterizers, skyline glyph atlas packer, and UTF-8 text layout with wrapping, alignment, hit testing, and caret positioning.
+- `stria-bcn`: Pure-Stria Khronos/D3D BC1 through BC7 texture block decoders (BC1, BC2, BC3, BC4/BC5 UNORM/SNORM, BC6H UF16/SF16, and BC7 modes 0–7), BC1/BC3/BC4/BC5 encoders, and pixel format converters.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

@@ -1,0 +1,545 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Owned high-level AudioEngine wrapping stria-audio with PipeWire/ALSA auto-fallback
+// and a deterministic threadless Headless mode for tests and offline rendering.
+
+module audio/engine
+
+import audio/backend/output as aout
+import audio/core/clip as aclip
+import audio/core/command as acmd
+import audio/core/format as afmt
+import audio/dsp/spatial as aspatial
+import audio/mixer/engine as amix
+import audio/mixer/voice as avoice
+import core/error as perr
+import std/core as core
+import std/math as math
+import std/math/scalar as scalar
+
+// Audio output backend selection.
+@flat
+pub enum AudioBackendKind {
+    Auto,
+    PipeWire,
+    Alsa,
+    Null,
+    Headless,
+}
+
+// Logical mix bus identifier.
+@flat
+pub enum BusId {
+    Master,
+    Sfx,
+    Music,
+    Voice,
+    Custom(u8),
+}
+
+impl BusId {
+    pub fn to_raw(b: BusId) -> u8 {
+        match b {
+            .Master => avoice.BUS_MASTER,
+            .Sfx => avoice.BUS_SFX,
+            .Music => avoice.BUS_MUSIC,
+            .Voice => avoice.BUS_AMBIENCE,
+            .Custom(v) => v,
+        }
+    }
+}
+
+// AudioEngine construction configuration.
+pub struct AudioConfig {
+    sample_rate: u32,
+    channels: u16,
+    buffer_frames: u32,
+    max_voices: usize,
+    clip_pool_samples: usize,
+    backend: AudioBackendKind,
+    stream_name: String,
+}
+
+impl AudioConfig {
+    pub fn default() -> AudioConfig needs Alloc {
+        AudioConfig.{
+            sample_rate: afmt.DEFAULT_SAMPLE_RATE,
+            channels: afmt.DEFAULT_CHANNELS,
+            buffer_frames: afmt.DEFAULT_BUFFER_FRAMES,
+            max_voices: avoice.DEFAULT_MAX_VOICES,
+            clip_pool_samples: aclip.DEFAULT_CLIP_POOL_SAMPLES,
+            backend: AudioBackendKind.Auto,
+            stream_name: String.from_str("stria_platform"),
+        }
+    }
+
+    pub fn headless() -> AudioConfig needs Alloc {
+        var cfg = AudioConfig.default()
+        cfg.backend = AudioBackendKind.Headless
+        move cfg
+    }
+}
+
+// Owned PCM f32 sound clip ready to register with AudioEngine.
+pub struct SoundClip {
+    inner: aclip.AudioClip,
+}
+
+impl SoundClip {
+    pub fn from_vec(move samples: Vec[f32], sample_rate: u32, channels: u16) -> SoundClip needs Alloc fails perr.PlatformError {
+        let clip = aclip.AudioClip.new(move samples, sample_rate, channels) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        SoundClip.{ inner: move clip }
+    }
+
+    pub fn from_slice(samples: view [f32], sample_rate: u32, channels: u16) -> SoundClip needs Alloc fails perr.PlatformError {
+        let n = Slice.len(samples)
+        var owned = Vec.[f32].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout owned, samples[i])
+        }
+        SoundClip.from_vec(move owned, sample_rate, channels)?
+    }
+
+    // Generates a mono sine-wave clip for UI tones or deterministic tests.
+    pub fn sine_wave(freq_hz: f64, duration_sec: f64, amplitude: f32, sample_rate: u32) -> SoundClip needs Alloc fails perr.PlatformError {
+        if (sample_rate < afmt.MIN_SAMPLE_RATE) or (sample_rate > afmt.MAX_SAMPLE_RATE) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if (!scalar.is_finite(freq_hz)) or (freq_hz < 0.0) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if (!scalar.is_finite(duration_sec)) or (duration_sec <= 0.0) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if !scalar.is_finite_f32(amplitude) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let frames_f = duration_sec * f64.from(sample_rate)
+        if (!scalar.is_finite(frames_f)) or (frames_f < 1.0) or (frames_f > f64.from(u32.MAX)) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let frames = usize.trunc(frames_f)
+        var samples = Vec.[f32].with_capacity(frames)
+        for i in 0usize..frames {
+            let phase = (math.TAU * freq_hz * f64.from(i)) / f64.from(sample_rate)
+            Vec.push(inout samples, f32.trunc(math.sin(phase)) * amplitude)
+        }
+        SoundClip.from_vec(move samples, sample_rate, 1u16)?
+    }
+
+    pub fn frame_count(in c: SoundClip) -> u32 {
+        aclip.AudioClip.frame_count(in c.inner)
+    }
+
+    pub fn sample_rate(in c: SoundClip) -> u32 {
+        aclip.AudioClip.sample_rate(in c.inner)
+    }
+
+    pub fn channels(in c: SoundClip) -> u16 {
+        aclip.AudioClip.channels(in c.inner)
+    }
+}
+
+// Generational handle to a registered SoundClip.
+@flat
+pub struct ClipHandle {
+    id: aclip.ClipId,
+}
+
+impl ClipHandle {
+    pub fn invalid() -> ClipHandle {
+        ClipHandle.{ id: aclip.ClipId.invalid() }
+    }
+
+    pub fn is_valid(h: ClipHandle) -> bool {
+        aclip.ClipId.is_valid(h.id)
+    }
+}
+
+// Generational handle to an active playing voice.
+@flat
+pub struct VoiceHandle {
+    id: avoice.VoiceId,
+}
+
+impl VoiceHandle {
+    pub fn invalid() -> VoiceHandle {
+        VoiceHandle.{ id: avoice.VoiceId.invalid() }
+    }
+
+    pub fn is_valid(h: VoiceHandle) -> bool {
+        avoice.VoiceId.is_valid(h.id)
+    }
+}
+
+enum EngineRuntime {
+    Headless(amix.MixerEngine),
+    Live(aout.AudioOutput),
+    Stopped,
+}
+
+// Owned real-time or deterministic headless audio engine facade.
+pub struct AudioEngine {
+    control: amix.MixerControl,
+    runtime: EngineRuntime,
+    backend_kind: AudioBackendKind,
+    sample_rate: u32,
+    channels: u16,
+    buffer_frames: u32,
+}
+
+impl AudioEngine {
+    // Creates a threadless deterministic headless AudioEngine (requires no Threads effect).
+    pub fn create_headless(in cfg: AudioConfig) -> AudioEngine needs Alloc fails perr.PlatformError {
+        let spec = afmt.AudioSpec.new(cfg.sample_rate, cfg.channels, cfg.buffer_frames) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        var mcfg = amix.MixerConfig.with_spec(spec, cfg.max_voices)
+        mcfg.clip_pool_samples = cfg.clip_pool_samples
+        let (ctl, eng) = amix.create_mixer(mcfg) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        AudioEngine.{
+            control: move ctl,
+            runtime: EngineRuntime.Headless(move eng),
+            backend_kind: AudioBackendKind.Headless,
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            buffer_frames: spec.buffer_frames,
+        }
+    }
+
+    // Creates an AudioEngine using the requested backend (Auto, PipeWire, Alsa, or Headless).
+    pub fn create(in cfg: AudioConfig) -> AudioEngine needs Alloc, Threads fails perr.PlatformError {
+        match cfg.backend {
+            .Headless => {
+                return AudioEngine.create_headless(in cfg)?
+            }
+            _ => {}
+        }
+        let spec = afmt.AudioSpec.new(cfg.sample_rate, cfg.channels, cfg.buffer_frames) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        var mcfg = amix.MixerConfig.with_spec(spec, cfg.max_voices)
+        mcfg.clip_pool_samples = cfg.clip_pool_samples
+        let (ctl, eng) = amix.create_mixer(mcfg) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        let bk = match cfg.backend {
+            .Auto => aout.BackendKind.Auto,
+            .PipeWire => aout.BackendKind.PipeWire,
+            .Alsa => aout.BackendKind.Alsa,
+            .Null | .Headless => aout.BackendKind.Null,
+        }
+        let out = aout.AudioOutput.start(bk, String.as_str(cfg.stream_name), move eng) catch |e| {
+            fail perr.PlatformError.from_audio(move e)
+        }
+        let active_kind = match aout.AudioOutput.backend_kind(in out) {
+            .PipeWire => AudioBackendKind.PipeWire,
+            .Alsa => AudioBackendKind.Alsa,
+            .Null | .Auto => AudioBackendKind.Null,
+        }
+        AudioEngine.{
+            control: move ctl,
+            runtime: EngineRuntime.Live(move out),
+            backend_kind: active_kind,
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            buffer_frames: spec.buffer_frames,
+        }
+    }
+
+    pub fn backend_kind(in e: AudioEngine) -> AudioBackendKind {
+        e.backend_kind
+    }
+
+    pub fn sample_rate(in e: AudioEngine) -> u32 {
+        e.sample_rate
+    }
+
+    pub fn channels(in e: AudioEngine) -> u16 {
+        e.channels
+    }
+
+    pub fn buffer_frames(in e: AudioEngine) -> u32 {
+        e.buffer_frames
+    }
+
+    pub fn register_clip(inout e: AudioEngine, in clip: SoundClip) -> ClipHandle needs Alloc fails perr.PlatformError {
+        let id = amix.MixerControl.register_clip(inout e.control, in clip.inner) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+        ClipHandle.{ id: id }
+    }
+
+    pub fn unregister_clip(inout e: AudioEngine, handle: ClipHandle) fails perr.PlatformError {
+        amix.MixerControl.unregister_clip(inout e.control, handle.id) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn play(
+        inout e: AudioEngine,
+        clip: ClipHandle,
+        bus: BusId,
+        gain: f32,
+        looping: bool,
+    ) -> VoiceHandle fails perr.PlatformError {
+        var params = avoice.PlayParams.for_clip(clip.id)
+        params.bus = BusId.to_raw(bus)
+        params.gain = gain
+        params.looping = looping
+        let vid = amix.MixerControl.play(inout e.control, params) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+        VoiceHandle.{ id: vid }
+    }
+
+    pub fn play_spatial(
+        inout e: AudioEngine,
+        clip: ClipHandle,
+        bus: BusId,
+        gain: f32,
+        looping: bool,
+        pos_x: f32,
+        pos_y: f32,
+        pos_z: f32,
+    ) -> VoiceHandle fails perr.PlatformError {
+        var params = avoice.PlayParams.for_clip(clip.id)
+        params.bus = BusId.to_raw(bus)
+        params.gain = gain
+        params.looping = looping
+        params.spatial = true
+        params.pos = aspatial.Vec3.new(pos_x, pos_y, pos_z)
+        let vid = amix.MixerControl.play(inout e.control, params) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+        VoiceHandle.{ id: vid }
+    }
+
+    pub fn stop(inout e: AudioEngine, voice: VoiceHandle) fails perr.PlatformError {
+        amix.MixerControl.stop_voice(inout e.control, voice.id) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn stop_all(inout e: AudioEngine) fails perr.PlatformError {
+        amix.MixerControl.stop_all(inout e.control) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn pause(inout e: AudioEngine, voice: VoiceHandle) fails perr.PlatformError {
+        amix.MixerControl.pause_voice(inout e.control, voice.id) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn resume(inout e: AudioEngine, voice: VoiceHandle) fails perr.PlatformError {
+        amix.MixerControl.resume_voice(inout e.control, voice.id) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_voice_gain(inout e: AudioEngine, voice: VoiceHandle, gain: f32) fails perr.PlatformError {
+        amix.MixerControl.set_voice_gain(inout e.control, voice.id, gain) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_voice_pan(inout e: AudioEngine, voice: VoiceHandle, pan: f32) fails perr.PlatformError {
+        amix.MixerControl.set_voice_pan(inout e.control, voice.id, pan) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_voice_pitch(inout e: AudioEngine, voice: VoiceHandle, pitch: f32) fails perr.PlatformError {
+        amix.MixerControl.set_voice_pitch(inout e.control, voice.id, pitch) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_bus_gain(inout e: AudioEngine, bus: BusId, gain: f32) fails perr.PlatformError {
+        amix.MixerControl.set_bus_gain(inout e.control, BusId.to_raw(bus), gain) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_bus_mute(inout e: AudioEngine, bus: BusId, muted: bool) fails perr.PlatformError {
+        amix.MixerControl.set_bus_mute(inout e.control, BusId.to_raw(bus), muted) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_master_gain(inout e: AudioEngine, gain: f32) fails perr.PlatformError {
+        amix.MixerControl.set_master_gain(inout e.control, gain) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn set_listener(
+        inout e: AudioEngine,
+        pos_x: f32,
+        pos_y: f32,
+        pos_z: f32,
+        fwd_x: f32,
+        fwd_y: f32,
+        fwd_z: f32,
+        right_x: f32,
+        right_y: f32,
+        right_z: f32,
+    ) fails perr.PlatformError {
+        let listener = aspatial.Listener.{
+            pos: aspatial.Vec3.new(pos_x, pos_y, pos_z),
+            vel: aspatial.Vec3.zero(),
+            forward: aspatial.Vec3.new(fwd_x, fwd_y, fwd_z),
+            right: aspatial.Vec3.new(right_x, right_y, right_z),
+        }
+        amix.MixerControl.set_listener(inout e.control, listener) catch |ae| {
+            fail perr.PlatformError.from_audio(move ae)
+        }
+    }
+
+    pub fn telemetry(in e: AudioEngine) -> acmd.AudioTelemetry {
+        amix.MixerControl.telemetry(in e.control)
+    }
+
+    // Zero-allocation deterministic offline block render (only valid in Headless mode).
+    pub fn render_headless_block(inout e: AudioEngine, inout out: view mut [f32]) fails perr.PlatformError {
+        let taken = core.replace(inout e.runtime, EngineRuntime.Stopped)
+        match move taken {
+            .Headless(eng_in) => {
+                var eng = move eng_in
+                amix.MixerEngine.render_block(inout eng, inout out)
+                let _ = core.replace(inout e.runtime, EngineRuntime.Headless(move eng))
+            }
+            other => {
+                let _ = core.replace(inout e.runtime, move other)
+                fail perr.PlatformError.InvalidState
+            }
+        }
+    }
+
+    // Cleanly stops any active real-time output thread and releases runtime state.
+    pub fn destroy(inout e: AudioEngine) {
+        let taken = core.replace(inout e.runtime, EngineRuntime.Stopped)
+        match move taken {
+            .Live(out) => {
+                let _ = aout.AudioOutput.stop(move out)
+            }
+            .Headless(_) | .Stopped => {}
+        }
+    }
+}
+
+@flat
+struct AudioTestBlock512 {
+    samples: [f32; 512],
+}
+
+test "audio engine headless playback spatialization bus mute and deterministic rendering" {
+    var cfg = AudioConfig.headless()
+    cfg.clip_pool_samples = 16384usize
+    var eng = AudioEngine.create_headless(in cfg) catch |_| {
+        assert(false)
+        return
+    }
+    defer AudioEngine.destroy(inout eng)
+
+    let clip = SoundClip.sine_wave(440.0, 0.05, 0.5f32, 48000u32) catch |_| {
+        assert(false)
+        return
+    }
+    let ch = AudioEngine.register_clip(inout eng, in clip) catch |_| {
+        assert(false)
+        ClipHandle.invalid()
+    }
+    assert(ClipHandle.is_valid(ch))
+
+    let vh = AudioEngine.play_spatial(inout eng, ch, BusId.Sfx, 0.8f32, true, -2.0f32, 0.0f32, 1.0f32) catch |_| {
+        assert(false)
+        VoiceHandle.invalid()
+    }
+    assert(VoiceHandle.is_valid(vh))
+
+    var block = AudioTestBlock512.{ ..zeroed }
+    var bmut = Slice.as_mut(inout block.samples)
+    AudioEngine.render_headless_block(inout eng, inout bmut) catch |_| {
+        assert(false)
+    }
+
+    var peak_l: f32 = 0.0f32
+    var peak_r: f32 = 0.0f32
+    for f in 0usize..256usize {
+        let l = block.samples[f * 2usize]
+        let r = block.samples[(f * 2usize) + 1usize]
+        let al = if l < 0.0f32 { -l } else { l }
+        let ar = if r < 0.0f32 { -r } else { r }
+        if al > peak_l { peak_l = al }
+        if ar > peak_r { peak_r = ar }
+    }
+    // Emitter is to the left (x = -2), so left channel must be stronger than right channel.
+    assert((peak_l > 0.05f32) and (peak_l > peak_r))
+
+    // Muting SFX bus and stopping voice drives subsequent blocks to silence.
+    AudioEngine.set_bus_mute(inout eng, BusId.Sfx, true) catch |_| { assert(false) }
+    AudioEngine.stop(inout eng, vh) catch |_| { assert(false) }
+    var bmut2 = Slice.as_mut(inout block.samples)
+    AudioEngine.render_headless_block(inout eng, inout bmut2) catch |_| { assert(false) }
+    assert(AudioEngine.telemetry(in eng).active_voices == 0u32)
+    assert(match AudioEngine.backend_kind(in eng) {
+        .Headless => true,
+        _ => false,
+    })
+
+    // Invalid sine_wave parameters are rejected cleanly without allocating or trapping.
+    let nan64 = bitcast.[f64](0x7FF8_0000_0000_0000u64)
+    let inf64 = bitcast.[f64](0x7FF0_0000_0000_0000u64)
+    let nan32 = bitcast.[f32](0x7FC0_0000u32)
+
+    assert(expect_sine_invalid(440.0, nan64, 0.5f32, 48000u32))
+    assert(expect_sine_invalid(440.0, inf64, 0.5f32, 48000u32))
+    assert(expect_sine_invalid(440.0, -1.0, 0.5f32, 48000u32))
+    assert(expect_sine_invalid(nan64, 0.05, 0.5f32, 48000u32))
+    assert(expect_sine_invalid(-10.0, 0.05, 0.5f32, 48000u32))
+    assert(expect_sine_invalid(440.0, 0.05, nan32, 48000u32))
+    assert(expect_sine_invalid(440.0, 0.05, 0.5f32, 100u32))
+}
+
+fn expect_sine_invalid(freq: f64, dur: f64, amp: f32, sr: u32) -> bool needs Alloc {
+    let _ = SoundClip.sine_wave(freq, dur, amp, sr) catch |e| {
+        return match e {
+            .InvalidArgument => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+test "audio engine null backend reports Null and rejects render_headless_block" {
+    var cfg = AudioConfig.default()
+    cfg.backend = AudioBackendKind.Null
+    cfg.clip_pool_samples = 8192usize
+    var eng = AudioEngine.create(in cfg) catch |_| {
+        assert(false)
+        return
+    }
+    defer AudioEngine.destroy(inout eng)
+    assert(match AudioEngine.backend_kind(in eng) {
+        .Null => true,
+        _ => false,
+    })
+    var block = AudioTestBlock512.{ ..zeroed }
+    var bmut = Slice.as_mut(inout block.samples)
+    var rejected = false
+    AudioEngine.render_headless_block(inout eng, inout bmut) catch |e| {
+        match e {
+            .InvalidState => { rejected = true }
+            _ => {}
+        }
+    }
+    assert(rejected)
+}

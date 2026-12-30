@@ -11,17 +11,17 @@ Every package builds as a member of the root Stria virtual workspace.
 
 | Library | Directory | Status | Description |
 | --- | --- | --- | --- |
-| `stria_xml` | `stria-xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
-| `stria_wayland` | `stria-wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
-| `stria_codecs` | `stria-codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
-| `stria_vulkan` | `stria-vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless rendering. |
-| `stria_audio` | `stria-audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
-| `stria_font` | `stria-font/` | Active | Provides pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parsing, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlases, and text layout. |
-| `stria_bcn` | `stria-bcn/` | Active | Provides pure-Stria Khronos/D3D BC1 through BC7 texture block decoding (BC1–BC5, BC6H UF16/SF16, BC7 modes 0–7), BC1/BC3/BC4/BC5 encoding, and pixel format conversion. |
-| `stria_lzma` | `stria-lzma/` | Active | Provides pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked compression and decompression. |
-| `stria_unity` | `stria-unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |
-| `stria_platform` | `stria-platform/` | Active | Provides an SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing shell over `stria_wayland`, `stria_vulkan`, and `stria_audio`. |
-| `stria_2d` | `stria-2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
+| `stria_xml` | `pkgs/xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
+| `stria_wayland` | `pkgs/wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
+| `stria_codecs` | `pkgs/codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
+| `stria_vulkan` | `pkgs/vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless rendering. |
+| `stria_audio` | `pkgs/audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
+| `stria_font` | `pkgs/font/` | Active | Provides pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parsing, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlases, and text layout. |
+| `stria_bcn` | `pkgs/bcn/` | Active | Provides pure-Stria Khronos/D3D BC1 through BC7 texture block decoding (BC1 to BC5, BC6H UF16/SF16, BC7 modes 0 to 7), BC1/BC3/BC4/BC5 encoding, and pixel format conversion. |
+| `stria_lzma` | `pkgs/lzma/` | Active | Provides pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked compression and decompression. |
+| `stria_unity` | `pkgs/unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |
+| `stria_platform` | `pkgs/platform/` | Active | Provides an SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing shell over `stria_wayland`, `stria_vulkan`, and `stria_audio`. |
+| `stria_2d` | `pkgs/2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
 
 ## Build
 
@@ -32,31 +32,31 @@ STRIA_STD_DIR=../Stria/std ../Stria/build/stria check .
 STRIA_STD_DIR=../Stria/std ../Stria/build/stria test .
 ```
 
-Build the pure-Stria Wayland protocol scanner (`stria-wayland/tools/scanner`, built on `stria-xml`) and verify generated
+Build the pure-Stria Wayland protocol scanner (`pkgs/wayland/tools/scanner`, built on `pkgs/xml`) and verify generated
 bindings:
 
 ```sh
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/tools/scanner -o /tmp/stria_wayland_scanner
-/tmp/stria_wayland_scanner --check --out-dir stria-wayland/src/protocol
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native pkgs/wayland/tools/scanner -o /tmp/stria_wayland_scanner
+/tmp/stria_wayland_scanner --check --out-dir pkgs/wayland/src/protocol
 ```
 
-Build the pure-Stria Vulkan registry scanner (`stria-vulkan/tools/vk_scanner`, built on `stria-xml`) and verify generated
+Build the pure-Stria Vulkan registry scanner (`pkgs/vulkan/tools/scanner`, built on `pkgs/xml`) and verify generated
 bindings:
 
 ```sh
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/tools/vk_scanner -o /tmp/stria_vk_scanner
-/tmp/stria_vk_scanner --check --out-dir stria-vulkan/src/raw
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native pkgs/vulkan/tools/scanner -o /tmp/stria_vk_scanner
+/tmp/stria_vk_scanner --check --out-dir pkgs/vulkan/src/raw
 ```
 
-Build the standalone Wayland, Vulkan, platform, and 2D example binaries:
+Build the standalone Wayland, Vulkan, platform, and 2D example binaries under `examples/`:
 
 ```sh
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-wayland/examples/hello_window -o /tmp/hello_window
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-vulkan/examples/hello_vulkan -o /tmp/hello_vulkan
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native examples/hello_window -o /tmp/hello_window
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native examples/hello_vulkan -o /tmp/hello_vulkan
 /tmp/hello_vulkan --help
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-platform/examples/hello_platform -o /tmp/hello_platform
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native examples/hello_platform -o /tmp/hello_platform
 /tmp/hello_platform --help
-STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native stria-2d/examples/hello_2d -o /tmp/hello_2d
+STRIA_STD_DIR=../Stria/std ../Stria/build/stria build-native examples/hello_2d -o /tmp/hello_2d
 /tmp/hello_2d --help
 ```
 
@@ -66,32 +66,32 @@ Add a package from this repository to your `stria.toml` with a pinned `git` comm
 
 ```toml
 [dependencies]
-wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-wayland" }
-vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-vulkan" }
-audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-audio" }
-codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-codecs" }
-font = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-font" }
-bcn = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-bcn" }
-lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-lzma" }
-unity = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-unity" }
-platform = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-platform" }
-stria2d = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-2d" }
-xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
+wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/wayland" }
+vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/vulkan" }
+audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/audio" }
+codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/codecs" }
+font = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/font" }
+bcn = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/bcn" }
+lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/lzma" }
+unity = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/unity" }
+platform = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/platform" }
+stria2d = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/2d" }
+xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 
 Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, or `stria_2d` also declare `allow_ffi_deps` (for
-example `["vulkan", "audio", "platform"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch
+example `["vulkan", "audio"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch
 modules (`libvulkan.so.1`, `libpipewire-0.3.so.0`, and ALSA `ioctl` pointers).
 
 To test against a local sibling checkout, pass `--override` on the command line or use a `path` dependency:
 
 ```sh
-stria check . --override wayland=../stria-pkgs/stria-wayland
+stria check . --override wayland=../stria-pkgs/pkgs/wayland
 ```
 
 ```toml
 [dependencies]
-wayland = { path = "../stria-pkgs/stria-wayland" }
+wayland = { path = "../stria-pkgs/pkgs/wayland" }
 ```
 
 ## Contributing

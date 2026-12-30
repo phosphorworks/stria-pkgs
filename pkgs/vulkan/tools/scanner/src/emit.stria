@@ -1,0 +1,1041 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Deterministic Stria code generator for Vulkan constants, handles, enums,
+// C-layout structs, and typed CFn command signatures.
+
+module emit
+
+import model as m
+
+const MAX_ALIAS_DEPTH: usize = 32usize
+
+pub enum EmitError {
+    UnknownType(String),
+    UnsupportedUnion(String),
+    CyclicAlias(String),
+    InvalidApiConst(String),
+}
+
+impl EmitError {
+    pub fn describe(move e: EmitError) -> String needs Alloc {
+        match e {
+            .UnknownType(ty) => String.fmt("unknown Vulkan C type: {}", String.as_str(ty)),
+            .UnsupportedUnion(name) => String.fmt("unsupported Vulkan union type: {}", String.as_str(name)),
+            .CyclicAlias(name) => String.fmt("cyclic or unresolved alias: {}", String.as_str(name)),
+            .InvalidApiConst(name) => String.fmt("unsupported API constant expression: {}", String.as_str(name)),
+        }
+    }
+}
+
+pub struct GeneratedFile {
+    filename: String,
+    content: Vec[u8],
+}
+
+fn push_s(inout out: Vec[u8], s: Str) needs Alloc {
+    Vec.extend_from_slice(inout out, s)
+}
+
+fn push_line(inout out: Vec[u8], s: Str) needs Alloc {
+    Vec.extend_from_slice(inout out, s)
+    Vec.push(inout out, 10u8)
+}
+
+fn push_nl(inout out: Vec[u8]) needs Alloc {
+    Vec.push(inout out, 10u8)
+}
+
+fn trim_trailing_blank_line(inout out: Vec[u8]) {
+    loop {
+        let n = Vec.len(out)
+        if (n >= 2usize) and (out[n - 1usize] == 10u8) and (out[n - 2usize] == 10u8) {
+            let _ = Vec.pop(inout out)
+        } else {
+            break
+        }
+    }
+}
+
+fn push_i64(inout out: Vec[u8], v: i64) needs Alloc {
+    let s = String.fmt("{}", v)
+    push_s(inout out, String.as_str(s))
+}
+
+fn push_u64(inout out: Vec[u8], v: u64) needs Alloc {
+    let s = String.fmt("{}", v)
+    push_s(inout out, String.as_str(s))
+}
+
+fn format_u32_hex_literal(v: u32) -> String needs Alloc {
+    let digits = "0123456789ABCDEF"
+    var out = Vec.[u8].with_capacity(14usize)
+    Vec.extend_from_slice(inout out, "0x")
+    for i in 0usize..8usize {
+        if i == 4usize {
+            Vec.push(inout out, 95u8)
+        }
+        let shift = u32.trunc((7usize - i) * 4usize)
+        let nib = usize.from((v >> shift) & 0xFu32)
+        Vec.push(inout out, digits[nib])
+    }
+    Vec.extend_from_slice(inout out, "u32")
+    String.from_str(Vec.as_slice(out))
+}
+
+fn emit_header(inout out: Vec[u8], mod_path: Str, summary: Str) needs Alloc {
+    // REUSE-IgnoreStart
+    push_line(inout out, "// SPDX-FileCopyrightText: 2026 Phosphor Works Team")
+    push_line(inout out, "// SPDX-FileCopyrightText: 2015-2026 The Khronos Group Inc.")
+    push_line(inout out, "// SPDX-License-Identifier: LGPL-2.1-or-later AND MIT")
+    // REUSE-IgnoreEnd
+    push_nl(inout out)
+    push_line(inout out, "// Generated from Khronos vk.xml by pkgs/vulkan/tools/scanner.")
+    push_s(inout out, "// ")
+    push_line(inout out, summary)
+    push_line(inout out, "// Do not edit by hand. Regenerate with stria_vk_scanner.")
+    push_nl(inout out)
+    push_s(inout out, "module ")
+    push_line(inout out, mod_path)
+    push_nl(inout out)
+}
+
+// Parses C bitwise-not constant forms like "(~0U)", "(~1U)", "(~2U)" into u32 values.
+fn parse_c_inverted_u32(raw: Str) -> Option[u32] {
+    let s = m.trim_ascii_ws(raw)
+    let n = Slice.len(s)
+    if (n < 5usize) or (s[0] != 40u8) or (s[1] != 126u8) or (s[n - 1usize] != 41u8) {
+        return .None
+    }
+    let inner = Slice.sub(s, 2usize, n - 1usize)
+    match m.parse_u64(inner) {
+        .Some(v) => {
+            if v > 0xFFFF_FFFFu64 {
+                return .None
+            }
+            .Some(~u32.trunc(v))
+        }
+        .None => .None,
+    }
+}
+
+fn map_api_const_value(cname: Str, raw: Str) -> Option[(String, String)] needs Alloc fails EmitError {
+    if cname == "VK_TRUE" {
+        return .Some((String.from_str("u32"), String.from_str("1u32")))
+    }
+    if cname == "VK_FALSE" {
+        return .Some((String.from_str("u32"), String.from_str("0u32")))
+    }
+    if cname == "VK_LOD_CLAMP_NONE" {
+        return .Some((String.from_str("f32"), String.from_str("1000.0f32")))
+    }
+    if cname == "VK_WHOLE_SIZE" {
+        return .Some((String.from_str("u64"), String.from_str("0xFFFF_FFFF_FFFF_FFFFu64")))
+    }
+    if (cname == "VK_REMAINING_MIP_LEVELS") or
+        (cname == "VK_REMAINING_ARRAY_LAYERS") or
+        (cname == "VK_ATTACHMENT_UNUSED") or
+        (cname == "VK_QUEUE_FAMILY_IGNORED") or
+        (cname == "VK_QUEUE_FAMILY_EXTERNAL") or
+        (cname == "VK_QUEUE_FAMILY_FOREIGN_EXT") or
+        (cname == "VK_SUBPASS_EXTERNAL") {
+        let val = match parse_c_inverted_u32(raw) {
+            .Some(v) => v,
+            .None => fail EmitError.InvalidApiConst(String.fmt("{} = {}", cname, raw)),
+        }
+        return .Some((String.from_str("u32"), format_u32_hex_literal(val)))
+    }
+    if (cname == "VK_MAX_PHYSICAL_DEVICE_NAME_SIZE") or
+        (cname == "VK_UUID_SIZE") or
+        (cname == "VK_LUID_SIZE") or
+        (cname == "VK_MAX_EXTENSION_NAME_SIZE") or
+        (cname == "VK_MAX_DESCRIPTION_SIZE") or
+        (cname == "VK_MAX_MEMORY_TYPES") or
+        (cname == "VK_MAX_MEMORY_HEAPS") {
+        var sval = String.from_str(m.trim_ascii_ws(raw))
+        String.push_str(inout sval, "usize")
+        return .Some((String.from_str("usize"), move sval))
+    }
+    .None
+}
+
+fn emit_constants(in reg: m.Registry) -> GeneratedFile needs Alloc fails EmitError {
+    var out = Vec.[u8].with_capacity(8192usize)
+    emit_header(inout out, "raw/constants", "Core Vulkan API constants, version helpers, and extension names.")
+
+    var emitted_true = false
+    var emitted_false = false
+    for i in 0usize..Vec.len(reg.api_consts) {
+        let cname = String.as_str(reg.api_consts[i].name)
+        let raw = String.as_str(reg.api_consts[i].raw_value)
+        match map_api_const_value(cname, raw)? {
+            .Some((sty, sval)) => {
+                if cname == "VK_TRUE" {
+                    emitted_true = true
+                } else if cname == "VK_FALSE" {
+                    emitted_false = true
+                }
+                push_s(inout out, "pub const ")
+                push_s(inout out, cname)
+                push_s(inout out, ": ")
+                push_s(inout out, String.as_str(sty))
+                push_s(inout out, " = ")
+                push_line(inout out, String.as_str(sval))
+            }
+            .None => {}
+        }
+    }
+    if !emitted_false {
+        push_line(inout out, "pub const VK_FALSE: u32 = 0u32")
+    }
+    if !emitted_true {
+        push_line(inout out, "pub const VK_TRUE: u32 = 1u32")
+    }
+
+    push_nl(inout out)
+    push_line(inout out, "pub fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {")
+    push_line(inout out, "    ((variant & 0x7u32) << 29u32) | ((major & 0x7Fu32) << 22u32) | ((minor & 0x3FFu32) << 12u32) | (patch & 0xFFFu32)")
+    push_line(inout out, "}")
+    push_nl(inout out)
+    push_line(inout out, "pub fn vk_api_version_major(version: u32) -> u32 {")
+    push_line(inout out, "    (version >> 22u32) & 0x7Fu32")
+    push_line(inout out, "}")
+    push_nl(inout out)
+    push_line(inout out, "pub fn vk_api_version_minor(version: u32) -> u32 {")
+    push_line(inout out, "    (version >> 12u32) & 0x3FFu32")
+    push_line(inout out, "}")
+    push_nl(inout out)
+    push_line(inout out, "pub fn vk_api_version_patch(version: u32) -> u32 {")
+    push_line(inout out, "    version & 0xFFFu32")
+    push_line(inout out, "}")
+    push_nl(inout out)
+    push_line(inout out, "pub const VK_API_VERSION_1_0: u32 = (1u32 << 22u32)")
+    push_line(inout out, "pub const VK_API_VERSION_1_1: u32 = (1u32 << 22u32) | (1u32 << 12u32)")
+    push_line(inout out, "pub const VK_API_VERSION_1_2: u32 = (1u32 << 22u32) | (2u32 << 12u32)")
+    push_line(inout out, "pub const VK_API_VERSION_1_3: u32 = (1u32 << 22u32) | (3u32 << 12u32)")
+    push_nl(inout out)
+
+    for i in 0usize..Vec.len(reg.ext_consts) {
+        let cname = String.as_str(reg.ext_consts[i].name)
+        if reg.ext_consts[i].is_string {
+            push_s(inout out, "pub const ")
+            push_s(inout out, cname)
+            push_s(inout out, ": Str = \"")
+            push_s(inout out, String.as_str(reg.ext_consts[i].str_value))
+            push_line(inout out, "\"")
+        } else {
+            push_s(inout out, "pub const ")
+            push_s(inout out, cname)
+            push_s(inout out, ": u32 = ")
+            push_i64(inout out, reg.ext_consts[i].int_value)
+            push_line(inout out, "u32")
+        }
+    }
+
+    trim_trailing_blank_line(inout out)
+    GeneratedFile.{
+        filename: String.from_str("constants.stria"),
+        content: move out,
+    }
+}
+
+fn is_type_referenced_by_curated(in reg: m.Registry, tname: Str) -> bool {
+    for si in 0usize..Vec.len(reg.structs) {
+        for fi in 0usize..Vec.len(reg.structs[si].fields) {
+            if String.as_str(reg.structs[si].fields[fi].c_type) == tname {
+                return true
+            }
+        }
+    }
+    for ci in 0usize..Vec.len(reg.commands) {
+        if String.as_str(reg.commands[ci].ret_type) == tname {
+            return true
+        }
+        for pi in 0usize..Vec.len(reg.commands[ci].params) {
+            if String.as_str(reg.commands[ci].params[pi].c_type) == tname {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_bitmask_curated(in reg: m.Registry, bidx: usize) -> bool {
+    let bname = String.as_str(reg.bitmasks[bidx].name)
+    let req = String.as_str(reg.bitmasks[bidx].req_enum)
+    if (Slice.len(req) > 0usize) and m.is_curated_enum(req) {
+        return true
+    }
+    if is_type_referenced_by_curated(in reg, bname) {
+        return true
+    }
+    let alias = String.as_str(reg.bitmasks[bidx].alias_of)
+    if Slice.len(alias) > 0usize {
+        match m.Registry.find_bitmask_idx(in reg, alias) {
+            .Some(target_idx) => {
+                let target_req = String.as_str(reg.bitmasks[target_idx].req_enum)
+                if (Slice.len(target_req) > 0usize) and m.is_curated_enum(target_req) {
+                    return true
+                }
+                return is_type_referenced_by_curated(in reg, alias)
+            }
+            .None => {
+                return false
+            }
+        }
+    }
+    false
+}
+
+fn emit_handles(in reg: m.Registry) -> GeneratedFile needs Alloc fails EmitError {
+    var out = Vec.[u8].with_capacity(8192usize)
+    emit_header(inout out, "raw/handles", "Vulkan base scalar aliases, opaque 64-bit handles, and bitmask flag types.")
+
+    push_line(inout out, "pub const VK_NULL_HANDLE: u64 = 0u64")
+    push_nl(inout out)
+    push_line(inout out, "pub type VkBool32 = u32")
+    push_line(inout out, "pub type VkDeviceSize = u64")
+    push_line(inout out, "pub type VkDeviceAddress = u64")
+    push_line(inout out, "pub type VkFlags = u32")
+    push_line(inout out, "pub type VkFlags64 = u64")
+    push_line(inout out, "pub type VkSampleMask = u32")
+    push_nl(inout out)
+
+    for i in 0usize..Vec.len(reg.handles) {
+        push_s(inout out, "pub type ")
+        push_s(inout out, String.as_str(reg.handles[i].name))
+        push_line(inout out, " = u64")
+    }
+    push_nl(inout out)
+
+    for i in 0usize..Vec.len(reg.bitmasks) {
+        if !is_bitmask_curated(in reg, i) {
+            continue
+        }
+        let bname = String.as_str(reg.bitmasks[i].name)
+        let is64 = match m.Registry.bitmask_is_64bit(in reg, i) {
+            .Some(v) => v,
+            .None => fail EmitError.CyclicAlias(String.from_str(bname)),
+        }
+        push_s(inout out, "pub type ")
+        push_s(inout out, bname)
+        if is64 {
+            push_line(inout out, " = u64")
+        } else {
+            push_line(inout out, " = u32")
+        }
+    }
+
+    trim_trailing_blank_line(inout out)
+    GeneratedFile.{
+        filename: String.from_str("handles.stria"),
+        content: move out,
+    }
+}
+
+enum VariantLookup {
+    Found(i64, u64),
+    Missing,
+    Cyclic,
+}
+
+fn find_variant_val(in variants: Vec[m.EnumVariant], target: Str, depth: usize) -> VariantLookup {
+    if depth >= MAX_ALIAS_DEPTH {
+        return VariantLookup.Cyclic
+    }
+    for i in 0usize..Vec.len(variants) {
+        if String.as_str(variants[i].name) == target {
+            if !variants[i].is_alias {
+                return VariantLookup.Found(variants[i].value, variants[i].u64_value)
+            }
+            return find_variant_val(in variants, String.as_str(variants[i].alias_of), depth + 1usize)
+        }
+    }
+    VariantLookup.Missing
+}
+
+fn emit_enums(in reg: m.Registry) -> GeneratedFile needs Alloc fails EmitError {
+    var out = Vec.[u8].with_capacity(65536usize)
+    emit_header(inout out, "raw/enums", "Vulkan enumeration types and bitmask flag-bit constants.")
+
+    for ei in 0usize..Vec.len(reg.enums) {
+        let ename = String.as_str(reg.enums[ei].name)
+        let is_bm = reg.enums[ei].is_bitmask
+        let is_64 = reg.enums[ei].bitwidth == 64u32
+        let scalar_ty = if is_64 {
+            "u64"
+        } else if is_bm {
+            "u32"
+        } else {
+            "i32"
+        }
+        push_s(inout out, "pub type ")
+        push_s(inout out, ename)
+        push_s(inout out, " = ")
+        push_line(inout out, scalar_ty)
+
+        let vcount = Vec.len(reg.enums[ei].variants)
+        for vi in 0usize..vcount {
+            let vname = String.as_str(reg.enums[ei].variants[vi].name)
+            var iv = reg.enums[ei].variants[vi].value
+            var uv = reg.enums[ei].variants[vi].u64_value
+            if reg.enums[ei].variants[vi].is_alias {
+                let target = String.as_str(reg.enums[ei].variants[vi].alias_of)
+                match find_variant_val(in reg.enums[ei].variants, target, 0usize) {
+                    .Found(ri, ru) => {
+                        iv = ri
+                        uv = ru
+                    }
+                    .Cyclic => {
+                        // Fail cleanly if an alias forms a cycle.
+                        fail EmitError.CyclicAlias(String.from_str(vname))
+                    }
+                    .Missing => {
+                        // Skip aliases targeting uncurated extensions.
+                        continue
+                    }
+                }
+            }
+            push_s(inout out, "pub const ")
+            push_s(inout out, vname)
+            push_s(inout out, ": ")
+            push_s(inout out, scalar_ty)
+            push_s(inout out, " = ")
+            if is_64 {
+                push_u64(inout out, uv)
+                push_line(inout out, "u64")
+            } else if is_bm {
+                push_u64(inout out, uv & 0xFFFF_FFFFu64)
+                push_line(inout out, "u32")
+            } else {
+                push_i64(inout out, iv)
+                push_nl(inout out)
+            }
+        }
+        push_nl(inout out)
+    }
+
+    trim_trailing_blank_line(inout out)
+    GeneratedFile.{
+        filename: String.from_str("enums.stria"),
+        content: move out,
+    }
+}
+
+fn map_struct_field_base_type(in reg: m.Registry, c_type: Str) -> Str needs Alloc fails EmitError {
+    if c_type == "char" {
+        return "u8"
+    }
+    if c_type == "uint8_t" {
+        return "u8"
+    }
+    if c_type == "int8_t" {
+        return "i8"
+    }
+    if c_type == "uint16_t" {
+        return "u16"
+    }
+    if c_type == "int16_t" {
+        return "i16"
+    }
+    if (c_type == "int") or (c_type == "int32_t") {
+        return "i32"
+    }
+    if c_type == "uint32_t" {
+        return "u32"
+    }
+    if c_type == "int64_t" {
+        return "i64"
+    }
+    if c_type == "uint64_t" {
+        return "u64"
+    }
+    if c_type == "float" {
+        return "f32"
+    }
+    if c_type == "double" {
+        return "f64"
+    }
+    if c_type == "size_t" {
+        return "usize"
+    }
+    if (c_type == "VkBool32") or (c_type == "VkFlags") or (c_type == "VkSampleMask") {
+        return "u32"
+    }
+    if (c_type == "VkDeviceSize") or (c_type == "VkDeviceAddress") or (c_type == "VkFlags64") {
+        return "u64"
+    }
+    if (c_type == "PFN_vkVoidFunction") or (c_type == "PFN_vkDebugUtilsMessengerCallbackEXT") {
+        return "u64"
+    }
+    match m.Registry.find_handle_idx(in reg, c_type) {
+        .Some(_) => {
+            return "u64"
+        }
+        .None => {}
+    }
+    match m.Registry.find_bitmask_idx(in reg, c_type) {
+        .Some(bidx) => {
+            let is64 = match m.Registry.bitmask_is_64bit(in reg, bidx) {
+                .Some(v) => v,
+                .None => fail EmitError.CyclicAlias(String.from_str(c_type)),
+            }
+            if is64 {
+                return "u64"
+            }
+            return "u32"
+        }
+        .None => {}
+    }
+    match m.Registry.find_enum_idx(in reg, c_type) {
+        .Some(eidx) => {
+            if reg.enums[eidx].bitwidth == 64u32 {
+                return "u64"
+            }
+            if reg.enums[eidx].is_bitmask {
+                return "u32"
+            }
+            return "i32"
+        }
+        .None => {}
+    }
+    match m.Registry.find_struct_idx(in reg, c_type) {
+        .Some(_) => {
+            return c_type
+        }
+        .None => {}
+    }
+    fail EmitError.UnknownType(String.from_str(c_type))
+}
+
+fn emit_struct_def(in reg: m.Registry, idx: usize, inout out: Vec[u8]) needs Alloc fails EmitError {
+    let sname = String.as_str(reg.structs[idx].name)
+    if String.len(reg.structs[idx].alias_of) > 0usize {
+        push_s(inout out, "pub type ")
+        push_s(inout out, sname)
+        push_s(inout out, " = ")
+        push_line(inout out, String.as_str(reg.structs[idx].alias_of))
+        push_nl(inout out)
+        return
+    }
+    if reg.structs[idx].is_union {
+        if sname == "VkClearColorValue" {
+            push_line(inout out, "@flat @repr(C)")
+            push_line(inout out, "pub struct VkClearColorValue {")
+            push_line(inout out, "    float32: [f32; 4],")
+            push_line(inout out, "}")
+            push_nl(inout out)
+            push_line(inout out, "impl VkClearColorValue {")
+            push_line(inout out, "    pub fn from_f32(r: f32, g: f32, b: f32, a: f32) -> VkClearColorValue {")
+            push_line(inout out, "        VkClearColorValue.{ float32: [r, g, b, a] }")
+            push_line(inout out, "    }")
+            push_nl(inout out)
+            push_line(inout out, "    pub fn from_u32(r: u32, g: u32, b: u32, a: u32) -> VkClearColorValue {")
+            push_line(inout out, "        VkClearColorValue.{ float32: [bitcast.[f32](r), bitcast.[f32](g), bitcast.[f32](b), bitcast.[f32](a)] }")
+            push_line(inout out, "    }")
+            push_nl(inout out)
+            push_line(inout out, "    pub fn from_i32(r: i32, g: i32, b: i32, a: i32) -> VkClearColorValue {")
+            push_line(inout out, "        VkClearColorValue.{ float32: [bitcast.[f32](r), bitcast.[f32](g), bitcast.[f32](b), bitcast.[f32](a)] }")
+            push_line(inout out, "    }")
+            push_line(inout out, "}")
+            push_nl(inout out)
+            return
+        }
+        if sname == "VkClearValue" {
+            push_line(inout out, "@flat @repr(C)")
+            push_line(inout out, "pub struct VkClearValue {")
+            push_line(inout out, "    color: VkClearColorValue,")
+            push_line(inout out, "}")
+            push_nl(inout out)
+            push_line(inout out, "impl VkClearValue {")
+            push_line(inout out, "    pub fn from_color(r: f32, g: f32, b: f32, a: f32) -> VkClearValue {")
+            push_line(inout out, "        VkClearValue.{ color: VkClearColorValue.from_f32(r, g, b, a) }")
+            push_line(inout out, "    }")
+            push_nl(inout out)
+            push_line(inout out, "    pub fn from_depth_stencil(depth: f32, stencil: u32) -> VkClearValue {")
+            push_line(inout out, "        VkClearValue.{ color: VkClearColorValue.{ float32: [depth, bitcast.[f32](stencil), 0.0f32, 0.0f32] } }")
+            push_line(inout out, "    }")
+            push_line(inout out, "}")
+            push_nl(inout out)
+            return
+        }
+        fail EmitError.UnsupportedUnion(String.from_str(sname))
+    }
+
+    push_line(inout out, "@flat @repr(C)")
+    push_s(inout out, "pub struct ")
+    push_s(inout out, sname)
+    push_line(inout out, " {")
+    for fi in 0usize..Vec.len(reg.structs[idx].fields) {
+        let f_raw = String.as_str(reg.structs[idx].fields[fi].name)
+        let fname = m.escape_stria_ident(f_raw)
+        let cty = String.as_str(reg.structs[idx].fields[fi].c_type)
+        let pdepth = reg.structs[idx].fields[fi].ptr_depth
+        let alen = String.as_str(reg.structs[idx].fields[fi].array_len)
+        let elem_ty = if pdepth > 0u32 {
+            "u64"
+        } else {
+            map_struct_field_base_type(in reg, cty)?
+        }
+        push_s(inout out, "    ")
+        push_s(inout out, String.as_str(fname))
+        push_s(inout out, ": ")
+        if Slice.len(alen) > 0usize {
+            push_s(inout out, "[")
+            push_s(inout out, elem_ty)
+            push_s(inout out, "; ")
+            match m.parse_u64(alen) {
+                .Some(n) => push_u64(inout out, n),
+                .None => {
+                    push_s(inout out, "raw_const.")
+                    push_s(inout out, alen)
+                }
+            }
+            push_line(inout out, "],")
+        } else {
+            push_s(inout out, elem_ty)
+            push_line(inout out, ",")
+        }
+    }
+    push_line(inout out, "}")
+    push_nl(inout out)
+}
+
+fn emit_struct_dfs(
+    in reg: m.Registry,
+    idx: usize,
+    inout state: Vec[u8],
+    inout out: Vec[u8],
+) needs Alloc fails EmitError {
+    if state[idx] != 0u8 {
+        return
+    }
+    state[idx] = 1u8
+    if String.len(reg.structs[idx].alias_of) > 0usize {
+        match m.Registry.find_struct_idx(in reg, String.as_str(reg.structs[idx].alias_of)) {
+            .Some(dep) => emit_struct_dfs(in reg, dep, inout state, inout out)?,
+            .None => {}
+        }
+    } else {
+        for fi in 0usize..Vec.len(reg.structs[idx].fields) {
+            if reg.structs[idx].fields[fi].ptr_depth == 0u32 {
+                let cty = String.as_str(reg.structs[idx].fields[fi].c_type)
+                match m.Registry.find_struct_idx(in reg, cty) {
+                    .Some(dep) => emit_struct_dfs(in reg, dep, inout state, inout out)?,
+                    .None => {}
+                }
+            }
+        }
+    }
+    emit_struct_def(in reg, idx, inout out)?
+    state[idx] = 2u8
+}
+
+fn emit_structs(in reg: m.Registry) -> GeneratedFile needs Alloc fails EmitError {
+    var out = Vec.[u8].with_capacity(65536usize)
+    emit_header(inout out, "raw/structs", "Vulkan C-ABI @flat @repr(C) structures and union equivalents.")
+    push_line(inout out, "import raw/constants as raw_const")
+    push_nl(inout out)
+
+    let n = Vec.len(reg.structs)
+    var state = Vec.[u8].with_capacity(n)
+    for _ in 0usize..n {
+        Vec.push(inout state, 0u8)
+    }
+    for i in 0usize..n {
+        emit_struct_dfs(in reg, i, inout state, inout out)?
+    }
+
+    trim_trailing_blank_line(inout out)
+    GeneratedFile.{
+        filename: String.from_str("structs.stria"),
+        content: move out,
+    }
+}
+
+fn map_cmd_param_type(in reg: m.Registry, c_type: Str, ptr_depth: u32, is_const: bool) -> String needs Alloc fails EmitError {
+    if ptr_depth == 0u32 {
+        if c_type == "void" {
+            return String.from_str("()")
+        }
+        if c_type == "PFN_vkVoidFunction" {
+            return String.from_str("CPtr[mut ()]")
+        }
+        return String.from_str(map_struct_field_base_type(in reg, c_type)?)
+    }
+    if ptr_depth >= 2u32 {
+        if is_const {
+            return String.from_str("CPtr[u64]")
+        }
+        return String.from_str("CPtr[mut u64]")
+    }
+    if c_type == "char" {
+        if is_const {
+            return String.from_str("CStr")
+        }
+        return String.from_str("CPtr[mut u8]")
+    }
+    if c_type == "void" {
+        if is_const {
+            return String.from_str("CPtr[()]")
+        }
+        return String.from_str("CPtr[mut ()]")
+    }
+    match m.Registry.find_struct_idx(in reg, c_type) {
+        .Some(_) => {
+            var s = String.from_str(if is_const { "CPtr[raw_st." } else { "CPtr[mut raw_st." })
+            String.push_str(inout s, c_type)
+            String.push_str(inout s, "]")
+            return move s
+        }
+        .None => {}
+    }
+    if (c_type == "VkAllocationCallbacks") or
+        (c_type == "VkPipelineTessellationStateCreateInfo") or
+        (c_type == "wl_display") or
+        (c_type == "wl_surface") {
+        if is_const {
+            return String.from_str("CPtr[()]")
+        }
+        return String.from_str("CPtr[mut ()]")
+    }
+    let base = map_struct_field_base_type(in reg, c_type)?
+    var s = String.from_str(if is_const { "CPtr[" } else { "CPtr[mut " })
+    String.push_str(inout s, base)
+    String.push_str(inout s, "]")
+    move s
+}
+
+fn push_pfn_name(inout out: Vec[u8], cmd_name: Str) needs Alloc {
+    push_s(inout out, "Pfn")
+    let n = Slice.len(cmd_name)
+    if n > 0usize {
+        let first = cmd_name[0]
+        if (first >= 97u8) and (first <= 122u8) {
+            Vec.push(inout out, first - 32u8)
+        } else {
+            Vec.push(inout out, first)
+        }
+        if n > 1usize {
+            push_s(inout out, Slice.sub(cmd_name, 1usize, n))
+        }
+    }
+}
+
+fn emit_commands(in reg: m.Registry) -> GeneratedFile needs Alloc fails EmitError {
+    var out = Vec.[u8].with_capacity(32768usize)
+    emit_header(inout out, "raw/commands", "Typed CFn signatures and dispatch tables for curated Vulkan commands.")
+    push_line(inout out, "import raw/structs as raw_st")
+    push_nl(inout out)
+
+    for ci in 0usize..Vec.len(reg.commands) {
+        let cname = String.as_str(reg.commands[ci].name)
+        push_s(inout out, "pub type ")
+        push_pfn_name(inout out, cname)
+        push_s(inout out, " = ")
+        if String.len(reg.commands[ci].alias_of) > 0usize {
+            push_pfn_name(inout out, String.as_str(reg.commands[ci].alias_of))
+            push_nl(inout out)
+            continue
+        }
+        push_s(inout out, "CFn[fn(")
+        let pcount = Vec.len(reg.commands[ci].params)
+        for pi in 0usize..pcount {
+            if pi > 0usize {
+                push_s(inout out, ", ")
+            }
+            let pty = map_cmd_param_type(
+                in reg,
+                String.as_str(reg.commands[ci].params[pi].c_type),
+                reg.commands[ci].params[pi].ptr_depth,
+                reg.commands[ci].params[pi].is_const,
+            )?
+            push_s(inout out, String.as_str(pty))
+        }
+        push_s(inout out, ")")
+        let rtype = String.as_str(reg.commands[ci].ret_type)
+        if (rtype != "void") or (reg.commands[ci].ret_ptr_depth > 0u32) {
+            let mapped_ret = map_cmd_param_type(in reg, rtype, reg.commands[ci].ret_ptr_depth, false)?
+            push_s(inout out, " -> ")
+            push_s(inout out, String.as_str(mapped_ret))
+        }
+        push_line(inout out, "]")
+    }
+    push_nl(inout out)
+
+    push_line(inout out, "@flat")
+    push_line(inout out, "pub struct GlobalTable {")
+    for ci in 0usize..Vec.len(reg.commands) {
+        let cname = String.as_str(reg.commands[ci].name)
+        if !m.is_curated_global_command(cname) {
+            continue
+        }
+        push_s(inout out, "    ")
+        push_s(inout out, cname)
+        push_s(inout out, ": ")
+        push_pfn_name(inout out, cname)
+        push_line(inout out, ",")
+    }
+    push_line(inout out, "}")
+    push_nl(inout out)
+
+    push_line(inout out, "@flat")
+    push_line(inout out, "pub struct InstanceTable {")
+    for ci in 0usize..Vec.len(reg.commands) {
+        let cname = String.as_str(reg.commands[ci].name)
+        if !m.is_curated_instance_command(cname) {
+            continue
+        }
+        push_s(inout out, "    ")
+        push_s(inout out, cname)
+        push_s(inout out, ": ")
+        push_pfn_name(inout out, cname)
+        push_line(inout out, ",")
+    }
+    push_line(inout out, "}")
+    push_nl(inout out)
+
+    push_line(inout out, "@flat")
+    push_line(inout out, "pub struct DeviceTable {")
+    for ci in 0usize..Vec.len(reg.commands) {
+        let cname = String.as_str(reg.commands[ci].name)
+        if !m.is_curated_device_command(cname) {
+            continue
+        }
+        push_s(inout out, "    ")
+        push_s(inout out, cname)
+        push_s(inout out, ": ")
+        push_pfn_name(inout out, cname)
+        push_line(inout out, ",")
+    }
+    push_line(inout out, "}")
+
+    trim_trailing_blank_line(inout out)
+    GeneratedFile.{
+        filename: String.from_str("commands.stria"),
+        content: move out,
+    }
+}
+
+pub fn generate_all(in reg: m.Registry) -> Vec[GeneratedFile] needs Alloc fails EmitError {
+    var files = Vec.[GeneratedFile].with_capacity(5usize)
+    Vec.push(inout files, emit_constants(in reg)?)
+    Vec.push(inout files, emit_handles(in reg)?)
+    Vec.push(inout files, emit_enums(in reg)?)
+    Vec.push(inout files, emit_structs(in reg)?)
+    Vec.push(inout files, emit_commands(in reg)?)
+    move files
+}
+
+fn contains_substr(hay: Str, needle: Str) -> bool {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    for i in 0usize..=(hn - nn) {
+        if Slice.sub(hay, i, i + nn) == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn find_substr(hay: Str, needle: Str) -> Option[usize] {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if (nn == 0usize) or (nn > hn) {
+        return .None
+    }
+    for i in 0usize..=(hn - nn) {
+        if Slice.sub(hay, i, i + nn) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "emit queue family constants curated bitmasks topological structs and fail-closed errors" {
+    var reg = m.Registry.new()
+    Vec.push(inout reg.api_consts, m.ApiConst.{
+        name: String.from_str("VK_QUEUE_FAMILY_IGNORED"),
+        c_type: String.from_str("uint32_t"),
+        raw_value: String.from_str("(~0U)"),
+        alias_of: String.new(),
+    })
+    Vec.push(inout reg.api_consts, m.ApiConst.{
+        name: String.from_str("VK_QUEUE_FAMILY_EXTERNAL"),
+        c_type: String.from_str("uint32_t"),
+        raw_value: String.from_str("(~1U)"),
+        alias_of: String.new(),
+    })
+    Vec.push(inout reg.api_consts, m.ApiConst.{
+        name: String.from_str("VK_QUEUE_FAMILY_FOREIGN_EXT"),
+        c_type: String.from_str("uint32_t"),
+        raw_value: String.from_str("(~2U)"),
+        alias_of: String.new(),
+    })
+
+    // Curated bitmask vs uncurated vendor bitmask.
+    Vec.push(inout reg.bitmasks, m.BitmaskDef.{
+        name: String.from_str("VkImageUsageFlags"),
+        is_64bit: false,
+        req_enum: String.from_str("VkImageUsageFlagBits"),
+        alias_of: String.new(),
+    })
+    Vec.push(inout reg.bitmasks, m.BitmaskDef.{
+        name: String.from_str("VkWin32SurfaceCreateFlagsKHR"),
+        is_64bit: false,
+        req_enum: String.new(),
+        alias_of: String.new(),
+    })
+
+    // Dependent struct declared BEFORE its embedded field struct to test topological sort.
+    var rect_fields = Vec.[m.StructField].new()
+    Vec.push(inout rect_fields, m.StructField.{
+        name: String.from_str("offset"),
+        c_type: String.from_str("VkOffset2D"),
+        ptr_depth: 0u32,
+        is_const: false,
+        array_len: String.new(),
+    })
+    Vec.push(inout reg.structs, m.StructDef.{
+        name: String.from_str("VkRect2D"),
+        is_union: false,
+        alias_of: String.new(),
+        fields: move rect_fields,
+    })
+    var off_fields = Vec.[m.StructField].new()
+    Vec.push(inout off_fields, m.StructField.{
+        name: String.from_str("x"),
+        c_type: String.from_str("int32_t"),
+        ptr_depth: 0u32,
+        is_const: false,
+        array_len: String.new(),
+    })
+    Vec.push(inout reg.structs, m.StructDef.{
+        name: String.from_str("VkOffset2D"),
+        is_union: false,
+        alias_of: String.new(),
+        fields: move off_fields,
+    })
+
+    let files = generate_all(in reg) catch |_| {
+        assert(false)
+        return
+    }
+    let consts_s = Vec.as_slice(files[0].content)
+    assert(contains_substr(consts_s, "pub const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFF_FFFFu32"))
+    assert(contains_substr(consts_s, "pub const VK_QUEUE_FAMILY_EXTERNAL: u32 = 0xFFFF_FFFEu32"))
+    assert(contains_substr(consts_s, "pub const VK_QUEUE_FAMILY_FOREIGN_EXT: u32 = 0xFFFF_FFFDu32"))
+    assert(contains_substr(consts_s, "// Do not edit by hand. Regenerate with stria_vk_scanner."))
+
+    let handles_s = Vec.as_slice(files[1].content)
+    assert(contains_substr(handles_s, "pub type VkImageUsageFlags = u32"))
+    assert(!contains_substr(handles_s, "VkWin32SurfaceCreateFlagsKHR"))
+
+    let structs_s = Vec.as_slice(files[3].content)
+    let off_pos = match find_substr(structs_s, "pub struct VkOffset2D") {
+        .Some(p) => p,
+        .None => {
+            assert(false)
+            0usize
+        }
+    }
+    let rect_pos = match find_substr(structs_s, "pub struct VkRect2D") {
+        .Some(p) => p,
+        .None => {
+            assert(false)
+            0usize
+        }
+    }
+    assert(off_pos < rect_pos)
+
+    // Cyclic enum alias must fail cleanly with CyclicAlias.
+    var cyc_reg = m.Registry.new()
+    var cyc_vars = Vec.[m.EnumVariant].new()
+    Vec.push(inout cyc_vars, m.EnumVariant.{
+        name: String.from_str("A"),
+        value: 0i64,
+        u64_value: 0u64,
+        is_u64: false,
+        is_alias: true,
+        alias_of: String.from_str("B"),
+    })
+    Vec.push(inout cyc_vars, m.EnumVariant.{
+        name: String.from_str("B"),
+        value: 0i64,
+        u64_value: 0u64,
+        is_u64: false,
+        is_alias: true,
+        alias_of: String.from_str("A"),
+    })
+    Vec.push(inout cyc_reg.enums, m.EnumDef.{
+        name: String.from_str("VkResult"),
+        is_bitmask: false,
+        bitwidth: 32u32,
+        variants: move cyc_vars,
+    })
+    var saw_cycle = false
+    let _ = generate_all(in cyc_reg) catch |e| {
+        match e {
+            .CyclicAlias(_) => {
+                saw_cycle = true
+            }
+            _ => {}
+        }
+        Vec.[GeneratedFile].new()
+    }
+    assert(saw_cycle)
+
+    // Unknown C field type must fail cleanly with UnknownType.
+    var unk_reg = m.Registry.new()
+    var unk_fields = Vec.[m.StructField].new()
+    Vec.push(inout unk_fields, m.StructField.{
+        name: String.from_str("bad"),
+        c_type: String.from_str("CompletelyUnknownType"),
+        ptr_depth: 0u32,
+        is_const: false,
+        array_len: String.new(),
+    })
+    Vec.push(inout unk_reg.structs, m.StructDef.{
+        name: String.from_str("VkOffset2D"),
+        is_union: false,
+        alias_of: String.new(),
+        fields: move unk_fields,
+    })
+    var saw_unk = false
+    let _ = generate_all(in unk_reg) catch |e| {
+        match e {
+            .UnknownType(_) => {
+                saw_unk = true
+            }
+            _ => {}
+        }
+        Vec.[GeneratedFile].new()
+    }
+    assert(saw_unk)
+
+    // Unsupported union must fail cleanly with UnsupportedUnion.
+    var uni_reg = m.Registry.new()
+    Vec.push(inout uni_reg.structs, m.StructDef.{
+        name: String.from_str("VkSomeUnsupportedUnion"),
+        is_union: true,
+        alias_of: String.new(),
+        fields: Vec.[m.StructField].new(),
+    })
+    var saw_uni = false
+    let _ = generate_all(in uni_reg) catch |e| {
+        match e {
+            .UnsupportedUnion(_) => {
+                saw_uni = true
+            }
+            _ => {}
+        }
+        Vec.[GeneratedFile].new()
+    }
+    assert(saw_uni)
+}

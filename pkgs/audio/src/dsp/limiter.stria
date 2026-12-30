@@ -1,0 +1,182 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-allocation master output limiter with NaN/Inf/subnormal guard, soft clipping, and peak limiting.
+
+module dsp/limiter
+
+import core/format as fmt
+import dsp/spatial as spatial
+
+const LOG2_E_F32: f32 = 1.4426950408889634f32
+const F32_ABS_MASK: u32 = 0x7FFF_FFFFu32
+const F32_EXP_MASK: u32 = 0x7F80_0000u32
+const F32_FRAC_MASK: u32 = 0x007F_FFFFu32
+const F32_MIN_NORMAL: u32 = 0x0080_0000u32
+const F32_SIGN_MASK: u32 = 0x8000_0000u32
+
+// Limiting behavior for the master output stage.
+@flat
+pub enum LimiterMode {
+    SoftClip,
+    PeakLimiter,
+}
+
+// Lookahead-free master output stage that protects hardware from clipping, NaN, Inf, and subnormals.
+@flat
+pub struct MasterLimiter {
+    mode: LimiterMode,
+    threshold: f32,
+    ceiling: f32,
+    envelope: f32,
+    release_coeff: f32,
+}
+
+@no_drop_alloc
+fn abs_f32(x: f32) -> f32 {
+    bitcast.[f32](bitcast.[u32](x) & F32_ABS_MASK)
+}
+
+@no_drop_alloc
+fn exp_neg_f32(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 1.0f32
+    }
+    if x >= 87.0f32 {
+        return 0.0f32
+    }
+    spatial.fast_exp2_f32(-(x * LOG2_E_F32))
+}
+
+@no_drop_alloc
+fn flush_subnormal(x: f32) -> f32 {
+    if (bitcast.[u32](x) & F32_ABS_MASK) < F32_MIN_NORMAL {
+        return 0.0f32
+    }
+    x
+}
+
+// Replaces NaN and subnormal samples with 0.0 and clamps infinities to +/- ceiling.
+@no_drop_alloc
+pub fn sanitize_sample(x: f32, ceiling: f32) -> f32 {
+    let bits = bitcast.[u32](x)
+    let abs_bits = bits & F32_ABS_MASK
+    if abs_bits < F32_MIN_NORMAL {
+        return 0.0f32
+    }
+    if (abs_bits & F32_EXP_MASK) == F32_EXP_MASK {
+        if (abs_bits & F32_FRAC_MASK) != 0u32 {
+            return 0.0f32
+        }
+        return if (bits & F32_SIGN_MASK) != 0u32 { -ceiling } else { ceiling }
+    }
+    x
+}
+
+impl MasterLimiter {
+    // Creates a MasterLimiter configured for sample_rate with 50 ms fast release and 0.99 ceiling.
+    @no_drop_alloc
+    pub fn new(mode: LimiterMode, sample_rate: u32) -> MasterLimiter {
+        let sr = if sample_rate > 0u32 { f32.from(sample_rate) } else { 48000.0f32 }
+        let release_samples = 0.050f32 * sr
+        let rel_coeff = if release_samples <= 1.0f32 { 0.0f32 } else { exp_neg_f32(1.0f32 / release_samples) }
+        MasterLimiter.{
+            mode: mode,
+            threshold: 0.92f32,
+            ceiling: 0.99f32,
+            envelope: 0.0f32,
+            release_coeff: rel_coeff,
+        }
+    }
+
+    // Resets the internal peak envelope follower to silence.
+    @no_drop_alloc
+    pub fn reset(inout lim: MasterLimiter) {
+        lim.envelope = 0.0f32
+    }
+
+    // Processes one stereo frame through NaN/Inf/subnormal sanitization and limiting.
+    @no_drop_alloc
+    pub fn process_stereo(inout lim: MasterLimiter, left: f32, right: f32) -> (f32, f32) {
+        let l0 = sanitize_sample(left, lim.ceiling)
+        let r0 = sanitize_sample(right, lim.ceiling)
+        match lim.mode {
+            .SoftClip => {
+                let l1 = flush_subnormal(fmt.soft_clip_sample(l0) * lim.ceiling)
+                let r1 = flush_subnormal(fmt.soft_clip_sample(r0) * lim.ceiling)
+                (l1, r1)
+            }
+            .PeakLimiter => {
+                let al = abs_f32(l0)
+                let ar = abs_f32(r0)
+                let peak = if al > ar { al } else { ar }
+                if peak > lim.envelope {
+                    lim.envelope = peak
+                } else {
+                    lim.envelope = (lim.envelope * lim.release_coeff) + (peak * (1.0f32 - lim.release_coeff))
+                    if lim.envelope < 1.0e-7f32 {
+                        lim.envelope = 0.0f32
+                    }
+                }
+                let gain = if lim.envelope > lim.threshold {
+                    lim.threshold / lim.envelope
+                } else {
+                    1.0f32
+                }
+                let l1 = flush_subnormal(fmt.soft_clip_sample(l0 * gain) * lim.ceiling)
+                let r1 = flush_subnormal(fmt.soft_clip_sample(r0 * gain) * lim.ceiling)
+                (l1, r1)
+            }
+        }
+    }
+
+    // Processes an interleaved mono or stereo buffer in place.
+    @no_drop_alloc
+    pub fn process_buffer(inout lim: MasterLimiter, inout buf: view mut [f32], channels: u16) {
+        let n = Slice.len(buf)
+        if channels == 1u16 {
+            for i in 0usize..n {
+                let (s, _) = MasterLimiter.process_stereo(inout lim, buf[i], 0.0f32)
+                buf[i] = s
+            }
+            return
+        }
+        let frames = n / 2usize
+        for i in 0usize..frames {
+            let off = i * 2usize
+            let (l, r) = MasterLimiter.process_stereo(inout lim, buf[off], buf[off + 1usize])
+            buf[off] = l
+            buf[off + 1usize] = r
+        }
+    }
+}
+
+test "master limiter bounds hot signals and sanitizes nan inf and subnormals" {
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    let pos_inf = bitcast.[f32](0x7F80_0000u32)
+    let neg_inf = bitcast.[f32](0xFF80_0000u32)
+    let subnorm = bitcast.[f32](0x0000_0001u32)
+
+    var soft = MasterLimiter.new(LimiterMode.SoftClip, 48000u32)
+    let (sn, si) = MasterLimiter.process_stereo(inout soft, nan, pos_inf)
+    assert(sn == 0.0f32)
+    assert((si > 0.0f32) and (si <= 0.99f32))
+    let (ss, sni) = MasterLimiter.process_stereo(inout soft, subnorm, neg_inf)
+    assert(ss == 0.0f32)
+    assert((sni < 0.0f32) and (sni >= -0.99f32))
+
+    // Hot summed signal stays strictly bounded within [-0.99, 0.99].
+    let (hl, hr) = MasterLimiter.process_stereo(inout soft, 12.0f32, -8.0f32)
+    assert((hl <= 0.99f32) and (hl > 0.95f32))
+    assert((hr >= -0.99f32) and (hr < -0.95f32))
+
+    // Peak limiter preserves stereo balance and recovers smoothly after a transient.
+    var peak = MasterLimiter.new(LimiterMode.PeakLimiter, 48000u32)
+    let (pl, pr) = MasterLimiter.process_stereo(inout peak, 4.0f32, 2.0f32)
+    assert((pl <= 0.99f32) and (pr <= 0.99f32))
+    assert(pl > pr)
+    for _ in 0..12000 {
+        let _ = MasterLimiter.process_stereo(inout peak, 0.0f32, 0.0f32)
+    }
+    assert(peak.envelope < 0.05f32)
+}

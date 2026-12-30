@@ -1,0 +1,1551 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Hard real-time @no_drop_alloc PCM mixer split into MixerControl (main thread) and MixerEngine (RT thread).
+
+module mixer/engine
+
+import core/clip as clip_mod
+import core/command as cmd_mod
+import core/error as aerr
+import core/format as fmt
+import dsp/limiter as lim_mod
+import dsp/spatial as spatial
+import dsp/resampler as resamp
+import dsp/smoother as smooth
+import mixer/stem as stem_mod
+import mixer/voice as voice_mod
+import std/math as math
+import std/sync/spsc as spsc
+
+pub const RENDER_CHUNK_FRAMES: usize = 256usize
+pub const DEFAULT_CMD_QUEUE_CAP: usize = 1024usize
+
+// Configuration for constructing a (MixerControl, MixerEngine) pair.
+@flat
+pub struct MixerConfig {
+    spec: fmt.AudioSpec,
+    max_voices: usize,
+    clip_pool_samples: usize,
+    command_queue_cap: usize,
+    limiter_mode: lim_mod.LimiterMode,
+    smooth_ms: f32,
+}
+
+impl MixerConfig {
+    // Returns a default 48 kHz stereo mixer configuration (64 voices, 256-frame blocks, soft clipper).
+    @no_drop_alloc
+    pub fn default() -> MixerConfig {
+        MixerConfig.{
+            spec: fmt.AudioSpec.default_stereo(),
+            max_voices: voice_mod.DEFAULT_MAX_VOICES,
+            clip_pool_samples: clip_mod.DEFAULT_CLIP_POOL_SAMPLES,
+            command_queue_cap: DEFAULT_CMD_QUEUE_CAP,
+            limiter_mode: lim_mod.LimiterMode.SoftClip,
+            smooth_ms: 5.0f32,
+        }
+    }
+
+    // Returns a validated configuration for a specific AudioSpec and voice count.
+    pub fn with_spec(spec: fmt.AudioSpec, max_voices: usize) -> MixerConfig {
+        let clamped_v = if max_voices < 1usize {
+            1usize
+        } else if max_voices > voice_mod.MAX_VOICES {
+            voice_mod.MAX_VOICES
+        } else {
+            max_voices
+        }
+        MixerConfig.{
+            spec: spec,
+            max_voices: clamped_v,
+            clip_pool_samples: clip_mod.DEFAULT_CLIP_POOL_SAMPLES,
+            command_queue_cap: DEFAULT_CMD_QUEUE_CAP,
+            limiter_mode: lim_mod.LimiterMode.SoftClip,
+            smooth_ms: 5.0f32,
+        }
+    }
+}
+
+// Lock-free telemetry and voice completion generation counters shared between MixerControl and MixerEngine.
+pub struct TelemetryShared {
+    peak_left_bits: Atomic[u32],
+    peak_right_bits: Atomic[u32],
+    active_voices: Atomic[u32],
+    active_stems: Atomic[u32],
+    underruns: Atomic[u64],
+    rendered_frames: Atomic[u64],
+    voice_done_gen: Vec[Atomic[u32]],
+}
+
+impl TelemetryShared {
+    fn new() -> ArcBox[TelemetryShared] needs Alloc {
+        var done = Vec.[Atomic[u32]].with_capacity(voice_mod.MAX_VOICES)
+        for _ in 0usize..voice_mod.MAX_VOICES {
+            Vec.push(inout done, Atomic.[u32].new(0u32))
+        }
+        ArcBox.[TelemetryShared].new(TelemetryShared.{
+            peak_left_bits: Atomic.[u32].new(0u32),
+            peak_right_bits: Atomic.[u32].new(0u32),
+            active_voices: Atomic.[u32].new(0u32),
+            active_stems: Atomic.[u32].new(0u32),
+            underruns: Atomic.[u64].new(0u64),
+            rendered_frames: Atomic.[u64].new(0u64),
+            voice_done_gen: move done,
+        })
+    }
+}
+
+@flat
+struct ControlVoiceSlot {
+    active: bool,
+    generation: u32,
+    priority: u8,
+    gain: f32,
+    start_seq: u64,
+}
+
+// Main/game-thread handle for clip registration, voice allocation, SPSC command dispatch, and telemetry.
+pub struct MixerControl {
+    spec: fmt.AudioSpec,
+    max_voices: usize,
+    cmd_prod: spsc.SpscProducer[cmd_mod.AudioCommand],
+    event_cons: spsc.SpscConsumer[cmd_mod.AudioEvent],
+    retire_cons: spsc.SpscConsumer[u32],
+    clip_bank: ArcBox[clip_mod.ClipBank],
+    clip_table: clip_mod.ClipTableControl,
+    telemetry: ArcBox[TelemetryShared],
+    voice_slots: Vec[ControlVoiceSlot],
+    next_start_seq: u64,
+}
+
+// Real-time audio thread mixer executing render_block with zero allocations, zero locks, and zero syscalls.
+pub struct MixerEngine {
+    spec: fmt.AudioSpec,
+    max_voices: usize,
+    smooth_ms: f32,
+    cmd_cons: spsc.SpscConsumer[cmd_mod.AudioCommand],
+    event_prod: spsc.SpscProducer[cmd_mod.AudioEvent],
+    retire_prod: spsc.SpscProducer[u32],
+    clip_bank: ArcBox[clip_mod.ClipBank],
+    telemetry: ArcBox[TelemetryShared],
+    voices: Vec[voice_mod.Voice],
+    buses: Vec[voice_mod.BusState],
+    stems: Vec[stem_mod.StemGroup],
+    bus_l: Vec[f32],
+    bus_r: Vec[f32],
+    listener: spatial.Listener,
+    master_gain: smooth.ParamSmoother,
+    limiter: lim_mod.MasterLimiter,
+    total_frames: u64,
+}
+
+// Creates a linked (MixerControl, MixerEngine) pair with all RT memory pre-allocated up front.
+pub fn create_mixer(cfg: MixerConfig) -> (MixerControl, MixerEngine) needs Alloc fails aerr.AudioError {
+    let spec = fmt.AudioSpec.new(cfg.spec.sample_rate, cfg.spec.channels, cfg.spec.buffer_frames)?
+    let max_v = if cfg.max_voices < 1usize {
+        1usize
+    } else if cfg.max_voices > voice_mod.MAX_VOICES {
+        voice_mod.MAX_VOICES
+    } else {
+        cfg.max_voices
+    }
+    let q_cap = if cfg.command_queue_cap < 64usize { 64usize } else { cfg.command_queue_cap }
+    let smooth_ms = if spatial.is_finite_f32(cfg.smooth_ms) and (cfg.smooth_ms >= 0.0f32) {
+        cfg.smooth_ms
+    } else {
+        0.0f32
+    }
+
+    let (cmd_p, cmd_c) = spsc.channel.[cmd_mod.AudioCommand](q_cap)
+    let (evt_p, evt_c) = spsc.channel.[cmd_mod.AudioEvent](q_cap)
+    let (ret_p, ret_c) = spsc.channel.[u32](clip_mod.MAX_CLIPS)
+
+    let bank = clip_mod.ClipBank.new(cfg.clip_pool_samples)
+    let bank_rt = ArcBox.clone(in bank)
+    let clip_ctl = clip_mod.ClipTableControl.new(cfg.clip_pool_samples)
+
+    let telem = TelemetryShared.new()
+    let telem_rt = ArcBox.clone(in telem)
+
+    var ctl_slots = Vec.[ControlVoiceSlot].with_capacity(max_v)
+    var rt_voices = Vec.[voice_mod.Voice].with_capacity(max_v)
+    for _ in 0usize..max_v {
+        Vec.push(inout ctl_slots, ControlVoiceSlot.{
+            active: false,
+            generation: 0u32,
+            priority: 0u8,
+            gain: 0.0f32,
+            start_seq: 0u64,
+        })
+        Vec.push(inout rt_voices, voice_mod.Voice.empty(spec.sample_rate, smooth_ms))
+    }
+
+    var buses = Vec.[voice_mod.BusState].with_capacity(voice_mod.MAX_BUSES)
+    for _ in 0usize..voice_mod.MAX_BUSES {
+        Vec.push(inout buses, voice_mod.BusState.new(spec.sample_rate, smooth_ms))
+    }
+
+    var stems = Vec.[stem_mod.StemGroup].with_capacity(stem_mod.MAX_STEM_GROUPS)
+    for _ in 0usize..stem_mod.MAX_STEM_GROUPS {
+        Vec.push(inout stems, stem_mod.StemGroup.empty(spec.sample_rate, smooth_ms))
+    }
+
+    let scratch_len = voice_mod.MAX_BUSES * RENDER_CHUNK_FRAMES
+    var bus_l = Vec.[f32].with_capacity(scratch_len)
+    var bus_r = Vec.[f32].with_capacity(scratch_len)
+    for _ in 0usize..scratch_len {
+        Vec.push(inout bus_l, 0.0f32)
+        Vec.push(inout bus_r, 0.0f32)
+    }
+
+    let ctrl = MixerControl.{
+        spec: spec,
+        max_voices: max_v,
+        cmd_prod: move cmd_p,
+        event_cons: move evt_c,
+        retire_cons: move ret_c,
+        clip_bank: move bank,
+        clip_table: move clip_ctl,
+        telemetry: move telem,
+        voice_slots: move ctl_slots,
+        next_start_seq: 1u64,
+    }
+    let eng = MixerEngine.{
+        spec: spec,
+        max_voices: max_v,
+        smooth_ms: smooth_ms,
+        cmd_cons: move cmd_c,
+        event_prod: move evt_p,
+        retire_prod: move ret_p,
+        clip_bank: move bank_rt,
+        telemetry: move telem_rt,
+        voices: move rt_voices,
+        buses: move buses,
+        stems: move stems,
+        bus_l: move bus_l,
+        bus_r: move bus_r,
+        listener: spatial.Listener.default(),
+        master_gain: smooth.ParamSmoother.new_exp(1.0f32, smooth_ms, spec.sample_rate),
+        limiter: lim_mod.MasterLimiter.new(cfg.limiter_mode, spec.sample_rate),
+        total_frames: 0u64,
+    }
+    (move ctrl, move eng)
+}
+
+impl MixerControl {
+    // Returns the stream AudioSpec of this mixer.
+    pub fn spec(in ctrl: MixerControl) -> fmt.AudioSpec {
+        ctrl.spec
+    }
+
+    // Pushes one AudioCommand onto the wait-free SPSC ring, failing with CommandQueueFull when full.
+    fn push_cmd(inout ctrl: MixerControl, cmd: cmd_mod.AudioCommand) fails aerr.AudioError {
+        if !spsc.SpscProducer.try_push(inout ctrl.cmd_prod, cmd) {
+            fail aerr.AudioError.CommandQueueFull
+        }
+    }
+
+    // Reclaims any clip slots retired by the real-time thread via the lock-free retirement ring.
+    pub fn reclaim_retired_clips(inout ctrl: MixerControl) -> usize needs Alloc {
+        var count: usize = 0usize
+        let bank_ref = ArcBox.clone(in ctrl.clip_bank)
+        loop {
+            match spsc.SpscConsumer.try_pop(inout ctrl.retire_cons) {
+                .Some(slot_idx) => {
+                    if clip_mod.ClipTableControl.finish_retire(inout ctrl.clip_table, in bank_ref, slot_idx) {
+                        count = count + 1usize
+                    }
+                }
+                .None => { break }
+            }
+        }
+        count
+    }
+
+    // Registers an immutable AudioClip into the lock-free ClipBank and returns its generational ClipId.
+    pub fn register_clip(
+        inout ctrl: MixerControl,
+        in clip: clip_mod.AudioClip,
+    ) -> clip_mod.ClipId needs Alloc fails aerr.AudioError {
+        let _ = MixerControl.reclaim_retired_clips(inout ctrl)
+        let bank_ref = ArcBox.clone(in ctrl.clip_bank)
+        clip_mod.ClipTableControl.register(inout ctrl.clip_table, in bank_ref, in clip)?
+    }
+
+    // Schedules a registered clip for lock-free retirement on the real-time thread.
+    pub fn unregister_clip(inout ctrl: MixerControl, id: clip_mod.ClipId) fails aerr.AudioError {
+        clip_mod.ClipTableControl.begin_retire(inout ctrl.clip_table, id)?
+        if !spsc.SpscProducer.try_push(inout ctrl.cmd_prod, cmd_mod.AudioCommand.retire_clip(id)) {
+            clip_mod.ClipTableControl.cancel_retire(inout ctrl.clip_table, id)
+            fail aerr.AudioError.CommandQueueFull
+        }
+    }
+
+    // Returns the number of active clips currently loaded in the ClipBank.
+    pub fn active_clip_count(in ctrl: MixerControl) -> usize {
+        clip_mod.ClipTableControl.active_count(in ctrl.clip_table)
+    }
+
+    // Returns the number of clips waiting for real-time retirement confirmation.
+    pub fn retiring_clip_count(in ctrl: MixerControl) -> usize {
+        clip_mod.ClipTableControl.retiring_count(in ctrl.clip_table)
+    }
+
+    // Refreshes local voice slot active flags against the real-time thread's completion generations.
+    fn sync_finished_voices(inout ctrl: MixerControl) {
+        let max_v = ctrl.max_voices
+        for i in 0usize..max_v {
+            if ctrl.voice_slots[i].active {
+                let done_gen = ArcBox.with_ref(in ctrl.telemetry, |in t| -> u32 {
+                    Atomic.load(t.voice_done_gen[i], .acquire)
+                })
+                if done_gen == ctrl.voice_slots[i].generation {
+                    ctrl.voice_slots[i].active = false
+                }
+            }
+        }
+    }
+
+    // Starts a voice using priority-based voice stealing when the pool is full.
+    pub fn play(
+        inout ctrl: MixerControl,
+        params: voice_mod.PlayParams,
+    ) -> voice_mod.VoiceId fails aerr.AudioError {
+        if !clip_mod.ClipTableControl.is_active(in ctrl.clip_table, params.clip) {
+            fail aerr.AudioError.InvalidClipId
+        }
+        if usize.from(params.bus) >= voice_mod.MAX_BUSES {
+            fail aerr.AudioError.InvalidBusId(params.bus)
+        }
+        MixerControl.sync_finished_voices(inout ctrl)
+
+        let max_v = ctrl.max_voices
+        var chosen: usize = max_v
+        for i in 0usize..max_v {
+            if !ctrl.voice_slots[i].active {
+                chosen = i
+                break
+            }
+        }
+
+        // Pool full: steal lowest-priority voice (tie-breaking by quietest gain, then oldest start_seq).
+        if chosen >= max_v {
+            var best_idx: usize = max_v
+            var best_prio: u8 = 255u8
+            var best_gain: f32 = 1.0e30f32
+            var best_seq: u64 = u64.MAX
+            for i in 0usize..max_v {
+                let s = ctrl.voice_slots[i]
+                if s.priority <= params.priority {
+                    let is_better = if best_idx >= max_v {
+                        true
+                    } else if s.priority < best_prio {
+                        true
+                    } else if (s.priority == best_prio) and (s.gain < best_gain) {
+                        true
+                    } else if (s.priority == best_prio) and (s.gain == best_gain) and (s.start_seq < best_seq) {
+                        true
+                    } else {
+                        false
+                    }
+                    if is_better {
+                        best_idx = i
+                        best_prio = s.priority
+                        best_gain = s.gain
+                        best_seq = s.start_seq
+                    }
+                }
+            }
+            if best_idx >= max_v {
+                fail aerr.AudioError.VoicePoolExhausted
+            }
+            chosen = best_idx
+        }
+
+        var next_gen = ctrl.voice_slots[chosen].generation +% 1u32
+        if next_gen == 0u32 {
+            next_gen = 1u32
+        }
+        var flags: u32 = 0u32
+        if params.looping {
+            flags = flags | cmd_mod.FLAG_LOOP
+        }
+        match params.quality {
+            .Hermite => {
+                flags = flags | cmd_mod.FLAG_HERMITE
+            }
+            .Linear => {},
+        }
+        if params.spatial {
+            flags = flags | cmd_mod.FLAG_SPATIAL
+        }
+
+        let safe_gain = clamp_non_neg(params.gain)
+        let cmd = cmd_mod.AudioCommand.play_voice(
+            u32.trunc(chosen),
+            next_gen,
+            params.clip,
+            params.bus,
+            params.priority,
+            flags,
+            safe_gain,
+            params.pan,
+            params.pitch,
+            params.pos.x,
+            params.pos.y,
+            params.pos.z,
+            params.vel.x,
+            params.vel.y,
+            params.vel.z,
+        )
+        MixerControl.push_cmd(inout ctrl, cmd)?
+
+        ctrl.voice_slots[chosen] = ControlVoiceSlot.{
+            active: true,
+            generation: next_gen,
+            priority: params.priority,
+            gain: safe_gain,
+            start_seq: ctrl.next_start_seq,
+        }
+        ctrl.next_start_seq = ctrl.next_start_seq +% 1u64
+        voice_mod.VoiceId.{ index: u32.trunc(chosen), generation: next_gen }
+    }
+
+    pub fn stop_voice(inout ctrl: MixerControl, id: voice_mod.VoiceId) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.stop_voice(id.index, id.generation))?
+        let idx = usize.from(id.index)
+        if ctrl.voice_slots[idx].generation == id.generation {
+            ctrl.voice_slots[idx].active = false
+        }
+    }
+
+    pub fn stop_all(inout ctrl: MixerControl) fails aerr.AudioError {
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.stop_all())?
+        for i in 0usize..ctrl.max_voices {
+            ctrl.voice_slots[i].active = false
+        }
+    }
+
+    pub fn pause_voice(inout ctrl: MixerControl, id: voice_mod.VoiceId) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.pause_voice(id.index, id.generation))?
+    }
+
+    pub fn resume_voice(inout ctrl: MixerControl, id: voice_mod.VoiceId) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.resume_voice(id.index, id.generation))?
+    }
+
+    pub fn set_voice_gain(inout ctrl: MixerControl, id: voice_mod.VoiceId, gain: f32) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        let safe_gain = clamp_non_neg(gain)
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_voice_gain(id.index, id.generation, safe_gain))?
+        let idx = usize.from(id.index)
+        if ctrl.voice_slots[idx].generation == id.generation {
+            ctrl.voice_slots[idx].gain = safe_gain
+        }
+    }
+
+    pub fn set_voice_pan(inout ctrl: MixerControl, id: voice_mod.VoiceId, pan: f32) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_voice_pan(id.index, id.generation, pan))?
+    }
+
+    pub fn set_voice_pitch(inout ctrl: MixerControl, id: voice_mod.VoiceId, pitch: f32) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_voice_pitch(id.index, id.generation, pitch))?
+    }
+
+    pub fn set_voice_loop(inout ctrl: MixerControl, id: voice_mod.VoiceId, looping: bool) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_voice_loop(id.index, id.generation, looping))?
+    }
+
+    pub fn set_voice_spatial(
+        inout ctrl: MixerControl,
+        id: voice_mod.VoiceId,
+        enabled: bool,
+        pos: spatial.Vec3,
+        vel: spatial.Vec3,
+        cfg: spatial.SpatialConfig,
+    ) fails aerr.AudioError {
+        if (!voice_mod.VoiceId.is_valid(id)) or (usize.from(id.index) >= ctrl.max_voices) {
+            fail aerr.AudioError.InvalidVoiceId
+        }
+        let cmd = cmd_mod.AudioCommand.set_voice_spatial(
+            id.index,
+            id.generation,
+            enabled,
+            pos.x,
+            pos.y,
+            pos.z,
+            vel.x,
+            vel.y,
+            vel.z,
+            spatial.RolloffModel.to_u32(cfg.model),
+            cfg.ref_distance,
+            cfg.max_distance,
+            cfg.rolloff_factor,
+            cfg.doppler_factor,
+            cfg.speed_of_sound,
+        )
+        MixerControl.push_cmd(inout ctrl, cmd)?
+    }
+
+    pub fn set_bus_gain(inout ctrl: MixerControl, bus: u8, gain: f32) fails aerr.AudioError {
+        if usize.from(bus) >= voice_mod.MAX_BUSES {
+            fail aerr.AudioError.InvalidBusId(bus)
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_bus_gain(bus, gain))?
+    }
+
+    pub fn set_bus_mute(inout ctrl: MixerControl, bus: u8, muted: bool) fails aerr.AudioError {
+        if usize.from(bus) >= voice_mod.MAX_BUSES {
+            fail aerr.AudioError.InvalidBusId(bus)
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_bus_mute(bus, muted))?
+    }
+
+    pub fn set_listener(inout ctrl: MixerControl, listener: spatial.Listener) fails aerr.AudioError {
+        let cmd = cmd_mod.AudioCommand.set_listener(
+            listener.pos.x,
+            listener.pos.y,
+            listener.pos.z,
+            listener.vel.x,
+            listener.vel.y,
+            listener.vel.z,
+            listener.forward.x,
+            listener.forward.y,
+            listener.forward.z,
+            listener.right.x,
+            listener.right.y,
+            listener.right.z,
+        )
+        MixerControl.push_cmd(inout ctrl, cmd)?
+    }
+
+    // Configures and starts a phase-locked multi-layer stem group in one FIFO command batch.
+    pub fn start_stem_group(
+        inout ctrl: MixerControl,
+        group_index: u8,
+        bus: u8,
+        clips: view [clip_mod.ClipId],
+        initial_gains: view [f32],
+        pitch: f32,
+        master_gain: f32,
+        looping: bool,
+        quality: resamp.ResampleQuality,
+    ) fails aerr.AudioError {
+        if usize.from(group_index) >= stem_mod.MAX_STEM_GROUPS {
+            fail aerr.AudioError.InvalidStemIndex(group_index)
+        }
+        if usize.from(bus) >= voice_mod.MAX_BUSES {
+            fail aerr.AudioError.InvalidBusId(bus)
+        }
+        let n = Slice.len(clips)
+        if (n == 0usize) or (n > stem_mod.MAX_STEM_LAYERS) or (Slice.len(initial_gains) < n) {
+            fail aerr.AudioError.InvalidStemIndex(u8.trunc(n))
+        }
+        for i in 0usize..n {
+            if !clip_mod.ClipTableControl.is_active(in ctrl.clip_table, clips[i]) {
+                fail aerr.AudioError.InvalidClipId
+            }
+        }
+        if spsc.SpscProducer.free_space(in ctrl.cmd_prod) < (n + 1usize) {
+            fail aerr.AudioError.CommandQueueFull
+        }
+        for i in 0usize..n {
+            MixerControl.push_cmd(
+                inout ctrl,
+                cmd_mod.AudioCommand.configure_stem_layer(group_index, u8.trunc(i), clips[i], initial_gains[i]),
+            )?
+        }
+        var flags: u32 = 0u32
+        if looping {
+            flags = flags | cmd_mod.FLAG_LOOP
+        }
+        match quality {
+            .Hermite => {
+                flags = flags | cmd_mod.FLAG_HERMITE
+            }
+            .Linear => {},
+        }
+        MixerControl.push_cmd(
+            inout ctrl,
+            cmd_mod.AudioCommand.start_stem_group(group_index, u8.trunc(n), bus, flags, pitch, master_gain),
+        )?
+    }
+
+    pub fn stop_stem_group(inout ctrl: MixerControl, group_index: u8) fails aerr.AudioError {
+        if usize.from(group_index) >= stem_mod.MAX_STEM_GROUPS {
+            fail aerr.AudioError.InvalidStemIndex(group_index)
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.stop_stem_group(group_index))?
+    }
+
+    pub fn set_stem_layer_gain(
+        inout ctrl: MixerControl,
+        group_index: u8,
+        layer_index: u8,
+        gain: f32,
+    ) fails aerr.AudioError {
+        if (usize.from(group_index) >= stem_mod.MAX_STEM_GROUPS) or (usize.from(layer_index) >= stem_mod.MAX_STEM_LAYERS) {
+            fail aerr.AudioError.InvalidStemIndex(layer_index)
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_stem_layer_gain(group_index, layer_index, gain))?
+    }
+
+    pub fn set_stem_group_pitch(
+        inout ctrl: MixerControl,
+        group_index: u8,
+        pitch: f32,
+    ) fails aerr.AudioError {
+        if usize.from(group_index) >= stem_mod.MAX_STEM_GROUPS {
+            fail aerr.AudioError.InvalidStemIndex(group_index)
+        }
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_stem_group_pitch(group_index, pitch))?
+    }
+
+    pub fn set_master_gain(inout ctrl: MixerControl, gain: f32) fails aerr.AudioError {
+        MixerControl.push_cmd(inout ctrl, cmd_mod.AudioCommand.set_master_gain(gain))?
+    }
+
+    // Pops the next real-time AudioEvent without blocking.
+    pub fn poll_event(inout ctrl: MixerControl) -> Option[cmd_mod.AudioEvent] {
+        spsc.SpscConsumer.try_pop(inout ctrl.event_cons)
+    }
+
+    // Reads a lock-free snapshot of real-time mixer telemetry.
+    pub fn telemetry(in ctrl: MixerControl) -> cmd_mod.AudioTelemetry {
+        ArcBox.with_ref(in ctrl.telemetry, |in t| -> cmd_mod.AudioTelemetry {
+            cmd_mod.AudioTelemetry.{
+                peak_left: bitcast.[f32](Atomic.load(t.peak_left_bits, .relaxed)),
+                peak_right: bitcast.[f32](Atomic.load(t.peak_right_bits, .relaxed)),
+                active_voices: Atomic.load(t.active_voices, .relaxed),
+                active_stems: Atomic.load(t.active_stems, .relaxed),
+                underruns: Atomic.load(t.underruns, .relaxed),
+                rendered_frames: Atomic.load(t.rendered_frames, .relaxed),
+            }
+        })
+    }
+}
+
+@no_drop_alloc
+fn abs_f32(x: f32) -> f32 {
+    bitcast.[f32](bitcast.[u32](x) & 0x7FFF_FFFFu32)
+}
+
+@no_drop_alloc
+fn clamp_non_neg(x: f32) -> f32 {
+    if !spatial.is_finite_f32(x) {
+        return 0.0f32
+    }
+    if x < 0.0f32 { 0.0f32 } else { x }
+}
+
+@no_drop_alloc
+fn sanitize_pitch(p: f32) -> f32 {
+    if !spatial.is_finite_f32(p) {
+        return 1.0f32
+    }
+    if p < 0.01f32 {
+        return 0.01f32
+    }
+    if p > 16.0f32 {
+        return 16.0f32
+    }
+    p
+}
+
+@no_drop_alloc
+fn finite_gain(g: f32) -> f32 {
+    if spatial.is_finite_f32(g) { g } else { 0.0f32 }
+}
+
+impl MixerEngine {
+    // Returns the AudioSpec configured for this engine.
+    @no_drop_alloc
+    pub fn spec(in engine: MixerEngine) -> fmt.AudioSpec {
+        engine.spec
+    }
+
+    // Records an XRUN / underrun from a real-time backend callback without allocating.
+    @no_drop_alloc
+    pub fn record_underrun(in engine: MixerEngine) {
+        ArcBox.with_ref(in engine.telemetry, |in t| {
+            let _ = Atomic.fetch_add(t.underruns, 1u64, .relaxed)
+        })
+    }
+
+    // Marks voice slot i complete for generation gen so MixerControl can reuse the slot safely.
+    @no_drop_alloc
+    fn publish_voice_done(in telem: ArcBox[TelemetryShared], idx: usize, gen: u32) {
+        ArcBox.with_ref(in telem, |in t| {
+            Atomic.store(t.voice_done_gen[idx], gen, .release)
+        })
+    }
+
+    // Applies one lock-free AudioCommand on the real-time thread without allocating or blocking.
+    @no_drop_alloc
+    fn apply_command(inout engine: MixerEngine, cmd: cmd_mod.AudioCommand) {
+        if cmd.op == cmd_mod.CMD_PLAY_VOICE {
+            let idx = usize.from(cmd.w0)
+            if idx >= engine.max_voices {
+                return
+            }
+            if engine.voices[idx].active {
+                let old_gen = engine.voices[idx].generation
+                let _ = spsc.SpscProducer.try_push(
+                    inout engine.event_prod,
+                    cmd_mod.AudioEvent.voice_stolen(cmd.w0, old_gen, engine.total_frames),
+                )
+            }
+            let bus = u8.trunc(cmd.w4 & 0xFFu32)
+            let prio = u8.trunc((cmd.w4 >> 8u32) & 0xFFu32)
+            let flags = cmd.w4 >> 16u32
+            let safe_bus = if usize.from(bus) < voice_mod.MAX_BUSES { bus } else { voice_mod.BUS_SFX }
+            let quality = if (flags & cmd_mod.FLAG_HERMITE) != 0u32 {
+                resamp.ResampleQuality.Hermite
+            } else {
+                resamp.ResampleQuality.Linear
+            }
+            var v = voice_mod.Voice.empty(engine.spec.sample_rate, engine.smooth_ms)
+            v.active = true
+            v.paused = false
+            v.generation = cmd.w1
+            v.clip = clip_mod.ClipId.{ index: cmd.w2, generation: cmd.w3 }
+            v.bus = safe_bus
+            v.priority = prio
+            v.looping = (flags & cmd_mod.FLAG_LOOP) != 0u32
+            v.quality = quality
+            v.spatial = (flags & cmd_mod.FLAG_SPATIAL) != 0u32
+            v.cursor = resamp.ResampleCursor.zero()
+            smooth.ParamSmoother.reset(inout v.gain_smooth, clamp_non_neg(cmd_mod.word_to_f32(cmd.w5)))
+            smooth.ParamSmoother.reset(inout v.pan_smooth, fmt.clamp_sample(cmd_mod.word_to_f32(cmd.w6)))
+            let p_init = sanitize_pitch(cmd_mod.word_to_f32(cmd.w7))
+            smooth.ParamSmoother.reset(inout v.pitch_smooth, p_init)
+            v.pos = spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w8), cmd_mod.word_to_f32(cmd.w9), cmd_mod.word_to_f32(cmd.w10))
+            v.vel = spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w11), cmd_mod.word_to_f32(cmd.w12), cmd_mod.word_to_f32(cmd.w13))
+            engine.voices[idx] = v
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_STOP_VOICE {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                engine.voices[idx].active = false
+                MixerEngine.publish_voice_done(in engine.telemetry, idx, cmd.w1)
+                let _ = spsc.SpscProducer.try_push(
+                    inout engine.event_prod,
+                    cmd_mod.AudioEvent.voice_finished(cmd.w0, cmd.w1, engine.total_frames),
+                )
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_STOP_ALL {
+            for i in 0usize..engine.max_voices {
+                if engine.voices[i].active {
+                    let g = engine.voices[i].generation
+                    engine.voices[i].active = false
+                    MixerEngine.publish_voice_done(in engine.telemetry, i, g)
+                    let _ = spsc.SpscProducer.try_push(
+                        inout engine.event_prod,
+                        cmd_mod.AudioEvent.voice_finished(u32.trunc(i), g, engine.total_frames),
+                    )
+                }
+            }
+            for s in 0usize..stem_mod.MAX_STEM_GROUPS {
+                engine.stems[s].active = false
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_PAUSE_VOICE {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                engine.voices[idx].paused = true
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_RESUME_VOICE {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                engine.voices[idx].paused = false
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_VOICE_GAIN {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                smooth.ParamSmoother.set_target(inout engine.voices[idx].gain_smooth, clamp_non_neg(cmd_mod.word_to_f32(cmd.w2)))
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_VOICE_PAN {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                smooth.ParamSmoother.set_target(inout engine.voices[idx].pan_smooth, fmt.clamp_sample(cmd_mod.word_to_f32(cmd.w2)))
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_VOICE_PITCH {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                let p = cmd_mod.word_to_f32(cmd.w2)
+                if spatial.is_finite_f32(p) and (p > 0.0f32) {
+                    smooth.ParamSmoother.set_target(inout engine.voices[idx].pitch_smooth, sanitize_pitch(p))
+                }
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_VOICE_LOOP {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                engine.voices[idx].looping = cmd.w2 != 0u32
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_VOICE_SPATIAL {
+            let idx = usize.from(cmd.w0)
+            if (idx < engine.max_voices) and engine.voices[idx].active and (engine.voices[idx].generation == cmd.w1) {
+                engine.voices[idx].spatial = cmd.w2 != 0u32
+                engine.voices[idx].pos = spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w3), cmd_mod.word_to_f32(cmd.w4), cmd_mod.word_to_f32(cmd.w5))
+                engine.voices[idx].vel = spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w6), cmd_mod.word_to_f32(cmd.w7), cmd_mod.word_to_f32(cmd.w8))
+                let sos_raw = cmd_mod.word_to_f32(cmd.w14)
+                let sos = if spatial.is_finite_f32(sos_raw) and (sos_raw > 1.0f32) { sos_raw } else { 343.0f32 }
+                engine.voices[idx].spatial_cfg = spatial.SpatialConfig.{
+                    model: spatial.RolloffModel.from_u32(cmd.w9),
+                    ref_distance: cmd_mod.word_to_f32(cmd.w10),
+                    max_distance: cmd_mod.word_to_f32(cmd.w11),
+                    rolloff_factor: cmd_mod.word_to_f32(cmd.w12),
+                    speed_of_sound: sos,
+                    doppler_factor: cmd_mod.word_to_f32(cmd.w13),
+                }
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_BUS_GAIN {
+            let bus = usize.from(cmd.w0)
+            if bus < voice_mod.MAX_BUSES {
+                smooth.ParamSmoother.set_target(inout engine.buses[bus].gain_smooth, clamp_non_neg(cmd_mod.word_to_f32(cmd.w1)))
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_BUS_MUTE {
+            let bus = usize.from(cmd.w0)
+            if bus < voice_mod.MAX_BUSES {
+                engine.buses[bus].muted = cmd.w1 != 0u32
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_LISTENER {
+            engine.listener = spatial.Listener.{
+                pos: spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w0), cmd_mod.word_to_f32(cmd.w1), cmd_mod.word_to_f32(cmd.w2)),
+                vel: spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w3), cmd_mod.word_to_f32(cmd.w4), cmd_mod.word_to_f32(cmd.w5)),
+                forward: spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w6), cmd_mod.word_to_f32(cmd.w7), cmd_mod.word_to_f32(cmd.w8)),
+                right: spatial.Vec3.new(cmd_mod.word_to_f32(cmd.w9), cmd_mod.word_to_f32(cmd.w10), cmd_mod.word_to_f32(cmd.w11)),
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_CONFIG_STEM_LAYER {
+            let g_idx = usize.from(cmd.w0)
+            let l_idx = usize.from(cmd.w1)
+            if (g_idx < stem_mod.MAX_STEM_GROUPS) and (l_idx < stem_mod.MAX_STEM_LAYERS) {
+                var grp = engine.stems[g_idx]
+                stem_mod.StemGroup.configure_layer(
+                    inout grp,
+                    l_idx,
+                    clip_mod.ClipId.{ index: cmd.w2, generation: cmd.w3 },
+                    clamp_non_neg(cmd_mod.word_to_f32(cmd.w4)),
+                )
+                engine.stems[g_idx] = grp
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_START_STEM_GROUP {
+            let g_idx = usize.from(cmd.w0)
+            if g_idx < stem_mod.MAX_STEM_GROUPS {
+                var grp = engine.stems[g_idx]
+                let bus = if usize.from(cmd.w2) < voice_mod.MAX_BUSES { u8.trunc(cmd.w2) } else { voice_mod.BUS_MUSIC }
+                grp.active = true
+                grp.layer_count = u8.trunc(cmd.w1)
+                grp.bus = bus
+                grp.looping = (cmd.w3 & cmd_mod.FLAG_LOOP) != 0u32
+                grp.quality = if (cmd.w3 & cmd_mod.FLAG_HERMITE) != 0u32 {
+                    resamp.ResampleQuality.Hermite
+                } else {
+                    resamp.ResampleQuality.Linear
+                }
+                grp.cursor = resamp.ResampleCursor.zero()
+                let p = sanitize_pitch(cmd_mod.word_to_f32(cmd.w4))
+                smooth.ParamSmoother.reset(inout grp.pitch_smooth, p)
+                smooth.ParamSmoother.reset(inout grp.master_gain_smooth, clamp_non_neg(cmd_mod.word_to_f32(cmd.w5)))
+                engine.stems[g_idx] = grp
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_STOP_STEM_GROUP {
+            let g_idx = usize.from(cmd.w0)
+            if g_idx < stem_mod.MAX_STEM_GROUPS {
+                engine.stems[g_idx].active = false
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_STEM_LAYER_GAIN {
+            let g_idx = usize.from(cmd.w0)
+            let l_idx = usize.from(cmd.w1)
+            if (g_idx < stem_mod.MAX_STEM_GROUPS) and (l_idx < stem_mod.MAX_STEM_LAYERS) {
+                var grp = engine.stems[g_idx]
+                stem_mod.StemGroup.set_layer_gain(inout grp, l_idx, cmd_mod.word_to_f32(cmd.w2))
+                engine.stems[g_idx] = grp
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_STEM_GROUP_PITCH {
+            let g_idx = usize.from(cmd.w0)
+            if g_idx < stem_mod.MAX_STEM_GROUPS {
+                let p = cmd_mod.word_to_f32(cmd.w1)
+                if spatial.is_finite_f32(p) and (p > 0.0f32) {
+                    smooth.ParamSmoother.set_target(inout engine.stems[g_idx].pitch_smooth, sanitize_pitch(p))
+                }
+            }
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_SET_MASTER_GAIN {
+            smooth.ParamSmoother.set_target(inout engine.master_gain, clamp_non_neg(cmd_mod.word_to_f32(cmd.w0)))
+            return
+        }
+
+        if cmd.op == cmd_mod.CMD_RETIRE_CLIP {
+            let retired = clip_mod.ClipId.{ index: cmd.w0, generation: cmd.w1 }
+            for i in 0usize..engine.max_voices {
+                if engine.voices[i].active and clip_mod.ClipId.eq(engine.voices[i].clip, retired) {
+                    let g = engine.voices[i].generation
+                    engine.voices[i].active = false
+                    MixerEngine.publish_voice_done(in engine.telemetry, i, g)
+                    let _ = spsc.SpscProducer.try_push(
+                        inout engine.event_prod,
+                        cmd_mod.AudioEvent.voice_finished(u32.trunc(i), g, engine.total_frames),
+                    )
+                }
+            }
+            for s in 0usize..stem_mod.MAX_STEM_GROUPS {
+                var grp = engine.stems[s]
+                stem_mod.StemGroup.on_clip_retired(inout grp, retired)
+                engine.stems[s] = grp
+            }
+            // Clear the ClipBank slot generation on the RT thread before returning the slot to control.
+            ArcBox.with_ref(in engine.clip_bank, |in bank| {
+                clip_mod.ClipBank.retire_slot_rt(in bank, usize.from(cmd.w0), cmd.w1)
+            })
+            let _ = spsc.SpscProducer.try_push(inout engine.retire_prod, cmd.w0)
+            let _ = spsc.SpscProducer.try_push(
+                inout engine.event_prod,
+                cmd_mod.AudioEvent.clip_retired(cmd.w0, cmd.w1, engine.total_frames),
+            )
+            return
+        }
+    }
+
+    // Renders a sub-chunk of chunk_frames (<= RENDER_CHUNK_FRAMES) into out_interleaved starting at frame_offset.
+    @no_drop_alloc
+    fn render_chunk(
+        inout engine: MixerEngine,
+        inout out_interleaved: view mut [f32],
+        frame_offset: usize,
+        chunk_frames: usize,
+        inout block_peak_l: f32,
+        inout block_peak_r: f32,
+    ) -> (u32, u32) {
+        var bus_used: [bool; 8] = [false, false, false, false, false, false, false, false]
+        var active_voice_count: u32 = 0u32
+        var active_stem_count: u32 = 0u32
+        let dst_rate_f64 = f64.from(engine.spec.sample_rate)
+        let listener = engine.listener
+        let max_v = engine.max_voices
+
+        // Mix active voices and phase-locked stem groups inside one ClipBank borrow.
+        let _ = ArcBox.with_ref(in engine.clip_bank, |in bank| -> u32 {
+            // 1. Render all active voices.
+            for vi in 0usize..max_v {
+                if !engine.voices[vi].active {
+                    continue
+                }
+                if engine.voices[vi].paused {
+                    active_voice_count = active_voice_count + 1u32
+                    continue
+                }
+                let meta_opt = clip_mod.ClipBank.read_meta(in bank, engine.voices[vi].clip)
+                let meta = match meta_opt {
+                    .Some(m) => m,
+                    .None => {
+                        let g = engine.voices[vi].generation
+                        engine.voices[vi].active = false
+                        MixerEngine.publish_voice_done(in engine.telemetry, vi, g)
+                        let _ = spsc.SpscProducer.try_push(
+                            inout engine.event_prod,
+                            cmd_mod.AudioEvent.voice_finished(u32.trunc(vi), g, engine.total_frames),
+                        )
+                        continue
+                    }
+                }
+                active_voice_count = active_voice_count + 1u32
+
+                let bus_idx = usize.from(engine.voices[vi].bus)
+                let bus_off = bus_idx * RENDER_CHUNK_FRAMES
+                if !bus_used[bus_idx] {
+                    bus_used[bus_idx] = true
+                    for f in 0usize..chunk_frames {
+                        engine.bus_l[bus_off + f] = 0.0f32
+                        engine.bus_r[bus_off + f] = 0.0f32
+                    }
+                }
+
+                var v = engine.voices[vi]
+                let rate_ratio = f64.from(meta.sample_rate) / dst_rate_f64
+                var spatial_gain_l: f32 = 1.0f32
+                var spatial_gain_r: f32 = 1.0f32
+                var doppler: f64 = 1.0
+                if v.spatial {
+                    let sr = spatial.spatialize(listener, v.pos, v.vel, v.spatial_cfg)
+                    spatial_gain_l = sr.gain_left
+                    spatial_gain_r = sr.gain_right
+                    doppler = f64.from(sr.doppler_pitch)
+                }
+
+                let steady = smooth.ParamSmoother.is_settled(in v.gain_smooth) and
+                    smooth.ParamSmoother.is_settled(in v.pan_smooth) and
+                    smooth.ParamSmoother.is_settled(in v.pitch_smooth)
+
+                if steady {
+                    let g = smooth.ParamSmoother.value(in v.gain_smooth)
+                    let gl_raw: f32 = if v.spatial {
+                        g * spatial_gain_l
+                    } else {
+                        let sg = spatial.equal_power_pan(smooth.ParamSmoother.value(in v.pan_smooth))
+                        g * sg.left
+                    }
+                    let gr_raw: f32 = if v.spatial {
+                        g * spatial_gain_r
+                    } else {
+                        let sg = spatial.equal_power_pan(smooth.ParamSmoother.value(in v.pan_smooth))
+                        g * sg.right
+                    }
+                    let gl = finite_gain(gl_raw)
+                    let gr = finite_gain(gr_raw)
+                    let step = resamp.ResampleCursor.ratio_to_step_q32(
+                        rate_ratio * f64.from(smooth.ParamSmoother.value(in v.pitch_smooth)) * doppler,
+                    )
+                    let v_looping = v.looping
+                    for f in 0usize..chunk_frames {
+                        let (sl, sr_samp) = resamp.sample_bank_stereo(in bank, meta, v.cursor, v_looping, v.quality)
+                        engine.bus_l[bus_off + f] = engine.bus_l[bus_off + f] + (sl * gl)
+                        engine.bus_r[bus_off + f] = engine.bus_r[bus_off + f] + (sr_samp * gr)
+                        v.age_frames = v.age_frames + 1u64
+                        let finished = resamp.ResampleCursor.advance(
+                            inout v.cursor,
+                            step,
+                            meta.frame_count,
+                            v_looping,
+                            meta.loop_start,
+                            meta.loop_end,
+                        )
+                        if finished {
+                            v.active = false
+                            MixerEngine.publish_voice_done(in engine.telemetry, vi, v.generation)
+                            let _ = spsc.SpscProducer.try_push(
+                                inout engine.event_prod,
+                                cmd_mod.AudioEvent.voice_finished(u32.trunc(vi), v.generation, engine.total_frames + u64.from(f)),
+                            )
+                            break
+                        }
+                    }
+                } else {
+                    let v_looping = v.looping
+                    for f in 0usize..chunk_frames {
+                        let g = smooth.ParamSmoother.next(inout v.gain_smooth)
+                        let pan = smooth.ParamSmoother.next(inout v.pan_smooth)
+                        let pitch = smooth.ParamSmoother.next(inout v.pitch_smooth)
+                        let gl_raw: f32 = if v.spatial {
+                            g * spatial_gain_l
+                        } else {
+                            let sg = spatial.equal_power_pan(pan)
+                            g * sg.left
+                        }
+                        let gr_raw: f32 = if v.spatial {
+                            g * spatial_gain_r
+                        } else {
+                            let sg = spatial.equal_power_pan(pan)
+                            g * sg.right
+                        }
+                        let gl = finite_gain(gl_raw)
+                        let gr = finite_gain(gr_raw)
+                        let step = resamp.ResampleCursor.ratio_to_step_q32(rate_ratio * f64.from(pitch) * doppler)
+                        let (sl, sr_samp) = resamp.sample_bank_stereo(in bank, meta, v.cursor, v_looping, v.quality)
+                        engine.bus_l[bus_off + f] = engine.bus_l[bus_off + f] + (sl * gl)
+                        engine.bus_r[bus_off + f] = engine.bus_r[bus_off + f] + (sr_samp * gr)
+                        v.age_frames = v.age_frames + 1u64
+                        let finished = resamp.ResampleCursor.advance(
+                            inout v.cursor,
+                            step,
+                            meta.frame_count,
+                            v_looping,
+                            meta.loop_start,
+                            meta.loop_end,
+                        )
+                        if finished {
+                            v.active = false
+                            MixerEngine.publish_voice_done(in engine.telemetry, vi, v.generation)
+                            let _ = spsc.SpscProducer.try_push(
+                                inout engine.event_prod,
+                                cmd_mod.AudioEvent.voice_finished(u32.trunc(vi), v.generation, engine.total_frames + u64.from(f)),
+                            )
+                            break
+                        }
+                    }
+                }
+                engine.voices[vi] = v
+            }
+
+            // 2. Render all active phase-locked stem groups on one shared clock per group.
+            for gi in 0usize..stem_mod.MAX_STEM_GROUPS {
+                if !engine.stems[gi].active {
+                    continue
+                }
+                var grp = engine.stems[gi]
+                let n_layers = usize.from(grp.layer_count)
+                if (n_layers == 0usize) or (n_layers > stem_mod.MAX_STEM_LAYERS) {
+                    grp.active = false
+                    engine.stems[gi] = grp
+                    continue
+                }
+
+                // Resolve all configured stem clip metadata once for this chunk.
+                let empty_meta = clip_mod.ClipMeta.{
+                    generation: 0u32,
+                    offset: 0u32,
+                    frame_count: 0u32,
+                    sample_rate: engine.spec.sample_rate,
+                    channels: 2u16,
+                    loop_start: 0u32,
+                    loop_end: 0u32,
+                }
+                var metas: [clip_mod.ClipMeta; 8] = [
+                    empty_meta, empty_meta, empty_meta, empty_meta,
+                    empty_meta, empty_meta, empty_meta, empty_meta,
+                ]
+                var valid_mask: [bool; 8] = [false, false, false, false, false, false, false, false]
+                var ref_frames: u32 = 0u32
+                var ref_rate: u32 = engine.spec.sample_rate
+                var ref_loop_start: u32 = 0u32
+                var ref_loop_end: u32 = 0u32
+                var has_ref = false
+                for li in 0usize..n_layers {
+                    if grp.layers[li].configured {
+                        match clip_mod.ClipBank.read_meta(in bank, grp.layers[li].clip) {
+                            .Some(m) => {
+                                metas[li] = m
+                                valid_mask[li] = true
+                                if !has_ref {
+                                    has_ref = true
+                                    ref_frames = m.frame_count
+                                    ref_rate = m.sample_rate
+                                    ref_loop_start = m.loop_start
+                                    ref_loop_end = m.loop_end
+                                }
+                            }
+                            .None => {},
+                        }
+                    }
+                }
+                if !has_ref {
+                    grp.active = false
+                    engine.stems[gi] = grp
+                    continue
+                }
+                active_stem_count = active_stem_count + 1u32
+
+                let bus_idx = usize.from(grp.bus)
+                let bus_off = bus_idx * RENDER_CHUNK_FRAMES
+                if !bus_used[bus_idx] {
+                    bus_used[bus_idx] = true
+                    for f in 0usize..chunk_frames {
+                        engine.bus_l[bus_off + f] = 0.0f32
+                        engine.bus_r[bus_off + f] = 0.0f32
+                    }
+                }
+
+                let rate_ratio = f64.from(ref_rate) / dst_rate_f64
+                let pitch_steady = smooth.ParamSmoother.is_settled(in grp.pitch_smooth)
+                let fixed_step = resamp.ResampleCursor.ratio_to_step_q32(
+                    rate_ratio * f64.from(smooth.ParamSmoother.value(in grp.pitch_smooth)),
+                )
+
+                let grp_looping = grp.looping
+                for f in 0usize..chunk_frames {
+                    let mg = smooth.ParamSmoother.next(inout grp.master_gain_smooth)
+                    let step = if pitch_steady {
+                        fixed_step
+                    } else {
+                        let p = smooth.ParamSmoother.next(inout grp.pitch_smooth)
+                        resamp.ResampleCursor.ratio_to_step_q32(rate_ratio * f64.from(p))
+                    }
+                    var sum_l: f32 = 0.0f32
+                    var sum_r: f32 = 0.0f32
+                    // Sample all active layers at the EXACT same shared cursor!
+                    let cur_frame = resamp.ResampleCursor.frame_index(grp.cursor)
+                    for li in 0usize..n_layers {
+                        if valid_mask[li] {
+                            let lg = finite_gain(smooth.ParamSmoother.next(inout grp.layers[li].gain_smooth))
+                            if (lg > 0.0f32) and (cur_frame < metas[li].frame_count) {
+                                let (sl, sr_samp) = resamp.sample_bank_stereo(in bank, metas[li], grp.cursor, grp_looping, grp.quality)
+                                sum_l = sum_l + (sl * lg)
+                                sum_r = sum_r + (sr_samp * lg)
+                            }
+                        }
+                    }
+                    engine.bus_l[bus_off + f] = engine.bus_l[bus_off + f] + (sum_l * mg)
+                    engine.bus_r[bus_off + f] = engine.bus_r[bus_off + f] + (sum_r * mg)
+
+                    let finished = resamp.ResampleCursor.advance(
+                        inout grp.cursor,
+                        step,
+                        ref_frames,
+                        grp_looping,
+                        ref_loop_start,
+                        ref_loop_end,
+                    )
+                    if finished {
+                        grp.active = false
+                        let _ = spsc.SpscProducer.try_push(
+                            inout engine.event_prod,
+                            cmd_mod.AudioEvent.stem_group_finished(u32.trunc(gi), engine.total_frames + u64.from(f)),
+                        )
+                        break
+                    }
+                }
+                engine.stems[gi] = grp
+            }
+            0u32
+        })
+
+        // 3. Sum touched sub-mix buses with smoothed bus gains/mutes, apply master gain and limiter.
+        let channels = engine.spec.channels
+        for f in 0usize..chunk_frames {
+            var mix_l: f32 = 0.0f32
+            var mix_r: f32 = 0.0f32
+            for b in 0usize..voice_mod.MAX_BUSES {
+                let bg = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
+                if bus_used[b] and (!engine.buses[b].muted) {
+                    let off = (b * RENDER_CHUNK_FRAMES) + f
+                    mix_l = mix_l + (engine.bus_l[off] * bg)
+                    mix_r = mix_r + (engine.bus_r[off] * bg)
+                }
+            }
+            let master_g = smooth.ParamSmoother.next(inout engine.master_gain)
+            let (out_l, out_r) = lim_mod.MasterLimiter.process_stereo(inout engine.limiter, mix_l * master_g, mix_r * master_g)
+            let al = abs_f32(out_l)
+            let ar = abs_f32(out_r)
+            if al > block_peak_l {
+                block_peak_l = al
+            }
+            if ar > block_peak_r {
+                block_peak_r = ar
+            }
+            if channels == 1u16 {
+                out_interleaved[frame_offset + f] = 0.5f32 * (out_l + out_r)
+            } else {
+                let dst_idx = (frame_offset + f) * 2usize
+                out_interleaved[dst_idx] = out_l
+                out_interleaved[dst_idx + 1usize] = out_r
+            }
+        }
+        (active_voice_count, active_stem_count)
+    }
+
+    // Hard real-time render entry point. Guaranteed zero allocations, zero frees, zero locks, and zero syscalls.
+    @no_drop_alloc
+    pub fn render_block(inout engine: MixerEngine, inout out_interleaved: view mut [f32]) {
+        // 1. Drain all queued lock-free commands from the control thread.
+        loop {
+            match spsc.SpscConsumer.try_pop(inout engine.cmd_cons) {
+                .Some(cmd) => MixerEngine.apply_command(inout engine, cmd),
+                .None => { break }
+            }
+        }
+
+        let ch = usize.from(engine.spec.channels)
+        if ch == 0usize {
+            return
+        }
+        let total_frames = Slice.len(out_interleaved) / ch
+        if total_frames == 0usize {
+            return
+        }
+
+        var peak_l: f32 = 0.0f32
+        var peak_r: f32 = 0.0f32
+        var last_voices: u32 = 0u32
+        var last_stems: u32 = 0u32
+        var done: usize = 0usize
+        loop {
+            if done >= total_frames {
+                break
+            }
+            let rem = total_frames - done
+            let chunk = if rem < RENDER_CHUNK_FRAMES { rem } else { RENDER_CHUNK_FRAMES }
+            let (av, ast) = MixerEngine.render_chunk(
+                inout engine,
+                inout out_interleaved,
+                done,
+                chunk,
+                inout peak_l,
+                inout peak_r,
+            )
+            last_voices = av
+            last_stems = ast
+            engine.total_frames = engine.total_frames + u64.from(chunk)
+            done = done + chunk
+        }
+
+        let rendered_total = engine.total_frames
+        ArcBox.with_ref(in engine.telemetry, |in t| {
+            Atomic.store(t.peak_left_bits, bitcast.[u32](peak_l), .relaxed)
+            Atomic.store(t.peak_right_bits, bitcast.[u32](peak_r), .relaxed)
+            Atomic.store(t.active_voices, last_voices, .relaxed)
+            Atomic.store(t.active_stems, last_stems, .relaxed)
+            Atomic.store(t.rendered_frames, rendered_total, .relaxed)
+        })
+    }
+}
+
+// Helper for building a mono sine test clip.
+fn make_sine_clip(freq_hz: f64, sample_rate: u32, frames: usize, amp: f32) -> clip_mod.AudioClip needs Alloc {
+    var samples = Vec.[f32].with_capacity(frames)
+    for i in 0usize..frames {
+        let phase = (math.TAU * freq_hz * f64.from(i)) / f64.from(sample_rate)
+        Vec.push(inout samples, f32.trunc(math.sin(phase)) * amp)
+    }
+    clip_mod.AudioClip.new(move samples, sample_rate, 1u16) catch |_| {
+        assert(false)
+        clip_mod.AudioClip.new(Vec.[f32].new(), 48000u32, 1u16) catch |_| {
+            assert(false)
+            loop {}
+        }
+    }
+}
+
+test "mixer voice stealing generational handle rejection and clip retirement" {
+    var cfg = MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 2usize)
+    cfg.clip_pool_samples = 16384usize
+    let (c_raw, e_raw) = create_mixer(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var ctrl = move c_raw
+    var eng = move e_raw
+
+    let clip = make_sine_clip(440.0, 48000u32, 1024usize, 0.5f32)
+    let cid = MixerControl.register_clip(inout ctrl, in clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    // Play 2 voices filling the 2-voice pool with priorities 50 and 100.
+    var p_low = voice_mod.PlayParams.for_clip(cid)
+    p_low.priority = 50u8
+    p_low.looping = true
+    let v_low = MixerControl.play(inout ctrl, p_low) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+
+    var p_mid = voice_mod.PlayParams.for_clip(cid)
+    p_mid.priority = 100u8
+    p_mid.looping = true
+    let v_mid = MixerControl.play(inout ctrl, p_mid) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+
+    // A priority 10 voice cannot steal from priority 50 / 100 -> VoicePoolExhausted.
+    var p_tiny = voice_mod.PlayParams.for_clip(cid)
+    p_tiny.priority = 10u8
+    var exhausted = false
+    let _ = (MixerControl.play(inout ctrl, p_tiny) catch |e| {
+        match e {
+            .VoicePoolExhausted => { exhausted = true },
+            _ => {},
+        }
+        voice_mod.VoiceId.invalid()
+    })
+    assert(exhausted)
+
+    // Render 1 block so both voices are active on RT thread.
+    var buf = Vec.[f32].with_capacity(512usize)
+    for _ in 0usize..512usize {
+        Vec.push(inout buf, 0.0f32)
+    }
+    var buf_m = Vec.as_mut_slice(inout buf)
+    MixerEngine.render_block(inout eng, inout buf_m)
+    let t1 = MixerControl.telemetry(in ctrl)
+    assert(t1.active_voices == 2u32)
+    assert(t1.peak_left > 0.1f32)
+
+    // A priority 200 voice steals v_low's slot and bumps its generation.
+    var p_high = voice_mod.PlayParams.for_clip(cid)
+    p_high.priority = 200u8
+    p_high.looping = true
+    let v_high = MixerControl.play(inout ctrl, p_high) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+    assert(v_high.index == v_low.index)
+    assert(v_high.generation == (v_low.generation + 1u32))
+
+    // Stale stop_voice on v_low must NOT stop v_high!
+    let _ = (MixerControl.stop_voice(inout ctrl, v_low) catch |_| assert(false))
+    var buf_m2 = Vec.as_mut_slice(inout buf)
+    MixerEngine.render_block(inout eng, inout buf_m2)
+    assert(MixerControl.telemetry(in ctrl).active_voices == 2u32)
+
+    // Confirm VoiceStolen event was emitted for v_low.
+    var saw_stolen = false
+    loop {
+        match MixerControl.poll_event(inout ctrl) {
+            .Some(ev) => {
+                if (ev.kind == cmd_mod.EVT_VOICE_STOLEN) and (ev.index == v_low.index) and (ev.generation == v_low.generation) {
+                    saw_stolen = true
+                }
+            }
+            .None => { break }
+        }
+    }
+    assert(saw_stolen)
+
+    // Unregister clip -> play(cid) must immediately reject retiring clip, RT stops voices and clears slot.
+    let _ = (MixerControl.unregister_clip(inout ctrl, cid) catch |_| assert(false))
+    assert(MixerControl.retiring_clip_count(in ctrl) == 1usize)
+    var rejected_retiring = false
+    let _ = (MixerControl.play(inout ctrl, voice_mod.PlayParams.for_clip(cid)) catch |e| {
+        match e {
+            .InvalidClipId => { rejected_retiring = true },
+            _ => {},
+        }
+        voice_mod.VoiceId.invalid()
+    })
+    assert(rejected_retiring)
+    var buf_m3 = Vec.as_mut_slice(inout buf)
+    MixerEngine.render_block(inout eng, inout buf_m3)
+    assert(MixerControl.telemetry(in ctrl).active_voices == 0u32)
+    let reclaimed = MixerControl.reclaim_retired_clips(inout ctrl)
+    assert(reclaimed == 1usize)
+    assert(MixerControl.active_clip_count(in ctrl) == 0usize)
+    assert(MixerControl.retiring_clip_count(in ctrl) == 0usize)
+    let _ = v_mid
+}
+
+test "phase-locked multi-layer stem group stays sample-aligned across pitch and gain changes" {
+    var cfg = MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 8usize)
+    cfg.clip_pool_samples = 32768usize
+    cfg.smooth_ms = 2.0f32
+    let (c_raw, e_raw) = create_mixer(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var ctrl = move c_raw
+    var eng = move e_raw
+
+    // Create 4 identical phase-aligned stems: 2 positive sine (+0.4) and 2 inverted sine (-0.4).
+    // If all 4 layers stay sample-accurately phase-locked with equal gains, they cancel to exact 0.0!
+    let pos_clip = make_sine_clip(300.0, 48000u32, 4800usize, 0.4f32)
+    let neg_clip = make_sine_clip(300.0, 48000u32, 4800usize, -0.4f32)
+    let c0 = MixerControl.register_clip(inout ctrl, in pos_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let c1 = MixerControl.register_clip(inout ctrl, in neg_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let c2 = MixerControl.register_clip(inout ctrl, in pos_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let c3 = MixerControl.register_clip(inout ctrl, in neg_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    let clips: [clip_mod.ClipId; 4] = [c0, c1, c2, c3]
+    let gains: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _ = (MixerControl.start_stem_group(
+        inout ctrl,
+        0u8,
+        voice_mod.BUS_MUSIC,
+        Slice.as_view(clips),
+        Slice.as_view(gains),
+        1.13f32,
+        1.0f32,
+        true,
+        resamp.ResampleQuality.Hermite,
+        ) catch |_| assert(false))
+
+    var buf = Vec.[f32].with_capacity(512usize)
+    for _ in 0usize..512usize {
+        Vec.push(inout buf, 0.0f32)
+    }
+
+    // Block 1: only layer 0 (+0.4) active -> audible signal.
+    var bm1 = Vec.as_mut_slice(inout buf)
+    MixerEngine.render_block(inout eng, inout bm1)
+    assert(MixerControl.telemetry(in ctrl).peak_left > 0.25f32)
+    assert(MixerControl.telemetry(in ctrl).active_stems == 1u32)
+
+    // Ramp layers 1, 2, 3 up to 1.0 and change group pitch to 0.87x simultaneously.
+    let _ = (MixerControl.set_stem_layer_gain(inout ctrl, 0u8, 1u8, 1.0f32) catch |_| assert(false))
+    let _ = (MixerControl.set_stem_layer_gain(inout ctrl, 0u8, 2u8, 1.0f32) catch |_| assert(false))
+    let _ = (MixerControl.set_stem_layer_gain(inout ctrl, 0u8, 3u8, 1.0f32) catch |_| assert(false))
+    let _ = (MixerControl.set_stem_group_pitch(inout ctrl, 0u8, 0.87f32) catch |_| assert(false))
+
+    // Render 12 blocks (~64 ms) so 2 ms gain smoothers completely settle across loop wraps and pitch ramp.
+    for _ in 0..12 {
+        var bm = Vec.as_mut_slice(inout buf)
+        MixerEngine.render_block(inout eng, inout bm)
+    }
+
+    // After settling, (+0.4 - 0.4 + 0.4 - 0.4) at the exact shared phase must cancel to ~0.0!
+    let final_peak = MixerControl.telemetry(in ctrl).peak_left
+    assert(final_peak < 1.0e-5f32)
+}

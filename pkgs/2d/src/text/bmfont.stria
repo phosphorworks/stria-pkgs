@@ -1,0 +1,1047 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// AngelCode BMFont (Text and XML) parser, O(1)/O(log N) glyph and kerning lookup,
+// and zero-allocation UTF-8 text measurement.
+
+module text/bmfont
+
+import core/error as rerr
+import core/math as m2
+import core/types as ct
+import std/text/utf8 as utf8
+import xml/dom/builder as xml_builder
+import xml/dom/node as xml_node
+import xml/dom/query as xml_query
+
+pub const BMFONT_MISSING: u32 = 0xFFFF_FFFFu32
+
+@flat
+pub struct BmFontGlyph {
+    id: u32,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    xoffset: i16,
+    yoffset: i16,
+    xadvance: i16,
+    page: u16,
+    chnl: u8,
+}
+
+@flat
+pub struct BmFontKerning {
+    first: u32,
+    second: u32,
+    amount: i16,
+}
+
+pub struct BmFont {
+    face: String,
+    size: i32,
+    line_height: u32,
+    base: u32,
+    scale_w: u32,
+    scale_h: u32,
+    page_files: Vec[String],
+    page_textures: Vec[ct.TextureHandle],
+    glyphs: Vec[BmFontGlyph],
+    ascii_lut: [u32; 128],
+    kernings: Vec[BmFontKerning],
+}
+
+fn parse_i32_str(s: Str) -> Option[i32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return .None
+    }
+    var i: usize = 0usize
+    var neg = false
+    if s[0usize] == 45u8 {
+        neg = true
+        i = 1usize
+    } else if s[0usize] == 43u8 {
+        i = 1usize
+    }
+    if i >= n {
+        return .None
+    }
+    var acc: i64 = 0i64
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s[i]
+        if (b < 48u8) or (b > 57u8) {
+            return .None
+        }
+        acc = (acc * 10i64) + i64.from(b - 48u8)
+        if acc > 2147483648i64 {
+            return .None
+        }
+        i = i + 1usize
+    }
+    if neg {
+        let v = -acc
+        if v < -2147483648i64 {
+            return .None
+        }
+        return .Some(i32.trunc(v))
+    }
+    if acc > 2147483647i64 {
+        return .None
+    }
+    .Some(i32.trunc(acc))
+}
+
+fn parse_u32_str(s: Str) -> Option[u32] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return .None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < 48u8) or (b > 57u8) {
+            return .None
+        }
+        acc = (acc * 10u64) + u64.from(b - 48u8)
+        if acc > 4294967295u64 {
+            return .None
+        }
+    }
+    .Some(u32.trunc(acc))
+}
+
+fn clamp_u16(v: u32) -> u16 {
+    if v > 65535u32 { 65535u16 } else { u16.trunc(v) }
+}
+
+fn clamp_i16(v: i32) -> i16 {
+    if v < -32768 { -32768i16 } else if v > 32767 { 32767i16 } else { i16.trunc(v) }
+}
+
+fn sort_bmfont_glyphs(inout glyphs: Vec[BmFontGlyph]) needs Alloc {
+    let n = Vec.len(glyphs)
+    if n <= 1usize {
+        return
+    }
+    var tmp = Vec.[BmFontGlyph].with_capacity(n)
+    Vec.resize(inout tmp, n, glyphs[0usize])
+    var width: usize = 1usize
+    loop {
+        if width >= n {
+            break
+        }
+        var left: usize = 0usize
+        loop {
+            if left >= n {
+                break
+            }
+            let mid = if (left + width) < n { left + width } else { n }
+            let right = if (left + (width * 2usize)) < n { left + (width * 2usize) } else { n }
+            var i = left
+            var j = mid
+            var k = left
+            loop {
+                if (i >= mid) or (j >= right) {
+                    break
+                }
+                if glyphs[i].id <= glyphs[j].id {
+                    tmp[k] = glyphs[i]
+                    i = i + 1usize
+                } else {
+                    tmp[k] = glyphs[j]
+                    j = j + 1usize
+                }
+                k = k + 1usize
+            }
+            loop {
+                if i >= mid {
+                    break
+                }
+                tmp[k] = glyphs[i]
+                i = i + 1usize
+                k = k + 1usize
+            }
+            loop {
+                if j >= right {
+                    break
+                }
+                tmp[k] = glyphs[j]
+                j = j + 1usize
+                k = k + 1usize
+            }
+            for p in left..right {
+                glyphs[p] = tmp[p]
+            }
+            left = left + (width * 2usize)
+        }
+        width = width * 2usize
+    }
+}
+
+fn kern_le(a: BmFontKerning, b: BmFontKerning) -> bool {
+    (a.first < b.first) or ((a.first == b.first) and (a.second <= b.second))
+}
+
+fn sort_bmfont_kernings(inout kerns: Vec[BmFontKerning]) needs Alloc {
+    let n = Vec.len(kerns)
+    if n <= 1usize {
+        return
+    }
+    var tmp = Vec.[BmFontKerning].with_capacity(n)
+    Vec.resize(inout tmp, n, kerns[0usize])
+    var width: usize = 1usize
+    loop {
+        if width >= n {
+            break
+        }
+        var left: usize = 0usize
+        loop {
+            if left >= n {
+                break
+            }
+            let mid = if (left + width) < n { left + width } else { n }
+            let right = if (left + (width * 2usize)) < n { left + (width * 2usize) } else { n }
+            var i = left
+            var j = mid
+            var k = left
+            loop {
+                if (i >= mid) or (j >= right) {
+                    break
+                }
+                if kern_le(kerns[i], kerns[j]) {
+                    tmp[k] = kerns[i]
+                    i = i + 1usize
+                } else {
+                    tmp[k] = kerns[j]
+                    j = j + 1usize
+                }
+                k = k + 1usize
+            }
+            loop {
+                if i >= mid {
+                    break
+                }
+                tmp[k] = kerns[i]
+                i = i + 1usize
+                k = k + 1usize
+            }
+            loop {
+                if j >= right {
+                    break
+                }
+                tmp[k] = kerns[j]
+                j = j + 1usize
+                k = k + 1usize
+            }
+            for p in left..right {
+                kerns[p] = tmp[p]
+            }
+            left = left + (width * 2usize)
+        }
+        width = width * 2usize
+    }
+}
+
+@flat
+struct AsciiLutBox {
+    entries: [u32; 128],
+}
+
+@no_drop_alloc
+fn empty_ascii_lut() -> [u32; 128] {
+    var box = AsciiLutBox.{ ..zeroed }
+    for i in 0usize..128usize {
+        box.entries[i] = BMFONT_MISSING
+    }
+    box.entries
+}
+
+fn build_ascii_lut(in glyphs: Vec[BmFontGlyph]) -> [u32; 128] {
+    var lut = empty_ascii_lut()
+    for i in 0usize..Vec.len(glyphs) {
+        let id = glyphs[i].id
+        if id < 128u32 {
+            lut[usize.from(id)] = u32.trunc(i)
+        }
+    }
+    lut
+}
+
+fn ensure_page_slot(inout font: BmFont, page_id: usize, file: Str) needs Alloc {
+    loop {
+        if Vec.len(font.page_files) > page_id {
+            break
+        }
+        Vec.push(inout font.page_files, String.new())
+        Vec.push(inout font.page_textures, ct.TextureHandle.invalid())
+    }
+    font.page_files[page_id] = String.from_str(file)
+}
+
+fn skip_spaces(line: Str, start: usize) -> usize {
+    let n = Slice.len(line)
+    var p = start
+    loop {
+        if p >= n {
+            break
+        }
+        let b = line[p]
+        if (b != 32u8) and (b != 9u8) and (b != 13u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// Parses one `key=value` or `key="quoted value"` token from a BMFont text line.
+fn next_bmf_kv(line: Str, start: usize) -> Option[(Str, Str, usize)] {
+    let n = Slice.len(line)
+    var p = skip_spaces(line, start)
+    if p >= n {
+        return .None
+    }
+    let key_start = p
+    loop {
+        if (p >= n) or (line[p] == 61u8) or (line[p] == 32u8) or (line[p] == 9u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    if (p >= n) or (line[p] != 61u8) {
+        // Token without '=': advance past token and return empty pair so caller can skip safely.
+        return .Some((Slice.sub(line, key_start, p), "", p))
+    }
+    let key = Slice.sub(line, key_start, p)
+    p = p + 1usize // skip '='
+    if (p < n) and (line[p] == 34u8) {
+        p = p + 1usize
+        let val_start = p
+        loop {
+            if (p >= n) or (line[p] == 34u8) {
+                break
+            }
+            p = p + 1usize
+        }
+        let val = Slice.sub(line, val_start, p)
+        if (p < n) and (line[p] == 34u8) {
+            p = p + 1usize
+        }
+        return .Some((key, val, p))
+    }
+    let val_start = p
+    loop {
+        if (p >= n) or (line[p] == 32u8) or (line[p] == 9u8) or (line[p] == 13u8) {
+            break
+        }
+        p = p + 1usize
+    }
+    .Some((key, Slice.sub(line, val_start, p), p))
+}
+
+fn xml_attr_u32(in doc: xml_node.XmlDocument, id: u32, name: Str, fallback: u32) -> u32 {
+    match xml_query.attr(in doc, id, name) {
+        .Some(v) => match parse_u32_str(v) {
+            .Some(n) => n,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn xml_attr_i32(in doc: xml_node.XmlDocument, id: u32, name: Str, fallback: i32) -> i32 {
+    match xml_query.attr(in doc, id, name) {
+        .Some(v) => match parse_i32_str(v) {
+            .Some(n) => n,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+impl BmFont {
+    pub fn parse_text(src: Str) -> BmFont needs Alloc fails rerr.Render2dError {
+        var font = BmFont.{
+            face: String.new(),
+            size: 16,
+            line_height: 0u32,
+            base: 0u32,
+            scale_w: 0u32,
+            scale_h: 0u32,
+            page_files: Vec.[String].new(),
+            page_textures: Vec.[ct.TextureHandle].new(),
+            glyphs: Vec.[BmFontGlyph].new(),
+            ascii_lut: empty_ascii_lut(),
+            kernings: Vec.[BmFontKerning].new(),
+        }
+        var saw_common = false
+        let total = Slice.len(src)
+        var pos: usize = 0usize
+        if (total >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+            pos = 3usize
+        }
+        loop {
+            if pos >= total {
+                break
+            }
+            let line_start = pos
+            loop {
+                if (pos >= total) or (src[pos] == 10u8) {
+                    break
+                }
+                pos = pos + 1usize
+            }
+            let line = Slice.sub(src, line_start, pos)
+            if (pos < total) and (src[pos] == 10u8) {
+                pos = pos + 1usize
+            }
+
+            let p0 = skip_spaces(line, 0usize)
+            let line_len = Slice.len(line)
+            if p0 >= line_len {
+                continue
+            }
+            var tag_end = p0
+            loop {
+                if (tag_end >= line_len) or (line[tag_end] == 32u8) or (line[tag_end] == 9u8) or (line[tag_end] == 13u8) {
+                    break
+                }
+                tag_end = tag_end + 1usize
+            }
+            let tag = Slice.sub(line, p0, tag_end)
+            var cur = tag_end
+
+            if tag == "info" {
+                loop {
+                    match next_bmf_kv(line, cur) {
+                        .None => { break }
+                        .Some((k, v, nxt)) => {
+                            cur = nxt
+                            if k == "face" {
+                                font.face = String.from_str(v)
+                            } else if k == "size" {
+                                match parse_i32_str(v) {
+                                    .Some(sz) => { font.size = sz }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if tag == "common" {
+                saw_common = true
+                loop {
+                    match next_bmf_kv(line, cur) {
+                        .None => { break }
+                        .Some((k, v, nxt)) => {
+                            cur = nxt
+                            if k == "lineHeight" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { font.line_height = n }
+                                    .None => {}
+                                }
+                            } else if k == "base" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { font.base = n }
+                                    .None => {}
+                                }
+                            } else if k == "scaleW" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { font.scale_w = n }
+                                    .None => {}
+                                }
+                            } else if k == "scaleH" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { font.scale_h = n }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if tag == "page" {
+                var page_id: u32 = 0u32
+                var file_name: Str = ""
+                var has_id = false
+                loop {
+                    match next_bmf_kv(line, cur) {
+                        .None => { break }
+                        .Some((k, v, nxt)) => {
+                            cur = nxt
+                            if k == "id" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => {
+                                        page_id = n
+                                        has_id = true
+                                    }
+                                    .None => {}
+                                }
+                            } else if k == "file" {
+                                file_name = v
+                            }
+                        }
+                    }
+                }
+                if has_id and (page_id < 256u32) {
+                    ensure_page_slot(inout font, usize.from(page_id), file_name)
+                }
+            } else if tag == "char" {
+                var has_id = false
+                var g = BmFontGlyph.{
+                    id: 0u32,
+                    x: 0u16,
+                    y: 0u16,
+                    width: 0u16,
+                    height: 0u16,
+                    xoffset: 0i16,
+                    yoffset: 0i16,
+                    xadvance: 0i16,
+                    page: 0u16,
+                    chnl: 15u8,
+                }
+                loop {
+                    match next_bmf_kv(line, cur) {
+                        .None => { break }
+                        .Some((k, v, nxt)) => {
+                            cur = nxt
+                            if k == "id" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => {
+                                        g.id = n
+                                        has_id = true
+                                    }
+                                    .None => {}
+                                }
+                            } else if k == "x" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.x = clamp_u16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "y" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.y = clamp_u16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "width" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.width = clamp_u16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "height" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.height = clamp_u16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "xoffset" {
+                                match parse_i32_str(v) {
+                                    .Some(n) => { g.xoffset = clamp_i16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "yoffset" {
+                                match parse_i32_str(v) {
+                                    .Some(n) => { g.yoffset = clamp_i16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "xadvance" {
+                                match parse_i32_str(v) {
+                                    .Some(n) => { g.xadvance = clamp_i16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "page" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.page = clamp_u16(n) }
+                                    .None => {}
+                                }
+                            } else if k == "chnl" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => { g.chnl = u8.trunc(n & 0xFFu32) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_id {
+                    Vec.push(inout font.glyphs, g)
+                }
+            } else if tag == "kerning" {
+                var has_first = false
+                var has_second = false
+                var kern = BmFontKerning.{ first: 0u32, second: 0u32, amount: 0i16 }
+                loop {
+                    match next_bmf_kv(line, cur) {
+                        .None => { break }
+                        .Some((k, v, nxt)) => {
+                            cur = nxt
+                            if k == "first" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => {
+                                        kern.first = n
+                                        has_first = true
+                                    }
+                                    .None => {}
+                                }
+                            } else if k == "second" {
+                                match parse_u32_str(v) {
+                                    .Some(n) => {
+                                        kern.second = n
+                                        has_second = true
+                                    }
+                                    .None => {}
+                                }
+                            } else if k == "amount" {
+                                match parse_i32_str(v) {
+                                    .Some(n) => { kern.amount = clamp_i16(n) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_first and has_second {
+                    Vec.push(inout font.kernings, kern)
+                }
+            }
+        }
+
+        if (!saw_common) or (font.line_height == 0u32) or (font.scale_w == 0u32) or (font.scale_h == 0u32) {
+            fail rerr.Render2dError.InvalidBmFont
+        }
+        sort_bmfont_glyphs(inout font.glyphs)
+        sort_bmfont_kernings(inout font.kernings)
+        font.ascii_lut = build_ascii_lut(in font.glyphs)
+        move font
+    }
+
+    pub fn parse_xml(src: Str) -> BmFont needs Alloc fails rerr.Render2dError {
+        let doc = xml_builder.parse_str(src) catch |xe| {
+            fail rerr.Render2dError.from_xml(xe)
+        }
+        let root = match xml_node.XmlDocument.root(in doc) {
+            .Some(id) => id,
+            .None => fail rerr.Render2dError.InvalidBmFont,
+        }
+        if xml_node.XmlDocument.node_name(in doc, root) != "font" {
+            fail rerr.Render2dError.InvalidBmFont
+        }
+
+        var font = BmFont.{
+            face: String.new(),
+            size: 16,
+            line_height: 0u32,
+            base: 0u32,
+            scale_w: 0u32,
+            scale_h: 0u32,
+            page_files: Vec.[String].new(),
+            page_textures: Vec.[ct.TextureHandle].new(),
+            glyphs: Vec.[BmFontGlyph].new(),
+            ascii_lut: empty_ascii_lut(),
+            kernings: Vec.[BmFontKerning].new(),
+        }
+
+        match xml_query.child_by_name(in doc, root, "info") {
+            .Some(info_id) => {
+                match xml_query.attr(in doc, info_id, "face") {
+                    .Some(f) => { font.face = String.from_str(f) }
+                    .None => {}
+                }
+                font.size = xml_attr_i32(in doc, info_id, "size", 16)
+            }
+            .None => {}
+        }
+
+        let common_id = match xml_query.child_by_name(in doc, root, "common") {
+            .Some(id) => id,
+            .None => fail rerr.Render2dError.InvalidBmFont,
+        }
+        font.line_height = xml_attr_u32(in doc, common_id, "lineHeight", 0u32)
+        font.base = xml_attr_u32(in doc, common_id, "base", 0u32)
+        font.scale_w = xml_attr_u32(in doc, common_id, "scaleW", 0u32)
+        font.scale_h = xml_attr_u32(in doc, common_id, "scaleH", 0u32)
+        if (font.line_height == 0u32) or (font.scale_w == 0u32) or (font.scale_h == 0u32) {
+            fail rerr.Render2dError.InvalidBmFont
+        }
+
+        match xml_query.child_by_name(in doc, root, "pages") {
+            .Some(pages_id) => {
+                let page_elems = xml_query.children_by_name(in doc, pages_id, "page")
+                for i in 0usize..Vec.len(page_elems) {
+                    let pe = page_elems[i]
+                    let pid = xml_attr_u32(in doc, pe, "id", 0u32)
+                    let pfile = match xml_query.attr(in doc, pe, "file") {
+                        .Some(f) => f,
+                        .None => "",
+                    }
+                    if pid < 256u32 {
+                        ensure_page_slot(inout font, usize.from(pid), pfile)
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        match xml_query.child_by_name(in doc, root, "chars") {
+            .Some(chars_id) => {
+                let char_elems = xml_query.children_by_name(in doc, chars_id, "char")
+                for i in 0usize..Vec.len(char_elems) {
+                    let ce = char_elems[i]
+                    let cid = match xml_query.attr(in doc, ce, "id") {
+                        .Some(v) => match parse_u32_str(v) {
+                            .Some(n) => n,
+                            .None => { continue }
+                        },
+                        .None => { continue }
+                    }
+                    Vec.push(inout font.glyphs, BmFontGlyph.{
+                        id: cid,
+                        x: clamp_u16(xml_attr_u32(in doc, ce, "x", 0u32)),
+                        y: clamp_u16(xml_attr_u32(in doc, ce, "y", 0u32)),
+                        width: clamp_u16(xml_attr_u32(in doc, ce, "width", 0u32)),
+                        height: clamp_u16(xml_attr_u32(in doc, ce, "height", 0u32)),
+                        xoffset: clamp_i16(xml_attr_i32(in doc, ce, "xoffset", 0)),
+                        yoffset: clamp_i16(xml_attr_i32(in doc, ce, "yoffset", 0)),
+                        xadvance: clamp_i16(xml_attr_i32(in doc, ce, "xadvance", 0)),
+                        page: clamp_u16(xml_attr_u32(in doc, ce, "page", 0u32)),
+                        chnl: u8.trunc(xml_attr_u32(in doc, ce, "chnl", 15u32) & 0xFFu32),
+                    })
+                }
+            }
+            .None => {}
+        }
+
+        match xml_query.child_by_name(in doc, root, "kernings") {
+            .Some(kerns_id) => {
+                let kern_elems = xml_query.children_by_name(in doc, kerns_id, "kerning")
+                for i in 0usize..Vec.len(kern_elems) {
+                    let ke = kern_elems[i]
+                    let first = match xml_query.attr(in doc, ke, "first") {
+                        .Some(v) => match parse_u32_str(v) {
+                            .Some(n) => n,
+                            .None => { continue }
+                        },
+                        .None => { continue }
+                    }
+                    let second = match xml_query.attr(in doc, ke, "second") {
+                        .Some(v) => match parse_u32_str(v) {
+                            .Some(n) => n,
+                            .None => { continue }
+                        },
+                        .None => { continue }
+                    }
+                    let amount = clamp_i16(xml_attr_i32(in doc, ke, "amount", 0))
+                    Vec.push(inout font.kernings, BmFontKerning.{
+                        first: first,
+                        second: second,
+                        amount: amount,
+                    })
+                }
+            }
+            .None => {}
+        }
+
+        sort_bmfont_glyphs(inout font.glyphs)
+        sort_bmfont_kernings(inout font.kernings)
+        font.ascii_lut = build_ascii_lut(in font.glyphs)
+        move font
+    }
+
+    pub fn parse_auto(src: Str) -> BmFont needs Alloc fails rerr.Render2dError {
+        let n = Slice.len(src)
+        var p: usize = 0usize
+        if (n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+            p = 3usize
+        }
+        loop {
+            if p >= n {
+                break
+            }
+            let b = src[p]
+            if (b != 32u8) and (b != 9u8) and (b != 10u8) and (b != 13u8) {
+                break
+            }
+            p = p + 1usize
+        }
+        if (p < n) and (src[p] == 60u8) {
+            return BmFont.parse_xml(src)?
+        }
+        BmFont.parse_text(src)?
+    }
+
+    pub fn face_name(in self: BmFont) -> Str {
+        String.as_str(self.face)
+    }
+
+    pub fn page_count(in self: BmFont) -> usize {
+        Vec.len(self.page_textures)
+    }
+
+    pub fn page_file(in self: BmFont, page_idx: usize) -> Option[Str] {
+        if page_idx >= Vec.len(self.page_files) {
+            return .None
+        }
+        .Some(String.as_str(self.page_files[page_idx]))
+    }
+
+    pub fn set_page_texture(inout self: BmFont, page_idx: usize, tex: ct.TextureHandle) -> bool {
+        if page_idx >= Vec.len(self.page_textures) {
+            return false
+        }
+        self.page_textures[page_idx] = tex
+        true
+    }
+
+    pub fn page_texture(in self: BmFont, page_idx: usize) -> ct.TextureHandle {
+        if page_idx >= Vec.len(self.page_textures) {
+            return ct.TextureHandle.invalid()
+        }
+        self.page_textures[page_idx]
+    }
+
+    // O(1) lookup for ASCII codepoints (< 128), O(log N) binary search for non-ASCII.
+    @no_drop_alloc
+    pub fn lookup_glyph(in self: BmFont, codepoint: u32) -> Option[BmFontGlyph] {
+        if codepoint < 128u32 {
+            let idx = self.ascii_lut[usize.from(codepoint)]
+            if idx == BMFONT_MISSING {
+                return .None
+            }
+            return .Some(self.glyphs[usize.from(idx)])
+        }
+        var lo: usize = 0usize
+        var hi = Vec.len(self.glyphs)
+        loop {
+            if lo >= hi {
+                return .None
+            }
+            let mid = lo + ((hi - lo) / 2usize)
+            let mid_id = self.glyphs[mid].id
+            if mid_id == codepoint {
+                return .Some(self.glyphs[mid])
+            }
+            if mid_id < codepoint {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+    }
+
+    // O(log K) binary search for kerning pair (first, second).
+    @no_drop_alloc
+    pub fn kerning(in self: BmFont, first: u32, second: u32) -> i32 {
+        var lo: usize = 0usize
+        var hi = Vec.len(self.kernings)
+        loop {
+            if lo >= hi {
+                return 0
+            }
+            let mid = lo + ((hi - lo) / 2usize)
+            let k = self.kernings[mid]
+            if (k.first == first) and (k.second == second) {
+                return i32.from(k.amount)
+            }
+            if (k.first < first) or ((k.first == first) and (k.second < second)) {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+    }
+
+    // Measures single- or multi-line UTF-8 text width and height with kerning and optional wrapping.
+    // Mirrors text/layout.wrap_bmfont_lines byte-offset break tracking exactly (zero allocations).
+    @no_drop_alloc
+    pub fn measure_text(
+        in self: BmFont,
+        text: Str,
+        scale: f32,
+        max_width: f32,
+        line_height_mult: f32,
+        letter_spacing: f32,
+    ) -> (f32, f32) {
+        let s = m2.sanitize_f32(scale, 1.0f32)
+        if s <= 0.0f32 {
+            return (0.0f32, 0.0f32)
+        }
+        let lhm = m2.sanitize_f32(line_height_mult, 1.0f32)
+        let eff_lhm = if lhm > 0.0f32 { lhm } else { 1.0f32 }
+        let line_h = f32.from(self.line_height) * s * eff_lhm
+        let mw = m2.sanitize_f32(max_width, 0.0f32)
+        let ls = m2.sanitize_f32(letter_spacing, 0.0f32)
+        let n = Slice.len(text)
+        if n == 0usize {
+            return (0.0f32, line_h)
+        }
+
+        var line_start: usize = 0usize
+        var line_w: f32 = 0.0f32
+        var has_break = false
+        var break_next_start: usize = 0usize
+        var break_w: f32 = 0.0f32
+        var max_w: f32 = 0.0f32
+        var lines: u32 = 1u32
+        var prev_cp: u32 = 0u32
+        var has_prev = false
+        var pos: usize = 0usize
+
+        loop {
+            if pos >= n {
+                break
+            }
+            let cp_start = pos
+            let dec = utf8.decode_next(text, pos)
+            let cp = if dec.ok { dec.codepoint } else { 0xFFFDu32 }
+            let step = if dec.ok { dec.len } else { 1usize }
+            pos = pos + step
+
+            if cp == 13u32 {
+                if (pos < n) and (text[pos] == 10u8) {
+                    pos = pos + 1usize
+                }
+                if line_w > max_w { max_w = line_w }
+                line_start = pos
+                line_w = 0.0f32
+                has_break = false
+                has_prev = false
+                lines = lines + 1u32
+                continue
+            }
+            if cp == 10u32 {
+                if line_w > max_w { max_w = line_w }
+                line_start = pos
+                line_w = 0.0f32
+                has_break = false
+                has_prev = false
+                lines = lines + 1u32
+                continue
+            }
+
+            let adv = match BmFont.lookup_glyph(in self, cp) {
+                .Some(g) => f32.from(g.xadvance) * s,
+                .None => f32.from(self.line_height) * 0.5f32 * s,
+            }
+            let kern = if has_prev { f32.from(BmFont.kerning(in self, prev_cp, cp)) * s } else { 0.0f32 }
+            let extra_ls = if has_prev { ls } else { 0.0f32 }
+            let delta = kern + extra_ls + adv
+            let is_ws = (cp == 32u32) or (cp == 9u32)
+
+            if is_ws {
+                if (!has_break) or (break_next_start != cp_start) {
+                    break_w = line_w
+                }
+                has_break = true
+                break_next_start = pos
+                line_w = line_w + delta
+                prev_cp = cp
+                has_prev = true
+                continue
+            }
+
+            if (mw > 0.0f32) and ((line_w + delta) > mw) and (cp_start > line_start) {
+                if has_break and (break_next_start > line_start) {
+                    if break_w > max_w { max_w = break_w }
+                    line_start = break_next_start
+                    lines = lines + 1u32
+                    // Re-measure carried word from line_start..cp_start identically to wrap_bmfont_lines.
+                    var rw: f32 = 0.0f32
+                    var rp = line_start
+                    var rprev: u32 = 0u32
+                    var rhas = false
+                    loop {
+                        if rp >= cp_start { break }
+                        let rdec = utf8.decode_next(text, rp)
+                        let rcp = if rdec.ok { rdec.codepoint } else { 0xFFFDu32 }
+                        rp = rp + (if rdec.ok { rdec.len } else { 1usize })
+                        let radv = match BmFont.lookup_glyph(in self, rcp) {
+                            .Some(g) => f32.from(g.xadvance) * s,
+                            .None => f32.from(self.line_height) * 0.5f32 * s,
+                        }
+                        let rk = if rhas { f32.from(BmFont.kerning(in self, rprev, rcp)) * s } else { 0.0f32 }
+                        rw = rw + rk + (if rhas { ls } else { 0.0f32 }) + radv
+                        rprev = rcp
+                        rhas = true
+                    }
+                    line_w = rw
+                    prev_cp = rprev
+                    has_prev = rhas
+                    has_break = false
+                }
+                let cur_k = if has_prev { f32.from(BmFont.kerning(in self, prev_cp, cp)) * s } else { 0.0f32 }
+                let cur_delta = cur_k + (if has_prev { ls } else { 0.0f32 }) + adv
+                if ((line_w + cur_delta) > mw) and (cp_start > line_start) {
+                    if line_w > max_w { max_w = line_w }
+                    line_start = cp_start
+                    line_w = 0.0f32
+                    has_prev = false
+                    has_break = false
+                    lines = lines + 1u32
+                }
+            }
+
+            let fk = if has_prev { f32.from(BmFont.kerning(in self, prev_cp, cp)) * s } else { 0.0f32 }
+            line_w = line_w + fk + (if has_prev { ls } else { 0.0f32 }) + adv
+            prev_cp = cp
+            has_prev = true
+        }
+
+        if line_w > max_w {
+            max_w = line_w
+        }
+        (max_w, f32.from(lines) * line_h)
+    }
+}
+
+test "bmfont text and xml parsers lookup kerning and measurement" {
+    let txt_fnt = "info face=\"Pixel Sans\" size=24\ncommon lineHeight=28 base=22 scaleW=256 scaleH=256 pages=2\npage id=0 file=\"font_0.png\"\npage id=1 file=\"font_1.png\"\nchars count=3\nchar id=65 x=0 y=0 width=14 height=20 xoffset=1 yoffset=2 xadvance=16 page=0 chnl=15\nchar id=86 x=16 y=0 width=14 height=20 xoffset=0 yoffset=2 xadvance=15 page=0 chnl=15\nchar id=233 x=32 y=0 width=12 height=20 xoffset=1 yoffset=2 xadvance=14 page=1 chnl=15\nkernings count=1\nkerning first=65 second=86 amount=-3\n"
+    var f_txt = BmFont.parse_text(txt_fnt) catch |_| {
+        assert(false)
+        return
+    }
+    assert(BmFont.face_name(in f_txt) == "Pixel Sans")
+    assert((f_txt.line_height == 28u32) and (BmFont.page_count(in f_txt) == 2usize))
+    assert(BmFont.kerning(in f_txt, 65u32, 86u32) == -3)
+    assert(BmFont.kerning(in f_txt, 86u32, 65u32) == 0)
+    assert(match BmFont.lookup_glyph(in f_txt, 65u32) {
+        .Some(g) => (g.width == 14u16) and (g.xadvance == 16i16),
+        .None => false,
+    })
+    assert(match BmFont.lookup_glyph(in f_txt, 233u32) {
+        .Some(g) => (g.page == 1u16) and (g.xadvance == 14i16),
+        .None => false,
+    })
+    let (mw, mh) = BmFont.measure_text(in f_txt, "AV", 1.0f32, 0.0f32, 1.0f32, 0.0f32)
+    assert(m2.abs_f32(mw - 28.0f32) < 1.0e-4f32) // 16 + (-3) + 15 = 28
+    assert(m2.abs_f32(mh - 28.0f32) < 1.0e-4f32)
+
+    let xml_fnt = "<?xml version=\"1.0\"?><font><info face=\"XmlFont\" size=\"20\"/><common lineHeight=\"24\" base=\"18\" scaleW=\"128\" scaleH=\"128\" pages=\"1\"/><pages><page id=\"0\" file=\"xml_0.png\"/></pages><chars count=\"2\"><char id=\"65\" x=\"0\" y=\"0\" width=\"10\" height=\"16\" xoffset=\"0\" yoffset=\"2\" xadvance=\"12\" page=\"0\" chnl=\"15\"/><char id=\"86\" x=\"12\" y=\"0\" width=\"10\" height=\"16\" xoffset=\"0\" yoffset=\"2\" xadvance=\"12\" page=\"0\" chnl=\"15\"/></chars><kernings count=\"1\"><kerning first=\"65\" second=\"86\" amount=\"-2\"/></kernings></font>"
+    let f_xml = BmFont.parse_auto(xml_fnt) catch |_| {
+        assert(false)
+        return
+    }
+    assert(BmFont.face_name(in f_xml) == "XmlFont")
+    assert(BmFont.kerning(in f_xml, 65u32, 86u32) == -2)
+    let (xw, _) = BmFont.measure_text(in f_xml, "AV", 1.0f32, 0.0f32, 1.0f32, 0.0f32)
+    assert(m2.abs_f32(xw - 22.0f32) < 1.0e-4f32)
+
+    // UTF-8 BOM on line 1 is stripped cleanly in both parse_text and parse_auto.
+    var bom_bytes = Vec.[u8].new()
+    Vec.push(inout bom_bytes, 0xEFu8)
+    Vec.push(inout bom_bytes, 0xBBu8)
+    Vec.push(inout bom_bytes, 0xBFu8)
+    Vec.extend_from_slice(inout bom_bytes, txt_fnt)
+    let bom_str = Vec.as_slice(bom_bytes)
+    let f_bom1 = BmFont.parse_text(bom_str) catch |_| {
+        assert(false)
+        return
+    }
+    assert((BmFont.face_name(in f_bom1) == "Pixel Sans") and (f_bom1.size == 24))
+    let f_bom2 = BmFont.parse_auto(bom_str) catch |_| {
+        assert(false)
+        return
+    }
+    assert((BmFont.face_name(in f_bom2) == "Pixel Sans") and (f_bom2.size == 24))
+}

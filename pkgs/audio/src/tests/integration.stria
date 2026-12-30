@@ -1,0 +1,353 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// End-to-end integration tests for stria-audio covering zero-alloc RT rendering,
+// bus routing, pause/resume, spatial listener Doppler, WAV disk I/O, and zero-leak lifecycle.
+
+module tests/integration
+
+import core/clip as clip_mod
+import core/command as cmd_mod
+import core/format as fmt
+import dsp/limiter as lim_mod
+import dsp/spatial as spatial
+import dsp/resampler as resamp
+import mixer/engine as mix_mod
+import mixer/voice as voice_mod
+import offline/renderer as offline_mod
+import std/env/vars as env_vars
+import std/fs as fs
+import std/math as math
+import std/mem as mem
+import std/os as os
+
+// Compile-time proof that MixerEngine.render_block requires NO Alloc capability and is @no_drop_alloc.
+@no_drop_alloc
+fn invoke_render_block_zero_alloc(
+    inout engine: mix_mod.MixerEngine,
+    inout out_interleaved: view mut [f32],
+) {
+    mix_mod.MixerEngine.render_block(inout engine, inout out_interleaved)
+}
+
+fn build_tone(freq_hz: f64, sr: u32, frames: usize, amp: f32) -> clip_mod.AudioClip needs Alloc {
+    var samples = Vec.[f32].with_capacity(frames)
+    for i in 0usize..frames {
+        let ph = (math.TAU * freq_hz * f64.from(i)) / f64.from(sr)
+        Vec.push(inout samples, f32.trunc(math.sin(ph)) * amp)
+    }
+    clip_mod.AudioClip.new(move samples, sr, 1u16) catch |_| {
+        assert(false)
+        loop {}
+    }
+}
+
+test "compile-time zero-alloc render_block with pause resume bus mute stop_all and natural finish" {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg.clip_pool_samples = 16384usize
+    cfg.smooth_ms = 0.0f32
+    let (c_raw, e_raw) = mix_mod.create_mixer(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var ctrl = move c_raw
+    var eng = move e_raw
+
+    let short_clip = build_tone(500.0, 48000u32, 128usize, 0.5f32)
+    let long_clip = build_tone(300.0, 48000u32, 2048usize, 0.4f32)
+    let c_short = mix_mod.MixerControl.register_clip(inout ctrl, in short_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let c_long = mix_mod.MixerControl.register_clip(inout ctrl, in long_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    var block = Vec.[f32].with_capacity(512usize)
+    for _ in 0usize..512usize {
+        Vec.push(inout block, 0.0f32)
+    }
+
+    // 1. Short one-shot voice finishes naturally within one 256-frame block and frees its slot.
+    var p_short = voice_mod.PlayParams.for_clip(c_short)
+    p_short.looping = false
+    let v_short = mix_mod.MixerControl.play(inout ctrl, p_short) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+    var bm0 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm0)
+    var saw_finished = false
+    loop {
+        match mix_mod.MixerControl.poll_event(inout ctrl) {
+            .Some(ev) => {
+                if (ev.kind == cmd_mod.EVT_VOICE_FINISHED) and (ev.index == v_short.index) and (ev.generation == v_short.generation) {
+                    saw_finished = true
+                }
+            }
+            .None => { break }
+        }
+    }
+    assert(saw_finished)
+
+    // Next play reuses slot 0 cleanly with generation + 1 (no stealing needed).
+    var p_long = voice_mod.PlayParams.for_clip(c_long)
+    p_long.looping = true
+    p_long.bus = voice_mod.BUS_AMBIENCE
+    let v_long = mix_mod.MixerControl.play(inout ctrl, p_long) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+    assert(v_long.index == v_short.index)
+    assert(v_long.generation == (v_short.generation + 1u32))
+
+    // 2. Pause silences output; resume restores it.
+    let _ = (mix_mod.MixerControl.pause_voice(inout ctrl, v_long) catch |_| assert(false))
+    var bm1 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm1)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).peak_left == 0.0f32)
+
+    let _ = (mix_mod.MixerControl.resume_voice(inout ctrl, v_long) catch |_| assert(false))
+    var bm2 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm2)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).peak_left > 0.1f32)
+
+    // 3. Bus mute silences the ambience bus; unmuting restores it.
+    let _ = (mix_mod.MixerControl.set_bus_mute(inout ctrl, voice_mod.BUS_AMBIENCE, true) catch |_| assert(false))
+    var bm3 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm3)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).peak_left == 0.0f32)
+
+    let _ = (mix_mod.MixerControl.set_bus_mute(inout ctrl, voice_mod.BUS_AMBIENCE, false) catch |_| assert(false))
+    let _ = (mix_mod.MixerControl.set_bus_gain(inout ctrl, voice_mod.BUS_AMBIENCE, 0.5f32) catch |_| assert(false))
+    let _ = (mix_mod.MixerControl.set_master_gain(inout ctrl, 0.5f32) catch |_| assert(false))
+    var bm4 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm4)
+    let halved_peak = mix_mod.MixerControl.telemetry(in ctrl).peak_left
+    assert((halved_peak > 0.02f32) and (halved_peak < 0.15f32))
+
+    // 4. StopAll deactivates all voices cleanly.
+    let _ = (mix_mod.MixerControl.stop_all(inout ctrl) catch |_| assert(false))
+    var bm5 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm5)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).active_voices == 0u32)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).peak_left == 0.0f32)
+}
+
+test "spatial voice routing responds to emitter position and listener orientation" {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg.clip_pool_samples = 16384usize
+    cfg.smooth_ms = 0.0f32
+    var r = offline_mod.OfflineRenderer.new(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+
+    let tone = build_tone(440.0, 48000u32, 2048usize, 0.6f32)
+    let cid = mix_mod.MixerControl.register_clip(inout r.control, in tone) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    var pp = voice_mod.PlayParams.for_clip(cid)
+    pp.looping = true
+    pp.spatial = true
+    pp.pos = spatial.Vec3.new(4.0f32, 0.0f32, 0.0f32)
+    let vid = mix_mod.MixerControl.play(inout r.control, pp) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+
+    // Emitter at +X with default listener (right = +X) plays predominantly on the right channel.
+    let right_buf = offline_mod.OfflineRenderer.render_frames_f32(inout r, 512usize)
+    let m_right = offline_mod.compute_metrics(Vec.as_slice(right_buf), 2u16)
+    assert((m_right.rms_right > 0.05f32) and (m_right.rms_left < 0.005f32))
+
+    // Move emitter to -X and verify sound shifts cleanly to the left channel.
+    let _ = (mix_mod.MixerControl.set_voice_spatial(
+        inout r.control,
+        vid,
+        true,
+        spatial.Vec3.new(-4.0f32, 0.0f32, 0.0f32),
+        spatial.Vec3.zero(),
+        spatial.SpatialConfig.default(),
+        ) catch |_| assert(false))
+    let left_buf = offline_mod.OfflineRenderer.render_frames_f32(inout r, 512usize)
+    let m_left = offline_mod.compute_metrics(Vec.as_slice(left_buf), 2u16)
+    assert((m_left.rms_left > 0.05f32) and (m_left.rms_right < 0.005f32))
+}
+
+test "offline renderer writes valid pcm16 and f32 wav files to disk and cleans up" {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg.clip_pool_samples = 8192usize
+    cfg.limiter_mode = lim_mod.LimiterMode.PeakLimiter
+    var r = offline_mod.OfflineRenderer.new(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+
+    let tone = build_tone(660.0, 48000u32, 1024usize, 0.4f32)
+    let cid = mix_mod.MixerControl.register_clip(inout r.control, in tone) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    var pp = voice_mod.PlayParams.for_clip(cid)
+    pp.looping = true
+    pp.quality = resamp.ResampleQuality.Linear
+    let _ = (mix_mod.MixerControl.play(inout r.control, pp) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+
+    let i16_out = offline_mod.OfflineRenderer.render_frames_i16(inout r, 256usize)
+    assert(Vec.len(in i16_out) == 512usize)
+    let f32_out = offline_mod.OfflineRenderer.render_frames_f32(inout r, 256usize)
+    assert(Vec.len(in f32_out) == 512usize)
+
+    let tmp_dir = env_vars.temp_dir()
+    let pid = i64.from(os.getpid())
+    let p16 = fs.join(String.as_str(tmp_dir), String.as_str(String.fmt("stria_audio_test_{}_16.wav", pid)))
+    let p32 = fs.join(String.as_str(tmp_dir), String.as_str(String.fmt("stria_audio_test_{}_32.wav", pid)))
+    defer {
+        let _ = (fs.remove_file(String.as_str(p16)) catch |_| {})
+        let _ = (fs.remove_file(String.as_str(p32)) catch |_| {})
+    }
+
+    let _ = (offline_mod.write_wav_pcm16(String.as_str(p16), Vec.as_slice(f32_out), 48000u32, 2u16) catch |_| assert(false))
+    let _ = (offline_mod.write_wav_f32(String.as_str(p32), Vec.as_slice(f32_out), 48000u32, 2u16) catch |_| assert(false))
+
+    let b16 = fs.read_file(String.as_str(p16)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let b32 = fs.read_file(String.as_str(p32)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(in b16) == (44usize + (512usize * 2usize)))
+    assert(Vec.len(in b32) == (44usize + (512usize * 4usize)))
+}
+
+fn verify_mixer_zero_leaks_alloc() needs Alloc {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg.clip_pool_samples = 2048usize
+    cfg.command_queue_cap = 64usize
+    var r = offline_mod.OfflineRenderer.new(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    let tone = build_tone(440.0, 48000u32, 256usize, 0.3f32)
+    let cid = mix_mod.MixerControl.register_clip(inout r.control, in tone) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let _ = (mix_mod.MixerControl.play(inout r.control, voice_mod.PlayParams.for_clip(cid)) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+    let rendered = offline_mod.OfflineRenderer.render_frames_f32(inout r, 256usize)
+    assert(Vec.len(in rendered) == 512usize)
+    let _ = (mix_mod.MixerControl.unregister_clip(inout r.control, cid) catch |_| assert(false))
+    let _ = offline_mod.OfflineRenderer.render_frames_f32(inout r, 256usize)
+    assert(mix_mod.MixerControl.reclaim_retired_clips(inout r.control) == 1usize)
+}
+
+test "mixer and offline renderer lifecycle frees all allocations with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 512usize)
+    with Alloc = ta {
+        verify_mixer_zero_leaks_alloc()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+test "nan smooth_ms stop_voice slot release speed_of_sound and atomic stem queue check" {
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 1usize)
+    cfg.clip_pool_samples = 8192usize
+    cfg.command_queue_cap = 64usize
+    cfg.smooth_ms = nan
+    let (c_raw, e_raw) = mix_mod.create_mixer(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var ctrl = move c_raw
+    var eng = move e_raw
+
+    let tone = build_tone(440.0, 48000u32, 1024usize, 0.5f32)
+    let cid = mix_mod.MixerControl.register_clip(inout ctrl, in tone) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    // Play a high-priority voice, stop it, then immediately play a low-priority voice on the same 1-voice pool.
+    var p_hi = voice_mod.PlayParams.for_clip(cid)
+    p_hi.priority = 200u8
+    p_hi.looping = true
+    let v_hi = mix_mod.MixerControl.play(inout ctrl, p_hi) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+    let _ = (mix_mod.MixerControl.stop_voice(inout ctrl, v_hi) catch |_| assert(false))
+
+    var p_lo = voice_mod.PlayParams.for_clip(cid)
+    p_lo.priority = 10u8
+    p_lo.looping = true
+    let v_lo = mix_mod.MixerControl.play(inout ctrl, p_lo) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    }
+    assert(v_lo.generation == (v_hi.generation + 1u32))
+
+    // Configure spatial with custom speed_of_sound and NaN pitch (must clamp/fallback safely, never NaN).
+    var scfg = spatial.SpatialConfig.default()
+    scfg.speed_of_sound = 1500.0f32
+    let _ = (mix_mod.MixerControl.set_voice_spatial(
+        inout ctrl,
+        v_lo,
+        true,
+        spatial.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        spatial.Vec3.new(-20.0f32, 0.0f32, 0.0f32),
+        scfg,
+        ) catch |_| assert(false))
+    let _ = (mix_mod.MixerControl.set_voice_pitch(inout ctrl, v_lo, nan) catch |_| assert(false))
+
+    var block = Vec.[f32].with_capacity(512usize)
+    for _ in 0usize..512usize {
+        Vec.push(inout block, 0.0f32)
+    }
+    var bm = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).peak_right > 0.05f32)
+
+    // Fill queue nearly full so start_stem_group (4 layers = 5 commands) fails atomically without partial enqueue.
+    for _ in 0..61 {
+        let _ = (mix_mod.MixerControl.set_master_gain(inout ctrl, 1.0f32) catch |_| assert(false))
+    }
+    let stems: [clip_mod.ClipId; 4] = [cid, cid, cid, cid]
+    let gains: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    var got_full = false
+    let _ = (mix_mod.MixerControl.start_stem_group(
+        inout ctrl,
+        0u8,
+        voice_mod.BUS_MUSIC,
+        Slice.as_view(stems),
+        Slice.as_view(gains),
+        1.0f32,
+        1.0f32,
+        true,
+        resamp.ResampleQuality.Hermite,
+        ) catch |e| {
+            match e {
+                .CommandQueueFull => { got_full = true },
+                _ => {},
+            }
+    })
+    assert(got_full)
+    // Drain the 61 commands; stem group 0 must remain inactive because start_stem_group did not partially enqueue.
+    var bm2 = Vec.as_mut_slice(inout block)
+    invoke_render_block_zero_alloc(inout eng, inout bm2)
+    assert(mix_mod.MixerControl.telemetry(in ctrl).active_stems == 0u32)
+}

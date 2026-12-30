@@ -1,0 +1,372 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Audio stream format descriptors and lock-free zero-allocation PCM sample conversions.
+
+module core/format
+
+import core/error as aerr
+
+pub const MIN_SAMPLE_RATE: u32 = 8000u32
+pub const MAX_SAMPLE_RATE: u32 = 384000u32
+pub const DEFAULT_SAMPLE_RATE: u32 = 48000u32
+pub const DEFAULT_CHANNELS: u16 = 2u16
+pub const DEFAULT_BUFFER_FRAMES: u32 = 256u32
+pub const MIN_BUFFER_FRAMES: u32 = 16u32
+pub const MAX_BUFFER_FRAMES: u32 = 16384u32
+
+const F32_ABS_MASK: u32 = 0x7FFF_FFFFu32
+const F32_EXP_MASK: u32 = 0x7F80_0000u32
+const F32_FRAC_MASK: u32 = 0x007F_FFFFu32
+const F32_MIN_NORMAL: u32 = 0x0080_0000u32
+const F32_SIGN_MASK: u32 = 0x8000_0000u32
+
+// PCM sample encodings supported by stria-audio backends and offline writers.
+@flat
+pub enum PcmFormat {
+    F32,
+    S16Le,
+    S24Le,
+    S32Le,
+}
+
+impl PcmFormat {
+    // Returns the byte width of one sample in fmt.
+    @no_drop_alloc
+    pub fn bytes_per_sample(fmt: PcmFormat) -> usize {
+        match fmt {
+            .F32 => 4usize,
+            .S16Le => 2usize,
+            .S24Le => 3usize,
+            .S32Le => 4usize,
+        }
+    }
+
+    // Returns the bit depth of one sample in fmt.
+    @no_drop_alloc
+    pub fn bits_per_sample(fmt: PcmFormat) -> u16 {
+        match fmt {
+            .F32 => 32u16,
+            .S16Le => 16u16,
+            .S24Le => 24u16,
+            .S32Le => 32u16,
+        }
+    }
+}
+
+// Validated PCM stream configuration shared by the mixer, offline renderer, and backends.
+@flat
+pub struct AudioSpec {
+    sample_rate: u32,
+    channels: u16,
+    buffer_frames: u32,
+}
+
+impl AudioSpec {
+    // Creates a validated AudioSpec. Channels must be 1 (mono) or 2 (stereo).
+    pub fn new(sample_rate: u32, channels: u16, buffer_frames: u32) -> AudioSpec fails aerr.AudioError {
+        if (sample_rate < MIN_SAMPLE_RATE) or (sample_rate > MAX_SAMPLE_RATE) {
+            fail aerr.AudioError.InvalidSampleRate(sample_rate)
+        }
+        if (channels != 1u16) and (channels != 2u16) {
+            fail aerr.AudioError.InvalidChannelCount(channels)
+        }
+        if (buffer_frames < MIN_BUFFER_FRAMES) or (buffer_frames > MAX_BUFFER_FRAMES) {
+            fail aerr.AudioError.InvalidBufferFrames(buffer_frames)
+        }
+        AudioSpec.{
+            sample_rate: sample_rate,
+            channels: channels,
+            buffer_frames: buffer_frames,
+        }
+    }
+
+    // Creates a stereo 48 kHz AudioSpec with the requested block size in frames.
+    pub fn stereo_48k(buffer_frames: u32) -> AudioSpec fails aerr.AudioError {
+        AudioSpec.new(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS, buffer_frames)?
+    }
+
+    // Returns the default stereo 48 kHz, 256-frame AudioSpec.
+    @no_drop_alloc
+    pub fn default_stereo() -> AudioSpec {
+        AudioSpec.{
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            channels: DEFAULT_CHANNELS,
+            buffer_frames: DEFAULT_BUFFER_FRAMES,
+        }
+    }
+
+    // Returns the number of bytes in one multi-channel frame encoded as fmt.
+    @no_drop_alloc
+    pub fn frame_bytes(in spec: AudioSpec, fmt: PcmFormat) -> usize {
+        usize.from(spec.channels) * PcmFormat.bytes_per_sample(fmt)
+    }
+
+    // Returns the number of interleaved f32 samples in one render block.
+    @no_drop_alloc
+    pub fn block_samples(in spec: AudioSpec) -> usize {
+        usize.from(spec.buffer_frames) * usize.from(spec.channels)
+    }
+
+    // Returns the nominal duration of one render block in nanoseconds.
+    @no_drop_alloc
+    pub fn block_duration_ns(in spec: AudioSpec) -> u64 {
+        (u64.from(spec.buffer_frames) * 1_000_000_000u64) / u64.from(spec.sample_rate)
+    }
+}
+
+// Replaces NaN and subnormal samples with 0.0 and clamps infinities and out-of-range values to [-1.0, 1.0].
+@no_drop_alloc
+pub fn clamp_sample(x: f32) -> f32 {
+    let bits = bitcast.[u32](x)
+    let abs_bits = bits & F32_ABS_MASK
+    if abs_bits < F32_MIN_NORMAL {
+        return 0.0f32
+    }
+    if (abs_bits & F32_EXP_MASK) == F32_EXP_MASK {
+        if (abs_bits & F32_FRAC_MASK) != 0u32 {
+            return 0.0f32
+        }
+        return if (bits & F32_SIGN_MASK) != 0u32 { -1.0f32 } else { 1.0f32 }
+    }
+    if x > 1.0f32 {
+        return 1.0f32
+    }
+    if x < -1.0f32 {
+        return -1.0f32
+    }
+    x
+}
+
+// Applies a fast C2-smooth rational tanh soft-clipper with NaN/Inf/subnormal protection.
+@no_drop_alloc
+pub fn soft_clip_sample(x: f32) -> f32 {
+    let bits = bitcast.[u32](x)
+    let abs_bits = bits & F32_ABS_MASK
+    if abs_bits < F32_MIN_NORMAL {
+        return 0.0f32
+    }
+    if (abs_bits & F32_EXP_MASK) == F32_EXP_MASK {
+        if (abs_bits & F32_FRAC_MASK) != 0u32 {
+            return 0.0f32
+        }
+        return if (bits & F32_SIGN_MASK) != 0u32 { -1.0f32 } else { 1.0f32 }
+    }
+    if x >= 3.0f32 {
+        return 1.0f32
+    }
+    if x <= -3.0f32 {
+        return -1.0f32
+    }
+    let x2 = x * x
+    (x * (27.0f32 + x2)) / (27.0f32 + (9.0f32 * x2))
+}
+
+// Converts one f32 sample to signed 16-bit PCM with NaN/Inf guarding and symmetric clamping.
+@no_drop_alloc
+pub fn f32_sample_to_i16(x: f32) -> i16 {
+    let c = clamp_sample(x)
+    if c >= 1.0f32 {
+        return 32767i16
+    }
+    if c <= -1.0f32 {
+        return -32767i16
+    }
+    let scaled = if c >= 0.0f32 { (c * 32767.0f32) + 0.5f32 } else { (c * 32767.0f32) - 0.5f32 }
+    i16.trunc(f32.to_i32_sat(scaled))
+}
+
+// Converts one f32 sample to signed 24-bit PCM in [-8388607, 8388607].
+@no_drop_alloc
+pub fn f32_sample_to_i24(x: f32) -> i32 {
+    let c = clamp_sample(x)
+    if c >= 1.0f32 {
+        return 8388607
+    }
+    if c <= -1.0f32 {
+        return -8388607
+    }
+    let scaled = if c >= 0.0f32 { (c * 8388607.0f32) + 0.5f32 } else { (c * 8388607.0f32) - 0.5f32 }
+    f32.to_i32_sat(scaled)
+}
+
+// Converts one f32 sample to signed 32-bit PCM with NaN/Inf guarding.
+@no_drop_alloc
+pub fn f32_sample_to_i32(x: f32) -> i32 {
+    let c = clamp_sample(x)
+    if c >= 1.0f32 {
+        return 2147483647
+    }
+    if c <= -1.0f32 {
+        return -2147483647
+    }
+    f64.to_i32_sat(f64.from(c) * 2147483647.0)
+}
+
+// Converts f32 samples into little-endian signed 16-bit PCM bytes. Returns bytes written.
+@no_drop_alloc
+pub fn f32_to_s16_le(src: view [f32], inout dst: view mut [u8]) -> usize {
+    let max_samples = Slice.len(dst) / 2usize
+    let count = if Slice.len(src) < max_samples { Slice.len(src) } else { max_samples }
+    for i in 0usize..count {
+        let s = bitcast.[u16](f32_sample_to_i16(src[i]))
+        let off = i * 2usize
+        dst[off] = u8.trunc(s & 0xFFu16)
+        dst[off + 1usize] = u8.trunc((s >> 8u16) & 0xFFu16)
+    }
+    count * 2usize
+}
+
+// Converts f32 samples into little-endian signed 24-bit PCM bytes. Returns bytes written.
+@no_drop_alloc
+pub fn f32_to_s24_le(src: view [f32], inout dst: view mut [u8]) -> usize {
+    let max_samples = Slice.len(dst) / 3usize
+    let count = if Slice.len(src) < max_samples { Slice.len(src) } else { max_samples }
+    for i in 0usize..count {
+        let s = bitcast.[u32](f32_sample_to_i24(src[i]))
+        let off = i * 3usize
+        dst[off] = u8.trunc(s & 0xFFu32)
+        dst[off + 1usize] = u8.trunc((s >> 8u32) & 0xFFu32)
+        dst[off + 2usize] = u8.trunc((s >> 16u32) & 0xFFu32)
+    }
+    count * 3usize
+}
+
+// Converts f32 samples into little-endian signed 32-bit PCM bytes. Returns bytes written.
+@no_drop_alloc
+pub fn f32_to_s32_le(src: view [f32], inout dst: view mut [u8]) -> usize {
+    let max_samples = Slice.len(dst) / 4usize
+    let count = if Slice.len(src) < max_samples { Slice.len(src) } else { max_samples }
+    for i in 0usize..count {
+        let s = bitcast.[u32](f32_sample_to_i32(src[i]))
+        let off = i * 4usize
+        dst[off] = u8.trunc(s & 0xFFu32)
+        dst[off + 1usize] = u8.trunc((s >> 8u32) & 0xFFu32)
+        dst[off + 2usize] = u8.trunc((s >> 16u32) & 0xFFu32)
+        dst[off + 3usize] = u8.trunc((s >> 24u32) & 0xFFu32)
+    }
+    count * 4usize
+}
+
+// Writes sanitized f32 samples as little-endian IEEE-754 bytes. Returns bytes written.
+@no_drop_alloc
+pub fn f32_to_f32_le(src: view [f32], inout dst: view mut [u8]) -> usize {
+    let max_samples = Slice.len(dst) / 4usize
+    let count = if Slice.len(src) < max_samples { Slice.len(src) } else { max_samples }
+    for i in 0usize..count {
+        let b = bitcast.[u32](clamp_sample(src[i]))
+        let off = i * 4usize
+        dst[off] = u8.trunc(b & 0xFFu32)
+        dst[off + 1usize] = u8.trunc((b >> 8u32) & 0xFFu32)
+        dst[off + 2usize] = u8.trunc((b >> 16u32) & 0xFFu32)
+        dst[off + 3usize] = u8.trunc((b >> 24u32) & 0xFFu32)
+    }
+    count * 4usize
+}
+
+// Converts little-endian signed 16-bit PCM bytes into normalized f32 samples. Returns samples written.
+@no_drop_alloc
+pub fn s16_le_to_f32(src: view [u8], inout dst: view mut [f32]) -> usize {
+    let avail = Slice.len(src) / 2usize
+    let count = if avail < Slice.len(dst) { avail } else { Slice.len(dst) }
+    let inv: f32 = 1.0f32 / 32768.0f32
+    for i in 0usize..count {
+        let off = i * 2usize
+        let raw_u16 = u16.from(src[off]) | (u16.from(src[off + 1usize]) << 8u16)
+        let s = bitcast.[i16](raw_u16)
+        if s == -32768i16 {
+            dst[i] = -1.0f32
+        } else {
+            dst[i] = f32.from(s) * inv
+        }
+    }
+    count
+}
+
+test "audio spec validation and geometry" {
+    let spec = AudioSpec.stereo_48k(256u32) catch |_| {
+        assert(false)
+        AudioSpec.default_stereo()
+    }
+    assert(spec.sample_rate == 48000u32)
+    assert(spec.channels == 2u16)
+    assert(spec.buffer_frames == 256u32)
+    assert(AudioSpec.frame_bytes(in spec, PcmFormat.F32) == 8usize)
+    assert(AudioSpec.frame_bytes(in spec, PcmFormat.S16Le) == 4usize)
+    assert(AudioSpec.frame_bytes(in spec, PcmFormat.S24Le) == 6usize)
+    assert(AudioSpec.frame_bytes(in spec, PcmFormat.S32Le) == 8usize)
+    assert(AudioSpec.block_samples(in spec) == 512usize)
+    assert(AudioSpec.block_duration_ns(in spec) == 5_333_333u64)
+
+    var bad_sr = false
+    let _ = (AudioSpec.new(1000u32, 2u16, 256u32) catch |_| {
+        bad_sr = true
+        AudioSpec.default_stereo()
+    })
+    assert(bad_sr)
+
+    var bad_ch = false
+    let _ = (AudioSpec.new(48000u32, 6u16, 256u32) catch |_| {
+        bad_ch = true
+        AudioSpec.default_stereo()
+    })
+    assert(bad_ch)
+
+    var bad_buf = false
+    let _ = (AudioSpec.new(48000u32, 2u16, 4u32) catch |_| {
+        bad_buf = true
+        AudioSpec.default_stereo()
+    })
+    assert(bad_buf)
+}
+
+test "pcm conversions guard nan inf subnormals and roundtrip s16" {
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    let pos_inf = bitcast.[f32](0x7F80_0000u32)
+    let neg_inf = bitcast.[f32](0xFF80_0000u32)
+    let subnorm = bitcast.[f32](0x0000_0001u32)
+
+    assert(clamp_sample(nan) == 0.0f32)
+    assert(clamp_sample(subnorm) == 0.0f32)
+    assert(clamp_sample(pos_inf) == 1.0f32)
+    assert(clamp_sample(neg_inf) == -1.0f32)
+    assert(clamp_sample(2.5f32) == 1.0f32)
+    assert(clamp_sample(-3.5f32) == -1.0f32)
+
+    assert(soft_clip_sample(nan) == 0.0f32)
+    assert(soft_clip_sample(pos_inf) == 1.0f32)
+    assert(soft_clip_sample(neg_inf) == -1.0f32)
+    assert(soft_clip_sample(0.0f32) == 0.0f32)
+    assert((soft_clip_sample(1.0f32) > 0.75f32) and (soft_clip_sample(1.0f32) < 0.80f32))
+    assert(soft_clip_sample(10.0f32) == 1.0f32)
+    assert(soft_clip_sample(-10.0f32) == -1.0f32)
+
+    let src: [f32; 6] = [0.0f32, 0.5f32, -0.5f32, 1.0f32, -1.0f32, nan]
+    var b16: [u8; 12] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var b16_m = Slice.as_mut(inout b16)
+    let w16 = f32_to_s16_le(Slice.as_view(src), inout b16_m)
+    assert(w16 == 12usize)
+
+    var rt: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var rt_m = Slice.as_mut(inout rt)
+    let n_rt = s16_le_to_f32(Slice.as_view(b16), inout rt_m)
+    assert(n_rt == 6usize)
+    assert(rt[0usize] == 0.0f32)
+    assert((rt[1usize] > 0.499f32) and (rt[1usize] < 0.501f32))
+    assert((rt[2usize] < -0.499f32) and (rt[2usize] > -0.501f32))
+    assert(rt[3usize] > 0.999f32)
+    assert(rt[4usize] < -0.999f32)
+    assert(rt[5usize] == 0.0f32)
+
+    var b24: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var b24_m = Slice.as_mut(inout b24)
+    let src2: [f32; 2] = [1.0f32, -1.0f32]
+    assert(f32_to_s24_le(Slice.as_view(src2), inout b24_m) == 6usize)
+    assert((b24[0usize] == 0xFFu8) and (b24[1usize] == 0xFFu8) and (b24[2usize] == 0x7Fu8))
+    assert((b24[3usize] == 0x01u8) and (b24[4usize] == 0x00u8) and (b24[5usize] == 0x80u8))
+
+    var b32: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var b32_m = Slice.as_mut(inout b32)
+    assert(f32_to_s32_le(Slice.as_view(src2), inout b32_m) == 8usize)
+    assert((b32[0usize] == 0xFFu8) and (b32[3usize] == 0x7Fu8))
+}

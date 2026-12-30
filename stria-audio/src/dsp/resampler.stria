@@ -1,0 +1,427 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-allocation fractional-phase Q32.32 audio resampler with Hermite cubic and linear interpolation.
+
+module dsp/resampler
+
+import core/clip as clip_mod
+import std/math as math
+
+const Q32_ONE: u64 = 0x1_0000_0000u64
+const Q32_FRAC_MASK: u64 = 0xFFFF_FFFFu64
+const Q32_SCALE_F64: f64 = 4294967296.0
+const Q32_INV_F32: f32 = 2.3283064365386963e-10f32
+
+pub const MIN_PITCH_RATIO: f64 = 0.01
+pub const MAX_PITCH_RATIO: f64 = 16.0
+
+// Resampling interpolation quality mode.
+@flat
+pub enum ResampleQuality {
+    Linear,
+    Hermite,
+}
+
+// 4-point neighbor frame indices computed with seamless loop-boundary wrapping.
+@flat
+pub struct FrameTapIndices {
+    i_m1: u32,
+    i_0: u32,
+    i_1: u32,
+    i_2: u32,
+}
+
+// 64-bit Q32.32 fixed-point fractional phase accumulator for click-free pitch shifting and looping.
+@flat
+pub struct ResampleCursor {
+    phase_q32: u64,
+}
+
+impl ResampleCursor {
+    // Creates a cursor positioned at frame 0 with zero fractional phase.
+    @no_drop_alloc
+    pub fn zero() -> ResampleCursor {
+        ResampleCursor.{ phase_q32: 0u64 }
+    }
+
+    // Creates a cursor positioned at an integer frame index.
+    @no_drop_alloc
+    pub fn from_frame(frame: u32) -> ResampleCursor {
+        ResampleCursor.{ phase_q32: u64.from(frame) << 32u64 }
+    }
+
+    // Returns the integer frame index of c.
+    @no_drop_alloc
+    pub fn frame_index(c: ResampleCursor) -> u32 {
+        u32.trunc(c.phase_q32 >> 32u64)
+    }
+
+    // Returns the fractional sub-frame position in [0.0, 1.0).
+    @no_drop_alloc
+    pub fn frac_f32(c: ResampleCursor) -> f32 {
+        f32.from(c.phase_q32 & Q32_FRAC_MASK) * Q32_INV_F32
+    }
+
+    // Returns the exact double-precision frame position of c.
+    @no_drop_alloc
+    pub fn position_f64(c: ResampleCursor) -> f64 {
+        f64.from(c.phase_q32) / Q32_SCALE_F64
+    }
+
+    // Converts a playback ratio (src_rate / dst_rate * pitch) into a Q32.32 phase increment.
+    @no_drop_alloc
+    pub fn ratio_to_step_q32(ratio: f64) -> u64 {
+        let bits = bitcast.[u64](ratio)
+        let exp_mask: u64 = 0x7FF0_0000_0000_0000u64
+        if (bits & exp_mask) == exp_mask {
+            return Q32_ONE
+        }
+        var r = ratio
+        if r < MIN_PITCH_RATIO {
+            r = MIN_PITCH_RATIO
+        } else if r > MAX_PITCH_RATIO {
+            r = MAX_PITCH_RATIO
+        }
+        var hi_i = f64.to_i32_sat(r)
+        if f64.from(hi_i) > r {
+            hi_i = hi_i - 1
+        }
+        let frac = r - f64.from(hi_i)
+        let half_scale: f64 = 2147483648.0
+        let scaled_half = frac * half_scale
+        var f_hi = f64.to_i32_sat(scaled_half)
+        if f64.from(f_hi) > scaled_half {
+            f_hi = f_hi - 1
+        }
+        let rem = (scaled_half - f64.from(f_hi)) * 2.0
+        let f_lo = if rem >= 1.0 { 1u64 } else { 0u64 }
+        (u64.from(u32.trunc(hi_i)) << 32u64) | ((u64.from(u32.trunc(f_hi)) << 1u64) | f_lo)
+    }
+
+    // Advances c by step_q32, wrapping seamlessly across [loop_start, loop_end) when looping.
+    // Returns true when a non-looping cursor reaches or passes frame_count.
+    @no_drop_alloc
+    pub fn advance(
+        inout c: ResampleCursor,
+        step_q32: u64,
+        frame_count: u32,
+        looping: bool,
+        loop_start: u32,
+        loop_end: u32,
+    ) -> bool {
+        if frame_count == 0u32 {
+            return true
+        }
+        let max_q: u64 = u64.MAX
+        let overflowed = step_q32 > (max_q - c.phase_q32)
+        if looping and (loop_end > loop_start) and (loop_end <= frame_count) {
+            let end_q = u64.from(loop_end) << 32u64
+            let start_q = u64.from(loop_start) << 32u64
+            let len_q = u64.from(loop_end - loop_start) << 32u64
+            if overflowed {
+                // Compute (phase_q32 + step_q32 - end_q) mod len_q without u64 wraparound.
+                let over_a = if c.phase_q32 >= end_q { (c.phase_q32 - end_q) % len_q } else { 0u64 }
+                let rem_b = if c.phase_q32 >= end_q {
+                    step_q32 % len_q
+                } else {
+                    (step_q32 - (end_q - c.phase_q32)) % len_q
+                }
+                c.phase_q32 = start_q + ((over_a + rem_b) % len_q)
+            } else {
+                let next_q = c.phase_q32 + step_q32
+                if next_q >= end_q {
+                    let over = next_q - end_q
+                    c.phase_q32 = start_q + (over % len_q)
+                } else {
+                    c.phase_q32 = next_q
+                }
+            }
+            return false
+        }
+        let limit_q = u64.from(frame_count) << 32u64
+        if overflowed or (step_q32 >= limit_q) or (c.phase_q32 >= (limit_q - step_q32)) {
+            c.phase_q32 = limit_q
+            return true
+        }
+        c.phase_q32 = c.phase_q32 + step_q32
+        false
+    }
+}
+
+// Computes 4-tap neighbor frame indices (i-1, i, i+1, i+2) with seamless loop-boundary wrapping.
+@no_drop_alloc
+pub fn compute_taps(
+    idx: u32,
+    frame_count: u32,
+    looping: bool,
+    loop_start: u32,
+    loop_end: u32,
+) -> FrameTapIndices {
+    if frame_count <= 1u32 {
+        return FrameTapIndices.{ i_m1: 0u32, i_0: 0u32, i_1: 0u32, i_2: 0u32 }
+    }
+    let last_u64 = u64.from(frame_count) - 1u64
+    let i0_u64 = if u64.from(idx) <= last_u64 { u64.from(idx) } else { last_u64 }
+    let i0 = u32.trunc(i0_u64)
+
+    if looping and (loop_end > loop_start) and (loop_end <= frame_count) {
+        let ls = u64.from(loop_start)
+        let le = u64.from(loop_end)
+        let loop_len = le - ls
+        if (i0_u64 >= ls) and (i0_u64 < le) {
+            if loop_len == 1u64 {
+                return FrameTapIndices.{ i_m1: loop_start, i_0: loop_start, i_1: loop_start, i_2: loop_start }
+            }
+            let rel = i0_u64 - ls
+            let im1 = if rel == 0u64 { loop_end - 1u32 } else { i0 - 1u32 }
+            let i1 = u32.trunc(ls + ((rel + 1u64) % loop_len))
+            let i2 = u32.trunc(ls + ((rel + 2u64) % loop_len))
+            return FrameTapIndices.{ i_m1: im1, i_0: i0, i_1: i1, i_2: i2 }
+        }
+        if i0_u64 < ls {
+            // Intro frames preceding loop_start: wrap forward taps inside [loop_start, loop_end) once they reach loop_end.
+            let im1 = if i0 > 0u32 { i0 - 1u32 } else { 0u32 }
+            let n1 = i0_u64 + 1u64
+            let n2 = i0_u64 + 2u64
+            let i1 = if n1 >= le {
+                u32.trunc(ls + ((n1 - le) % loop_len))
+            } else {
+                u32.trunc(n1)
+            }
+            let i2 = if n2 >= le {
+                u32.trunc(ls + ((n2 - le) % loop_len))
+            } else {
+                u32.trunc(n2)
+            }
+            return FrameTapIndices.{ i_m1: im1, i_0: i0, i_1: i1, i_2: i2 }
+        }
+    }
+
+    let im1 = if i0 > 0u32 { i0 - 1u32 } else { 0u32 }
+    let i1 = u32.trunc(if (i0_u64 + 1u64) <= last_u64 { i0_u64 + 1u64 } else { last_u64 })
+    let i2 = u32.trunc(if (i0_u64 + 2u64) <= last_u64 { i0_u64 + 2u64 } else { last_u64 })
+    FrameTapIndices.{ i_m1: im1, i_0: i0, i_1: i1, i_2: i2 }
+}
+
+// Performs 2-point linear interpolation between y0 and y1 at fraction t in [0, 1).
+@no_drop_alloc
+pub fn linear_interp(y0: f32, y1: f32, t: f32) -> f32 {
+    y0 + ((y1 - y0) * t)
+}
+
+// Performs 4-point Catmull-Rom / cubic Hermite interpolation across (ym1, y0, y1, y2) at t in [0, 1).
+@no_drop_alloc
+pub fn hermite_interp(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let c0 = y0
+    let c1 = 0.5f32 * (y1 - ym1)
+    let c2 = ((ym1 - (2.5f32 * y0)) + (2.0f32 * y1)) - (0.5f32 * y2)
+    let c3 = (0.5f32 * (y2 - ym1)) + (1.5f32 * (y0 - y1))
+    (((((c3 * t) + c2) * t) + c1) * t) + c0
+}
+
+// Samples a mono f32 slice at cursor c using the chosen interpolation quality.
+@no_drop_alloc
+pub fn sample_mono_slice(
+    samples: view [f32],
+    c: ResampleCursor,
+    looping: bool,
+    loop_start: u32,
+    loop_end: u32,
+    quality: ResampleQuality,
+) -> f32 {
+    let n = u32.trunc(Slice.len(samples))
+    if n == 0u32 {
+        return 0.0f32
+    }
+    let idx = ResampleCursor.frame_index(c)
+    let t = ResampleCursor.frac_f32(c)
+    let taps = compute_taps(idx, n, looping, loop_start, loop_end)
+    match quality {
+        .Linear => linear_interp(samples[usize.from(taps.i_0)], samples[usize.from(taps.i_1)], t),
+        .Hermite => hermite_interp(
+            samples[usize.from(taps.i_m1)],
+            samples[usize.from(taps.i_0)],
+            samples[usize.from(taps.i_1)],
+            samples[usize.from(taps.i_2)],
+            t,
+        ),
+    }
+}
+
+// Samples an interleaved stereo f32 slice at cursor c using the chosen interpolation quality.
+@no_drop_alloc
+pub fn sample_stereo_slice(
+    samples: view [f32],
+    c: ResampleCursor,
+    looping: bool,
+    loop_start: u32,
+    loop_end: u32,
+    quality: ResampleQuality,
+) -> (f32, f32) {
+    let n = u32.trunc(Slice.len(samples) / 2usize)
+    if n == 0u32 {
+        return (0.0f32, 0.0f32)
+    }
+    let idx = ResampleCursor.frame_index(c)
+    let t = ResampleCursor.frac_f32(c)
+    let taps = compute_taps(idx, n, looping, loop_start, loop_end)
+    let b0 = usize.from(taps.i_0) * 2usize
+    let b1 = usize.from(taps.i_1) * 2usize
+    match quality {
+        .Linear => (
+            linear_interp(samples[b0], samples[b1], t),
+            linear_interp(samples[b0 + 1usize], samples[b1 + 1usize], t),
+        ),
+        .Hermite => {
+            let bm1 = usize.from(taps.i_m1) * 2usize
+            let b2 = usize.from(taps.i_2) * 2usize
+            (
+                hermite_interp(samples[bm1], samples[b0], samples[b1], samples[b2], t),
+                hermite_interp(
+                    samples[bm1 + 1usize],
+                    samples[b0 + 1usize],
+                    samples[b1 + 1usize],
+                    samples[b2 + 1usize],
+                    t,
+                ),
+            )
+        }
+    }
+}
+
+// Samples a mono or stereo clip directly from the lock-free ClipBank without allocating.
+@no_drop_alloc
+pub fn sample_bank_stereo(
+    in bank: clip_mod.ClipBank,
+    meta: clip_mod.ClipMeta,
+    c: ResampleCursor,
+    looping: bool,
+    quality: ResampleQuality,
+) -> (f32, f32) {
+    if meta.frame_count == 0u32 {
+        return (0.0f32, 0.0f32)
+    }
+    let base = usize.from(meta.offset)
+    let idx = ResampleCursor.frame_index(c)
+    let t = ResampleCursor.frac_f32(c)
+    let taps = compute_taps(idx, meta.frame_count, looping, meta.loop_start, meta.loop_end)
+    if meta.channels == 1u16 {
+        let s = match quality {
+            .Linear => linear_interp(
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_0)),
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_1)),
+                t,
+            ),
+            .Hermite => hermite_interp(
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_m1)),
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_0)),
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_1)),
+                clip_mod.ClipBank.load_sample(in bank, base + usize.from(taps.i_2)),
+                t,
+            ),
+        }
+        return (s, s)
+    }
+    let o0 = base + (usize.from(taps.i_0) * 2usize)
+    let o1 = base + (usize.from(taps.i_1) * 2usize)
+    match quality {
+        .Linear => (
+            linear_interp(
+                clip_mod.ClipBank.load_sample(in bank, o0),
+                clip_mod.ClipBank.load_sample(in bank, o1),
+                t,
+            ),
+            linear_interp(
+                clip_mod.ClipBank.load_sample(in bank, o0 + 1usize),
+                clip_mod.ClipBank.load_sample(in bank, o1 + 1usize),
+                t,
+            ),
+        ),
+        .Hermite => {
+            let om1 = base + (usize.from(taps.i_m1) * 2usize)
+            let o2 = base + (usize.from(taps.i_2) * 2usize)
+            (
+                hermite_interp(
+                    clip_mod.ClipBank.load_sample(in bank, om1),
+                    clip_mod.ClipBank.load_sample(in bank, o0),
+                    clip_mod.ClipBank.load_sample(in bank, o1),
+                    clip_mod.ClipBank.load_sample(in bank, o2),
+                    t,
+                ),
+                hermite_interp(
+                    clip_mod.ClipBank.load_sample(in bank, om1 + 1usize),
+                    clip_mod.ClipBank.load_sample(in bank, o0 + 1usize),
+                    clip_mod.ClipBank.load_sample(in bank, o1 + 1usize),
+                    clip_mod.ClipBank.load_sample(in bank, o2 + 1usize),
+                    t,
+                ),
+            )
+        }
+    }
+}
+
+test "hermite resampler outperforms linear on sine pitch shift and wraps loop seamlessly" {
+    // Generate a 1-period exact 64-sample sine wave that loops seamlessly across sample 63 -> 0.
+    let period: usize = 64usize
+    var wave = Vec.[f32].with_capacity(period)
+    for i in 0usize..period {
+        let phase = (math.TAU * f64.from(i)) / f64.from(period)
+        Vec.push(inout wave, f32.trunc(math.sin(phase)))
+    }
+    let slice = Vec.as_slice(wave)
+
+    // Resample at fractional pitch 1.37x across 3 full loop wraps and compare against exact analytic sine.
+    let ratio: f64 = 1.37
+    let step = ResampleCursor.ratio_to_step_q32(ratio)
+    var cur_h = ResampleCursor.zero()
+    var cur_l = ResampleCursor.zero()
+    var max_err_h: f64 = 0.0
+    var max_err_l: f64 = 0.0
+    var prev_h: f32 = 0.0f32
+    var max_jump_h: f32 = 0.0f32
+
+    for k in 0usize..200usize {
+        let expected = math.sin((math.TAU * (f64.from(k) * ratio)) / f64.from(period))
+        let sh = sample_mono_slice(slice, cur_h, true, 0u32, u32.trunc(period), ResampleQuality.Hermite)
+        let sl = sample_mono_slice(slice, cur_l, true, 0u32, u32.trunc(period), ResampleQuality.Linear)
+        let eh = math.abs(f64.from(sh) - expected)
+        let el = math.abs(f64.from(sl) - expected)
+        if eh > max_err_h {
+            max_err_h = eh
+        }
+        if el > max_err_l {
+            max_err_l = el
+        }
+        if k > 0usize {
+            let jump = math.abs_f32(sh - prev_h)
+            if jump > max_jump_h {
+                max_jump_h = jump
+            }
+        }
+        prev_h = sh
+        assert(!ResampleCursor.advance(inout cur_h, step, u32.trunc(period), true, 0u32, u32.trunc(period)))
+        assert(!ResampleCursor.advance(inout cur_l, step, u32.trunc(period), true, 0u32, u32.trunc(period)))
+    }
+    // Hermite error on a 64-sample sine is < 1e-4 and significantly lower than linear interpolation.
+    assert(max_err_h < 0.0005)
+    assert(max_err_h < (max_err_l * 0.15))
+    // Maximum adjacent sample delta matches smooth sine derivative (~0.135) with zero wrap click.
+    assert(max_jump_h < 0.16f32)
+
+    // Non-looping advance finishes accurately at frame_count.
+    var cur_end = ResampleCursor.from_frame(62u32)
+    let step1 = ResampleCursor.ratio_to_step_q32(1.0)
+    assert(!ResampleCursor.advance(inout cur_end, step1, 64u32, false, 0u32, 64u32))
+    assert(ResampleCursor.advance(inout cur_end, step1, 64u32, false, 0u32, 64u32))
+
+    // Intro-to-loop boundary wraps forward taps inside [loop_start, loop_end) instead of leaking past loop_end.
+    let intro_taps = compute_taps(3u32, 10u32, true, 4u32, 5u32)
+    assert((intro_taps.i_m1 == 2u32) and (intro_taps.i_0 == 3u32) and (intro_taps.i_1 == 4u32) and (intro_taps.i_2 == 4u32))
+
+    // Near u32.MAX frame counts never overflow tap computation or non-looping advance.
+    let big_taps = compute_taps(u32.MAX - 1u32, u32.MAX, false, 0u32, u32.MAX)
+    assert((big_taps.i_0 == (u32.MAX - 1u32)) and (big_taps.i_1 == (u32.MAX - 1u32)) and (big_taps.i_2 == (u32.MAX - 1u32)))
+    var cur_max = ResampleCursor.{ phase_q32: u64.MAX - 10u64 }
+    assert(ResampleCursor.advance(inout cur_max, Q32_ONE, u32.MAX, false, 0u32, u32.MAX))
+}

@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Unified AudioOutput facade selecting between PipeWire, Linux ALSA, and deterministic Null sink.
+
+module backend/output
+
+import backend/alsa as alsa_mod
+import backend/pipewire as pw_mod
+import core/clip as clip_mod
+import core/error as aerr
+import core/format as fmt
+import mixer/engine as mix_mod
+import mixer/voice as voice_mod
+import std/core as core
+import std/sync/thread as thread
+
+// Audio output backend selection mode.
+@flat
+pub enum BackendKind {
+    Auto,
+    PipeWire,
+    Alsa,
+    Null,
+}
+
+// Deterministic headless/CI audio sink driven by a lightweight timer thread.
+pub struct NullOutput {
+    stop_flag: ArcBox[Atomic[bool]],
+    rendered_blocks: ArcBox[Atomic[u64]],
+    worker: JoinHandle[Option[mix_mod.MixerEngine]],
+}
+
+impl NullOutput {
+    // Starts a NullOutput thread pumping engine block-by-block at the stream's cadence (or fast_poll_ns).
+    pub fn start(
+        move engine: mix_mod.MixerEngine,
+        period_ns: u64,
+    ) -> NullOutput needs Alloc, Threads {
+        let spec = mix_mod.MixerEngine.spec(in engine)
+        let block_samples = usize.from(spec.buffer_frames) * usize.from(spec.channels)
+        let stop_flag = ArcBox.[Atomic[bool]].new(Atomic.[bool].new(false))
+        let stop_rt = ArcBox.clone(in stop_flag)
+        let blocks = ArcBox.[Atomic[u64]].new(Atomic.[u64].new(0u64))
+        let blocks_rt = ArcBox.clone(in blocks)
+        var eng_slot = Option.[mix_mod.MixerEngine].Some(move engine)
+
+        let worker = Thread.spawn(own || -> Option[mix_mod.MixerEngine] needs Alloc {
+            thread.set_current_name("stria-null-aud")
+            let taken = core.replace(inout eng_slot, Option.[mix_mod.MixerEngine].None)
+            match move taken {
+                .Some(e) => {
+                    var eng = move e
+                    var buf = Vec.[f32].with_capacity(block_samples)
+                    for _ in 0usize..block_samples {
+                        Vec.push(inout buf, 0.0f32)
+                    }
+                    loop {
+                        let stopping = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                        if stopping {
+                            break
+                        }
+                        var bm = Vec.as_mut_slice(inout buf)
+                        mix_mod.MixerEngine.render_block(inout eng, inout bm)
+                        let _ = ArcBox.with_ref(in blocks_rt, |in a| Atomic.fetch_add(a, 1u64, .release))
+                        if period_ns > 0u64 {
+                            thread.sleep_ns(period_ns)
+                        } else {
+                            thread.yield_now()
+                        }
+                    }
+                    Option.[mix_mod.MixerEngine].Some(move eng)
+                }
+                .None => Option.[mix_mod.MixerEngine].None,
+            }
+        })
+
+        NullOutput.{
+            stop_flag: move stop_flag,
+            rendered_blocks: move blocks,
+            worker: move worker,
+        }
+    }
+
+    // Returns the number of audio blocks rendered by this NullOutput so far.
+    pub fn rendered_blocks(in out: NullOutput) -> u64 {
+        ArcBox.with_ref(in out.rendered_blocks, |in a| Atomic.load(a, .acquire))
+    }
+
+    // Stops the NullOutput thread cleanly and returns ownership of MixerEngine.
+    pub fn stop(move out: NullOutput) -> mix_mod.MixerEngine {
+        let NullOutput { stop_flag, worker, .. } = move out
+        ArcBox.with_ref(in stop_flag, |in a| {
+            Atomic.store(a, true, .release)
+        })
+        match JoinHandle.join(move worker) {
+            .Some(eng) => move eng,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+}
+
+// Active audio output backend variant.
+enum ActiveBackend {
+    PipeWire(pw_mod.PipeWireOutput),
+    Alsa(alsa_mod.AlsaOutput),
+    Null(NullOutput),
+}
+
+// Unified audio output facade wrapping PipeWire, Linux ALSA, or Null sink.
+pub struct AudioOutput {
+    kind: BackendKind,
+    inner: ActiveBackend,
+}
+
+fn try_connect_pw(stream_name: Str, spec: fmt.AudioSpec) -> Option[pw_mod.PipeWireSession] needs Alloc {
+    let s = pw_mod.PipeWireSession.connect(stream_name, spec) catch |_| {
+        return Option.[pw_mod.PipeWireSession].None
+    }
+    Option.[pw_mod.PipeWireSession].Some(move s)
+}
+
+fn try_open_alsa(path: Str, spec: fmt.AudioSpec) -> Option[alsa_mod.AlsaSession] needs Alloc {
+    let s = alsa_mod.AlsaSession.open(path, spec) catch |_| {
+        return Option.[alsa_mod.AlsaSession].None
+    }
+    Option.[alsa_mod.AlsaSession].Some(move s)
+}
+
+fn start_auto_with_probes(
+    try_pw: bool,
+    try_alsa: bool,
+    stream_name: Str,
+    move engine: mix_mod.MixerEngine,
+) -> AudioOutput needs Alloc, Threads {
+    let spec = mix_mod.MixerEngine.spec(in engine)
+    if try_pw {
+        match try_connect_pw(stream_name, spec) {
+            .Some(sess) => {
+                let pw_out = pw_mod.PipeWireSession.attach(move sess, move engine)
+                return AudioOutput.{ kind: BackendKind.PipeWire, inner: ActiveBackend.PipeWire(move pw_out) }
+            }
+            .None => {},
+        }
+    }
+    if try_alsa {
+        let paths = alsa_mod.AlsaOutput.probe_device_paths()
+        for i in 0usize..Vec.len(in paths) {
+            match try_open_alsa(String.as_str(paths[i]), spec) {
+                .Some(sess) => {
+                    let alsa_out = alsa_mod.AlsaSession.attach(move sess, move engine)
+                    return AudioOutput.{ kind: BackendKind.Alsa, inner: ActiveBackend.Alsa(move alsa_out) }
+                }
+                .None => {},
+            }
+        }
+    }
+    let null_out = NullOutput.start(move engine, fmt.AudioSpec.block_duration_ns(in spec))
+    AudioOutput.{ kind: BackendKind.Null, inner: ActiveBackend.Null(move null_out) }
+}
+
+impl AudioOutput {
+    // Starts audio output with the requested backend. Auto probes PipeWire -> ALSA -> Null cleanly.
+    pub fn start(
+        kind: BackendKind,
+        stream_name: Str,
+        move engine: mix_mod.MixerEngine,
+    ) -> AudioOutput needs Alloc, Threads fails aerr.AudioError {
+        let spec = mix_mod.MixerEngine.spec(in engine)
+        match kind {
+            .Null => {
+                let null_out = NullOutput.start(move engine, fmt.AudioSpec.block_duration_ns(in spec))
+                AudioOutput.{ kind: BackendKind.Null, inner: ActiveBackend.Null(move null_out) }
+            }
+            .PipeWire => {
+                let pw_out = pw_mod.PipeWireOutput.start(stream_name, move engine)?
+                AudioOutput.{ kind: BackendKind.PipeWire, inner: ActiveBackend.PipeWire(move pw_out) }
+            }
+            .Alsa => {
+                let paths = alsa_mod.AlsaOutput.probe_device_paths()
+                if Vec.len(in paths) == 0usize {
+                    fail aerr.AudioError.DeviceOpenFailed(String.from_str("no ALSA playback device found in /dev/snd"))
+                }
+                for i in 0usize..Vec.len(in paths) {
+                    match try_open_alsa(String.as_str(paths[i]), spec) {
+                        .Some(sess) => {
+                            let alsa_out = alsa_mod.AlsaSession.attach(move sess, move engine)
+                            return AudioOutput.{ kind: BackendKind.Alsa, inner: ActiveBackend.Alsa(move alsa_out) }
+                        }
+                        .None => {},
+                    }
+                }
+                fail aerr.AudioError.DeviceOpenFailed(String.from_str("failed to open any probed ALSA playback device"))
+            }
+            .Auto => start_auto_with_probes(true, true, stream_name, move engine),
+        }
+    }
+
+    // Returns the active concrete BackendKind backing this AudioOutput.
+    pub fn backend_kind(in out: AudioOutput) -> BackendKind {
+        out.kind
+    }
+
+    // Stops the active output backend cleanly and returns ownership of MixerEngine.
+    pub fn stop(move out: AudioOutput) -> mix_mod.MixerEngine {
+        let AudioOutput { inner, .. } = move out
+        match move inner {
+            .PipeWire(pw) => pw_mod.PipeWireOutput.stop(move pw),
+            .Alsa(a) => alsa_mod.AlsaOutput.stop(move a),
+            .Null(n) => NullOutput.stop(move n),
+        }
+    }
+}
+
+test "null audio output drives mixer on dedicated thread and shuts down cleanly" {
+    var cfg = mix_mod.MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 8usize)
+    cfg.clip_pool_samples = 8192usize
+    let (c_raw, e_raw) = mix_mod.create_mixer(cfg) catch |_| {
+        assert(false)
+        loop {}
+    }
+    var ctrl = move c_raw
+
+    var samples = Vec.[f32].with_capacity(256usize)
+    for i in 0usize..256usize {
+        Vec.push(inout samples, if (i & 1usize) == 0usize { 0.25f32 } else { -0.25f32 })
+    }
+    let clip = clip_mod.AudioClip.new(move samples, 48000u32, 1u16) catch |_| {
+        assert(false)
+        loop {}
+    }
+    let cid = mix_mod.MixerControl.register_clip(inout ctrl, in clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    var pp = voice_mod.PlayParams.for_clip(cid)
+    pp.looping = true
+    let _ = (mix_mod.MixerControl.play(inout ctrl, pp) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+
+    let out = AudioOutput.start(BackendKind.Null, "stria-audio-test", move e_raw) catch |_| {
+        assert(false)
+        loop {}
+    }
+    match AudioOutput.backend_kind(in out) {
+        .Null => {},
+        _ => assert(false),
+    }
+
+    // Wait up to 500 ms so loaded CI runners never flake waiting for 2 rendered blocks.
+    for _ in 0..1000 {
+        if mix_mod.MixerControl.telemetry(in ctrl).rendered_frames >= 512u64 {
+            break
+        }
+        thread.sleep_ns(500_000u64)
+    }
+    let telem = mix_mod.MixerControl.telemetry(in ctrl)
+    assert(telem.rendered_frames >= 512u64)
+    assert(telem.active_voices == 1u32)
+    assert(telem.peak_left > 0.05f32)
+
+    let recovered = AudioOutput.stop(move out)
+    assert(mix_mod.MixerEngine.spec(in recovered).sample_rate == 48000u32)
+
+    // Verify Auto fallback chain cleanly falls back to Null when hardware backends are unavailable.
+    let auto_out = start_auto_with_probes(false, false, "stria-audio-auto-fallback", move recovered)
+    match AudioOutput.backend_kind(in auto_out) {
+        .Null => {},
+        _ => assert(false),
+    }
+    let recovered2 = AudioOutput.stop(move auto_out)
+    assert(mix_mod.MixerEngine.spec(in recovered2).sample_rate == 48000u32)
+}

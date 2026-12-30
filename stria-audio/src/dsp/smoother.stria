@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Click-free zero-allocation exponential and linear per-sample parameter smoothers.
+
+module dsp/smoother
+
+import dsp/pan_spatial as spatial
+
+const LOG2_E_F32: f32 = 1.4426950408889634f32
+const SETTLE_EPS: f32 = 1.0e-6f32
+const F32_EXP_MASK: u32 = 0x7F80_0000u32
+
+// Smoothing curve shape.
+@flat
+pub enum SmoothMode {
+    Exponential,
+    Linear,
+}
+
+// Per-sample parameter smoother that eliminates zipper noise during gain, pan, and pitch updates.
+@flat
+pub struct ParamSmoother {
+    current: f32,
+    target: f32,
+    coeff: f32,
+    ramp_samples: u32,
+    remaining_steps: u32,
+    step_delta: f32,
+    mode: SmoothMode,
+}
+
+@no_drop_alloc
+fn is_finite_f32(x: f32) -> bool {
+    (bitcast.[u32](x) & F32_EXP_MASK) != F32_EXP_MASK
+}
+
+@no_drop_alloc
+fn abs_f32(x: f32) -> f32 {
+    bitcast.[f32](bitcast.[u32](x) & 0x7FFF_FFFFu32)
+}
+
+@no_drop_alloc
+fn exp_neg_f32(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 1.0f32
+    }
+    if x >= 87.0f32 {
+        return 0.0f32
+    }
+    spatial.fast_exp2_f32(-(x * LOG2_E_F32))
+}
+
+impl ParamSmoother {
+    // Creates a one-pole exponential smoother with time constant time_ms at sample_rate.
+    @no_drop_alloc
+    pub fn new_exp(initial: f32, time_ms: f32, sample_rate: u32) -> ParamSmoother {
+        let init = if is_finite_f32(initial) { initial } else { 0.0f32 }
+        let sr = if sample_rate > 0u32 { f32.from(sample_rate) } else { 48000.0f32 }
+        let safe_ms = if is_finite_f32(time_ms) and (time_ms > 0.0f32) { time_ms } else { 0.0f32 }
+        let tau = (safe_ms * 0.001f32) * sr
+        let coeff = if (!is_finite_f32(tau)) or (tau <= 1.0f32) {
+            1.0f32
+        } else {
+            let c = 1.0f32 - exp_neg_f32(1.0f32 / tau)
+            if is_finite_f32(c) and (c > 0.0f32) { c } else { 1.0f32 }
+        }
+        ParamSmoother.{
+            current: init,
+            target: init,
+            coeff: coeff,
+            ramp_samples: 1u32,
+            remaining_steps: 0u32,
+            step_delta: 0.0f32,
+            mode: SmoothMode.Exponential,
+        }
+    }
+
+    // Creates a fixed-duration linear ramp smoother spanning time_ms at sample_rate.
+    @no_drop_alloc
+    pub fn new_linear(initial: f32, time_ms: f32, sample_rate: u32) -> ParamSmoother {
+        let init = if is_finite_f32(initial) { initial } else { 0.0f32 }
+        let sr = if sample_rate > 0u32 { f32.from(sample_rate) } else { 48000.0f32 }
+        let safe_ms = if is_finite_f32(time_ms) and (time_ms > 0.0f32) { time_ms } else { 0.0f32 }
+        let steps_f = (safe_ms * 0.001f32) * sr
+        let steps = if (!is_finite_f32(steps_f)) or (steps_f < 1.0f32) {
+            1u32
+        } else if steps_f > 1.0e8f32 {
+            100_000_000u32
+        } else {
+            let s_i = f32.to_i32_sat(steps_f + 0.5f32)
+            if s_i < 1 { 1u32 } else { u32.trunc(s_i) }
+        }
+        ParamSmoother.{
+            current: init,
+            target: init,
+            coeff: 1.0f32,
+            ramp_samples: steps,
+            remaining_steps: 0u32,
+            step_delta: 0.0f32,
+            mode: SmoothMode.Linear,
+        }
+    }
+
+    // Sets a new target value, ignoring non-finite inputs.
+    @no_drop_alloc
+    pub fn set_target(inout s: ParamSmoother, target: f32) {
+        if !is_finite_f32(target) {
+            return
+        }
+        s.target = target
+        match s.mode {
+            .Exponential => {},
+            .Linear => {
+                let diff = target - s.current
+                if (!is_finite_f32(diff)) or (abs_f32(diff) <= SETTLE_EPS) or (s.ramp_samples <= 1u32) {
+                    s.current = target
+                    s.remaining_steps = 0u32
+                    s.step_delta = 0.0f32
+                } else {
+                    let delta = diff / f32.from(s.ramp_samples)
+                    if !is_finite_f32(delta) {
+                        s.current = target
+                        s.remaining_steps = 0u32
+                        s.step_delta = 0.0f32
+                    } else {
+                        s.remaining_steps = s.ramp_samples
+                        s.step_delta = delta
+                    }
+                }
+            }
+        }
+    }
+
+    // Snaps both current and target immediately to value without ramping.
+    @no_drop_alloc
+    pub fn reset(inout s: ParamSmoother, value: f32) {
+        let v = if is_finite_f32(value) { value } else { 0.0f32 }
+        s.current = v
+        s.target = v
+        s.remaining_steps = 0u32
+        s.step_delta = 0.0f32
+    }
+
+    // Returns the current value without advancing state.
+    @no_drop_alloc
+    pub fn value(in s: ParamSmoother) -> f32 {
+        s.current
+    }
+
+    // Returns the target value.
+    @no_drop_alloc
+    pub fn target(in s: ParamSmoother) -> f32 {
+        s.target
+    }
+
+    // Returns true when current has converged to target.
+    @no_drop_alloc
+    pub fn is_settled(in s: ParamSmoother) -> bool {
+        s.current == s.target
+    }
+
+    // Advances the smoother by one sample and returns the smoothed value.
+    @no_drop_alloc
+    pub fn next(inout s: ParamSmoother) -> f32 {
+        if s.current == s.target {
+            return s.current
+        }
+        match s.mode {
+            .Exponential => {
+                let diff = s.target - s.current
+                if !is_finite_f32(diff) {
+                    s.current = s.target
+                } else {
+                    let next_val = s.current + (diff * s.coeff)
+                    if (!is_finite_f32(next_val)) or (abs_f32(diff) <= SETTLE_EPS) or (next_val == s.current) {
+                        s.current = s.target
+                    } else {
+                        s.current = next_val
+                    }
+                }
+            }
+            .Linear => {
+                if s.remaining_steps <= 1u32 {
+                    s.current = s.target
+                    s.remaining_steps = 0u32
+                    s.step_delta = 0.0f32
+                } else {
+                    s.current = s.current + s.step_delta
+                    s.remaining_steps = s.remaining_steps - 1u32
+                }
+            }
+        }
+        s.current
+    }
+
+    // Advances the smoother by frames samples and returns the final smoothed value.
+    @no_drop_alloc
+    pub fn skip(inout s: ParamSmoother, frames: u32) -> f32 {
+        for _ in 0u32..frames {
+            let _ = ParamSmoother.next(inout s)
+        }
+        s.current
+    }
+}
+
+test "exponential and linear smoothers ramp monotonically and settle cleanly" {
+    var exp_s = ParamSmoother.new_exp(0.0f32, 5.0f32, 48000u32)
+    ParamSmoother.set_target(inout exp_s, 1.0f32)
+    var prev = ParamSmoother.value(in exp_s)
+    // After 1 time constant (240 samples at 48 kHz), value is near 1 - 1/e (~0.632).
+    for _ in 0..240 {
+        let v = ParamSmoother.next(inout exp_s)
+        assert(v >= prev)
+        assert((v - prev) < 0.01f32)
+        prev = v
+    }
+    assert((prev > 0.62f32) and (prev < 0.65f32))
+    let settled = ParamSmoother.skip(inout exp_s, 4000u32)
+    assert(settled == 1.0f32)
+    assert(ParamSmoother.is_settled(in exp_s))
+
+    var lin_s = ParamSmoother.new_linear(1.0f32, 2.0f32, 48000u32)
+    ParamSmoother.set_target(inout lin_s, 0.0f32)
+    var prev_l = 1.0f32
+    for _ in 0..96 {
+        let v = ParamSmoother.next(inout lin_s)
+        assert(v <= prev_l)
+        prev_l = v
+    }
+    assert(ParamSmoother.is_settled(in lin_s))
+    assert(ParamSmoother.value(in lin_s) == 0.0f32)
+
+    // Non-finite targets and NaN time_ms never poison state or divide by zero.
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    ParamSmoother.set_target(inout lin_s, nan)
+    assert(ParamSmoother.target(in lin_s) == 0.0f32)
+
+    var nan_exp = ParamSmoother.new_exp(0.25f32, nan, 48000u32)
+    ParamSmoother.set_target(inout nan_exp, 0.75f32)
+    assert(ParamSmoother.next(inout nan_exp) == 0.75f32)
+
+    var nan_lin = ParamSmoother.new_linear(0.25f32, nan, 48000u32)
+    ParamSmoother.set_target(inout nan_lin, 0.75f32)
+    assert(ParamSmoother.next(inout nan_lin) == 0.75f32)
+}

@@ -1,0 +1,903 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Owned SDL_GPU-style resources (GpuBuffer, TransferBuffer, GpuTexture with tracked layout,
+// GpuTextureSampler, GpuShader, bind groups, pipelines) and GpuDevice over stria-vulkan.
+
+module gpu/device
+
+import core/error as perr
+import gpu/types as gt
+import std/core as core
+import vulkan/commands/pool as vk_pool
+import vulkan/commands/sync as vk_sync
+import vulkan/device/device as vk_dev
+import vulkan/device/instance as vk_inst
+import vulkan/device/physical as vk_phys
+import vulkan/loader/dispatch as vk_disp
+import vulkan/pipeline/descriptor as vk_desc
+import vulkan/pipeline/pipeline as vk_pipe
+import vulkan/pipeline/shader as vk_shader
+import vulkan/raw/constants as raw_const
+import vulkan/raw/enums as raw_en
+import vulkan/raw/handles as raw_h
+import vulkan/resources/buffer as vk_buf
+import vulkan/resources/image as vk_img
+import vulkan/resources/sampler as vk_samp
+
+// ---- Owned GPU resources ----
+
+// Device-local or host-visible GPU buffer.
+pub struct GpuBuffer {
+    inner: vk_buf.Buffer,
+    size: u64,
+    usage: gt.BufferUsage,
+    host_visible: bool,
+}
+
+impl GpuBuffer {
+    pub fn size(in b: GpuBuffer) -> u64 {
+        b.size
+    }
+
+    pub fn raw_handle(in b: GpuBuffer) -> raw_h.VkBuffer {
+        b.inner.handle
+    }
+
+    pub fn upload_bytes(inout b: GpuBuffer, in dev: GpuDevice, offset: u64, data: view [u8]) fails perr.PlatformError {
+        if !b.host_visible {
+            fail perr.PlatformError.InvalidState
+        }
+        vk_buf.Buffer.upload_bytes(inout b.inner, in dev.vk_device, offset, data) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn readback_bytes(inout b: GpuBuffer, in dev: GpuDevice, offset: u64, len: usize) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        if !b.host_visible {
+            fail perr.PlatformError.InvalidState
+        }
+        vk_buf.Buffer.readback_bytes(inout b.inner, in dev.vk_device, offset, len) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn upload_u32s(inout b: GpuBuffer, in dev: GpuDevice, offset: u64, words: view [u32]) needs Alloc fails perr.PlatformError {
+        if !b.host_visible {
+            fail perr.PlatformError.InvalidState
+        }
+        vk_buf.Buffer.upload_u32s(inout b.inner, in dev.vk_device, offset, words) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn readback_u32s(inout b: GpuBuffer, in dev: GpuDevice, offset: u64, word_count: usize) -> Vec[u32] needs Alloc fails perr.PlatformError {
+        if !b.host_visible {
+            fail perr.PlatformError.InvalidState
+        }
+        vk_buf.Buffer.readback_u32s(inout b.inner, in dev.vk_device, offset, word_count) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn destroy(inout b: GpuBuffer, in dev: GpuDevice) {
+        vk_buf.Buffer.destroy(inout b.inner, in dev.vk_device)
+        b.size = 0u64
+    }
+}
+
+// Persistently mapped host-visible staging buffer for fast zero-map-overhead transfers.
+pub struct TransferBuffer {
+    inner: vk_buf.Buffer,
+    size: u64,
+}
+
+impl TransferBuffer {
+    pub fn size(in tb: TransferBuffer) -> u64 {
+        tb.size
+    }
+
+    pub fn write_bytes(inout tb: TransferBuffer, in dev: GpuDevice, offset: u64, data: view [u8]) fails perr.PlatformError {
+        vk_buf.Buffer.upload_bytes(inout tb.inner, in dev.vk_device, offset, data) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn read_bytes(inout tb: TransferBuffer, in dev: GpuDevice, offset: u64, len: usize) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        vk_buf.Buffer.readback_bytes(inout tb.inner, in dev.vk_device, offset, len) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn destroy(inout tb: TransferBuffer, in dev: GpuDevice) {
+        vk_buf.Buffer.destroy(inout tb.inner, in dev.vk_device)
+        tb.size = 0u64
+    }
+}
+
+// Owned 2D GPU texture with automatic VkImageLayout tracking.
+pub struct GpuTexture {
+    image: vk_img.Image,
+    view_h: vk_img.ImageView,
+    width: u32,
+    height: u32,
+    format: gt.TextureFormat,
+    usage: gt.TextureUsage,
+    current_layout: i32,
+}
+
+impl GpuTexture {
+    pub fn width(in t: GpuTexture) -> u32 {
+        t.width
+    }
+
+    pub fn height(in t: GpuTexture) -> u32 {
+        t.height
+    }
+
+    pub fn format(in t: GpuTexture) -> gt.TextureFormat {
+        t.format
+    }
+
+    pub fn current_layout(in t: GpuTexture) -> i32 {
+        t.current_layout
+    }
+
+    pub fn raw_image(in t: GpuTexture) -> raw_h.VkImage {
+        t.image.handle
+    }
+
+    pub fn raw_view(in t: GpuTexture) -> raw_h.VkImageView {
+        t.view_h.handle
+    }
+
+    pub fn destroy(inout t: GpuTexture, in dev: GpuDevice) {
+        vk_img.ImageView.destroy(inout t.view_h, in dev.vk_device)
+        vk_img.Image.destroy(inout t.image, in dev.vk_device)
+        t.current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+    }
+}
+
+// Owned GPU texture sampler (named GpuTextureSampler to avoid built-in shader Sampler handle).
+pub struct GpuTextureSampler {
+    inner: vk_samp.GpuSampler,
+}
+
+impl GpuTextureSampler {
+    pub fn raw_handle(in s: GpuTextureSampler) -> raw_h.VkSampler {
+        s.inner.handle
+    }
+
+    pub fn destroy(inout s: GpuTextureSampler, in dev: GpuDevice) {
+        vk_samp.GpuSampler.destroy(inout s.inner, in dev.vk_device)
+    }
+}
+
+// Owned SPIR-V shader module compiled directly from Stria Shader.spirv(...) words.
+pub struct GpuShader {
+    inner: vk_shader.ShaderModule,
+}
+
+impl GpuShader {
+    pub fn destroy(inout s: GpuShader, in dev: GpuDevice) {
+        vk_shader.ShaderModule.destroy(inout s.inner, in dev.vk_device)
+    }
+}
+
+// Descriptor binding kind for GpuBindGroupLayout.
+@flat
+pub enum BindKind {
+    UniformBuffer,
+    StorageBuffer,
+    CombinedImageSampler,
+}
+
+@flat
+pub struct BindGroupBinding {
+    binding: u32,
+    kind: BindKind,
+    stages: u32,
+}
+
+impl BindGroupBinding {
+    pub fn uniform(binding: u32, stages: u32) -> BindGroupBinding {
+        BindGroupBinding.{ binding: binding, kind: BindKind.UniformBuffer, stages: stages }
+    }
+
+    pub fn storage(binding: u32, stages: u32) -> BindGroupBinding {
+        BindGroupBinding.{ binding: binding, kind: BindKind.StorageBuffer, stages: stages }
+    }
+
+    pub fn sampled_texture(binding: u32, stages: u32) -> BindGroupBinding {
+        BindGroupBinding.{ binding: binding, kind: BindKind.CombinedImageSampler, stages: stages }
+    }
+}
+
+pub struct GpuBindGroupLayout {
+    inner: vk_desc.DescriptorSetLayout,
+}
+
+impl GpuBindGroupLayout {
+    pub fn raw_handle(in l: GpuBindGroupLayout) -> raw_h.VkDescriptorSetLayout {
+        l.inner.handle
+    }
+
+    pub fn destroy(inout l: GpuBindGroupLayout, in dev: GpuDevice) {
+        vk_desc.DescriptorSetLayout.destroy(inout l.inner, in dev.vk_device)
+    }
+}
+
+// Self-contained descriptor pool + set handle for ergonomic resource binding.
+pub struct GpuBindGroup {
+    pool: vk_desc.DescriptorPool,
+    set: vk_desc.DescriptorSet,
+}
+
+impl GpuBindGroup {
+    pub fn write_uniform_buffer(
+        in bg: GpuBindGroup,
+        in dev: GpuDevice,
+        binding: u32,
+        in buf: GpuBuffer,
+        offset: u64,
+        range: u64,
+    ) fails perr.PlatformError {
+        vk_desc.DescriptorSet.write_uniform_buffer(bg.set, in dev.vk_device, binding, in buf.inner, offset, range) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn write_storage_buffer(
+        in bg: GpuBindGroup,
+        in dev: GpuDevice,
+        binding: u32,
+        in buf: GpuBuffer,
+        offset: u64,
+        range: u64,
+    ) fails perr.PlatformError {
+        vk_desc.DescriptorSet.write_storage_buffer(bg.set, in dev.vk_device, binding, in buf.inner, offset, range) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn write_sampled_texture(
+        in bg: GpuBindGroup,
+        in dev: GpuDevice,
+        binding: u32,
+        in tex: GpuTexture,
+        in sampler: GpuTextureSampler,
+    ) fails perr.PlatformError {
+        vk_desc.DescriptorSet.write_combined_image_sampler(
+            bg.set,
+            in dev.vk_device,
+            binding,
+            in tex.view_h,
+            in sampler.inner,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn destroy(inout bg: GpuBindGroup, in dev: GpuDevice) {
+        vk_desc.DescriptorPool.destroy(inout bg.pool, in dev.vk_device)
+        bg.set = vk_desc.DescriptorSet.{ handle: 0u64 }
+    }
+}
+
+pub struct GpuPipelineLayout {
+    inner: vk_pipe.PipelineLayout,
+}
+
+impl GpuPipelineLayout {
+    pub fn raw_handle(in pl: GpuPipelineLayout) -> raw_h.VkPipelineLayout {
+        pl.inner.handle
+    }
+
+    pub fn destroy(inout pl: GpuPipelineLayout, in dev: GpuDevice) {
+        vk_pipe.PipelineLayout.destroy(inout pl.inner, in dev.vk_device)
+    }
+}
+
+pub struct GraphicsPipelineConfig {
+    color_format: gt.TextureFormat,
+    depth_format: Option[gt.TextureFormat],
+    blend_mode: gt.BlendMode,
+    topology: gt.PrimitiveTopology,
+    cull_mode: gt.CullMode,
+    depth_test: bool,
+    depth_write: bool,
+    vertex_bindings: Vec[gt.VertexBinding],
+    vertex_attributes: Vec[gt.VertexAttribute],
+    vert_entry: String,
+    frag_entry: String,
+}
+
+impl GraphicsPipelineConfig {
+    pub fn default(color_format: gt.TextureFormat) -> GraphicsPipelineConfig needs Alloc {
+        GraphicsPipelineConfig.{
+            color_format: color_format,
+            depth_format: .None,
+            blend_mode: gt.BlendMode.Opaque,
+            topology: gt.PrimitiveTopology.TriangleList,
+            cull_mode: gt.CullMode.None,
+            depth_test: false,
+            depth_write: false,
+            vertex_bindings: Vec.[gt.VertexBinding].new(),
+            vertex_attributes: Vec.[gt.VertexAttribute].new(),
+            vert_entry: String.from_str("main"),
+            frag_entry: String.from_str("main"),
+        }
+    }
+}
+
+pub struct GpuGraphicsPipeline {
+    inner: vk_pipe.GraphicsPipeline,
+}
+
+impl GpuGraphicsPipeline {
+    pub fn destroy(inout gp: GpuGraphicsPipeline, in dev: GpuDevice) {
+        vk_pipe.GraphicsPipeline.destroy(inout gp.inner, in dev.vk_device)
+    }
+}
+
+pub struct GpuComputePipeline {
+    inner: vk_pipe.ComputePipeline,
+}
+
+impl GpuComputePipeline {
+    pub fn destroy(inout cp: GpuComputePipeline, in dev: GpuDevice) {
+        vk_pipe.ComputePipeline.destroy(inout cp.inner, in dev.vk_device)
+    }
+}
+
+// ---- GpuDevice ----
+
+// Owned GPU device facade managing Vulkan instance, logical device, queues,
+// command pool, and reusable immediate-submission fence & command buffer.
+pub struct GpuDevice {
+    vk_instance: vk_inst.Instance,
+    vk_physical: vk_phys.PhysicalDevice,
+    vk_device: vk_dev.Device,
+    cmd_pool: vk_pool.CommandPool,
+    immediate_cmd: vk_pool.CommandBuffer,
+    immediate_fence: vk_sync.Fence,
+    info: gt.GpuDeviceInfo,
+    present_mode: gt.PresentMode,
+    max_frames_in_flight: u32,
+}
+
+fn pick_physical_device(
+    in inst: vk_inst.Instance,
+    prefer_discrete: bool,
+) -> (vk_phys.PhysicalDevice, vk_phys.PhysicalDeviceInfo) needs Alloc fails perr.PlatformError {
+    if prefer_discrete {
+        let pair = vk_phys.PhysicalDevice.pick_best(in inst) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        return move pair
+    }
+    let devs = vk_phys.PhysicalDevice.enumerate(in inst) catch |e| {
+        fail perr.PlatformError.from_vk(move e)
+    }
+    if Vec.len(devs) == 0usize {
+        fail perr.PlatformError.ResourceNotFound
+    }
+    var best_idx: usize = 0usize
+    var best_score: i32 = -1
+    for i in 0usize..Vec.len(devs) {
+        let pinfo = vk_phys.PhysicalDevice.info(in inst, devs[i]) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        if !pinfo.queues.has_graphics {
+            continue
+        }
+        var score: i32 = 10
+        if pinfo.device_type == raw_en.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+            score = 100
+        } else if pinfo.device_type == raw_en.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+            score = 80
+        } else if pinfo.device_type == raw_en.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+            score = 40
+        } else if pinfo.device_type == raw_en.VK_PHYSICAL_DEVICE_TYPE_CPU {
+            score = 20
+        }
+        if pinfo.dynamic_rendering {
+            score = score + 10
+        }
+        if score > best_score {
+            best_score = score
+            best_idx = i
+        }
+    }
+    if best_score < 0 {
+        fail perr.PlatformError.ResourceNotFound
+    }
+    let chosen = devs[best_idx]
+    let chosen_info = vk_phys.PhysicalDevice.info(in inst, chosen) catch |e| {
+        fail perr.PlatformError.from_vk(move e)
+    }
+    (chosen, move chosen_info)
+}
+
+impl GpuDevice {
+    pub fn create(in cfg: gt.GpuConfig) -> GpuDevice needs Alloc fails perr.PlatformError {
+        var icfg = vk_inst.InstanceConfig.default(String.as_str(cfg.app_name))
+        icfg.enable_validation = cfg.validation
+        var inst = vk_inst.Instance.create(in icfg) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        let (pdev, pinfo) = pick_physical_device(in inst, cfg.prefer_discrete) catch |e| {
+            vk_inst.Instance.destroy(inout inst)
+            fail e
+        }
+
+        let raw_props = vk_phys.PhysicalDevice.properties(in inst, pdev) catch |e| {
+            vk_inst.Instance.destroy(inout inst)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        let has_ext_fd = vk_phys.PhysicalDevice.has_extension(in inst, pdev, raw_const.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) catch |_| false
+        let has_ext_dmabuf = vk_phys.PhysicalDevice.has_extension(in inst, pdev, raw_const.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) catch |_| false
+        let want_dmabuf = cfg.prefer_dmabuf and has_ext_fd and has_ext_dmabuf
+
+        var dcfg = vk_dev.DeviceConfig.default()
+        if want_dmabuf {
+            vk_dev.DeviceConfig.add_extension(inout dcfg, raw_const.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)
+            vk_dev.DeviceConfig.add_extension(inout dcfg, raw_const.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)
+        }
+
+        var vdev = vk_dev.Device.create(in inst, pdev, in dcfg) catch |e| {
+            vk_inst.Instance.destroy(inout inst)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        var cmd_pool = vk_pool.CommandPool.create(in vdev, vdev.graphics_queue.family_index, true) catch |e| {
+            vk_dev.Device.destroy(inout vdev)
+            vk_inst.Instance.destroy(inout inst)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        var imm_cmd = vk_pool.CommandPool.allocate_primary(in cmd_pool, in vdev) catch |e| {
+            vk_pool.CommandPool.destroy(inout cmd_pool, in vdev)
+            vk_dev.Device.destroy(inout vdev)
+            vk_inst.Instance.destroy(inout inst)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        let imm_fence = vk_sync.Fence.create(in vdev, false) catch |e| {
+            vk_pool.CommandBuffer.free(inout imm_cmd, in vdev)
+            vk_pool.CommandPool.destroy(inout cmd_pool, in vdev)
+            vk_dev.Device.destroy(inout vdev)
+            vk_inst.Instance.destroy(inout inst)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        let limits = gt.GpuLimits.{
+            max_texture_2d_dim: raw_props.limits.maxImageDimension2D,
+            max_push_constant_size: raw_props.limits.maxPushConstantsSize,
+            max_compute_workgroup_x: raw_props.limits.maxComputeWorkGroupCount[0usize],
+            max_compute_workgroup_y: raw_props.limits.maxComputeWorkGroupCount[1usize],
+            max_compute_workgroup_z: raw_props.limits.maxComputeWorkGroupCount[2usize],
+            max_compute_invocations: raw_props.limits.maxComputeWorkGroupInvocations,
+            max_color_attachments: raw_props.limits.maxColorAttachments,
+        }
+
+        let info = gt.GpuDeviceInfo.{
+            name: String.from_str(String.as_str(pinfo.name)),
+            vendor_id: pinfo.vendor_id,
+            device_id: pinfo.device_id,
+            api_version: pinfo.api_version,
+            is_discrete: pinfo.device_type == raw_en.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            supports_dmabuf: want_dmabuf,
+            dynamic_rendering: vdev.dynamic_rendering_enabled,
+            synchronization2: vdev.synchronization2_enabled,
+            limits: limits,
+        }
+
+        let frames_in_flight = if cfg.max_frames_in_flight < 1u32 {
+            1u32
+        } else if cfg.max_frames_in_flight > 4u32 {
+            4u32
+        } else {
+            cfg.max_frames_in_flight
+        }
+
+        GpuDevice.{
+            vk_instance: move inst,
+            vk_physical: pdev,
+            vk_device: move vdev,
+            cmd_pool: move cmd_pool,
+            immediate_cmd: move imm_cmd,
+            immediate_fence: move imm_fence,
+            info: move info,
+            present_mode: cfg.present_mode,
+            max_frames_in_flight: frames_in_flight,
+        }
+    }
+
+    pub fn device_name(in d: GpuDevice) -> Str {
+        String.as_str(d.info.name)
+    }
+
+    pub fn limits(in d: GpuDevice) -> gt.GpuLimits {
+        d.info.limits
+    }
+
+    pub fn supports_dmabuf(in d: GpuDevice) -> bool {
+        d.info.supports_dmabuf
+    }
+
+    pub fn is_discrete(in d: GpuDevice) -> bool {
+        d.info.is_discrete
+    }
+
+    pub fn wait_idle(in d: GpuDevice) fails perr.PlatformError {
+        vk_dev.Device.wait_idle(in d.vk_device) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // ---- Raw Vulkan escape hatches ----
+
+    pub fn raw_instance(in d: GpuDevice) -> raw_h.VkInstance {
+        d.vk_instance.handle
+    }
+
+    pub fn raw_physical_device(in d: GpuDevice) -> raw_h.VkPhysicalDevice {
+        d.vk_physical.handle
+    }
+
+    pub fn raw_device(in d: GpuDevice) -> raw_h.VkDevice {
+        d.vk_device.handle
+    }
+
+    pub fn raw_queue(in d: GpuDevice) -> vk_dev.Queue {
+        d.vk_device.graphics_queue
+    }
+
+    pub fn raw_compute_queue(in d: GpuDevice) -> vk_dev.Queue {
+        d.vk_device.compute_queue
+    }
+
+    pub fn raw_transfer_queue(in d: GpuDevice) -> vk_dev.Queue {
+        d.vk_device.transfer_queue
+    }
+
+    // ---- Resource creation ----
+
+    pub fn create_buffer(in d: GpuDevice, size: u64, usage: gt.BufferUsage, host_visible: bool) -> GpuBuffer needs Alloc fails perr.PlatformError {
+        if (size == 0u64) or (usage.bits == 0u32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let mem_props = if host_visible {
+            raw_en.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | raw_en.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        } else {
+            raw_en.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        }
+        let desc = vk_buf.BufferDesc.{
+            size: size,
+            usage: gt.BufferUsage.to_vk(usage),
+            memory_properties: mem_props,
+        }
+        let buf = vk_buf.Buffer.create(in d.vk_device, desc) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuBuffer.{
+            inner: move buf,
+            size: size,
+            usage: usage,
+            host_visible: host_visible,
+        }
+    }
+
+    pub fn create_transfer_buffer(in d: GpuDevice, size: u64) -> TransferBuffer needs Alloc fails perr.PlatformError {
+        if size == 0u64 {
+            fail perr.PlatformError.InvalidArgument
+        }
+        var buf = vk_buf.Buffer.create(in d.vk_device, vk_buf.BufferDesc.host_staging(size)) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        // Keep transfer buffers persistently mapped so upload/download is zero-syscall.
+        vk_dev.DeviceMemory.map(inout buf.memory, in d.vk_device) catch |e| {
+            vk_buf.Buffer.destroy(inout buf, in d.vk_device)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        TransferBuffer.{
+            inner: move buf,
+            size: size,
+        }
+    }
+
+    pub fn create_texture(
+        in d: GpuDevice,
+        width: u32,
+        height: u32,
+        format: gt.TextureFormat,
+        usage: gt.TextureUsage,
+    ) -> GpuTexture needs Alloc fails perr.PlatformError {
+        if (width == 0u32) or (height == 0u32) or (usage.bits == 0u32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let vk_fmt = gt.TextureFormat.to_vk(format)
+        let vk_usage = gt.TextureUsage.to_vk(usage)
+        let img_desc = if gt.TextureFormat.is_depth(format) {
+            vk_img.ImageDesc.{
+                width: width,
+                height: height,
+                mip_levels: 1u32,
+                array_layers: 1u32,
+                format: vk_fmt,
+                tiling: raw_en.VK_IMAGE_TILING_OPTIMAL,
+                usage: vk_usage | raw_en.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                memory_properties: raw_en.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                external_memory_handle_types: 0u32,
+            }
+        } else {
+            vk_img.ImageDesc.color_2d(width, height, vk_fmt, vk_usage)
+        }
+        var image = vk_img.Image.create(in d.vk_device, img_desc) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        let view_desc = if gt.TextureFormat.is_depth(format) {
+            vk_img.ImageViewDesc.depth_2d(vk_fmt)
+        } else {
+            vk_img.ImageViewDesc.color_2d(vk_fmt)
+        }
+        let iv = vk_img.ImageView.create_for_image(in d.vk_device, in image, view_desc) catch |e| {
+            vk_img.Image.destroy(inout image, in d.vk_device)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuTexture.{
+            image: move image,
+            view_h: move iv,
+            width: width,
+            height: height,
+            format: format,
+            usage: usage,
+            current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        }
+    }
+
+    pub fn create_sampler(in d: GpuDevice, cfg: gt.SamplerConfig) -> GpuTextureSampler fails perr.PlatformError {
+        let mag = match cfg.mag_filter {
+            .Nearest => raw_en.VK_FILTER_NEAREST,
+            .Linear => raw_en.VK_FILTER_LINEAR,
+        }
+        let min = match cfg.min_filter {
+            .Nearest => raw_en.VK_FILTER_NEAREST,
+            .Linear => raw_en.VK_FILTER_LINEAR,
+        }
+        let mip = match cfg.min_filter {
+            .Nearest => raw_en.VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .Linear => raw_en.VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        }
+        let au = match cfg.address_u {
+            .ClampToEdge => raw_en.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .Repeat => raw_en.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        }
+        let av = match cfg.address_v {
+            .ClampToEdge => raw_en.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .Repeat => raw_en.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        }
+        let desc = vk_samp.SamplerDesc.{
+            mag_filter: mag,
+            min_filter: min,
+            mipmap_mode: mip,
+            address_u: au,
+            address_v: av,
+            address_w: raw_en.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            min_lod: 0.0f32,
+            max_lod: raw_const.VK_LOD_CLAMP_NONE,
+        }
+        let s = vk_samp.GpuSampler.create(in d.vk_device, desc) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuTextureSampler.{ inner: move s }
+    }
+
+    pub fn create_shader(in d: GpuDevice, spirv_words: view [u32]) -> GpuShader needs Alloc fails perr.PlatformError {
+        let sm = vk_shader.ShaderModule.from_spirv(in d.vk_device, spirv_words) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuShader.{ inner: move sm }
+    }
+
+    pub fn create_bind_group_layout(
+        in d: GpuDevice,
+        bindings: view [BindGroupBinding],
+    ) -> GpuBindGroupLayout needs Alloc fails perr.PlatformError {
+        var descs = Vec.[vk_desc.DescriptorBindingDesc].with_capacity(Slice.len(bindings))
+        for i in 0usize..Slice.len(bindings) {
+            let b = bindings[i]
+            let vk_b = match b.kind {
+                .UniformBuffer => vk_desc.DescriptorBindingDesc.uniform_buffer(b.binding, b.stages),
+                .StorageBuffer => vk_desc.DescriptorBindingDesc.storage_buffer(b.binding, b.stages),
+                .CombinedImageSampler => vk_desc.DescriptorBindingDesc.combined_image_sampler(b.binding, b.stages),
+            }
+            Vec.push(inout descs, vk_b)
+        }
+        let lay = vk_desc.DescriptorSetLayout.create(in d.vk_device, Vec.as_slice(descs)) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuBindGroupLayout.{ inner: move lay }
+    }
+
+    pub fn create_bind_group(
+        in d: GpuDevice,
+        in layout: GpuBindGroupLayout,
+        bindings: view [BindGroupBinding],
+    ) -> GpuBindGroup needs Alloc fails perr.PlatformError {
+        var n_ubo: u32 = 0u32
+        var n_ssbo: u32 = 0u32
+        var n_img: u32 = 0u32
+        for i in 0usize..Slice.len(bindings) {
+            match bindings[i].kind {
+                .UniformBuffer => { n_ubo = n_ubo + 1u32 }
+                .StorageBuffer => { n_ssbo = n_ssbo + 1u32 }
+                .CombinedImageSampler => { n_img = n_img + 1u32 }
+            }
+        }
+        var sizes = Vec.[vk_desc.DescriptorPoolSizeDesc].with_capacity(3usize)
+        if n_ubo > 0u32 {
+            Vec.push(inout sizes, vk_desc.DescriptorPoolSizeDesc.{
+                descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: n_ubo,
+            })
+        }
+        if n_ssbo > 0u32 {
+            Vec.push(inout sizes, vk_desc.DescriptorPoolSizeDesc.{
+                descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: n_ssbo,
+            })
+        }
+        if n_img > 0u32 {
+            Vec.push(inout sizes, vk_desc.DescriptorPoolSizeDesc.{
+                descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptor_count: n_img,
+            })
+        }
+        if Vec.len(sizes) == 0usize {
+            Vec.push(inout sizes, vk_desc.DescriptorPoolSizeDesc.{
+                descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: 1u32,
+            })
+        }
+        var pool = vk_desc.DescriptorPool.create(in d.vk_device, 1u32, Vec.as_slice(sizes), false) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        let set = vk_desc.DescriptorPool.allocate(in pool, in d.vk_device, in layout.inner) catch |e| {
+            vk_desc.DescriptorPool.destroy(inout pool, in d.vk_device)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuBindGroup.{
+            pool: move pool,
+            set: set,
+        }
+    }
+
+    pub fn create_pipeline_layout(
+        in d: GpuDevice,
+        set_layout_handles: view [u64],
+        push_constant_stages: u32,
+        push_constant_size: u32,
+    ) -> GpuPipelineLayout needs Alloc fails perr.PlatformError {
+        var ranges = Vec.[vk_pipe.PushConstantRange].new()
+        if push_constant_size > 0u32 {
+            if (push_constant_stages == 0u32) or ((push_constant_size % 4u32) != 0u32) {
+                fail perr.PlatformError.InvalidArgument
+            }
+            if push_constant_size > d.info.limits.max_push_constant_size {
+                fail perr.PlatformError.LimitExceeded
+            }
+            Vec.push(inout ranges, vk_pipe.PushConstantRange.{
+                stage_flags: push_constant_stages,
+                offset: 0u32,
+                size: push_constant_size,
+            })
+        }
+        let pl = vk_pipe.PipelineLayout.create(in d.vk_device, set_layout_handles, Vec.as_slice(ranges)) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuPipelineLayout.{ inner: move pl }
+    }
+
+    pub fn create_graphics_pipeline(
+        in d: GpuDevice,
+        in layout: GpuPipelineLayout,
+        in vert: GpuShader,
+        in frag: GpuShader,
+        in cfg: GraphicsPipelineConfig,
+    ) -> GpuGraphicsPipeline needs Alloc fails perr.PlatformError {
+        var desc = vk_pipe.GraphicsPipelineDesc.default(gt.TextureFormat.to_vk(cfg.color_format))
+        desc.depth_format = match cfg.depth_format {
+            .Some(df) => gt.TextureFormat.to_vk(df),
+            .None => raw_en.VK_FORMAT_UNDEFINED,
+        }
+        desc.blend_mode = gt.BlendMode.to_vk(cfg.blend_mode)
+        desc.topology = gt.PrimitiveTopology.to_vk(cfg.topology)
+        desc.cull_mode = gt.CullMode.to_vk(cfg.cull_mode)
+        desc.depth_test = cfg.depth_test
+        desc.depth_write = cfg.depth_write
+        desc.vert_entry = String.from_str(String.as_str(cfg.vert_entry))
+        desc.frag_entry = String.from_str(String.as_str(cfg.frag_entry))
+
+        for i in 0usize..Vec.len(cfg.vertex_bindings) {
+            let b = cfg.vertex_bindings[i]
+            Vec.push(inout desc.vertex_bindings, vk_pipe.VertexBindingDesc.{
+                binding: b.binding,
+                stride: b.stride,
+                input_rate: if b.per_instance { raw_en.VK_VERTEX_INPUT_RATE_INSTANCE } else { raw_en.VK_VERTEX_INPUT_RATE_VERTEX },
+            })
+        }
+        for i in 0usize..Vec.len(cfg.vertex_attributes) {
+            let a = cfg.vertex_attributes[i]
+            Vec.push(inout desc.vertex_attributes, vk_pipe.VertexAttributeDesc.{
+                location: a.location,
+                binding: a.binding,
+                format: gt.VertexFormat.to_vk(a.format),
+                offset: a.offset,
+            })
+        }
+
+        let gp = vk_pipe.GraphicsPipeline.create(in d.vk_device, in layout.inner, in vert.inner, in frag.inner, in desc) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuGraphicsPipeline.{ inner: move gp }
+    }
+
+    pub fn create_compute_pipeline(
+        in d: GpuDevice,
+        in layout: GpuPipelineLayout,
+        in shader: GpuShader,
+        entry_point: Str,
+    ) -> GpuComputePipeline fails perr.PlatformError {
+        let cp = vk_pipe.ComputePipeline.create(in d.vk_device, in layout.inner, in shader.inner, entry_point) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuComputePipeline.{ inner: move cp }
+    }
+
+    // Submits a primary command buffer using a caller-owned reusable fence (zero per-frame fence allocs).
+    pub fn submit_with_fence(
+        in d: GpuDevice,
+        cmd_handle: raw_h.VkCommandBuffer,
+        in fence: vk_sync.Fence,
+        wait_complete: bool,
+    ) fails perr.PlatformError {
+        vk_sync.Fence.reset(in fence, in d.vk_device) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        vk_disp.DeviceDispatch.queue_submit_single(
+            in d.vk_device.dispatch,
+            d.vk_device.graphics_queue.handle,
+            cmd_handle,
+            0u64,
+            0u32,
+            0u64,
+            fence.handle,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        if wait_complete {
+            vk_sync.Fence.wait(in fence, in d.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
+                fail perr.PlatformError.from_vk(move e)
+            }
+        }
+    }
+
+    pub fn destroy(inout d: GpuDevice) {
+        if d.vk_device.handle != 0u64 {
+            let _ = vk_dev.Device.wait_idle(in d.vk_device) catch |_| {}
+            var imm_fence = core.replace(inout d.immediate_fence, vk_sync.Fence.{ handle: 0u64 })
+            vk_sync.Fence.destroy(inout imm_fence, in d.vk_device)
+            var imm_cmd = core.replace(inout d.immediate_cmd, vk_pool.CommandBuffer.{ handle: 0u64, pool_handle: 0u64 })
+            vk_pool.CommandBuffer.free(inout imm_cmd, in d.vk_device)
+            var cpool = core.replace(inout d.cmd_pool, vk_pool.CommandPool.{ handle: 0u64, queue_family_index: 0u32 })
+            vk_pool.CommandPool.destroy(inout cpool, in d.vk_device)
+            vk_dev.Device.destroy(inout d.vk_device)
+        }
+        vk_inst.Instance.destroy(inout d.vk_instance)
+    }
+}

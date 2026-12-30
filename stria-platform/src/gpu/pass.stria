@@ -1,0 +1,821 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Compile-time-safe linear GPU command buffers and typed CopyPass, RenderPass,
+// and ComputePass tokens with automatic image layout transitions and bounds checks.
+
+module gpu/pass
+
+import core/error as perr
+import gpu/device as gdev
+import gpu/types as gt
+import std/math/scalar as scalar
+import vulkan/commands/pool as vk_pool
+import vulkan/commands/recorder as vk_rec
+import vulkan/commands/sync as vk_sync
+import vulkan/loader/dispatch as vk_disp
+import vulkan/raw/enums as raw_en
+import vulkan/raw/handles as raw_h
+import vulkan/raw/structs as raw_st
+
+// Lightweight descriptor of a color attachment target (works for both GpuTexture and swapchain frames).
+@flat
+pub struct ColorTarget {
+    image: raw_h.VkImage,
+    view_h: raw_h.VkImageView,
+    width: u32,
+    height: u32,
+    current_layout: i32,
+    load_op: gt.LoadOp,
+    store_op: gt.StoreOp,
+    clear: gt.ClearColor,
+}
+
+impl ColorTarget {
+    pub fn from_texture_clear(in tex: gdev.GpuTexture, clear: gt.ClearColor) -> ColorTarget {
+        ColorTarget.{
+            image: tex.image.handle,
+            view_h: tex.view_h.handle,
+            width: tex.width,
+            height: tex.height,
+            current_layout: tex.current_layout,
+            load_op: gt.LoadOp.Clear,
+            store_op: gt.StoreOp.Store,
+            clear: clear,
+        }
+    }
+
+    pub fn from_texture_load(in tex: gdev.GpuTexture) -> ColorTarget {
+        ColorTarget.{
+            image: tex.image.handle,
+            view_h: tex.view_h.handle,
+            width: tex.width,
+            height: tex.height,
+            current_layout: tex.current_layout,
+            load_op: gt.LoadOp.Load,
+            store_op: gt.StoreOp.Store,
+            clear: gt.ClearColor.black(),
+        }
+    }
+}
+
+// Optional depth-stencil attachment descriptor for a RenderPass.
+@flat
+pub struct DepthTarget {
+    present: bool,
+    image: raw_h.VkImage,
+    view_h: raw_h.VkImageView,
+    aspect_mask: u32,
+    current_layout: i32,
+    load_op: gt.LoadOp,
+    store_op: gt.StoreOp,
+    clear: gt.DepthClear,
+}
+
+impl DepthTarget {
+    pub fn none() -> DepthTarget {
+        DepthTarget.{
+            present: false,
+            image: 0u64,
+            view_h: 0u64,
+            aspect_mask: raw_en.VK_IMAGE_ASPECT_DEPTH_BIT,
+            current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            load_op: gt.LoadOp.DontCare,
+            store_op: gt.StoreOp.DontCare,
+            clear: gt.DepthClear.default(),
+        }
+    }
+
+    pub fn from_texture_clear(in tex: gdev.GpuTexture, clear: gt.DepthClear) -> DepthTarget {
+        DepthTarget.{
+            present: true,
+            image: tex.image.handle,
+            view_h: tex.view_h.handle,
+            aspect_mask: gt.TextureFormat.aspect_mask(tex.format),
+            current_layout: tex.current_layout,
+            load_op: gt.LoadOp.Clear,
+            store_op: gt.StoreOp.Store,
+            clear: clear,
+        }
+    }
+}
+
+// Linear GPU command buffer token. Must be submitted or discarded before scope exit.
+pub linear struct GpuCommandBuffer {
+    rec: vk_rec.RecordingCmd,
+    cmd_handle: raw_h.VkCommandBuffer,
+    max_push_constant_size: u32,
+}
+
+// Linear copy pass token returned by GpuCommandBuffer.begin_copy_pass.
+pub linear struct CopyPass {
+    rec: vk_rec.RecordingCmd,
+    cmd_handle: raw_h.VkCommandBuffer,
+    max_push_constant_size: u32,
+}
+
+// Linear render pass token returned by GpuCommandBuffer.begin_render_pass.
+pub linear struct RenderPass {
+    rec: vk_rec.RecordingCmd,
+    cmd_handle: raw_h.VkCommandBuffer,
+    width: u32,
+    height: u32,
+    max_push_constant_size: u32,
+}
+
+// Linear compute pass token returned by GpuCommandBuffer.begin_compute_pass.
+pub linear struct ComputePass {
+    rec: vk_rec.RecordingCmd,
+    cmd_handle: raw_h.VkCommandBuffer,
+    max_push_constant_size: u32,
+}
+
+// Resets a reusable primary command buffer out of the recording state before discarding its linear token.
+fn reset_and_discard(move rec: vk_rec.RecordingCmd) {
+    let _ = vk_disp.DeviceDispatch.reset_command_buffer(in rec.dispatch, rec.cmd_handle, 0u32) catch |_| {}
+    vk_rec.discard_recording(move rec)
+}
+
+fn validate_buffer_copy(src_size: u64, src_offset: u64, dst_size: u64, dst_offset: u64, size: u64) fails perr.PlatformError {
+    if size == 0u64 {
+        fail perr.PlatformError.InvalidArgument
+    }
+    if (src_offset > src_size) or (size > (src_size - src_offset)) {
+        fail perr.PlatformError.InvalidArgument
+    }
+    if (dst_offset > dst_size) or (size > (dst_size - dst_offset)) {
+        fail perr.PlatformError.InvalidArgument
+    }
+}
+
+fn validate_push_constants(stages: u32, offset: u32, data_len: usize, max_size: u32) fails perr.PlatformError {
+    if (stages == 0u32) or (data_len == 0usize) or ((data_len % 4usize) != 0usize) or ((offset % 4u32) != 0u32) {
+        fail perr.PlatformError.InvalidArgument
+    }
+    if data_len > usize.from(max_size) {
+        fail perr.PlatformError.LimitExceeded
+    }
+    let size_u32 = u32.trunc(data_len)
+    if offset > (max_size - size_u32) {
+        fail perr.PlatformError.LimitExceeded
+    }
+}
+
+fn is_readonly_layout(layout: i32) -> bool {
+    (layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) or (layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+}
+
+fn layout_src_stage_access(layout: i32) -> (u64, u64) {
+    if layout == raw_en.VK_IMAGE_LAYOUT_UNDEFINED {
+        return (raw_en.VK_PIPELINE_STAGE_2_NONE, raw_en.VK_ACCESS_2_NONE)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+        return (
+            raw_en.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | raw_en.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            raw_en.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        )
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+    }
+    (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+}
+
+fn layout_dst_stage_access(layout: i32) -> (u64, u64) {
+    if layout == raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+        return (
+            raw_en.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | raw_en.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            raw_en.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        )
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT, raw_en.VK_ACCESS_2_TRANSFER_READ_BIT)
+    }
+    if layout == raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+        return (raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | raw_en.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, raw_en.VK_ACCESS_2_SHADER_READ_BIT)
+    }
+    (raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, raw_en.VK_ACCESS_2_MEMORY_READ_BIT | raw_en.VK_ACCESS_2_MEMORY_WRITE_BIT)
+}
+
+fn emit_layout_transition(
+    in rec: vk_rec.RecordingCmd,
+    img_handle: raw_h.VkImage,
+    aspect_mask: u32,
+    old_layout: i32,
+    new_layout: i32,
+) fails perr.PlatformError {
+    // Only skip barrier for identical read-only layouts; writable layouts need WAW/RAW ordering.
+    if (old_layout == new_layout) and is_readonly_layout(old_layout) {
+        return
+    }
+    let (src_stage, src_access) = layout_src_stage_access(old_layout)
+    let (dst_stage, dst_access) = layout_dst_stage_access(new_layout)
+    let barrier = vk_rec.ImageBarrierDesc.{
+        image: img_handle,
+        old_layout: old_layout,
+        new_layout: new_layout,
+        src_stage: src_stage,
+        src_access: src_access,
+        dst_stage: dst_stage,
+        dst_access: dst_access,
+        aspect_mask: aspect_mask,
+        base_mip_level: 0u32,
+        level_count: 1u32,
+        base_array_layer: 0u32,
+        layer_count: 1u32,
+    }
+    vk_rec.RecordingCmd.image_barrier(in rec, barrier) catch |e| {
+        fail perr.PlatformError.from_vk(move e)
+    }
+}
+
+impl GpuCommandBuffer {
+    // Begins recording into the device's reusable immediate command buffer (zero allocation).
+    pub fn begin(in dev: gdev.GpuDevice) -> GpuCommandBuffer fails perr.PlatformError {
+        GpuCommandBuffer.begin_with(in dev, in dev.immediate_cmd)?
+    }
+
+    // Begins recording into an explicit caller-managed primary command buffer.
+    pub fn begin_with(in dev: gdev.GpuDevice, in cmd: vk_pool.CommandBuffer) -> GpuCommandBuffer fails perr.PlatformError {
+        let rec = vk_rec.begin_recording(in dev.vk_device, in cmd, true) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuCommandBuffer.{
+            rec: move rec,
+            cmd_handle: cmd.handle,
+            max_push_constant_size: dev.info.limits.max_push_constant_size,
+        }
+    }
+
+    // Transitions a GpuTexture to target_layout and updates its tracked layout.
+    pub fn transition_texture(
+        in cmd: GpuCommandBuffer,
+        inout tex: gdev.GpuTexture,
+        target_layout: i32,
+    ) fails perr.PlatformError {
+        let aspect = gt.TextureFormat.aspect_mask(tex.format)
+        emit_layout_transition(in cmd.rec, tex.image.handle, aspect, tex.current_layout, target_layout)?
+        tex.current_layout = target_layout
+    }
+
+    // Transitions a raw VkImage handle (used internally by swapchain presenters).
+    pub fn transition_raw_image(
+        in cmd: GpuCommandBuffer,
+        image: raw_h.VkImage,
+        old_layout: i32,
+        new_layout: i32,
+    ) fails perr.PlatformError {
+        emit_layout_transition(in cmd.rec, image, raw_en.VK_IMAGE_ASPECT_COLOR_BIT, old_layout, new_layout)?
+    }
+
+    // Emits a compute/transfer buffer memory barrier.
+    pub fn buffer_barrier(
+        in cmd: GpuCommandBuffer,
+        in buf: gdev.GpuBuffer,
+        src_stage: u64,
+        src_access: u64,
+        dst_stage: u64,
+        dst_access: u64,
+    ) fails perr.PlatformError {
+        let desc = vk_rec.BufferBarrierDesc.{
+            buffer: buf.inner.handle,
+            offset: 0u64,
+            size: buf.size,
+            src_stage: src_stage,
+            src_access: src_access,
+            dst_stage: dst_stage,
+            dst_access: dst_access,
+        }
+        vk_rec.RecordingCmd.buffer_barrier(in cmd.rec, desc) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // Opens a linear CopyPass on this command buffer.
+    pub fn begin_copy_pass(move cmd: GpuCommandBuffer) -> CopyPass {
+        let GpuCommandBuffer { rec, cmd_handle, max_push_constant_size } = move cmd
+        CopyPass.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+
+    // Opens a linear ComputePass on this command buffer.
+    pub fn begin_compute_pass(move cmd: GpuCommandBuffer) -> ComputePass {
+        let GpuCommandBuffer { rec, cmd_handle, max_push_constant_size } = move cmd
+        ComputePass.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+
+    // Opens a linear RenderPass targeting a ColorTarget and optional DepthTarget,
+    // automatically transitioning attachments to their optimal layouts.
+    pub fn begin_render_pass(
+        move cmd: GpuCommandBuffer,
+        color: ColorTarget,
+        depth: DepthTarget,
+    ) -> RenderPass needs Alloc fails perr.PlatformError {
+        let GpuCommandBuffer { rec, cmd_handle, max_push_constant_size } = move cmd
+        if (color.width == 0u32) or (color.height == 0u32) or (color.image == 0u64) or (color.view_h == 0u64) {
+            reset_and_discard(move rec)
+            fail perr.PlatformError.InvalidArgument
+        }
+
+        emit_layout_transition(
+            in rec,
+            color.image,
+            raw_en.VK_IMAGE_ASPECT_COLOR_BIT,
+            color.current_layout,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ) catch |e| {
+            reset_and_discard(move rec)
+            fail e
+        }
+
+        if depth.present {
+            emit_layout_transition(
+                in rec,
+                depth.image,
+                depth.aspect_mask,
+                depth.current_layout,
+                raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            ) catch |e| {
+                reset_and_discard(move rec)
+                fail e
+            }
+        }
+
+        let color_att: [raw_st.VkRenderingAttachmentInfo; 1] = [
+            raw_st.VkRenderingAttachmentInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                pNext: 0u64,
+                imageView: color.view_h,
+                imageLayout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                resolveMode: raw_en.VK_RESOLVE_MODE_NONE,
+                resolveImageView: 0u64,
+                resolveImageLayout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+                loadOp: gt.LoadOp.to_vk(color.load_op),
+                storeOp: gt.StoreOp.to_vk(color.store_op),
+                clearValue: raw_st.VkClearValue.from_color(color.clear.r, color.clear.g, color.clear.b, color.clear.a),
+            },
+        ]
+        let depth_att = if depth.present {
+            raw_st.VkRenderingAttachmentInfo.{
+                sType: raw_en.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                pNext: 0u64,
+                imageView: depth.view_h,
+                imageLayout: raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                resolveMode: raw_en.VK_RESOLVE_MODE_NONE,
+                resolveImageView: 0u64,
+                resolveImageLayout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+                loadOp: gt.LoadOp.to_vk(depth.load_op),
+                storeOp: gt.StoreOp.to_vk(depth.store_op),
+                clearValue: raw_st.VkClearValue.from_depth_stencil(depth.clear.depth, depth.clear.stencil),
+            }
+        } else {
+            raw_st.VkRenderingAttachmentInfo.{ ..zeroed }
+        }
+        let area = raw_st.VkRect2D.{
+            offset: raw_st.VkOffset2D.{ x: 0, y: 0 },
+            extent: raw_st.VkExtent2D.{ width: color.width, height: color.height },
+        }
+        vk_disp.DeviceDispatch.cmd_begin_rendering(
+            in rec.dispatch,
+            rec.cmd_handle,
+            area,
+            1u32,
+            Slice.as_view(color_att),
+            depth.present,
+            depth_att,
+        ) catch |e| {
+            reset_and_discard(move rec)
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        RenderPass.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            width: color.width,
+            height: color.height,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+
+    // Convenience helper to begin a render pass directly on an owned GpuTexture, updating its tracked layout.
+    pub fn begin_render_pass_texture(
+        move cmd: GpuCommandBuffer,
+        inout color_tex: gdev.GpuTexture,
+        clear: gt.ClearColor,
+    ) -> RenderPass needs Alloc fails perr.PlatformError {
+        let ct = ColorTarget.from_texture_clear(in color_tex, clear)
+        let rp = GpuCommandBuffer.begin_render_pass(move cmd, ct, DepthTarget.none())?
+        color_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        move rp
+    }
+
+    // Convenience helper for owned color + depth GpuTextures, updating both tracked layouts.
+    pub fn begin_render_pass_color_depth(
+        move cmd: GpuCommandBuffer,
+        inout color_tex: gdev.GpuTexture,
+        clear: gt.ClearColor,
+        inout depth_tex: gdev.GpuTexture,
+        depth_clear: gt.DepthClear,
+    ) -> RenderPass needs Alloc fails perr.PlatformError {
+        let ct = ColorTarget.from_texture_clear(in color_tex, clear)
+        let dt = DepthTarget.from_texture_clear(in depth_tex, depth_clear)
+        let rp = GpuCommandBuffer.begin_render_pass(move cmd, ct, dt)?
+        color_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        depth_tex.current_layout = raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        move rp
+    }
+
+    // Ends recording and submits the command buffer asynchronously on the device's graphics queue.
+    pub fn submit(move cmd: GpuCommandBuffer, in dev: gdev.GpuDevice, in fence: vk_sync.Fence) fails perr.PlatformError {
+        let GpuCommandBuffer { rec, cmd_handle, .. } = move cmd
+        vk_rec.end_recording(move rec) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        gdev.GpuDevice.submit_with_fence(in dev, cmd_handle, in fence, false)?
+    }
+
+    // Ends recording, submits on the reusable immediate fence, and waits for GPU completion.
+    pub fn submit_and_wait(move cmd: GpuCommandBuffer, in dev: gdev.GpuDevice) fails perr.PlatformError {
+        let GpuCommandBuffer { rec, cmd_handle, .. } = move cmd
+        vk_rec.end_recording(move rec) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        gdev.GpuDevice.submit_with_fence(in dev, cmd_handle, in dev.immediate_fence, true)?
+    }
+
+    // Ends recording, submits on a caller-owned fence, and waits for GPU completion.
+    pub fn submit_with_fence_and_wait(
+        move cmd: GpuCommandBuffer,
+        in dev: gdev.GpuDevice,
+        in fence: vk_sync.Fence,
+    ) fails perr.PlatformError {
+        let GpuCommandBuffer { rec, cmd_handle, .. } = move cmd
+        vk_rec.end_recording(move rec) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+        gdev.GpuDevice.submit_with_fence(in dev, cmd_handle, in fence, true)?
+    }
+
+    // Resets and consumes a command buffer on an error or cancel path without submitting it.
+    pub fn discard(move cmd: GpuCommandBuffer) {
+        let GpuCommandBuffer { rec, .. } = move cmd
+        reset_and_discard(move rec)
+    }
+}
+
+impl CopyPass {
+    // Copies bytes from a TransferBuffer into a GpuBuffer.
+    pub fn upload_to_buffer(
+        in pass: CopyPass,
+        in src: gdev.TransferBuffer,
+        src_offset: u64,
+        in dst: gdev.GpuBuffer,
+        dst_offset: u64,
+        size: u64,
+    ) fails perr.PlatformError {
+        validate_buffer_copy(src.size, src_offset, dst.size, dst_offset, size)?
+        vk_rec.RecordingCmd.copy_buffer(in pass.rec, in src.inner, in dst.inner, src_offset, dst_offset, size) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // Copies bytes between two GpuBuffers.
+    pub fn copy_buffer_to_buffer(
+        in pass: CopyPass,
+        in src: gdev.GpuBuffer,
+        src_offset: u64,
+        in dst: gdev.GpuBuffer,
+        dst_offset: u64,
+        size: u64,
+    ) fails perr.PlatformError {
+        validate_buffer_copy(src.size, src_offset, dst.size, dst_offset, size)?
+        vk_rec.RecordingCmd.copy_buffer(in pass.rec, in src.inner, in dst.inner, src_offset, dst_offset, size) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // Downloads bytes from a GpuBuffer into a TransferBuffer.
+    pub fn download_from_buffer(
+        in pass: CopyPass,
+        in src: gdev.GpuBuffer,
+        src_offset: u64,
+        in dst: gdev.TransferBuffer,
+        dst_offset: u64,
+        size: u64,
+    ) fails perr.PlatformError {
+        validate_buffer_copy(src.size, src_offset, dst.size, dst_offset, size)?
+        vk_rec.RecordingCmd.copy_buffer(in pass.rec, in src.inner, in dst.inner, src_offset, dst_offset, size) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // Uploads pixels from a TransferBuffer to a color GpuTexture, automatically transitioning
+    // to TRANSFER_DST_OPTIMAL for the copy and then to SHADER_READ_ONLY_OPTIMAL.
+    pub fn upload_to_texture(
+        in pass: CopyPass,
+        in src: gdev.TransferBuffer,
+        inout dst: gdev.GpuTexture,
+    ) fails perr.PlatformError {
+        if gt.TextureFormat.is_depth(dst.format) {
+            fail perr.PlatformError.Unsupported
+        }
+        let required = match gt.TextureFormat.checked_image_byte_size(dst.format, dst.width, dst.height) {
+            .Some(sz) => sz,
+            .None => fail perr.PlatformError.LimitExceeded,
+        }
+        if (required == 0u64) or (src.size < required) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let aspect = gt.TextureFormat.aspect_mask(dst.format)
+        emit_layout_transition(
+            in pass.rec,
+            dst.image.handle,
+            aspect,
+            dst.current_layout,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        )?
+        dst.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+
+        vk_rec.RecordingCmd.copy_buffer_to_image(
+            in pass.rec,
+            in src.inner,
+            in dst.image,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            dst.width,
+            dst.height,
+            0u32,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+
+        emit_layout_transition(
+            in pass.rec,
+            dst.image.handle,
+            aspect,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        )?
+        dst.current_layout = raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    }
+
+    // Downloads a color GpuTexture into a TransferBuffer, automatically transitioning to TRANSFER_SRC_OPTIMAL.
+    pub fn download_from_texture(
+        in pass: CopyPass,
+        inout src: gdev.GpuTexture,
+        in dst: gdev.TransferBuffer,
+    ) fails perr.PlatformError {
+        if gt.TextureFormat.is_depth(src.format) {
+            fail perr.PlatformError.Unsupported
+        }
+        let required = match gt.TextureFormat.checked_image_byte_size(src.format, src.width, src.height) {
+            .Some(sz) => sz,
+            .None => fail perr.PlatformError.LimitExceeded,
+        }
+        if (required == 0u64) or (dst.size < required) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let aspect = gt.TextureFormat.aspect_mask(src.format)
+        emit_layout_transition(
+            in pass.rec,
+            src.image.handle,
+            aspect,
+            src.current_layout,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        )?
+        src.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+
+        vk_rec.RecordingCmd.copy_image_to_buffer(
+            in pass.rec,
+            in src.image,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            in dst.inner,
+            src.width,
+            src.height,
+            0u32,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    // Ends the CopyPass and returns ownership of the parent GpuCommandBuffer.
+    pub fn end(move pass: CopyPass) -> GpuCommandBuffer {
+        let CopyPass { rec, cmd_handle, max_push_constant_size } = move pass
+        GpuCommandBuffer.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+}
+
+impl RenderPass {
+    pub fn width(in pass: RenderPass) -> u32 {
+        pass.width
+    }
+
+    pub fn height(in pass: RenderPass) -> u32 {
+        pass.height
+    }
+
+    pub fn bind_graphics_pipeline(in pass: RenderPass, in pipe: gdev.GpuGraphicsPipeline) {
+        vk_rec.RecordingCmd.bind_graphics_pipeline(in pass.rec, in pipe.inner)
+    }
+
+    pub fn bind_vertex_buffer(in pass: RenderPass, binding: u32, in buf: gdev.GpuBuffer, offset: u64) needs Alloc fails perr.PlatformError {
+        if offset >= buf.size {
+            fail perr.PlatformError.InvalidArgument
+        }
+        vk_rec.RecordingCmd.bind_vertex_buffer(in pass.rec, binding, in buf.inner, offset) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn bind_index_buffer(in pass: RenderPass, in buf: gdev.GpuBuffer, offset: u64, index_type: gt.IndexType) fails perr.PlatformError {
+        let align = match index_type {
+            .Uint16 => 2u64,
+            .Uint32 => 4u64,
+        }
+        if (offset >= buf.size) or ((offset % align) != 0u64) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        vk_rec.RecordingCmd.bind_index_buffer(in pass.rec, in buf.inner, offset, gt.IndexType.to_vk(index_type))
+    }
+
+    pub fn bind_descriptor_set(
+        in pass: RenderPass,
+        in layout: gdev.GpuPipelineLayout,
+        set_index: u32,
+        in group: gdev.GpuBindGroup,
+    ) fails perr.PlatformError {
+        vk_rec.RecordingCmd.bind_descriptor_set(
+            in pass.rec,
+            raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            in layout.inner,
+            set_index,
+            group.set,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn push_constants(
+        in pass: RenderPass,
+        in layout: gdev.GpuPipelineLayout,
+        stages: u32,
+        offset: u32,
+        data: view [u8],
+    ) fails perr.PlatformError {
+        validate_push_constants(stages, offset, Slice.len(data), pass.max_push_constant_size)?
+        vk_rec.RecordingCmd.push_constants_bytes(in pass.rec, in layout.inner, stages, offset, data) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn set_viewport(in pass: RenderPass, vp: gt.Viewport) fails perr.PlatformError {
+        if (!scalar.is_finite_f32(vp.x)) or
+            (!scalar.is_finite_f32(vp.y)) or
+            (!scalar.is_finite_f32(vp.width)) or
+            (!scalar.is_finite_f32(vp.height)) or
+            (!scalar.is_finite_f32(vp.min_depth)) or
+            (!scalar.is_finite_f32(vp.max_depth)) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if (!(vp.width > 0.0f32)) or (vp.height == 0.0f32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        if (vp.min_depth < 0.0f32) or (vp.min_depth > 1.0f32) or (vp.max_depth < 0.0f32) or (vp.max_depth > 1.0f32) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let raw_vp = raw_st.VkViewport.{
+            x: vp.x,
+            y: vp.y,
+            width: vp.width,
+            height: vp.height,
+            minDepth: vp.min_depth,
+            maxDepth: vp.max_depth,
+        }
+        vk_disp.DeviceDispatch.cmd_set_viewport(in pass.rec.dispatch, pass.rec.cmd_handle, raw_vp) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn set_scissor(in pass: RenderPass, sc: gt.ScissorRect) fails perr.PlatformError {
+        if (sc.x < 0) or (sc.y < 0) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        vk_rec.RecordingCmd.set_scissor(in pass.rec, sc.x, sc.y, sc.width, sc.height) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn set_full_viewport_and_scissor(in pass: RenderPass) fails perr.PlatformError {
+        RenderPass.set_viewport(in pass, gt.Viewport.full(pass.width, pass.height))?
+        RenderPass.set_scissor(in pass, gt.ScissorRect.full(pass.width, pass.height))?
+    }
+
+    pub fn draw(in pass: RenderPass, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        vk_rec.RecordingCmd.draw(in pass.rec, vertex_count, instance_count, first_vertex, first_instance)
+    }
+
+    pub fn draw_indexed(
+        in pass: RenderPass,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        vk_rec.RecordingCmd.draw_indexed(in pass.rec, index_count, instance_count, first_index, vertex_offset, first_instance)
+    }
+
+    // Ends dynamic rendering and returns ownership of the parent GpuCommandBuffer.
+    pub fn end(move pass: RenderPass) -> GpuCommandBuffer needs Alloc fails perr.PlatformError {
+        let RenderPass { rec, cmd_handle, max_push_constant_size, .. } = move pass
+        vk_rec.RecordingCmd.end_rendering(in rec) catch |e| {
+            reset_and_discard(move rec)
+            fail perr.PlatformError.from_vk(move e)
+        }
+        GpuCommandBuffer.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+
+    // Resets and discards an open render pass on an error or cancel path.
+    pub fn discard(move pass: RenderPass) {
+        let RenderPass { rec, .. } = move pass
+        reset_and_discard(move rec)
+    }
+}
+
+impl ComputePass {
+    pub fn bind_compute_pipeline(in pass: ComputePass, in pipe: gdev.GpuComputePipeline) {
+        vk_rec.RecordingCmd.bind_compute_pipeline(in pass.rec, in pipe.inner)
+    }
+
+    pub fn bind_descriptor_set(
+        in pass: ComputePass,
+        in layout: gdev.GpuPipelineLayout,
+        set_index: u32,
+        in group: gdev.GpuBindGroup,
+    ) fails perr.PlatformError {
+        vk_rec.RecordingCmd.bind_descriptor_set(
+            in pass.rec,
+            raw_en.VK_PIPELINE_BIND_POINT_COMPUTE,
+            in layout.inner,
+            set_index,
+            group.set,
+        ) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn push_constants(
+        in pass: ComputePass,
+        in layout: gdev.GpuPipelineLayout,
+        offset: u32,
+        data: view [u8],
+    ) fails perr.PlatformError {
+        validate_push_constants(gt.STAGE_COMPUTE, offset, Slice.len(data), pass.max_push_constant_size)?
+        vk_rec.RecordingCmd.push_constants_bytes(in pass.rec, in layout.inner, gt.STAGE_COMPUTE, offset, data) catch |e| {
+            fail perr.PlatformError.from_vk(move e)
+        }
+    }
+
+    pub fn dispatch(in pass: ComputePass, group_x: u32, group_y: u32, group_z: u32) {
+        vk_rec.RecordingCmd.dispatch(in pass.rec, group_x, group_y, group_z)
+    }
+
+    // Ends the ComputePass and returns ownership of the parent GpuCommandBuffer.
+    pub fn end(move pass: ComputePass) -> GpuCommandBuffer {
+        let ComputePass { rec, cmd_handle, max_push_constant_size } = move pass
+        GpuCommandBuffer.{
+            rec: move rec,
+            cmd_handle: cmd_handle,
+            max_push_constant_size: max_push_constant_size,
+        }
+    }
+}

@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Standalone pure-Stria rotating triangle demo built on top of stria-platform.
+// Supports --headless, --frames N, --fps, and --shm flags, plus ESC/Q/close quit.
+
+module main
+
+import platform/app/platform as papp
+import platform/core/error as perr
+import platform/core/time as ptime
+import platform/gpu/device as pgpu
+import platform/gpu/pass as ppass
+import platform/gpu/types as pgt
+import platform/input/state as pstate
+import platform/input/types as pinput
+import platform/platform/window as pwin
+import std/encoding/bin as bin
+import std/env/vars as env_vars
+import std/text/str as str_mod
+
+// ---- Stria @vertex + @fragment SPIR-V 1.5 shaders ----
+
+@flat @layout(std430)
+struct TriPush {
+    angle: f32,
+    aspect: f32,
+    pad0: f32,
+    pad1: f32,
+}
+
+struct TriVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+    @location(0)
+    color: f32x4,
+}
+
+@vertex
+fn tri_vert(
+    @builtin(vertex_index) vid: u32,
+    in push: TriPush,
+) -> TriVertOut {
+    let base = if vid == 0u32 {
+        f32x2.new(0.0f32, -0.72f32)
+    } else if vid == 1u32 {
+        f32x2.new(0.6235f32, 0.36f32)
+    } else {
+        f32x2.new(-0.6235f32, 0.36f32)
+    }
+    let c = gpu.cos(push.angle)
+    let s = gpu.sin(push.angle)
+    let rx = (base.x * c) - (base.y * s)
+    let ry = (base.x * s) + (base.y * c)
+    let safe_aspect = if push.aspect > 0.001f32 { push.aspect } else { 1.0f32 }
+    let px = if safe_aspect >= 1.0f32 { rx / safe_aspect } else { rx }
+    let py = if safe_aspect >= 1.0f32 { ry } else { ry * safe_aspect }
+    let col = if vid == 0u32 {
+        f32x4.new(1.0f32, 0.28f32, 0.45f32, 1.0f32)
+    } else if vid == 1u32 {
+        f32x4.new(0.18f32, 0.92f32, 0.88f32, 1.0f32)
+    } else {
+        f32x4.new(0.98f32, 0.82f32, 0.22f32, 1.0f32)
+    }
+    TriVertOut.{
+        clip_pos: f32x4.new(px, py, 0.0f32, 1.0f32),
+        color: col,
+    }
+}
+
+@fragment
+fn tri_frag(@location(0) color: f32x4) -> f32x4 {
+    color
+}
+
+// ---- CLI parsing ----
+
+enum CliError {
+    UnknownFlag(String),
+    MissingValue(String),
+    InvalidFrames(String),
+}
+
+@flat
+struct CliOpts {
+    headless: bool,
+    force_shm: bool,
+    show_fps: bool,
+    max_frames: u64,
+    show_help: bool,
+}
+
+fn parse_u64(s: Str) -> Option[u64] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return .None
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < 48u8) or (b > 57u8) {
+            return .None
+        }
+        let d = u64.from(b - 48u8)
+        if acc > ((u64.MAX - d) / 10u64) {
+            return .None
+        }
+        acc = (acc * 10u64) + d
+    }
+    .Some(acc)
+}
+
+fn parse_cli() -> CliOpts needs Alloc fails CliError {
+    var opts = CliOpts.{
+        headless: false,
+        force_shm: false,
+        show_fps: false,
+        max_frames: 0u64,
+        show_help: false,
+    }
+    let argv = env_vars.args() catch |_| {
+        return opts
+    }
+    let argc = Vec.len(argv)
+    var i: usize = 1usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = String.as_str(argv[i])
+        if arg == "--headless" {
+            opts.headless = true
+        } else if arg == "--shm" {
+            opts.force_shm = true
+        } else if arg == "--fps" {
+            opts.show_fps = true
+        } else if (arg == "--help") or (arg == "-h") {
+            opts.show_help = true
+        } else if arg == "--frames" {
+            if (i + 1usize) >= argc {
+                fail CliError.MissingValue(String.from_str("--frames"))
+            }
+            let val = String.as_str(argv[i + 1usize])
+            match parse_u64(val) {
+                .Some(n) => {
+                    opts.max_frames = n
+                    i = i + 1usize
+                }
+                .None => {
+                    fail CliError.InvalidFrames(String.from_str(val))
+                }
+            }
+        } else if str_mod.starts_with(arg, "--frames=") {
+            let val = match str_mod.strip_prefix(arg, "--frames=") {
+                .Some(v) => v,
+                .None => "",
+            }
+            match parse_u64(val) {
+                .Some(n) => {
+                    opts.max_frames = n
+                }
+                .None => {
+                    fail CliError.InvalidFrames(String.from_str(val))
+                }
+            }
+        } else {
+            fail CliError.UnknownFlag(String.from_str(arg))
+        }
+        i = i + 1usize
+    }
+    opts
+}
+
+@flat
+struct PushBuf16 {
+    bytes: [u8; 16],
+}
+
+fn encode_push(inout buf: PushBuf16, angle: f32, width: u32, height: u32) {
+    let aspect = if height > 0u32 { f32.from(width) / f32.from(height) } else { 1.0f32 }
+    var m = Slice.as_mut(inout buf.bytes)
+    bin.write_f32_le(inout m, 0usize, angle)
+    bin.write_f32_le(inout m, 4usize, aspect)
+    bin.write_f32_le(inout m, 8usize, 0.0f32)
+    bin.write_f32_le(inout m, 12usize, 0.0f32)
+}
+
+fn fmt_ms_hundredths(ms: f64) -> String needs Alloc {
+    let hundredths = u64.trunc(ms * 100.0)
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 {
+        return String.fmt("{}.0{}", whole, frac)
+    }
+    String.fmt("{}.{}", whole, frac)
+}
+
+fn path_label(path: pwin.PresentPath) -> Str {
+    match path {
+        .HeadlessOffscreen => "headless",
+        .WaylandDmaBuf => "wayland-dmabuf",
+        .WaylandShm => "wayland-shm",
+    }
+}
+
+fn main() -> i32 needs Alloc, Threads {
+    let opts = parse_cli() catch |e| {
+        match move e {
+            .UnknownFlag(f) => io.eprintln(String.as_str(String.fmt("hello_platform: unknown argument: {}", String.as_str(f)))),
+            .MissingValue(f) => io.eprintln(String.as_str(String.fmt("hello_platform: missing value for {}", String.as_str(f)))),
+            .InvalidFrames(v) => io.eprintln(String.as_str(String.fmt("hello_platform: invalid --frames value: {}", String.as_str(v)))),
+        }
+        io.eprintln("Usage: hello_platform [--headless] [--frames N] [--fps] [--shm] [--help]")
+        return 2
+    }
+    if opts.show_help {
+        io.println("Usage: hello_platform [--headless] [--frames N] [--fps] [--shm] [--help]")
+        return 0
+    }
+
+    var cfg = if opts.headless {
+        papp.PlatformConfig.headless("hello_platform", 640, 480)
+    } else {
+        papp.PlatformConfig.default("hello_platform", 640, 480)
+    }
+    cfg.window.force_shm = opts.force_shm
+
+    var plat = papp.Platform.create(in cfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_platform: init failed: {}", perr.PlatformError.message(in e))))
+        return 1
+    }
+    defer papp.Platform.destroy(inout plat)
+
+    let empty_sets = Vec.[u64].new()
+    var pl = pgpu.GpuDevice.create_pipeline_layout(in plat.gpu, Vec.as_slice(empty_sets), pgt.STAGE_VERTEX, 16u32) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_platform: pipeline layout failed: {}", perr.PlatformError.message(in e))))
+        return 2
+    }
+    defer pgpu.GpuPipelineLayout.destroy(inout pl, in plat.gpu)
+
+    var vert = pgpu.GpuDevice.create_shader(in plat.gpu, Shader.spirv(tri_vert)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_platform: vertex shader failed: {}", perr.PlatformError.message(in e))))
+        return 3
+    }
+    defer pgpu.GpuShader.destroy(inout vert, in plat.gpu)
+
+    var frag = pgpu.GpuDevice.create_shader(in plat.gpu, Shader.spirv(tri_frag)) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_platform: fragment shader failed: {}", perr.PlatformError.message(in e))))
+        return 4
+    }
+    defer pgpu.GpuShader.destroy(inout frag, in plat.gpu)
+
+    let gp_cfg = pgpu.GraphicsPipelineConfig.default(papp.Platform.swapchain_format(in plat))
+    var pipe = pgpu.GpuDevice.create_graphics_pipeline(in plat.gpu, in pl, in vert, in frag, in gp_cfg) catch |e| {
+        io.eprintln(String.as_str(String.fmt("hello_platform: pipeline failed: {}", perr.PlatformError.message(in e))))
+        return 5
+    }
+    defer pgpu.GpuGraphicsPipeline.destroy(inout pipe, in plat.gpu)
+    // Registered last so LIFO defer waits for in-flight GPU work before destroying pipeline/shaders/layout.
+    defer {
+        let _ = pgpu.GpuDevice.wait_idle(in plat.gpu) catch |_| {}
+    }
+
+    var push_buf = PushBuf16.{ ..zeroed }
+    var angle: f32 = 0.0f32
+    var rendered: u64 = 0u64
+
+    loop {
+        if papp.Platform.should_quit(in plat) {
+            break
+        }
+        if (opts.max_frames > 0u64) and (rendered >= opts.max_frames) {
+            break
+        }
+
+        papp.Platform.poll_events(inout plat) catch |e| {
+            io.eprintln(String.as_str(String.fmt("hello_platform: poll failed: {}", perr.PlatformError.message(in e))))
+            return 6
+        }
+
+        var quit_requested = false
+        loop {
+            match papp.Platform.next_event(inout plat) {
+                .None => { break }
+                .Some(ev) => match ev {
+                    .Quit | .WindowCloseRequested => {
+                        quit_requested = true
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if quit_requested {
+            papp.Platform.request_quit(inout plat)
+        }
+        if pstate.InputState.is_key_pressed(in plat.input, pinput.KEY_ESCAPE) or
+            pstate.InputState.is_key_pressed(in plat.input, pinput.KEY_Q) {
+            papp.Platform.request_quit(inout plat)
+        }
+        if papp.Platform.should_quit(in plat) {
+            break
+        }
+
+        let acquire = papp.Platform.begin_frame(inout plat) catch |e| {
+            io.eprintln(String.as_str(String.fmt("hello_platform: begin_frame failed: {}", perr.PlatformError.message(in e))))
+            return 7
+        }
+        match move acquire {
+            .Skip => {}
+            .Ready(frame) => {
+                let fw = papp.FrameContext.width(in frame)
+                let fh = papp.FrameContext.height(in frame)
+                encode_push(inout push_buf, angle, fw, fh)
+
+                let (target, rp) = papp.FrameContext.begin_render_pass(
+                    move frame,
+                    pgt.ClearColor.rgba(0.06f32, 0.08f32, 0.14f32, 1.0f32),
+                ) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("hello_platform: render pass failed: {}", perr.PlatformError.message(in e))))
+                    return 8
+                }
+                ppass.RenderPass.bind_graphics_pipeline(in rp, in pipe)
+                ppass.RenderPass.push_constants(in rp, in pl, pgt.STAGE_VERTEX, 0u32, Slice.as_view(push_buf.bytes)) catch |_| {}
+                ppass.RenderPass.set_full_viewport_and_scissor(in rp) catch |_| {}
+                ppass.RenderPass.draw(in rp, 3u32, 1u32, 0u32, 0u32)
+                let cmd = ppass.RenderPass.end(move rp) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("hello_platform: end render pass failed: {}", perr.PlatformError.message(in e))))
+                    return 9
+                }
+                papp.Platform.submit_frame(inout plat, papp.FrameContext.from_parts(target, move cmd)) catch |e| {
+                    io.eprintln(String.as_str(String.fmt("hello_platform: submit failed: {}", perr.PlatformError.message(in e))))
+                    return 10
+                }
+                rendered = rendered + 1u64
+                angle = angle + 0.035f32
+            }
+        }
+    }
+
+    if opts.show_fps or (opts.max_frames > 0u64) {
+        let st = ptime.FrameTimer.stats(in plat.timer)
+        let avg_str = fmt_ms_hundredths(st.avg_ms)
+        let p95_str = fmt_ms_hundredths(st.p95_ms)
+        io.println(String.as_str(String.fmt(
+            "hello_platform: backend={} gpu={} frames={} fps={} avg_ms={} p95_ms={}",
+            path_label(pwin.Window.present_path(in plat.window)),
+            pgpu.GpuDevice.device_name(in plat.gpu),
+            rendered,
+            u64.trunc(st.fps),
+            String.as_str(avg_str),
+            String.as_str(p95_str),
+        )))
+    }
+    0
+}

@@ -1,0 +1,437 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Monotonic high-resolution clock, zero-allocation FrameTimer with rolling 60-sample
+// FPS and p50/p95/avg frame-time statistics, and deterministic FixedStep accumulator.
+
+module core/time
+
+import std/math/scalar as scalar
+import std/time/duration as duration
+import std/time/instant as instant
+
+pub const FRAME_HISTORY_LEN: usize = 60usize
+pub const NANOS_PER_SEC: u64 = 1_000_000_000u64
+pub const NANOS_PER_SEC_F64: f64 = 1_000_000_000.0
+pub const NANOS_PER_MS_F64: f64 = 1_000_000.0
+const MAX_CLAMP_DT_SEC: f64 = 1.0e9
+
+// High-resolution monotonic clock anchored at creation time.
+@flat
+pub struct MonotonicClock {
+    epoch: instant.Instant,
+}
+
+impl MonotonicClock {
+    pub fn start() -> MonotonicClock {
+        MonotonicClock.{ epoch: instant.Instant.now() }
+    }
+
+    pub fn now_ns(in c: MonotonicClock) -> u64 {
+        let now = instant.Instant.now()
+        duration.Duration.as_nanos(instant.Instant.duration_since(now, c.epoch))
+    }
+
+    pub fn now_sec(in c: MonotonicClock) -> f64 {
+        f64.from(MonotonicClock.now_ns(in c)) / NANOS_PER_SEC_F64
+    }
+}
+
+// Frame-time percentiles and FPS summary computed with zero heap allocations.
+@flat
+pub struct FrameStats {
+    sample_count: u32,
+    fps: f64,
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+}
+
+impl FrameStats {
+    pub fn empty() -> FrameStats {
+        FrameStats.{
+            sample_count: 0u32,
+            fps: 0.0,
+            avg_ms: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            min_ms: 0.0,
+            max_ms: 0.0,
+        }
+    }
+}
+
+@flat
+struct SampleRing60 {
+    data: [u64; 60],
+}
+
+// Zero-allocation frame timer tracking delta time, frame count, and a 60-sample ring.
+@flat
+pub struct FrameTimer {
+    clock: MonotonicClock,
+    last_ns: u64,
+    dt_ns: u64,
+    dt_sec: f64,
+    max_dt_ns: u64,
+    elapsed_ns: u64,
+    frame_count: u64,
+    samples_ns: SampleRing60,
+    sample_head: usize,
+    sample_count: usize,
+}
+
+fn sum_samples_f64(in t: FrameTimer) -> f64 {
+    var total: f64 = 0.0
+    for i in 0usize..t.sample_count {
+        total = total + f64.from(t.samples_ns.data[i])
+    }
+    total
+}
+
+impl FrameTimer {
+    // Creates a FrameTimer with a maximum clamped delta time (defaults to 0.1s if invalid).
+    pub fn new(max_dt_sec: f64) -> FrameTimer {
+        let clock = MonotonicClock.start()
+        let base_sec = if scalar.is_finite(max_dt_sec) and (max_dt_sec > 0.0) { max_dt_sec } else { 0.1 }
+        let clamped_sec = if base_sec > MAX_CLAMP_DT_SEC { MAX_CLAMP_DT_SEC } else { base_sec }
+        let max_ns = u64.trunc(clamped_sec * NANOS_PER_SEC_F64)
+        FrameTimer.{
+            clock: clock,
+            last_ns: 0u64,
+            dt_ns: 0u64,
+            dt_sec: 0.0,
+            max_dt_ns: if max_ns > 0u64 { max_ns } else { 100_000_000u64 },
+            elapsed_ns: 0u64,
+            frame_count: 0u64,
+            samples_ns: SampleRing60.{ ..zeroed },
+            sample_head: 0usize,
+            sample_count: 0usize,
+        }
+    }
+
+    pub fn default() -> FrameTimer {
+        FrameTimer.new(0.1)
+    }
+
+    // Advances the timer using the live monotonic clock and records a sample.
+    pub fn tick(inout t: FrameTimer) -> f64 {
+        let now = MonotonicClock.now_ns(in t.clock)
+        let raw_dt = if now >= t.last_ns { now - t.last_ns } else { 0u64 }
+        t.last_ns = now
+        FrameTimer.record_dt_ns(inout t, raw_dt)
+    }
+
+    // Advances the timer by an explicit nanosecond delta (useful for deterministic tests and replays).
+    pub fn record_dt_ns(inout t: FrameTimer, raw_dt_ns: u64) -> f64 {
+        let clamped = if raw_dt_ns > t.max_dt_ns { t.max_dt_ns } else { raw_dt_ns }
+        t.dt_ns = clamped
+        t.dt_sec = f64.from(clamped) / NANOS_PER_SEC_F64
+        if raw_dt_ns > (u64.MAX - t.elapsed_ns) {
+            t.elapsed_ns = u64.MAX
+        } else {
+            t.elapsed_ns = t.elapsed_ns + raw_dt_ns
+        }
+        t.frame_count = t.frame_count + 1u64
+
+        // Update rolling 60-sample ring buffer in O(1) with zero heap allocations.
+        if t.sample_count < FRAME_HISTORY_LEN {
+            t.sample_count = t.sample_count + 1usize
+        }
+        t.samples_ns.data[t.sample_head] = raw_dt_ns
+        t.sample_head = (t.sample_head + 1usize) % FRAME_HISTORY_LEN
+        t.dt_sec
+    }
+
+    pub fn dt_ns(in t: FrameTimer) -> u64 {
+        t.dt_ns
+    }
+
+    pub fn dt_sec(in t: FrameTimer) -> f64 {
+        t.dt_sec
+    }
+
+    pub fn dt_f32(in t: FrameTimer) -> f32 {
+        f32.trunc(t.dt_sec)
+    }
+
+    pub fn elapsed_ns(in t: FrameTimer) -> u64 {
+        t.elapsed_ns
+    }
+
+    pub fn elapsed_sec(in t: FrameTimer) -> f64 {
+        f64.from(t.elapsed_ns) / NANOS_PER_SEC_F64
+    }
+
+    pub fn frame_count(in t: FrameTimer) -> u64 {
+        t.frame_count
+    }
+
+    // Returns rolling average FPS over the last up to 60 samples.
+    pub fn fps(in t: FrameTimer) -> f64 {
+        if t.sample_count == 0usize {
+            return 0.0
+        }
+        let sum_ns = sum_samples_f64(in t)
+        if !(sum_ns > 0.0) {
+            return 0.0
+        }
+        (f64.from(t.sample_count) * NANOS_PER_SEC_F64) / sum_ns
+    }
+
+    // Computes rolling FPS, average, min, max, p50, and p95 frame time in ms with zero heap allocation.
+    pub fn stats(in t: FrameTimer) -> FrameStats {
+        let n = t.sample_count
+        if n == 0usize {
+            return FrameStats.empty()
+        }
+        var sorted = SampleRing60.{ ..zeroed }
+        var sum_ns: f64 = 0.0
+        for i in 0usize..n {
+            let v = t.samples_ns.data[i]
+            sorted.data[i] = v
+            sum_ns = sum_ns + f64.from(v)
+        }
+        // In-place insertion sort over at most 60 elements on the stack.
+        for i in 1usize..n {
+            let key = sorted.data[i]
+            var j = i
+            loop {
+                if j == 0usize {
+                    break
+                }
+                if sorted.data[j - 1usize] <= key {
+                    break
+                }
+                sorted.data[j] = sorted.data[j - 1usize]
+                j = j - 1usize
+            }
+            sorted.data[j] = key
+        }
+        let avg_ns = sum_ns / f64.from(n)
+        let fps = if sum_ns > 0.0 {
+            (f64.from(n) * NANOS_PER_SEC_F64) / sum_ns
+        } else {
+            0.0
+        }
+        let p50_idx = (n - 1usize) / 2usize
+        let p95_idx = ((n - 1usize) * 95usize) / 100usize
+        FrameStats.{
+            sample_count: u32.trunc(n),
+            fps: fps,
+            avg_ms: avg_ns / NANOS_PER_MS_F64,
+            p50_ms: f64.from(sorted.data[p50_idx]) / NANOS_PER_MS_F64,
+            p95_ms: f64.from(sorted.data[p95_idx]) / NANOS_PER_MS_F64,
+            min_ms: f64.from(sorted.data[0usize]) / NANOS_PER_MS_F64,
+            max_ms: f64.from(sorted.data[n - 1usize]) / NANOS_PER_MS_F64,
+        }
+    }
+}
+
+// Deterministic fixed-timestep simulation accumulator with bounded substep catching-up.
+@flat
+pub struct FixedStep {
+    step_hz: f64,
+    step_sec: f64,
+    max_substeps: u32,
+    accumulator: f64,
+    substeps_this_frame: u32,
+    total_steps: u64,
+}
+
+impl FixedStep {
+    pub fn new(step_hz: f64, max_substeps: u32) -> FixedStep {
+        let mut_hz = if scalar.is_finite(step_hz) and (step_hz > 0.0) { step_hz } else { 60.0 }
+        let inv = 1.0 / mut_hz
+        let (safe_hz, safe_step) = if scalar.is_finite(inv) and (inv > 0.0) {
+            (mut_hz, inv)
+        } else {
+            (60.0, 1.0 / 60.0)
+        }
+        let safe_max = if max_substeps > 0u32 { max_substeps } else { 1u32 }
+        FixedStep.{
+            step_hz: safe_hz,
+            step_sec: safe_step,
+            max_substeps: safe_max,
+            accumulator: 0.0,
+            substeps_this_frame: 0u32,
+            total_steps: 0u64,
+        }
+    }
+
+    pub fn hz_60() -> FixedStep {
+        FixedStep.new(60.0, 8u32)
+    }
+
+    pub fn step_sec(in f: FixedStep) -> f64 {
+        f.step_sec
+    }
+
+    pub fn step_hz(in f: FixedStep) -> f64 {
+        f.step_hz
+    }
+
+    pub fn total_steps(in f: FixedStep) -> u64 {
+        f.total_steps
+    }
+
+    // Adds frame delta time into the accumulator, clamping spiral-of-death backlog.
+    pub fn accumulate(inout f: FixedStep, dt_sec: f64) {
+        if (!scalar.is_finite(dt_sec)) or (dt_sec <= 0.0) {
+            f.substeps_this_frame = 0u32
+            return
+        }
+        let max_accum = f.step_sec * f64.from(f.max_substeps)
+        let clamped = if dt_sec > max_accum { max_accum } else { dt_sec }
+        f.accumulator = f.accumulator + clamped
+        if f.accumulator > max_accum {
+            f.accumulator = max_accum
+        }
+        f.substeps_this_frame = 0u32
+    }
+
+    // Consumes one fixed step when enough time is accumulated and substep cap is not hit.
+    pub fn consume_step(inout f: FixedStep) -> bool {
+        if f.substeps_this_frame >= f.max_substeps {
+            return false
+        }
+        let eps = f.step_sec * 1.0e-9
+        if (f.accumulator + eps) >= f.step_sec {
+            f.accumulator = f.accumulator - f.step_sec
+            if !(f.accumulator > 0.0) {
+                f.accumulator = 0.0
+            }
+            f.substeps_this_frame = f.substeps_this_frame + 1u32
+            f.total_steps = f.total_steps + 1u64
+            return true
+        }
+        false
+    }
+
+    // Returns render interpolation fraction in [0.0, 1.0] for the remaining accumulator.
+    pub fn alpha(in f: FixedStep) -> f32 {
+        let a = f.accumulator / f.step_sec
+        if !(a > 0.0) {
+            return 0.0f32
+        }
+        if !(a < 1.0) {
+            return 1.0f32
+        }
+        f32.trunc(a)
+    }
+
+    pub fn reset(inout f: FixedStep) {
+        f.accumulator = 0.0
+        f.substeps_this_frame = 0u32
+    }
+}
+
+test "frame timer rolling statistics clamping and fixed step accumulator" {
+    var timer = FrameTimer.new(0.05)
+    // 59 frames at 16ms + 1 spike frame at 100ms (clamped to 50ms dt, raw recorded in history).
+    for _ in 0..59 {
+        let dt = FrameTimer.record_dt_ns(inout timer, 16_000_000u64)
+        assert((dt > 0.0159) and (dt < 0.0161))
+    }
+    let spike_dt = FrameTimer.record_dt_ns(inout timer, 100_000_000u64)
+    assert((spike_dt > 0.0499) and (spike_dt < 0.0501))
+    assert(FrameTimer.frame_count(in timer) == 60u64)
+
+    let st = FrameTimer.stats(in timer)
+    assert(st.sample_count == 60u32)
+    assert((st.p50_ms > 15.9) and (st.p50_ms < 16.1))
+    assert((st.min_ms > 15.9) and (st.min_ms < 16.1))
+    assert((st.max_ms > 99.9) and (st.max_ms < 100.1))
+    assert(st.fps > 50.0)
+
+    // Evicting the spike restores flat 16ms statistics.
+    for _ in 0..60 {
+        let _ = FrameTimer.record_dt_ns(inout timer, 16_000_000u64)
+    }
+    let st2 = FrameTimer.stats(in timer)
+    assert((st2.max_ms > 15.9) and (st2.max_ms < 16.1))
+    assert((st2.fps > 62.0) and (st2.fps < 63.0))
+
+    // FixedStep at 50 Hz (20ms step), max 4 substeps.
+    var fs = FixedStep.new(50.0, 4u32)
+    FixedStep.accumulate(inout fs, 0.05) // 2.5 steps
+    var steps: u32 = 0u32
+    loop {
+        if !FixedStep.consume_step(inout fs) {
+            break
+        }
+        steps = steps + 1u32
+    }
+    assert(steps == 2u32)
+    let alpha = FixedStep.alpha(in fs)
+    assert((alpha > 0.49f32) and (alpha < 0.51f32))
+
+    // Huge dt clamps to max_substeps (4).
+    FixedStep.reset(inout fs)
+    FixedStep.accumulate(inout fs, 10.0)
+    var capped: u32 = 0u32
+    loop {
+        if !FixedStep.consume_step(inout fs) {
+            break
+        }
+        capped = capped + 1u32
+    }
+    assert(capped == 4u32)
+}
+
+test "frame timer and fixed step reject non-finite inputs and saturate u64 overflow" {
+    let nan = bitcast.[f64](0x7FF8_0000_0000_0000u64)
+    let pos_inf = bitcast.[f64](0x7FF0_0000_0000_0000u64)
+    let neg_inf = bitcast.[f64](0xFFF0_0000_0000_0000u64)
+
+    let t_nan = FrameTimer.new(nan)
+    let t_inf = FrameTimer.new(pos_inf)
+    let t_ninf = FrameTimer.new(neg_inf)
+    let t_zero = FrameTimer.new(0.0)
+    let t_neg = FrameTimer.new(-1.0)
+    let t_huge = FrameTimer.new(1.0e20)
+    assert(t_nan.max_dt_ns == 100_000_000u64)
+    assert(t_inf.max_dt_ns == 100_000_000u64)
+    assert(t_ninf.max_dt_ns == 100_000_000u64)
+    assert(t_zero.max_dt_ns == 100_000_000u64)
+    assert(t_neg.max_dt_ns == 100_000_000u64)
+    assert(t_huge.max_dt_ns == 1_000_000_000_000_000_000u64)
+
+    var t_ovf = FrameTimer.new(0.1)
+    let _ = FrameTimer.record_dt_ns(inout t_ovf, u64.MAX)
+    let _ = FrameTimer.record_dt_ns(inout t_ovf, u64.MAX)
+    assert(FrameTimer.elapsed_ns(in t_ovf) == u64.MAX)
+    assert(scalar.is_finite(FrameTimer.fps(in t_ovf)))
+    let st_ovf = FrameTimer.stats(in t_ovf)
+    assert(scalar.is_finite(st_ovf.avg_ms) and scalar.is_finite(st_ovf.fps))
+
+    // FixedStep sanitizes non-finite/non-positive step_hz and extreme rates.
+    let f_nan = FixedStep.new(nan, 4u32)
+    let f_inf = FixedStep.new(pos_inf, 4u32)
+    let f_ninf = FixedStep.new(neg_inf, 4u32)
+    let f_zero = FixedStep.new(0.0, 4u32)
+    let f_neg = FixedStep.new(-10.0, 4u32)
+    assert((FixedStep.step_hz(in f_nan) == 60.0) and (FixedStep.step_hz(in f_inf) == 60.0))
+    assert((FixedStep.step_hz(in f_ninf) == 60.0) and (FixedStep.step_hz(in f_zero) == 60.0))
+    assert(FixedStep.step_hz(in f_neg) == 60.0)
+
+    var f_fast = FixedStep.new(1.0e13, 2u32)
+    assert(!FixedStep.consume_step(inout f_fast))
+
+    // Poison inputs to accumulate do not corrupt accumulator for later valid frames.
+    var fs = FixedStep.new(50.0, 4u32)
+    FixedStep.accumulate(inout fs, nan)
+    FixedStep.accumulate(inout fs, pos_inf)
+    FixedStep.accumulate(inout fs, neg_inf)
+    FixedStep.accumulate(inout fs, 0.0)
+    FixedStep.accumulate(inout fs, -0.1)
+    assert(!FixedStep.consume_step(inout fs))
+    assert(FixedStep.alpha(in fs) == 0.0f32)
+
+    FixedStep.accumulate(inout fs, 0.02)
+    assert(FixedStep.consume_step(inout fs))
+    assert(!FixedStep.consume_step(inout fs))
+    assert(FixedStep.total_steps(in fs) == 1u64)
+}

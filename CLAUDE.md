@@ -21,7 +21,7 @@ fit each prompt.
 ## Overview
 
 First-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, media codecs, OpenType
-font rendering, GPU texture compression, and LZMA compression.
+font rendering, GPU texture compression, LZMA compression, and Unity asset containers.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
 Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
 
@@ -42,6 +42,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `stria-font/` | Pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parser, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlas, and text layout |
 | `stria-bcn/` | Pure-Stria Khronos/D3D BC1 through BC7 texture block codecs (BC1–BC5, BC6H UF16/SF16, BC7 modes 0–7) and pixel conversion |
 | `stria-lzma/` | Pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked encoder and decoder |
+| `stria-unity/` | Pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria-lzma` and `stria-bcn` |
 | `LICENSES/` | Full SPDX license texts (`LGPL-2.1-or-later`, `MIT`, `HPND-sell-variant`, `GPL-3.0-or-later`, `CC0-1.0`) |
 
 ## Build and test
@@ -63,6 +64,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-font
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-bcn
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-lzma
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c stria-unity
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

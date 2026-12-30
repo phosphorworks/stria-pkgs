@@ -27,6 +27,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-font`: Analytic coverage, SDF, and MSDF glyph rasterizers, skyline glyph atlas packer, and UTF-8 text layout with wrapping, alignment, hit testing, and caret positioning.
 - `stria-bcn`: Pure-Stria Khronos/D3D BC1 through BC7 texture block decoders (BC1, BC2, BC3, BC4/BC5 UNORM/SNORM, BC6H UF16/SF16, and BC7 modes 0–7), BC1/BC3/BC4/BC5 encoders, and pixel format converters.
 - `stria-lzma`: Pure-Stria LZMA1 raw, `.lzma` Alone (exact-size and EOS streaming), and XZ LZMA2 chunked encoder and decoder verified against `liblzma`.
+- `stria-unity`: Pure-Stria UnityFS v6 to v8, `UnityRaw`, and `UnityWeb` bundle reader with lazy LZ4 and `stria-lzma` decompression.
+- `stria-unity`: Pure-Stria SerializedFile v9 to v22+ TypeTree reader and `Texture2D` (via `stria-bcn`), `AudioClip`, `TextAsset`, `Sprite`, and `AssetBundle` extractors.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

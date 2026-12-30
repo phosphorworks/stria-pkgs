@@ -1,0 +1,629 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full XZ / LZMA SDK LZMA2 chunked stream encoder and decoder with persistent dictionary and state.
+
+module lzma2/lzma2
+
+import core/error as lerr
+import lzma1/decoder as dec
+import lzma1/encoder as enc
+import std/encoding/bin as bin
+import std/mem as mem
+
+pub const LZMA2_MAX_UNCOMPRESSED_CHUNK: usize = 65536usize
+pub const LZMA2_MAX_LZMA_COMP_CHUNK: usize = 65536usize
+pub const LZMA2_MAX_LC_PLUS_LP: u32 = 4u32
+
+// Decodes an XZ/LZMA2 1-byte dictionary size property (0..=40) into bytes.
+pub fn dict_size_from_prop(prop: u8) -> u32 fails lerr.LzmaError {
+    if prop > 40u8 {
+        fail lerr.LzmaError.InvalidProps
+    }
+    if prop == 40u8 {
+        return 0xFFFFFFFFu32
+    }
+    let base = 2u32 | u32.from(prop & 1u8)
+    let shift = (u32.from(prop) >> 1u32) + 11u32
+    base << shift
+}
+
+// Encodes a dictionary size in bytes into the smallest XZ/LZMA2 property byte (0..=40) >= dict_size.
+pub fn dict_size_to_prop(dict_size: u32) -> u8 {
+    for p in 0u8..40u8 {
+        let base = 2u32 | u32.from(p & 1u8)
+        let shift = (u32.from(p) >> 1u32) + 11u32
+        if (base << shift) >= dict_size {
+            return p
+        }
+    }
+    40u8
+}
+
+// Decodes a complete LZMA2 chunked stream given its 1-byte dictionary property and limits.
+pub fn decode_lzma2(
+    data: view [u8],
+    dict_prop: u8,
+    in limits: lerr.LzmaLimits,
+) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let data_len = Slice.len(data)
+    let _ = lerr.LzmaLimits.validate_input_bytes(in limits, u64.from(data_len))?
+    let raw_dict = dict_size_from_prop(dict_prop)?
+    let dict_size = lerr.LzmaLimits.validate_dict_size(in limits, raw_dict)?
+
+    var out = Vec.[u8].new()
+    var lzma_st = dec.Lzma1State.new()
+    var need_dict_reset = true
+    var need_props = true
+    var dict_start: usize = 0usize
+    var pos: usize = 0usize
+
+    loop {
+        if pos >= data_len {
+            fail lerr.LzmaError.UnexpectedEof
+        }
+        let ctrl = data[pos]
+        pos = pos + 1usize
+
+        // End-of-stream marker.
+        if ctrl == 0x00u8 {
+            break
+        }
+
+        // Uncompressed chunks: 0x01 (reset dict) or 0x02 (no reset).
+        if (ctrl == 0x01u8) or (ctrl == 0x02u8) {
+            if ctrl == 0x01u8 {
+                dict_start = Vec.len(out)
+                need_dict_reset = false
+                need_props = true
+            } else if need_dict_reset {
+                fail lerr.LzmaError.CorruptStream
+            }
+            if (data_len - pos) < 2usize {
+                fail lerr.LzmaError.UnexpectedEof
+            }
+            let chunk_len = usize.from(bin.read_u16_be(data, pos)) + 1usize
+            pos = pos + 2usize
+            if (data_len - pos) < chunk_len {
+                fail lerr.LzmaError.UnexpectedEof
+            }
+            let new_total = lerr.checked_add_usize(Vec.len(out), chunk_len)?
+            let _ = lerr.LzmaLimits.validate_uncompressed_bytes(in limits, u64.from(new_total))?
+
+            Vec.reserve(inout out, chunk_len)
+            for i in 0usize..chunk_len {
+                Vec.push(inout out, data[pos + i])
+            }
+            pos = pos + chunk_len
+            continue
+        }
+
+        // Reserved/invalid control bytes 0x03..=0x7F.
+        if ctrl < 0x80u8 {
+            fail lerr.LzmaError.CorruptStream
+        }
+
+        // LZMA1 compressed chunk (ctrl >= 0x80).
+        let reset_mode = (ctrl >> 5u8) & 3u8
+        if (data_len - pos) < 4usize {
+            fail lerr.LzmaError.UnexpectedEof
+        }
+        let uncomp_hi = usize.from(ctrl & 0x1Fu8) << 16usize
+        let uncomp_lo = usize.from(bin.read_u16_be(data, pos))
+        let uncomp_size = (uncomp_hi | uncomp_lo) + 1usize
+        let comp_size = usize.from(bin.read_u16_be(data, pos + 2usize)) + 1usize
+        pos = pos + 4usize
+
+        if reset_mode == 3u8 {
+            dict_start = Vec.len(out)
+            need_dict_reset = false
+        } else if need_dict_reset {
+            fail lerr.LzmaError.CorruptStream
+        }
+
+        if reset_mode >= 2u8 {
+            if pos >= data_len {
+                fail lerr.LzmaError.UnexpectedEof
+            }
+            let prop_byte = data[pos]
+            pos = pos + 1usize
+            let props = lerr.LzmaProps.parse_byte(prop_byte, dict_size)?
+            if (u32.from(props.lc) + u32.from(props.lp)) > LZMA2_MAX_LC_PLUS_LP {
+                fail lerr.LzmaError.InvalidProps
+            }
+            dec.Lzma1State.configure(inout lzma_st, props, in limits)?
+            need_props = false
+        } else {
+            if need_props {
+                fail lerr.LzmaError.CorruptStream
+            }
+            if reset_mode == 1u8 {
+                dec.Lzma1State.reset_probs(inout lzma_st)
+            }
+        }
+
+        if (data_len - pos) < comp_size {
+            fail lerr.LzmaError.UnexpectedEof
+        }
+        let chunk_stream = Slice.sub(data, pos, pos + comp_size)
+        pos = pos + comp_size
+
+        let _ = dec.decode_lzma1_chunk(
+            inout lzma_st,
+            chunk_stream,
+            Option.[usize].Some(uncomp_size),
+            false,
+            true,
+            dict_start,
+            inout out,
+            in limits,
+        )?
+    }
+
+    if pos != data_len {
+        fail lerr.LzmaError.TrailingData
+    }
+    move out
+}
+
+fn push_u16_be(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+}
+
+// Encodes data as a complete LZMA2 chunked stream (with automatic uncompressed fallback for incompressible chunks).
+// Returns the encoded LZMA2 bytes; callers pair it with dict_size_to_prop(opts.props.dict_size).
+pub fn encode_lzma2(data: view [u8], opts: enc.LzmaEncodeOptions) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let p = lerr.LzmaProps.validate(in opts.props)?
+    if (u32.from(p.lc) + u32.from(p.lp)) > LZMA2_MAX_LC_PLUS_LP {
+        fail lerr.LzmaError.InvalidProps
+    }
+    let prop_byte = lerr.LzmaProps.encode_byte(in p)?
+    let total = Slice.len(data)
+    var out = Vec.[u8].with_capacity(if total > 64usize { (total / 2usize) + 32usize } else { 64usize })
+
+    if total == 0usize {
+        Vec.push(inout out, 0x00u8)
+        return move out
+    }
+
+    var enc_st = enc.Lzma1EncoderState.new()
+    enc.Lzma1EncoderState.configure(inout enc_st, p)?
+    var mf = enc.MatchFinder.new()
+    enc.MatchFinder.configure(inout mf, p.dict_size)
+    var chunk_buf = Vec.[u8].with_capacity(LZMA2_MAX_UNCOMPRESSED_CHUNK + 64usize)
+
+    var need_dict_reset = true
+    var need_props = true
+    var need_state_reset = true
+    var pos: usize = 0usize
+
+    loop {
+        if pos >= total {
+            break
+        }
+        let rem = total - pos
+        let chunk_len = if rem > LZMA2_MAX_UNCOMPRESSED_CHUNK { LZMA2_MAX_UNCOMPRESSED_CHUNK } else { rem }
+
+        if need_state_reset {
+            enc.Lzma1EncoderState.reset_probs(inout enc_st)
+        }
+        Vec.clear(inout chunk_buf)
+        enc.encode_lzma1_chunk(
+            inout enc_st,
+            inout mf,
+            data,
+            0usize,
+            pos,
+            pos + chunk_len,
+            opts.nice_len,
+            opts.max_chain,
+            false,
+            inout chunk_buf,
+        )?
+
+        let comp_len = Vec.len(chunk_buf)
+        let hdr_overhead: usize = if need_props { 6usize } else { 5usize }
+        let use_compressed = (comp_len <= LZMA2_MAX_LZMA_COMP_CHUNK) and ((comp_len + hdr_overhead) < (chunk_len + 3usize))
+
+        if use_compressed {
+            let mode: u8 = if need_dict_reset {
+                3u8
+            } else if need_props {
+                2u8
+            } else if need_state_reset {
+                1u8
+            } else {
+                0u8
+            }
+            let u_m1 = chunk_len - 1usize
+            let c_m1 = comp_len - 1usize
+            let ctrl = 0x80u8 | (mode << 5u8) | u8.trunc((u_m1 >> 16usize) & 0x1Fusize)
+            Vec.push(inout out, ctrl)
+            push_u16_be(inout out, u16.trunc(u_m1 & 0xFFFFusize))
+            push_u16_be(inout out, u16.trunc(c_m1))
+            if mode >= 2u8 {
+                Vec.push(inout out, prop_byte)
+            }
+            let comp_sl = Vec.as_slice(chunk_buf)
+            Vec.reserve(inout out, comp_len)
+            for i in 0usize..comp_len {
+                Vec.push(inout out, comp_sl[i])
+            }
+            need_dict_reset = false
+            need_props = false
+            need_state_reset = false
+        } else {
+            // Uncompressed fallback: never expands incompressible data beyond 3 bytes per 64 KiB chunk.
+            let ctrl = if need_dict_reset { 0x01u8 } else { 0x02u8 }
+            Vec.push(inout out, ctrl)
+            push_u16_be(inout out, u16.trunc(chunk_len - 1usize))
+            Vec.reserve(inout out, chunk_len)
+            for i in 0usize..chunk_len {
+                Vec.push(inout out, data[pos + i])
+            }
+            need_dict_reset = false
+            if ctrl == 0x01u8 {
+                need_props = true
+            }
+            // Aborted LZMA1 attempt mutated enc_st probs; next compressed chunk will emit mode 1 or 2.
+            need_state_reset = true
+        }
+        pos = pos + chunk_len
+    }
+
+    Vec.push(inout out, 0x00u8)
+    move out
+}
+
+fn fnv1a_64(data: view [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        h = (h ^ u64.from(data[i])) *% 1099511628211u64
+    }
+    h
+}
+
+test "lzma2 dict prop python liblzma vectors multi-chunk roundtrip and error guards" {
+    // Dict prop conversions per XZ spec.
+    assert((dict_size_from_prop(0u8) catch |_| 0u32) == 4096u32)
+    assert((dict_size_from_prop(1u8) catch |_| 0u32) == 6144u32)
+    assert((dict_size_from_prop(8u8) catch |_| 0u32) == 65536u32)
+    assert((dict_size_from_prop(20u8) catch |_| 0u32) == 4194304u32)
+    assert((dict_size_from_prop(40u8) catch |_| 0u32) == 0xFFFFFFFFu32)
+    assert(dict_size_to_prop(4096u32) == 0u8)
+    assert(dict_size_to_prop(65536u32) == 8u8)
+    assert(dict_size_to_prop(50000u32) == 8u8)
+
+    var ta = mem.TestingAllocator.with_capacity(16777216usize, 4096usize)
+    with Alloc = ta {
+        let lim = lerr.LzmaLimits.default_limits()
+
+        // Python liblzma LZMA2 compressed vector (len=927, dict=4096, prop=0).
+        let v_mixed: [u8; 376] = [
+            224u8, 3u8, 158u8, 1u8, 112u8, 93u8, 0u8, 38u8, 22u8, 133u8, 188u8, 70u8, 166u8, 72u8, 210u8, 238u8,
+            209u8, 70u8, 149u8, 161u8, 63u8, 172u8, 58u8, 71u8, 77u8, 103u8, 217u8, 231u8, 219u8, 236u8, 116u8, 244u8,
+            174u8, 143u8, 136u8, 143u8, 47u8, 24u8, 28u8, 145u8, 90u8, 83u8, 156u8, 136u8, 10u8, 44u8, 231u8, 1u8,
+            21u8, 0u8, 167u8, 9u8, 109u8, 29u8, 26u8, 242u8, 4u8, 203u8, 151u8, 230u8, 172u8, 4u8, 108u8, 232u8,
+            175u8, 100u8, 114u8, 213u8, 15u8, 200u8, 23u8, 121u8, 35u8, 242u8, 35u8, 13u8, 247u8, 11u8, 244u8, 22u8,
+            116u8, 208u8, 20u8, 96u8, 204u8, 180u8, 79u8, 146u8, 70u8, 81u8, 186u8, 151u8, 19u8, 221u8, 19u8, 118u8,
+            53u8, 17u8, 171u8, 68u8, 39u8, 229u8, 69u8, 135u8, 48u8, 36u8, 138u8, 56u8, 226u8, 12u8, 164u8, 44u8,
+            194u8, 247u8, 219u8, 115u8, 238u8, 141u8, 193u8, 45u8, 48u8, 236u8, 181u8, 52u8, 40u8, 10u8, 125u8, 74u8,
+            98u8, 160u8, 127u8, 186u8, 60u8, 221u8, 183u8, 29u8, 239u8, 42u8, 197u8, 129u8, 232u8, 119u8, 80u8, 96u8,
+            82u8, 190u8, 170u8, 32u8, 149u8, 117u8, 22u8, 78u8, 204u8, 103u8, 56u8, 201u8, 214u8, 103u8, 172u8, 224u8,
+            121u8, 10u8, 140u8, 241u8, 15u8, 173u8, 71u8, 194u8, 14u8, 162u8, 180u8, 198u8, 135u8, 131u8, 165u8, 6u8,
+            200u8, 229u8, 143u8, 4u8, 143u8, 79u8, 166u8, 143u8, 124u8, 109u8, 79u8, 6u8, 42u8, 93u8, 186u8, 189u8,
+            50u8, 203u8, 117u8, 189u8, 137u8, 253u8, 115u8, 17u8, 248u8, 55u8, 118u8, 59u8, 229u8, 54u8, 119u8, 173u8,
+            201u8, 31u8, 25u8, 9u8, 183u8, 209u8, 83u8, 234u8, 152u8, 110u8, 185u8, 242u8, 121u8, 92u8, 192u8, 14u8,
+            244u8, 190u8, 6u8, 61u8, 248u8, 218u8, 176u8, 154u8, 57u8, 201u8, 195u8, 202u8, 241u8, 219u8, 159u8, 46u8,
+            21u8, 255u8, 140u8, 38u8, 197u8, 215u8, 169u8, 24u8, 164u8, 153u8, 154u8, 16u8, 50u8, 56u8, 222u8, 153u8,
+            172u8, 35u8, 31u8, 187u8, 106u8, 247u8, 8u8, 103u8, 225u8, 70u8, 98u8, 189u8, 37u8, 137u8, 39u8, 12u8,
+            104u8, 28u8, 27u8, 236u8, 57u8, 101u8, 199u8, 49u8, 197u8, 1u8, 19u8, 236u8, 237u8, 202u8, 243u8, 202u8,
+            10u8, 164u8, 47u8, 219u8, 40u8, 40u8, 166u8, 202u8, 195u8, 43u8, 201u8, 141u8, 228u8, 12u8, 170u8, 78u8,
+            25u8, 187u8, 230u8, 145u8, 202u8, 20u8, 249u8, 234u8, 4u8, 82u8, 137u8, 104u8, 84u8, 223u8, 3u8, 35u8,
+            111u8, 241u8, 240u8, 211u8, 84u8, 153u8, 233u8, 45u8, 111u8, 157u8, 81u8, 226u8, 70u8, 150u8, 104u8, 208u8,
+            69u8, 199u8, 184u8, 144u8, 199u8, 238u8, 87u8, 103u8, 34u8, 38u8, 9u8, 61u8, 99u8, 182u8, 150u8, 227u8,
+            48u8, 134u8, 233u8, 245u8, 166u8, 213u8, 146u8, 47u8, 186u8, 80u8, 44u8, 241u8, 132u8, 126u8, 212u8, 164u8,
+            211u8, 235u8, 132u8, 64u8, 74u8, 0u8, 0u8, 0u8,
+        ]
+        let dec_m = decode_lzma2(Slice.as_view(v_mixed), 0u8, in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert((Vec.len(dec_m) == 927usize) and (fnv1a_64(Vec.as_slice(dec_m)) == 0x8FCC01FE51A44467u64))
+
+        // Python liblzma LZMA2 uncompressed chunk vector (ctrl=0x01, len=120).
+        let v_uncomp: [u8; 124] = [
+            1u8, 0u8, 119u8, 82u8, 67u8, 101u8, 11u8, 240u8, 128u8, 20u8, 244u8, 50u8, 129u8, 51u8, 194u8, 254u8,
+            228u8, 228u8, 4u8, 49u8, 68u8, 144u8, 59u8, 21u8, 153u8, 81u8, 21u8, 87u8, 141u8, 137u8, 34u8, 237u8,
+            227u8, 207u8, 239u8, 136u8, 34u8, 201u8, 230u8, 123u8, 126u8, 187u8, 101u8, 198u8, 7u8, 65u8, 182u8, 213u8,
+            212u8, 147u8, 221u8, 124u8, 87u8, 101u8, 234u8, 57u8, 215u8, 128u8, 236u8, 32u8, 156u8, 162u8, 1u8, 229u8,
+            203u8, 202u8, 153u8, 155u8, 248u8, 126u8, 87u8, 178u8, 149u8, 31u8, 176u8, 13u8, 92u8, 220u8, 117u8, 92u8,
+            245u8, 171u8, 219u8, 107u8, 80u8, 91u8, 55u8, 197u8, 114u8, 87u8, 207u8, 192u8, 49u8, 210u8, 255u8, 46u8,
+            97u8, 250u8, 206u8, 15u8, 215u8, 106u8, 96u8, 128u8, 67u8, 212u8, 236u8, 44u8, 219u8, 143u8, 96u8, 94u8,
+            17u8, 235u8, 75u8, 31u8, 232u8, 67u8, 128u8, 209u8, 154u8, 82u8, 14u8, 0u8,
+        ]
+        let dec_u = decode_lzma2(Slice.as_view(v_uncomp), 0u8, in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert((Vec.len(dec_u) == 120usize) and (fnv1a_64(Vec.as_slice(dec_u)) == 0x8C0865DA8A0FCF91u64))
+
+        // Multi-chunk LZMA2 roundtrip > 140 KiB mixing compressible chunk + incompressible chunk + compressible chunk.
+        var big = Vec.[u8].with_capacity(145000usize)
+        // Chunk 0 (64 KiB): compressible repetitive text.
+        for i in 0usize..65536usize {
+            Vec.push(inout big, u8.trunc(65usize + ((i / 4usize) % 26usize)))
+        }
+        // Chunk 1 (64 KiB): pseudo-random incompressible data (exercises uncompressed 0x02 fallback).
+        var prng: u64 = 0x123456789ABCDEF1u64
+        for _ in 0usize..65536usize {
+            prng = (prng *% 6364136223846793005u64) +% 1442695040888963407u64
+            Vec.push(inout big, u8.trunc((prng >> 33u64) & 0xFFu64))
+        }
+        // Chunk 2 (13,928 bytes): compressible again (exercises mode=1 state reset after uncompressed chunk).
+        for i in 0usize..13928usize {
+            Vec.push(inout big, u8.trunc(48usize + (i % 10usize)))
+        }
+
+        let opts = enc.LzmaEncodeOptions.fast_options()
+        let dprop = dict_size_to_prop(opts.props.dict_size)
+        let encoded = encode_lzma2(Vec.as_slice(big), opts) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(encoded) < 85000usize)
+        let decoded = decode_lzma2(Vec.as_slice(encoded), dprop, in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(decoded) == Vec.as_slice(big))
+
+        // Invalid control byte (0x05) rejected.
+        let bad_ctrl: [u8; 2] = [0x05u8, 0x00u8]
+        var saw_bad_ctrl = false
+        let _ = decode_lzma2(Slice.as_view(bad_ctrl), 0u8, in lim) catch |e| {
+            saw_bad_ctrl = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+            Vec.[u8].new()
+        }
+        assert(saw_bad_ctrl)
+
+        // First chunk ctrl=0x02 (missing dict reset) rejected.
+        let no_reset: [u8; 5] = [0x02u8, 0x00u8, 0x00u8, 0x41u8, 0x00u8]
+        var saw_no_reset = false
+        let _ = decode_lzma2(Slice.as_view(no_reset), 0u8, in lim) catch |e| {
+            saw_no_reset = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+            Vec.[u8].new()
+        }
+        assert(saw_no_reset)
+
+        // Trailing data after 0x00 rejected.
+        let trailing: [u8; 2] = [0x00u8, 0x99u8]
+        var saw_trail = false
+        let _ = decode_lzma2(Slice.as_view(trailing), 0u8, in lim) catch |e| {
+            saw_trail = lerr.LzmaError.eq(in e, in lerr.LzmaError.TrailingData)
+            Vec.[u8].new()
+        }
+        assert(saw_trail)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "lzma2 edge cases empty stream invalid dict prop missing props and limit caps" {
+    let lim = lerr.LzmaLimits.default_limits()
+
+    // Empty stream roundtrip ([0x00]).
+    let empty_enc = encode_lzma2("", enc.LzmaEncodeOptions.fast_options()) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert((Vec.len(empty_enc) == 1usize) and (empty_enc[0usize] == 0x00u8))
+    let empty_dec = decode_lzma2(Vec.as_slice(empty_enc), 0u8, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(empty_dec) == 0usize)
+
+    // Invalid dictionary prop > 40 rejected.
+    var saw_bad_dp = false
+    let _ = dict_size_from_prop(41u8) catch |e| {
+        saw_bad_dp = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+        0u32
+    }
+    assert(saw_bad_dp)
+
+    // LZMA chunk with mode=1 (no props) after uncompressed 0x01 chunk (props never set) rejected.
+    let no_props: [u8; 11] = [0x01u8, 0x00u8, 0x00u8, 0x41u8, 0xA0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    var saw_no_props = false
+    let _ = decode_lzma2(Slice.as_view(no_props), 0u8, in lim) catch |e| {
+        saw_no_props = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        Vec.[u8].new()
+    }
+    assert(saw_no_props)
+
+    // Uncompressed chunk exceeding max_uncompressed_bytes rejected.
+    let tight = lerr.LzmaLimits.with_caps(65536u32, 2usize, 65536usize)
+    let over_uncomp: [u8; 8] = [0x01u8, 0x00u8, 0x03u8, 65u8, 66u8, 67u8, 68u8, 0x00u8]
+    var saw_cap = false
+    let _ = decode_lzma2(Slice.as_view(over_uncomp), 0u8, in tight) catch |e| {
+        saw_cap = lerr.LzmaError.eq(in e, in lerr.LzmaError.LimitExceeded)
+        Vec.[u8].new()
+    }
+    assert(saw_cap)
+}
+
+fn append_lzma2_lzma_chunk(inout dst: Vec[u8], mode: u8, uncomp_len: usize, prop_byte: u8, comp: view [u8]) needs Alloc {
+    let u_m1 = uncomp_len - 1usize
+    let c_len = Slice.len(comp)
+    let c_m1 = c_len - 1usize
+    let ctrl = 0x80u8 | (mode << 5u8) | u8.trunc((u_m1 >> 16usize) & 0x1Fusize)
+    Vec.push(inout dst, ctrl)
+    push_u16_be(inout dst, u16.trunc(u_m1 & 0xFFFFusize))
+    push_u16_be(inout dst, u16.trunc(c_m1))
+    if mode >= 2u8 {
+        Vec.push(inout dst, prop_byte)
+    }
+    for i in 0usize..c_len {
+        Vec.push(inout dst, comp[i])
+    }
+}
+
+fn append_lzma2_uncomp_chunk(inout dst: Vec[u8], reset_dict: bool, raw: view [u8]) needs Alloc {
+    let n = Slice.len(raw)
+    Vec.push(inout dst, if reset_dict { 0x01u8 } else { 0x02u8 })
+    push_u16_be(inout dst, u16.trunc(n - 1usize))
+    for i in 0usize..n {
+        Vec.push(inout dst, raw[i])
+    }
+}
+
+test "lzma2 uncompressed dict reset clears props and lc plus lp cap" {
+    let lim = lerr.LzmaLimits.default_limits()
+
+    // Build a position-independent raw LZMA1 chunk (lc=0, lp=0, pb=0, prop_byte=0) for "AAAA".
+    let p0 = lerr.LzmaProps.{ lc: 0u8, lp: 0u8, pb: 0u8, dict_size: 4096u32 }
+    let opts0 = enc.LzmaEncodeOptions.{
+        props: p0,
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    let c_aaaa = enc.encode_lzma1_raw("AAAA", opts0) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let c_sl = Vec.as_slice(c_aaaa)
+
+    // mode 3 -> 0x01 -> mode 1 -> 0x00 must fail with CorruptStream because 0x01 resets need_props.
+    var s_m1 = Vec.[u8].new()
+    append_lzma2_lzma_chunk(inout s_m1, 3u8, 4usize, 0u8, c_sl)
+    append_lzma2_uncomp_chunk(inout s_m1, true, "BC")
+    append_lzma2_lzma_chunk(inout s_m1, 1u8, 4usize, 0u8, c_sl)
+    Vec.push(inout s_m1, 0x00u8)
+    var saw_m1 = false
+    let _ = decode_lzma2(Vec.as_slice(s_m1), 0u8, in lim) catch |e| {
+        saw_m1 = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        Vec.[u8].new()
+    }
+    assert(saw_m1)
+
+    // mode 3 -> 0x01 -> mode 0 -> 0x00 must also fail with CorruptStream.
+    var s_m0 = Vec.[u8].new()
+    append_lzma2_lzma_chunk(inout s_m0, 3u8, 4usize, 0u8, c_sl)
+    append_lzma2_uncomp_chunk(inout s_m0, true, "BC")
+    append_lzma2_lzma_chunk(inout s_m0, 0u8, 4usize, 0u8, c_sl)
+    Vec.push(inout s_m0, 0x00u8)
+    var saw_m0 = false
+    let _ = decode_lzma2(Vec.as_slice(s_m0), 0u8, in lim) catch |e| {
+        saw_m0 = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        Vec.[u8].new()
+    }
+    assert(saw_m0)
+
+    // mode 3 -> 0x01 -> mode 2 -> 0x00 decodes cleanly.
+    var s_m2 = Vec.[u8].new()
+    append_lzma2_lzma_chunk(inout s_m2, 3u8, 4usize, 0u8, c_sl)
+    append_lzma2_uncomp_chunk(inout s_m2, true, "BC")
+    append_lzma2_lzma_chunk(inout s_m2, 2u8, 4usize, 0u8, c_sl)
+    Vec.push(inout s_m2, 0x00u8)
+    let d_m2 = decode_lzma2(Vec.as_slice(s_m2), 0u8, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(d_m2) == "AAAABCAAAA")
+
+    // mode 3 -> 0x02 -> mode 1 -> 0x00 decodes cleanly (0x02 keeps props).
+    var s_02 = Vec.[u8].new()
+    append_lzma2_lzma_chunk(inout s_02, 3u8, 4usize, 0u8, c_sl)
+    append_lzma2_uncomp_chunk(inout s_02, false, "BC")
+    append_lzma2_lzma_chunk(inout s_02, 1u8, 4usize, 0u8, c_sl)
+    Vec.push(inout s_02, 0x00u8)
+    let d_02 = decode_lzma2(Vec.as_slice(s_02), 0u8, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(d_02) == "AAAABCAAAA")
+
+    // LZMA2 lc + lp <= 4 enforcement on encode (both non-empty and empty input).
+    let opts_41 = enc.LzmaEncodeOptions.{
+        props: lerr.LzmaProps.{ lc: 4u8, lp: 1u8, pb: 2u8, dict_size: 4096u32 },
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    var saw_enc_41 = false
+    let _ = encode_lzma2("hello world", opts_41) catch |e| {
+        saw_enc_41 = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+        Vec.[u8].new()
+    }
+    assert(saw_enc_41)
+
+    var saw_enc_41_empty = false
+    let _ = encode_lzma2("", opts_41) catch |e| {
+        saw_enc_41_empty = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+        Vec.[u8].new()
+    }
+    assert(saw_enc_41_empty)
+
+    let opts_50 = enc.LzmaEncodeOptions.{
+        props: lerr.LzmaProps.{ lc: 5u8, lp: 0u8, pb: 0u8, dict_size: 4096u32 },
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    var saw_enc_50 = false
+    let _ = encode_lzma2("", opts_50) catch |e| {
+        saw_enc_50 = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+        Vec.[u8].new()
+    }
+    assert(saw_enc_50)
+
+    // decode_lzma2 rejects prop_byte=103 (lc=4, lp=1, pb=2 -> lc + lp = 5 > 4).
+    var s_bad_prop = Vec.[u8].new()
+    append_lzma2_lzma_chunk(inout s_bad_prop, 3u8, 4usize, 103u8, c_sl)
+    Vec.push(inout s_bad_prop, 0x00u8)
+    var saw_dec_103 = false
+    let _ = decode_lzma2(Vec.as_slice(s_bad_prop), 0u8, in lim) catch |e| {
+        saw_dec_103 = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+        Vec.[u8].new()
+    }
+    assert(saw_dec_103)
+
+    // Boundary valid props (lc=4, lp=0) and (lc=3, lp=1) roundtrip cleanly.
+    let sample = "lzma2 boundary props roundtrip sample! lzma2 boundary props roundtrip sample!"
+    let opts_40 = enc.LzmaEncodeOptions.{
+        props: lerr.LzmaProps.{ lc: 4u8, lp: 0u8, pb: 2u8, dict_size: 4096u32 },
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    let e40 = encode_lzma2(sample, opts_40) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let d40 = decode_lzma2(Vec.as_slice(e40), 0u8, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(d40) == sample)
+
+    let opts_31 = enc.LzmaEncodeOptions.{
+        props: lerr.LzmaProps.{ lc: 3u8, lp: 1u8, pb: 2u8, dict_size: 4096u32 },
+        nice_len: 32u32,
+        max_chain: 8u32,
+        write_eos: false,
+    }
+    let e31 = encode_lzma2(sample, opts_31) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let d31 = decode_lzma2(Vec.as_slice(e31), 0u8, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(d31) == sample)
+}

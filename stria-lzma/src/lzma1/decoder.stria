@@ -1,0 +1,913 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-performance spec-compliant LZMA1 decoder with persistent state for LZMA2 chunk reuse.
+
+module lzma1/decoder
+
+import core/error as lerr
+import lzma1/range as rc
+import std/mem as mem
+
+// Flat probability table offsets (shared layout with encoder).
+pub const OFF_IS_MATCH: usize = 0usize
+pub const OFF_IS_REP: usize = 192usize
+pub const OFF_IS_REP_G0: usize = 204usize
+pub const OFF_IS_REP_G1: usize = 216usize
+pub const OFF_IS_REP_G2: usize = 228usize
+pub const OFF_IS_REP0_LONG: usize = 240usize
+pub const OFF_POS_SLOT: usize = 432usize
+pub const OFF_POS_SPECIAL: usize = 688usize
+pub const OFF_ALIGN: usize = 803usize
+pub const OFF_LEN_MATCH: usize = 819usize
+pub const OFF_LEN_REP: usize = 1333usize
+pub const OFF_LITERALS: usize = 1847usize
+
+pub const LEN_OFF_CHOICE: usize = 0usize
+pub const LEN_OFF_CHOICE2: usize = 1usize
+pub const LEN_OFF_LOW: usize = 2usize
+pub const LEN_OFF_MID: usize = 130usize
+pub const LEN_OFF_HIGH: usize = 258usize
+
+const MAX_PREALLOC_CHUNK: usize = 65536usize
+
+pub struct Lzma1State {
+    probs: Vec[u16],
+    props: lerr.LzmaProps,
+    state: usize,
+    rep0: u32,
+    rep1: u32,
+    rep2: u32,
+    rep3: u32,
+    configured: bool,
+}
+
+impl Lzma1State {
+    pub fn new() -> Self needs Alloc {
+        Self.{
+            probs: Vec.[u16].new(),
+            props: lerr.LzmaProps.default_props(),
+            state: 0usize,
+            rep0: 0u32,
+            rep1: 0u32,
+            rep2: 0u32,
+            rep3: 0u32,
+            configured: false,
+        }
+    }
+
+    // Resets probabilities, state machine, and repeat distances without reallocating.
+    pub fn reset_probs(inout self: Self) {
+        let n = Vec.len(self.probs)
+        var ps = Vec.as_mut_slice(inout self.probs)
+        for i in 0usize..n {
+            ps[i] = rc.K_PROB_INIT
+        }
+        self.state = 0usize
+        self.rep0 = 0u32
+        self.rep1 = 0u32
+        self.rep2 = 0u32
+        self.rep3 = 0u32
+    }
+
+    // Configures properties, validates limits, resizes prob table only when needed, and resets probs.
+    pub fn configure(inout self: Self, props: lerr.LzmaProps, in limits: lerr.LzmaLimits) needs Alloc fails lerr.LzmaError {
+        let p = lerr.LzmaProps.validate(in props)?
+        let eff_dict = lerr.LzmaLimits.validate_dict_size(in limits, p.dict_size)?
+        let lc = usize.from(p.lc)
+        let lp = usize.from(p.lp)
+        let lit_count = 768usize << (lc + lp)
+        let total_probs = OFF_LITERALS + lit_count
+        let prob_bytes = total_probs * 2usize
+        if (prob_bytes > 65536usize) and (prob_bytes > limits.max_uncompressed_bytes) {
+            fail lerr.LzmaError.LimitExceeded
+        }
+        let cur_len = Vec.len(self.probs)
+        if cur_len < total_probs {
+            let add = total_probs - cur_len
+            Vec.reserve(inout self.probs, add)
+            for _ in 0usize..add {
+                Vec.push(inout self.probs, rc.K_PROB_INIT)
+            }
+        } else if cur_len > total_probs {
+            Vec.truncate(inout self.probs, total_probs)
+        }
+        self.props = lerr.LzmaProps.{
+            lc: p.lc,
+            lp: p.lp,
+            pb: p.pb,
+            dict_size: eff_dict,
+        }
+        Self.reset_probs(inout self)
+        self.configured = true
+    }
+}
+
+fn decode_len(
+    inout dec: rc.RangeDecoder,
+    inout probs: view mut [u16],
+    len_base: usize,
+    pos_state: usize,
+) -> u32 fails lerr.LzmaError {
+    let b0 = rc.RangeDecoder.decode_bit(inout dec, inout probs, len_base + LEN_OFF_CHOICE)?
+    if b0 == 0u32 {
+        return rc.RangeDecoder.bit_tree_decode(inout dec, inout probs, len_base + LEN_OFF_LOW + (pos_state * 8usize), 3u32)?
+    }
+    let b1 = rc.RangeDecoder.decode_bit(inout dec, inout probs, len_base + LEN_OFF_CHOICE2)?
+    if b1 == 0u32 {
+        let mid = rc.RangeDecoder.bit_tree_decode(inout dec, inout probs, len_base + LEN_OFF_MID + (pos_state * 8usize), 3u32)?
+        return 8u32 + mid
+    }
+    let high = rc.RangeDecoder.bit_tree_decode(inout dec, inout probs, len_base + LEN_OFF_HIGH, 8u32)?
+    16u32 + high
+}
+
+fn decode_len_fast(
+    inout dec: rc.RangeDecoder,
+    inout probs: view mut [u16],
+    len_base: usize,
+    pos_state: usize,
+) -> u32 {
+    let b0 = rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, len_base + LEN_OFF_CHOICE)
+    if b0 == 0u32 {
+        var m: u32 = 1u32
+        let base = len_base + LEN_OFF_LOW + (pos_state * 8usize)
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        return m - 8u32
+    }
+    let b1 = rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, len_base + LEN_OFF_CHOICE2)
+    if b1 == 0u32 {
+        var m: u32 = 1u32
+        let base = len_base + LEN_OFF_MID + (pos_state * 8usize)
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+        return m
+    }
+    var m: u32 = 1u32
+    let base = len_base + LEN_OFF_HIGH
+    for _ in 0usize..8usize {
+        m = (m << 1u32) | rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, base + usize.from(m))
+    }
+    (m - 256u32) + 16u32
+}
+
+fn update_state_literal(state: usize) -> usize {
+    if state < 4usize {
+        return 0usize
+    }
+    if state < 10usize {
+        return state - 3usize
+    }
+    state - 6usize
+}
+
+fn update_state_match(state: usize) -> usize {
+    if state < 7usize { 7usize } else { 10usize }
+}
+
+fn update_state_rep(state: usize) -> usize {
+    if state < 7usize { 8usize } else { 11usize }
+}
+
+fn update_state_short_rep(state: usize) -> usize {
+    if state < 7usize { 9usize } else { 11usize }
+}
+
+// Ensures out has at least min_len initialized bytes without exceeding max_len.
+fn grow_out_buffer(inout out: Vec[u8], min_len: usize, max_len: usize) needs Alloc {
+    let cur = Vec.len(out)
+    if cur >= min_len {
+        return
+    }
+    var target = if cur == 0usize {
+        4096usize
+    } else if cur > (max_len / 2usize) {
+        max_len
+    } else {
+        cur * 2usize
+    }
+    if target < min_len {
+        target = min_len
+    }
+    if target > max_len {
+        target = max_len
+    }
+    let add = target - cur
+    Vec.reserve(inout out, add)
+    for _ in 0usize..add {
+        Vec.push(inout out, 0u8)
+    }
+}
+
+// Extends out directly to target_len without doubling an existing prefix.
+fn grow_out_exact(inout out: Vec[u8], target_len: usize) needs Alloc {
+    let cur = Vec.len(out)
+    if cur >= target_len {
+        return
+    }
+    let add = target_len - cur
+    Vec.reserve(inout out, add)
+    for _ in 0usize..add {
+        Vec.push(inout out, 0u8)
+    }
+}
+
+fn decode_lzma1_chunk_inner(
+    inout st: Lzma1State,
+    stream: view [u8],
+    expected_chunk_bytes: Option[usize],
+    allow_eos: bool,
+    require_exact_stream_end: bool,
+    dict_start: usize,
+    start_out: usize,
+    inout out: Vec[u8],
+    in limits: lerr.LzmaLimits,
+) -> usize needs Alloc fails lerr.LzmaError {
+    if !st.configured {
+        fail lerr.LzmaError.InvalidProps
+    }
+    if dict_start > start_out {
+        fail lerr.LzmaError.InvalidData
+    }
+    let max_total = limits.max_uncompressed_bytes
+    if start_out > max_total {
+        fail lerr.LzmaError.LimitExceeded
+    }
+    let max_add = max_total - start_out
+
+    var has_expected = false
+    var target_end = max_total
+    match expected_chunk_bytes {
+        .Some(sz) => {
+            if sz > max_add {
+                fail lerr.LzmaError.LimitExceeded
+            }
+            has_expected = true
+            target_end = start_out + sz
+        }
+        .None => {}
+    }
+
+    var dec = rc.RangeDecoder.init(stream)?
+    let stream_len = Slice.len(stream)
+
+    let lc = usize.from(st.props.lc)
+    let lp = usize.from(st.props.lp)
+    let pb = usize.from(st.props.pb)
+    let lp_mask = (1usize << lp) - 1usize
+    let pb_mask = (1usize << pb) - 1usize
+    let dict_limit = usize.from(st.props.dict_size)
+
+    var probs = Vec.as_mut_slice(inout st.probs)
+    var state = st.state
+    var rep0 = st.rep0
+    var rep1 = st.rep1
+    var rep2 = st.rep2
+    var rep3 = st.rep3
+    var out_len = start_out
+
+    // Bounded initial chunk target grown lazily on first write (never doubles an existing prefix).
+    let init_grow = if has_expected {
+        let rem_t = target_end - start_out
+        if rem_t > MAX_PREALLOC_CHUNK { start_out + MAX_PREALLOC_CHUNK } else { target_end }
+    } else {
+        let rem_m = max_total - start_out
+        if rem_m > 4096usize { start_out + 4096usize } else { max_total }
+    }
+    var dst_len = Vec.len(out)
+    var dst = Vec.as_mut_slice(inout out)
+    var saw_eos = false
+
+    loop {
+        if has_expected and (out_len >= target_end) {
+            break
+        }
+        let dict_avail = out_len - dict_start
+        let pos_state = dict_avail & pb_mask
+        let is_match_idx = OFF_IS_MATCH + (state * 16usize) + pos_state
+        let fast_ok = (stream_len - dec.pos) >= 20usize
+
+        let bit_match = if fast_ok {
+            rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, is_match_idx)
+        } else {
+            rc.RangeDecoder.decode_bit(inout dec, inout probs, is_match_idx)?
+        }
+
+        if bit_match == 0u32 {
+            if out_len >= max_total {
+                fail lerr.LzmaError.LimitExceeded
+            }
+            let prev_byte: usize = if dict_avail == 0usize { 0usize } else { usize.from(dst[out_len - 1usize]) }
+            let lit_state = ((dict_avail & lp_mask) << lc) + (prev_byte >> (8usize - lc))
+            let lit_base = OFF_LITERALS + (lit_state * 768usize)
+
+            var sym: u32 = 1u32
+            if state >= 7usize {
+                let rep0_us = usize.from(rep0)
+                if (rep0_us >= dict_avail) or (rep0_us >= dict_limit) {
+                    fail lerr.LzmaError.CorruptStream
+                }
+                var match_byte = u32.from(dst[out_len - rep0_us - 1usize])
+                if fast_ok {
+                    loop {
+                        if sym >= 256u32 {
+                            break
+                        }
+                        let match_bit = (match_byte >> 7u32) & 1u32
+                        match_byte = (match_byte << 1u32) & 0xFFu32
+                        let bit = rc.RangeDecoder.decode_bit_fast(
+                            inout dec,
+                            inout probs,
+                            lit_base + usize.from(((1u32 + match_bit) << 8u32) + sym),
+                        )
+                        sym = (sym << 1u32) | bit
+                        if match_bit != bit {
+                            break
+                        }
+                    }
+                } else {
+                    loop {
+                        if sym >= 256u32 {
+                            break
+                        }
+                        let match_bit = (match_byte >> 7u32) & 1u32
+                        match_byte = (match_byte << 1u32) & 0xFFu32
+                        let bit = rc.RangeDecoder.decode_bit(
+                            inout dec,
+                            inout probs,
+                            lit_base + usize.from(((1u32 + match_bit) << 8u32) + sym),
+                        )?
+                        sym = (sym << 1u32) | bit
+                        if match_bit != bit {
+                            break
+                        }
+                    }
+                }
+            }
+            if fast_ok {
+                loop {
+                    if sym >= 256u32 {
+                        break
+                    }
+                    let bit = rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, lit_base + usize.from(sym))
+                    sym = (sym << 1u32) | bit
+                }
+            } else {
+                loop {
+                    if sym >= 256u32 {
+                        break
+                    }
+                    let bit = rc.RangeDecoder.decode_bit(inout dec, inout probs, lit_base + usize.from(sym))?
+                    sym = (sym << 1u32) | bit
+                }
+            }
+
+            if out_len >= dst_len {
+                let need = out_len + 1usize
+                if dst_len == start_out {
+                    grow_out_exact(inout out, if init_grow > need { init_grow } else { need })
+                } else {
+                    grow_out_buffer(inout out, need, target_end)
+                }
+                dst_len = Vec.len(out)
+                dst = Vec.as_mut_slice(inout out)
+            }
+            dst[out_len] = u8.trunc(sym & 0xFFu32)
+            out_len = out_len + 1usize
+            state = update_state_literal(state)
+            continue
+        }
+
+        // Match or repeated match.
+        var match_len: usize = 0usize
+        let bit_rep = if fast_ok {
+            rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, OFF_IS_REP + state)
+        } else {
+            rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_REP + state)?
+        }
+
+        if bit_rep == 0u32 {
+            rep3 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            let decoded_len = if fast_ok {
+                decode_len_fast(inout dec, inout probs, OFF_LEN_MATCH, pos_state)
+            } else {
+                decode_len(inout dec, inout probs, OFF_LEN_MATCH, pos_state)?
+            }
+            state = update_state_match(state)
+
+            let len_slot: usize = if decoded_len < 4u32 { usize.from(decoded_len) } else { 3usize }
+            let pos_slot = rc.RangeDecoder.bit_tree_decode(
+                inout dec,
+                inout probs,
+                OFF_POS_SLOT + (len_slot * 64usize),
+                6u32,
+            )?
+
+            var dist: u32 = pos_slot
+            if pos_slot >= 4u32 {
+                let num_direct = (pos_slot >> 1u32) - 1u32
+                dist = (2u32 | (pos_slot & 1u32)) << num_direct
+                if pos_slot < 14u32 {
+                    let rev_base = OFF_POS_SPECIAL + usize.from(dist - pos_slot)
+                    dist = dist + rc.RangeDecoder.bit_tree_reverse_decode(inout dec, inout probs, rev_base, num_direct)?
+                } else {
+                    dist = dist + (rc.RangeDecoder.decode_direct_bits(inout dec, num_direct - 4u32)? << 4u32)
+                    dist = dist + rc.RangeDecoder.bit_tree_reverse_decode(inout dec, inout probs, OFF_ALIGN, 4u32)?
+                    if dist == 0xFFFFFFFFu32 {
+                        if !allow_eos {
+                            fail lerr.LzmaError.CorruptStream
+                        }
+                        if !rc.RangeDecoder.is_finished(in dec) {
+                            fail lerr.LzmaError.CorruptStream
+                        }
+                        saw_eos = true
+                        break
+                    }
+                }
+            }
+            rep0 = dist
+            match_len = usize.from(decoded_len) + 2usize
+        } else {
+            if dict_avail == 0usize {
+                fail lerr.LzmaError.CorruptStream
+            }
+            let bit_g0 = if fast_ok {
+                rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, OFF_IS_REP_G0 + state)
+            } else {
+                rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_REP_G0 + state)?
+            }
+            if bit_g0 == 0u32 {
+                let rep0_idx = OFF_IS_REP0_LONG + (state * 16usize) + pos_state
+                let bit_short = if fast_ok {
+                    rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, rep0_idx)
+                } else {
+                    rc.RangeDecoder.decode_bit(inout dec, inout probs, rep0_idx)?
+                }
+                if bit_short == 0u32 {
+                    state = update_state_short_rep(state)
+                    match_len = 1usize
+                } else {
+                    let decoded_len = if fast_ok {
+                        decode_len_fast(inout dec, inout probs, OFF_LEN_REP, pos_state)
+                    } else {
+                        decode_len(inout dec, inout probs, OFF_LEN_REP, pos_state)?
+                    }
+                    state = update_state_rep(state)
+                    match_len = usize.from(decoded_len) + 2usize
+                }
+            } else {
+                var dist: u32 = 0u32
+                let bit_g1 = if fast_ok {
+                    rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, OFF_IS_REP_G1 + state)
+                } else {
+                    rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_REP_G1 + state)?
+                }
+                if bit_g1 == 0u32 {
+                    dist = rep1
+                } else {
+                    let bit_g2 = if fast_ok {
+                        rc.RangeDecoder.decode_bit_fast(inout dec, inout probs, OFF_IS_REP_G2 + state)
+                    } else {
+                        rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_REP_G2 + state)?
+                    }
+                    if bit_g2 == 0u32 {
+                        dist = rep2
+                    } else {
+                        dist = rep3
+                        rep3 = rep2
+                    }
+                    rep2 = rep1
+                }
+                rep1 = rep0
+                rep0 = dist
+                let decoded_len = if fast_ok {
+                    decode_len_fast(inout dec, inout probs, OFF_LEN_REP, pos_state)
+                } else {
+                    decode_len(inout dec, inout probs, OFF_LEN_REP, pos_state)?
+                }
+                state = update_state_rep(state)
+                match_len = usize.from(decoded_len) + 2usize
+            }
+        }
+
+        let dist_us = usize.from(rep0)
+        if (dist_us >= dict_avail) or (dist_us >= dict_limit) {
+            fail lerr.LzmaError.CorruptStream
+        }
+        if match_len > (max_total - out_len) {
+            fail lerr.LzmaError.LimitExceeded
+        }
+        if has_expected and (match_len > (target_end - out_len)) {
+            fail lerr.LzmaError.CorruptStream
+        }
+
+        if (out_len + match_len) > dst_len {
+            let need = out_len + match_len
+            if dst_len == start_out {
+                grow_out_exact(inout out, if init_grow > need { init_grow } else { need })
+            } else {
+                grow_out_buffer(inout out, need, target_end)
+            }
+            dst_len = Vec.len(out)
+            dst = Vec.as_mut_slice(inout out)
+        }
+
+        let back = dist_us + 1usize
+        if back == 1usize {
+            let b = dst[out_len - 1usize]
+            for k in 0usize..match_len {
+                dst[out_len + k] = b
+            }
+        } else {
+            let src_base = out_len - back
+            for k in 0usize..match_len {
+                dst[out_len + k] = dst[src_base + k]
+            }
+        }
+        out_len = out_len + match_len
+    }
+
+    // Consume optional trailing EOS marker when exact size was reached and stream still has data.
+    if has_expected and (!saw_eos) and allow_eos and (!rc.RangeDecoder.is_finished(in dec)) {
+        let dict_avail = out_len - dict_start
+        let pos_state = dict_avail & pb_mask
+        let bm = rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_MATCH + (state * 16usize) + pos_state)?
+        if bm != 1u32 {
+            fail lerr.LzmaError.CorruptStream
+        }
+        let br = rc.RangeDecoder.decode_bit(inout dec, inout probs, OFF_IS_REP + state)?
+        if br != 0u32 {
+            fail lerr.LzmaError.CorruptStream
+        }
+        let dlen = decode_len(inout dec, inout probs, OFF_LEN_MATCH, pos_state)?
+        let lslot: usize = if dlen < 4u32 { usize.from(dlen) } else { 3usize }
+        let pslot = rc.RangeDecoder.bit_tree_decode(inout dec, inout probs, OFF_POS_SLOT + (lslot * 64usize), 6u32)?
+        if pslot < 14u32 {
+            fail lerr.LzmaError.CorruptStream
+        }
+        let ndir = (pslot >> 1u32) - 1u32
+        var dist = (2u32 | (pslot & 1u32)) << ndir
+        dist = dist + (rc.RangeDecoder.decode_direct_bits(inout dec, ndir - 4u32)? << 4u32)
+        dist = dist + rc.RangeDecoder.bit_tree_reverse_decode(inout dec, inout probs, OFF_ALIGN, 4u32)?
+        if (dist != 0xFFFFFFFFu32) or (!rc.RangeDecoder.is_finished(in dec)) {
+            fail lerr.LzmaError.CorruptStream
+        }
+        saw_eos = true
+    }
+
+    if has_expected and (out_len != target_end) {
+        fail lerr.LzmaError.CorruptStream
+    }
+    if (!has_expected) and (!saw_eos) {
+        fail lerr.LzmaError.MissingEndMarker
+    }
+    if !rc.RangeDecoder.is_finished(in dec) {
+        fail lerr.LzmaError.CorruptStream
+    }
+    if require_exact_stream_end and (dec.pos != stream_len) {
+        fail lerr.LzmaError.CorruptStream
+    }
+
+    Vec.truncate(inout out, out_len)
+    st.state = state
+    st.rep0 = rep0
+    st.rep1 = rep1
+    st.rep2 = rep2
+    st.rep3 = rep3
+    dec.pos
+}
+
+// Decodes one LZMA1 stream or LZMA2 chunk into out starting at current Vec.len(out).
+// dict_start marks the earliest byte in out reachable by matches (for LZMA2 dictionary resets).
+// Restores out to its starting length if decoding fails. Returns bytes consumed from stream.
+pub fn decode_lzma1_chunk(
+    inout st: Lzma1State,
+    stream: view [u8],
+    expected_chunk_bytes: Option[usize],
+    allow_eos: bool,
+    require_exact_stream_end: bool,
+    dict_start: usize,
+    inout out: Vec[u8],
+    in limits: lerr.LzmaLimits,
+) -> usize needs Alloc fails lerr.LzmaError {
+    let start_out = Vec.len(out)
+    decode_lzma1_chunk_inner(
+        inout st,
+        stream,
+        expected_chunk_bytes,
+        allow_eos,
+        require_exact_stream_end,
+        dict_start,
+        start_out,
+        inout out,
+        in limits,
+    ) catch |e| {
+        Vec.truncate(inout out, start_out)
+        fail e
+    }
+}
+
+// Decodes a raw LZMA1 stream with a known uncompressed size (accepting an optional trailing EOS marker).
+pub fn decode_lzma1_raw(
+    props: lerr.LzmaProps,
+    stream: view [u8],
+    expected_size: usize,
+    in limits: lerr.LzmaLimits,
+) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let _ = lerr.LzmaLimits.validate_input_bytes(in limits, u64.from(Slice.len(stream)))?
+    let _ = lerr.LzmaLimits.validate_uncompressed_bytes(in limits, u64.from(expected_size))?
+    if expected_size == 0usize {
+        let p = lerr.LzmaProps.validate(in props)?
+        let _ = lerr.LzmaLimits.validate_dict_size(in limits, p.dict_size)?
+        return Vec.[u8].new()
+    }
+    var st = Lzma1State.new()
+    Lzma1State.configure(inout st, props, in limits)?
+    var out = Vec.[u8].new()
+    let _ = decode_lzma1_chunk(
+        inout st,
+        stream,
+        Option.[usize].Some(expected_size),
+        true,
+        false,
+        0usize,
+        inout out,
+        in limits,
+    )?
+    move out
+}
+
+// Decodes a raw LZMA1 stream terminated by the standard LZMA1 End-Of-Payload Marker (rep0 == 0xFFFFFFFF).
+pub fn decode_lzma1_raw_eos(
+    props: lerr.LzmaProps,
+    stream: view [u8],
+    in limits: lerr.LzmaLimits,
+) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let _ = lerr.LzmaLimits.validate_input_bytes(in limits, u64.from(Slice.len(stream)))?
+    var st = Lzma1State.new()
+    Lzma1State.configure(inout st, props, in limits)?
+    var out = Vec.[u8].new()
+    let _ = decode_lzma1_chunk(
+        inout st,
+        stream,
+        Option.[usize].None,
+        true,
+        false,
+        0usize,
+        inout out,
+        in limits,
+    )?
+    move out
+}
+
+// Decodes a 5-byte properties header followed immediately by a raw LZMA1 stream.
+pub fn decode_lzma1_props_stream(
+    data: view [u8],
+    expected_size: Option[usize],
+    in limits: lerr.LzmaLimits,
+) -> Vec[u8] needs Alloc fails lerr.LzmaError {
+    let _ = lerr.LzmaLimits.validate_input_bytes(in limits, u64.from(Slice.len(data)))?
+    let props = lerr.LzmaProps.parse_5byte(data)?
+    let stream = Slice.sub(data, 5usize, Slice.len(data))
+    match expected_size {
+        .Some(sz) => decode_lzma1_raw(props, stream, sz, in limits)?,
+        .None => decode_lzma1_raw_eos(props, stream, in limits)?,
+    }
+}
+
+fn fnv1a_64(data: view [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        h = (h ^ u64.from(data[i])) *% 1099511628211u64
+    }
+    h
+}
+
+test "lzma1 decoder python liblzma raw vectors known size eos and limits" {
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 4096usize)
+    with Alloc = ta {
+        let lim = lerr.LzmaLimits.default_limits()
+
+        // Python liblzma FORMAT_RAW + FILTER_LZMA1 (lc=2, lp=1, pb=1, dict=8192, raw_len=436).
+        let raw1_comp: [u8; 61] = [
+            0u8, 57u8, 157u8, 10u8, 185u8, 23u8, 68u8, 182u8, 130u8, 150u8, 225u8, 63u8, 215u8,
+            98u8, 235u8, 253u8, 160u8, 67u8, 223u8, 30u8, 182u8, 178u8, 185u8, 195u8, 113u8, 80u8,
+            65u8, 125u8, 2u8, 57u8, 196u8, 64u8, 169u8, 245u8, 208u8, 217u8, 29u8, 159u8, 190u8,
+            148u8, 22u8, 251u8, 226u8, 164u8, 168u8, 191u8, 215u8, 241u8, 68u8, 118u8, 143u8, 254u8,
+            248u8, 201u8, 125u8, 255u8, 255u8, 207u8, 207u8, 0u8, 0u8,
+        ]
+        let p1 = lerr.LzmaProps.{ lc: 2u8, lp: 1u8, pb: 1u8, dict_size: 8192u32 }
+        let dec_eos = decode_lzma1_raw_eos(p1, Slice.as_view(raw1_comp), in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(dec_eos) == 436usize)
+        assert(fnv1a_64(Vec.as_slice(dec_eos)) == 0xE6DA3AB06EE3CFE5u64)
+
+        // Known-size decode of the same stream (with trailing EOS marker cleanly consumed).
+        let dec_known = decode_lzma1_raw(p1, Slice.as_view(raw1_comp), 436usize, in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(dec_known) == Vec.as_slice(dec_eos))
+
+        // Invalid props passed directly fail cleanly with InvalidProps.
+        let bad_p = lerr.LzmaProps.{ lc: 9u8, lp: 0u8, pb: 0u8, dict_size: 4096u32 }
+        var saw_bad_p = false
+        let _ = decode_lzma1_raw(bad_p, Slice.as_view(raw1_comp), 10usize, in lim) catch |e| {
+            saw_bad_p = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidProps)
+            Vec.[u8].new()
+        }
+        assert(saw_bad_p)
+
+        // Output bomb cap rejected.
+        let tight = lerr.LzmaLimits.with_caps(65536u32, 64usize, 65536usize)
+        var saw_lim = false
+        let _ = decode_lzma1_raw_eos(p1, Slice.as_view(raw1_comp), in tight) catch |e| {
+            saw_lim = lerr.LzmaError.eq(in e, in lerr.LzmaError.LimitExceeded)
+            Vec.[u8].new()
+        }
+        assert(saw_lim)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}
+
+test "lzma1 decoder corrupt streams code 0xFFFFFFFF prob table cap and zero size" {
+    let lim = lerr.LzmaLimits.default_limits()
+    let p = lerr.LzmaProps.default_props()
+
+    // Non-zero leading byte rejected.
+    let bad_lead: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 0u8]
+    var saw_lead = false
+    let _ = decode_lzma1_raw(p, Slice.as_view(bad_lead), 4usize, in lim) catch |e| {
+        saw_lead = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        Vec.[u8].new()
+    }
+    assert(saw_lead)
+
+    // code == 0xFFFFFFFF rejected.
+    let bad_code: [u8; 5] = [0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    var saw_code = false
+    let _ = decode_lzma1_raw(p, Slice.as_view(bad_code), 4usize, in lim) catch |e| {
+        saw_code = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        Vec.[u8].new()
+    }
+    assert(saw_code)
+
+    // Truncated stream rejected with UnexpectedEof.
+    let short_s: [u8; 3] = [0u8, 0u8, 0u8]
+    var saw_eof = false
+    let _ = decode_lzma1_raw_eos(p, Slice.as_view(short_s), in lim) catch |e| {
+        saw_eof = lerr.LzmaError.eq(in e, in lerr.LzmaError.UnexpectedEof)
+        Vec.[u8].new()
+    }
+    assert(saw_eof)
+
+    // Large probability table (lc=8, lp=4 -> 6.3 MiB) rejected under 128 KiB limit.
+    let huge_p = lerr.LzmaProps.{ lc: 8u8, lp: 4u8, pb: 0u8, dict_size: 4096u32 }
+    let lim_128k = lerr.LzmaLimits.with_caps(65536u32, 131072usize, 65536usize)
+    let ok_s: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    var saw_prob = false
+    let _ = decode_lzma1_raw(huge_p, Slice.as_view(ok_s), 16usize, in lim_128k) catch |e| {
+        saw_prob = lerr.LzmaError.eq(in e, in lerr.LzmaError.LimitExceeded)
+        Vec.[u8].new()
+    }
+    assert(saw_prob)
+
+    // Zero expected size returns empty Vec without touching stream.
+    let z = decode_lzma1_raw(p, Slice.as_view(short_s), 0usize, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(z) == 0usize)
+
+    // Zero expected size still enforces dict_size limit.
+    let big_dict_p = lerr.LzmaProps.{ lc: 3u8, lp: 0u8, pb: 2u8, dict_size: 1048576u32 }
+    let tight_dict = lerr.LzmaLimits.with_caps(65536u32, 65536usize, 65536usize)
+    var saw_zero_dict = false
+    let _ = decode_lzma1_raw(big_dict_p, Slice.as_view(short_s), 0usize, in tight_dict) catch |e| {
+        saw_zero_dict = lerr.LzmaError.eq(in e, in lerr.LzmaError.LimitExceeded)
+        Vec.[u8].new()
+    }
+    assert(saw_zero_dict)
+}
+
+test "lzma1 decoder dict_start guard is_finished rollback and streaming prealloc bound" {
+    let lim = lerr.LzmaLimits.default_limits()
+    let p = lerr.LzmaProps.default_props()
+
+    // dict_start > Vec.len(out) rejected with InvalidData.
+    var st0 = Lzma1State.new()
+    Lzma1State.configure(inout st0, p, in lim) catch |_| assert(false)
+    var empty_out = Vec.[u8].new()
+    let five_z: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    var saw_bad_dict_start = false
+    let _ = decode_lzma1_chunk(
+        inout st0,
+        Slice.as_view(five_z),
+        Option.[usize].Some(0usize),
+        false,
+        false,
+        1usize,
+        inout empty_out,
+        in lim,
+    ) catch |e| {
+        saw_bad_dict_start = lerr.LzmaError.eq(in e, in lerr.LzmaError.InvalidData)
+        0usize
+    }
+    assert(saw_bad_dict_start)
+    assert(Vec.len(empty_out) == 0usize)
+
+    // Streaming decode with a 5-byte corrupt stream onto a 512 KiB pre-populated out under a 1 MiB allocator
+    // fails cleanly without doubling out and preserves Vec.len(out) == 524288.
+    var ta = mem.TestingAllocator.with_capacity(1048576usize, 4096usize)
+    with Alloc = ta {
+        var st_pre = Lzma1State.new()
+        Lzma1State.configure(inout st_pre, p, in lim) catch |_| assert(false)
+        var pre_out = Vec.[u8].with_capacity(524288usize)
+        for _ in 0usize..524288usize {
+            Vec.push(inout pre_out, 0x2Au8)
+        }
+        let corrupt5: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+        var saw_err = false
+        let _ = decode_lzma1_chunk(
+            inout st_pre,
+            Slice.as_view(corrupt5),
+            Option.[usize].None,
+            true,
+            false,
+            0usize,
+            inout pre_out,
+            in lim,
+        ) catch |_| {
+            saw_err = true
+            0usize
+        }
+        assert(saw_err)
+        assert(Vec.len(pre_out) == 524288usize)
+    }
+    let stats = mem.TestingAllocator.stats(in ta)
+    assert(stats.live_allocs == 0usize)
+    assert(stats.live_bytes == 0usize)
+
+    // Truncated stream that emits partial bytes before failing truncates out back to start_out.
+    let raw1_comp: [u8; 61] = [
+        0u8, 57u8, 157u8, 10u8, 185u8, 23u8, 68u8, 182u8, 130u8, 150u8, 225u8, 63u8, 215u8,
+        98u8, 235u8, 253u8, 160u8, 67u8, 223u8, 30u8, 182u8, 178u8, 185u8, 195u8, 113u8, 80u8,
+        65u8, 125u8, 2u8, 57u8, 196u8, 64u8, 169u8, 245u8, 208u8, 217u8, 29u8, 159u8, 190u8,
+        148u8, 22u8, 251u8, 226u8, 164u8, 168u8, 191u8, 215u8, 241u8, 68u8, 118u8, 143u8, 254u8,
+        248u8, 201u8, 125u8, 255u8, 255u8, 207u8, 207u8, 0u8, 0u8,
+    ]
+    let p1 = lerr.LzmaProps.{ lc: 2u8, lp: 1u8, pb: 1u8, dict_size: 8192u32 }
+    var st_part = Lzma1State.new()
+    Lzma1State.configure(inout st_part, p1, in lim) catch |_| assert(false)
+    var part_out = Vec.[u8].with_capacity(16usize)
+    for _ in 0usize..10usize {
+        Vec.push(inout part_out, 0x55u8)
+    }
+    var saw_part_eof = false
+    let _ = decode_lzma1_chunk(
+        inout st_part,
+        Slice.sub(Slice.as_view(raw1_comp), 0usize, 25usize),
+        Option.[usize].Some(436usize),
+        true,
+        false,
+        10usize,
+        inout part_out,
+        in lim,
+    ) catch |e| {
+        saw_part_eof = lerr.LzmaError.eq(in e, in lerr.LzmaError.UnexpectedEof)
+        0usize
+    }
+    assert(saw_part_eof)
+    assert(Vec.len(part_out) == 10usize)
+
+    // With allow_eos=false and require_exact_stream_end=false, unfinished range coder fails CorruptStream.
+    Lzma1State.configure(inout st_part, p1, in lim) catch |_| assert(false)
+    var out_nf = Vec.[u8].new()
+    var saw_nf = false
+    let _ = decode_lzma1_chunk(
+        inout st_part,
+        Slice.as_view(raw1_comp),
+        Option.[usize].Some(436usize),
+        false,
+        false,
+        0usize,
+        inout out_nf,
+        in lim,
+    ) catch |e| {
+        saw_nf = lerr.LzmaError.eq(in e, in lerr.LzmaError.CorruptStream)
+        0usize
+    }
+    assert(saw_nf)
+    assert(Vec.len(out_nf) == 0usize)
+}

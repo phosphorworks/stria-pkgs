@@ -1,0 +1,1394 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// UnityFS (v6/v7/v8) and legacy UnityRaw/UnityWeb bundle reader with lazy random-access decompression.
+
+module bundle/unityfs
+
+import bundle/types as btypes
+import core/error as uerr
+import core/reader as reader
+import lzma/core/error as lzma_err
+import lzma/lzma1/decoder as lzma_dec
+import lzma/lzma1/encoder as lzma_enc
+import std/compress/lz4 as lz4
+import std/encoding/bin as bin
+
+const MAX_HEADER_STRING_BYTES: usize = 512usize
+const MAX_NODE_PATH_BYTES: usize = 4096usize
+const MAX_PREALLOC_BYTES: usize = 1048576usize
+
+pub struct UnityBundle {
+    header: btypes.BundleHeader,
+    uncompressed_data_hash: [u8; 16],
+    blocks: Vec[btypes.StorageBlockInfo],
+    nodes: Vec[btypes.BundleNode],
+    data_blocks_offset: usize,
+    data_blocks_end: u64,
+    total_uncompressed_size: u64,
+}
+
+fn make_lzma_limits(in limits: uerr.UnityLimits) -> lzma_err.LzmaLimits {
+    lzma_err.LzmaLimits.with_caps(
+        lzma_err.DEFAULT_MAX_DICT_SIZE,
+        limits.max_uncompressed_bytes,
+        limits.max_file_bytes,
+    )
+}
+
+fn map_lzma_error(e: lzma_err.LzmaError) -> uerr.UnityError {
+    match e {
+        .UnexpectedEof => uerr.UnityError.UnexpectedEof,
+        .InvalidHeader => uerr.UnityError.InvalidData,
+        .InvalidProps => uerr.UnityError.InvalidData,
+        .InvalidData => uerr.UnityError.DecompressionFailed,
+        .CorruptStream => uerr.UnityError.DecompressionFailed,
+        .LimitExceeded => uerr.UnityError.LimitExceeded,
+        .UnsupportedOption => uerr.UnityError.UnsupportedCompression,
+        .TrailingData => uerr.UnityError.DecompressionFailed,
+        .MissingEndMarker => uerr.UnityError.DecompressionFailed,
+    }
+}
+
+fn check_lz4_expansion_possible(comp_len: usize, uncomp_len: usize) fails uerr.UnityError {
+    // Maximum theoretical LZ4 block expansion is 255 * comp_len + 19 bytes.
+    let max_exp = uerr.checked_add_u64(uerr.checked_mul_u64(u64.from(comp_len), 255u64)?, 19u64)?
+    if u64.from(uncomp_len) > max_exp {
+        fail uerr.UnityError.DecompressionFailed
+    }
+}
+
+fn decompress_block_bytes(
+    comp_type: btypes.CompressionType,
+    compressed: view [u8],
+    uncompressed_size: usize,
+    in limits: uerr.UnityLimits,
+) -> Vec[u8] needs Alloc fails uerr.UnityError {
+    let valid_uncomp = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(uncompressed_size))?
+    match comp_type {
+        .None => {
+            if Slice.len(compressed) < valid_uncomp {
+                fail uerr.UnityError.UnexpectedEof
+            }
+            var out = Vec.[u8].with_capacity(valid_uncomp)
+            for i in 0usize..valid_uncomp {
+                Vec.push(inout out, compressed[i])
+            }
+            move out
+        }
+        .Lz4 => {
+            check_lz4_expansion_possible(Slice.len(compressed), valid_uncomp)?
+            let out = lz4.decompress_block(compressed, valid_uncomp) catch |_| {
+                fail uerr.UnityError.DecompressionFailed
+            }
+            if Vec.len(out) != valid_uncomp {
+                fail uerr.UnityError.DecompressionFailed
+            }
+            move out
+        }
+        .Lz4Hc => {
+            check_lz4_expansion_possible(Slice.len(compressed), valid_uncomp)?
+            let out = lz4.decompress_block(compressed, valid_uncomp) catch |_| {
+                fail uerr.UnityError.DecompressionFailed
+            }
+            if Vec.len(out) != valid_uncomp {
+                fail uerr.UnityError.DecompressionFailed
+            }
+            move out
+        }
+        .Lzma => {
+            let llim = make_lzma_limits(in limits)
+            lzma_dec.decode_lzma1_props_stream(compressed, Option.[usize].Some(valid_uncomp), in llim) catch |e| {
+                fail map_lzma_error(e)
+            }
+        }
+    }
+}
+
+fn parse_unityfs(
+    data: view [u8],
+    start_pos: usize,
+    format_version: u32,
+    move unity_version: String,
+    move unity_revision: String,
+    in limits: uerr.UnityLimits,
+) -> UnityBundle needs Alloc fails uerr.UnityError {
+    if (format_version < 6u32) or (format_version > 8u32) {
+        fail uerr.UnityError.UnsupportedVersion
+    }
+    var cur = reader.BinCursor.new_be(data)
+    reader.BinCursor.seek(inout cur, start_pos)?
+    let total_size_i64 = reader.BinCursor.read_i64_be(inout cur)?
+    if total_size_i64 < 0i64 {
+        fail uerr.UnityError.InvalidHeader
+    }
+    let total_size = u64.trunc(total_size_i64)
+    let _ = uerr.UnityLimits.validate_file_bytes(in limits, total_size)?
+    let data_len = Slice.len(data)
+    if total_size > u64.from(data_len) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+    let comp_info_size = reader.BinCursor.read_u32_be(inout cur)?
+    let uncomp_info_size = reader.BinCursor.read_u32_be(inout cur)?
+    let flags = reader.BinCursor.read_u32_be(inout cur)?
+
+    if (flags & btypes.ARCHIVE_FLAG_BLOCKS_AND_DIRECTORY_COMBINED) == 0u32 {
+        fail uerr.UnityError.UnsupportedFormat
+    }
+
+    let rev_ver = btypes.UnityVersion.parse(String.as_str(unity_revision))
+    let need_hdr_align = (format_version >= 7u32) or
+        ((format_version == 6u32) and btypes.UnityVersion.needs_v6_header_align16(in rev_ver))
+    if need_hdr_align {
+        reader.BinCursor.align_to(inout cur, 16usize)?
+    }
+
+    let comp_info_len = uerr.UnityLimits.validate_file_bytes(in limits, u64.from(comp_info_size))?
+    let uncomp_info_len = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(uncomp_info_size))?
+
+    let effective_end = if total_size > 0u64 { usize.trunc(total_size) } else { data_len }
+    let blocks_at_end = (flags & btypes.ARCHIVE_FLAG_BLOCKS_INFO_AT_THE_END) != 0u32
+    var blocks_info_comp: view [u8] = Slice.sub(data, 0usize, 0usize)
+    var data_blocks_end: u64 = u64.from(effective_end)
+
+    if blocks_at_end {
+        if comp_info_len > effective_end {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        let info_start = effective_end - comp_info_len
+        if info_start < reader.BinCursor.pos(in cur) {
+            fail uerr.UnityError.InvalidHeader
+        }
+        blocks_info_comp = Slice.sub(data, info_start, effective_end)
+        data_blocks_end = u64.from(info_start)
+    } else {
+        if uerr.checked_add_usize(reader.BinCursor.pos(in cur), comp_info_len)? > effective_end {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        blocks_info_comp = reader.BinCursor.read_bytes_slice(inout cur, comp_info_len)?
+    }
+
+    if (flags & btypes.ARCHIVE_FLAG_BLOCK_INFO_NEED_PADDING_AT_START) != 0u32 {
+        reader.BinCursor.align_to(inout cur, 16usize)?
+    }
+    let data_blocks_offset = reader.BinCursor.pos(in cur)
+    if u64.from(data_blocks_offset) > data_blocks_end {
+        fail uerr.UnityError.InvalidHeader
+    }
+
+    let info_comp_type = btypes.CompressionType.from_code(flags)?
+    let blocks_info_raw = decompress_block_bytes(info_comp_type, blocks_info_comp, uncomp_info_len, in limits)?
+
+    var icur = reader.BinCursor.new_be(Vec.as_slice(blocks_info_raw))
+    let data_hash = reader.BinCursor.read_bytes16(inout icur)?
+    let raw_block_count = reader.BinCursor.read_i32_be(inout icur)?
+    if raw_block_count < 0i32 {
+        fail uerr.UnityError.InvalidHeader
+    }
+    let block_count = uerr.UnityLimits.validate_blocks(in limits, u64.from(u32.trunc(raw_block_count)))?
+    if uerr.checked_mul_u64(u64.from(block_count), 10u64)? > u64.from(reader.BinCursor.remaining(in icur)) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+
+    var blocks = Vec.[btypes.StorageBlockInfo].with_capacity(block_count)
+    var uncomp_off: u64 = 0u64
+    var comp_off: u64 = 0u64
+    for _ in 0usize..block_count {
+        let u_sz = reader.BinCursor.read_u32_be(inout icur)?
+        let c_sz = reader.BinCursor.read_u32_be(inout icur)?
+        let b_flags = reader.BinCursor.read_u16_be(inout icur)?
+        let _ = btypes.CompressionType.from_code(u32.from(b_flags))?
+        Vec.push(
+            inout blocks,
+            btypes.StorageBlockInfo.{
+                uncompressed_size: u_sz,
+                compressed_size: c_sz,
+                flags: b_flags,
+                uncompressed_offset: uncomp_off,
+                compressed_offset: comp_off,
+            },
+        )
+        uncomp_off = uerr.checked_add_u64(uncomp_off, u64.from(u_sz))?
+        comp_off = uerr.checked_add_u64(comp_off, u64.from(c_sz))?
+    }
+
+    let raw_node_count = reader.BinCursor.read_i32_be(inout icur)?
+    if raw_node_count < 0i32 {
+        fail uerr.UnityError.InvalidHeader
+    }
+    let node_count = uerr.UnityLimits.validate_nodes(in limits, u64.from(u32.trunc(raw_node_count)))?
+    if uerr.checked_mul_u64(u64.from(node_count), 21u64)? > u64.from(reader.BinCursor.remaining(in icur)) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+    var nodes = Vec.[btypes.BundleNode].with_capacity(node_count)
+    for _ in 0usize..node_count {
+        let off_i64 = reader.BinCursor.read_i64_be(inout icur)?
+        let sz_i64 = reader.BinCursor.read_i64_be(inout icur)?
+        if (off_i64 < 0i64) or (sz_i64 < 0i64) {
+            fail uerr.UnityError.InvalidHeader
+        }
+        let n_off = u64.trunc(off_i64)
+        let n_sz = u64.trunc(sz_i64)
+        let n_end = uerr.checked_add_u64(n_off, n_sz)?
+        if n_end > uncomp_off {
+            fail uerr.UnityError.InvalidHeader
+        }
+        let n_flags = reader.BinCursor.read_u32_be(inout icur)?
+        let n_path = reader.BinCursor.read_cstr_limited(inout icur, MAX_NODE_PATH_BYTES)?
+        Vec.push(
+            inout nodes,
+            btypes.BundleNode.{
+                offset: n_off,
+                size: n_sz,
+                flags: n_flags,
+                path: move n_path,
+            },
+        )
+    }
+
+    let header = btypes.BundleHeader.{
+        signature: btypes.BundleSignature.UnityFs,
+        format_version: format_version,
+        unity_version: move unity_version,
+        unity_revision: move unity_revision,
+        size: total_size,
+        compressed_blocks_info_size: comp_info_size,
+        uncompressed_blocks_info_size: uncomp_info_size,
+        flags: flags,
+    }
+    UnityBundle.{
+        header: move header,
+        uncompressed_data_hash: data_hash,
+        blocks: move blocks,
+        nodes: move nodes,
+        data_blocks_offset: data_blocks_offset,
+        data_blocks_end: data_blocks_end,
+        total_uncompressed_size: uncomp_off,
+    }
+}
+
+fn parse_legacy_nodes(
+    payload: view [u8],
+    uncomp_len: usize,
+    in limits: uerr.UnityLimits,
+) -> Vec[btypes.BundleNode] needs Alloc fails uerr.UnityError {
+    var pcur = reader.BinCursor.new_be(payload)
+    let raw_node_count = reader.BinCursor.read_u32_be(inout pcur)?
+    let node_count = uerr.UnityLimits.validate_nodes(in limits, u64.from(raw_node_count))?
+    if uerr.checked_mul_u64(u64.from(node_count), 9u64)? > u64.from(reader.BinCursor.remaining(in pcur)) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+    var nodes = Vec.[btypes.BundleNode].with_capacity(node_count)
+    for _ in 0usize..node_count {
+        let n_path = reader.BinCursor.read_cstr_limited(inout pcur, MAX_NODE_PATH_BYTES)?
+        let n_off = u64.from(reader.BinCursor.read_u32_be(inout pcur)?)
+        let n_sz = u64.from(reader.BinCursor.read_u32_be(inout pcur)?)
+        let n_end = uerr.checked_add_u64(n_off, n_sz)?
+        if n_end > u64.from(uncomp_len) {
+            fail uerr.UnityError.InvalidHeader
+        }
+        Vec.push(
+            inout nodes,
+            btypes.BundleNode.{
+                offset: n_off,
+                size: n_sz,
+                flags: 0u32,
+                path: move n_path,
+            },
+        )
+    }
+    move nodes
+}
+
+fn parse_legacy_bundle(
+    data: view [u8],
+    start_pos: usize,
+    sig: btypes.BundleSignature,
+    format_version: u32,
+    move unity_version: String,
+    move unity_revision: String,
+    in limits: uerr.UnityLimits,
+) -> UnityBundle needs Alloc fails uerr.UnityError {
+    if (format_version < 1u32) or (format_version > 3u32) {
+        fail uerr.UnityError.UnsupportedVersion
+    }
+    var cur = reader.BinCursor.new_be(data)
+    reader.BinCursor.seek(inout cur, start_pos)?
+    let _min_streamed = reader.BinCursor.read_u32_be(inout cur)?
+    let header_size = reader.BinCursor.read_u32_be(inout cur)?
+    let _levels_before = reader.BinCursor.read_u32_be(inout cur)?
+    let level_count = reader.BinCursor.read_u32_be(inout cur)?
+    let lc = uerr.UnityLimits.validate_blocks(in limits, u64.from(level_count))?
+    if lc == 0usize {
+        fail uerr.UnityError.InvalidHeader
+    }
+    var last_comp_size: u32 = 0u32
+    var last_uncomp_size: u32 = 0u32
+    for _ in 0usize..lc {
+        last_comp_size = reader.BinCursor.read_u32_be(inout cur)?
+        last_uncomp_size = reader.BinCursor.read_u32_be(inout cur)?
+    }
+    var complete_size: u64 = u64.from(Slice.len(data))
+    if format_version >= 2u32 {
+        complete_size = u64.from(reader.BinCursor.read_u32_be(inout cur)?)
+    }
+    if format_version >= 3u32 {
+        let _file_info_hdr_size = reader.BinCursor.read_u32_be(inout cur)?
+    }
+    let hdr_off = usize.from(header_size)
+    if hdr_off < reader.BinCursor.pos(in cur) {
+        fail uerr.UnityError.InvalidHeader
+    }
+    if hdr_off > Slice.len(data) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+    let comp_len = usize.from(last_comp_size)
+    let uncomp_len = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(last_uncomp_size))?
+    let comp_end = uerr.checked_add_usize(hdr_off, comp_len)?
+    if comp_end > Slice.len(data) {
+        fail uerr.UnityError.UnexpectedEof
+    }
+
+    let is_web = btypes.BundleSignature.eq(in sig, in btypes.BundleSignature.UnityWeb)
+    let payload_slice = Slice.sub(data, hdr_off, comp_end)
+    var nodes = Vec.[btypes.BundleNode].new()
+    if is_web {
+        let payload = decompress_block_bytes(btypes.CompressionType.Lzma, payload_slice, uncomp_len, in limits)?
+        nodes = parse_legacy_nodes(Vec.as_slice(payload), uncomp_len, in limits)?
+    } else {
+        if Slice.len(payload_slice) < uncomp_len {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        nodes = parse_legacy_nodes(Slice.sub(payload_slice, 0usize, uncomp_len), uncomp_len, in limits)?
+    }
+
+    var blocks = Vec.[btypes.StorageBlockInfo].with_capacity(1usize)
+    let blk_flags: u16 = if is_web { 1u16 } else { 0u16 }
+    Vec.push(
+        inout blocks,
+        btypes.StorageBlockInfo.{
+            uncompressed_size: last_uncomp_size,
+            compressed_size: last_comp_size,
+            flags: blk_flags,
+            uncompressed_offset: 0u64,
+            compressed_offset: 0u64,
+        },
+    )
+
+    let zero_hash: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let header = btypes.BundleHeader.{
+        signature: sig,
+        format_version: format_version,
+        unity_version: move unity_version,
+        unity_revision: move unity_revision,
+        size: complete_size,
+        compressed_blocks_info_size: 0u32,
+        uncompressed_blocks_info_size: 0u32,
+        flags: if is_web { 1u32 } else { 0u32 },
+    }
+    UnityBundle.{
+        header: move header,
+        uncompressed_data_hash: zero_hash,
+        blocks: move blocks,
+        nodes: move nodes,
+        data_blocks_offset: hdr_off,
+        data_blocks_end: u64.from(comp_end),
+        total_uncompressed_size: u64.from(uncomp_len),
+    }
+}
+
+fn find_first_block(in blocks: Vec[btypes.StorageBlockInfo], target_off: u64) -> usize {
+    var lo: usize = 0usize
+    var hi = Vec.len(blocks)
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) >> 1usize)
+        let b = blocks[mid]
+        let b_end = b.uncompressed_offset + u64.from(b.uncompressed_size)
+        if b_end <= target_off {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn path_basename(p: Str) -> Str {
+    let n = Slice.len(p)
+    var last_sep: usize = 0usize
+    var found = false
+    for i in 0usize..n {
+        if (p[i] == 47u8) or (p[i] == 92u8) {
+            last_sep = i + 1usize
+            found = true
+        }
+    }
+    if found {
+        return Slice.sub(p, last_sep, n)
+    }
+    p
+}
+
+impl UnityBundle {
+    // Parses a UnityFS, UnityRaw, or UnityWeb bundle header and directory using default limits.
+    pub fn parse(data: view [u8]) -> Self needs Alloc fails uerr.UnityError {
+        let lim = uerr.UnityLimits.default_limits()
+        Self.parse_with_limits(data, in lim)?
+    }
+
+    // Parses a UnityFS, UnityRaw, or UnityWeb bundle header and directory with explicit limits.
+    pub fn parse_with_limits(data: view [u8], in limits: uerr.UnityLimits) -> Self needs Alloc fails uerr.UnityError {
+        let _ = uerr.UnityLimits.validate_file_bytes(in limits, u64.from(Slice.len(data)))?
+        var cur = reader.BinCursor.new_be(data)
+        let sig_str = reader.BinCursor.read_cstr_limited(inout cur, 32usize)?
+        let sig = btypes.BundleSignature.from_str(String.as_str(sig_str))?
+        let format_version = reader.BinCursor.read_u32_be(inout cur)?
+        let unity_version = reader.BinCursor.read_cstr_limited(inout cur, MAX_HEADER_STRING_BYTES)?
+        let unity_revision = reader.BinCursor.read_cstr_limited(inout cur, MAX_HEADER_STRING_BYTES)?
+        let next_pos = reader.BinCursor.pos(in cur)
+
+        match sig {
+            .UnityFs => {
+                parse_unityfs(data, next_pos, format_version, move unity_version, move unity_revision, in limits)?
+            }
+            .UnityRaw => {
+                parse_legacy_bundle(
+                    data,
+                    next_pos,
+                    sig,
+                    format_version,
+                    move unity_version,
+                    move unity_revision,
+                    in limits,
+                )?
+            }
+            .UnityWeb => {
+                parse_legacy_bundle(
+                    data,
+                    next_pos,
+                    sig,
+                    format_version,
+                    move unity_version,
+                    move unity_revision,
+                    in limits,
+                )?
+            }
+        }
+    }
+
+    pub fn node_count(in self: Self) -> usize {
+        Vec.len(self.nodes)
+    }
+
+    pub fn block_count(in self: Self) -> usize {
+        Vec.len(self.blocks)
+    }
+
+    // Finds a node index by exact path or matching filename basename.
+    pub fn find_node(in self: Self, path: Str) -> Option[usize] {
+        let n = Vec.len(self.nodes)
+        for i in 0usize..n {
+            if String.as_str(self.nodes[i].path) == path {
+                return Option.[usize].Some(i)
+            }
+        }
+        let wanted = path_basename(path)
+        for i in 0usize..n {
+            if path_basename(String.as_str(self.nodes[i].path)) == wanted {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    // Lazily decompresses only storage blocks overlapping [req_offset, req_offset + req_len).
+    pub fn read_stream_range(
+        in self: Self,
+        data: view [u8],
+        req_offset: u64,
+        req_len: u64,
+        in limits: uerr.UnityLimits,
+    ) -> Vec[u8] needs Alloc fails uerr.UnityError {
+        let out_len = uerr.UnityLimits.validate_uncompressed_bytes(in limits, req_len)?
+        let req_end = uerr.checked_add_u64(req_offset, req_len)?
+        if req_end > self.total_uncompressed_size {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        if out_len == 0usize {
+            return Vec.[u8].new()
+        }
+
+        let init_cap = if out_len > MAX_PREALLOC_BYTES { MAX_PREALLOC_BYTES } else { out_len }
+        var out = Vec.[u8].with_capacity(init_cap)
+        var scratch = Vec.[u8].new()
+        let num_blocks = Vec.len(self.blocks)
+        let data_len = Slice.len(data)
+        let eff_data_end = if self.data_blocks_end < u64.from(data_len) {
+            self.data_blocks_end
+        } else {
+            u64.from(data_len)
+        }
+        var blk_idx = find_first_block(in self.blocks, req_offset)
+
+        loop {
+            if blk_idx >= num_blocks {
+                break
+            }
+            let blk = self.blocks[blk_idx]
+            if blk.uncompressed_offset >= req_end {
+                break
+            }
+            let blk_uncomp_sz = usize.from(blk.uncompressed_size)
+            if blk_uncomp_sz == 0usize {
+                blk_idx = blk_idx + 1usize
+                continue
+            }
+            let blk_comp_sz = usize.from(blk.compressed_size)
+            let blk_end = blk.uncompressed_offset + u64.from(blk.uncompressed_size)
+
+            if blk_end > req_offset {
+                let slice_start = if req_offset > blk.uncompressed_offset {
+                    usize.trunc(req_offset - blk.uncompressed_offset)
+                } else {
+                    0usize
+                }
+                let slice_end = if req_end < blk_end {
+                    usize.trunc(req_end - blk.uncompressed_offset)
+                } else {
+                    blk_uncomp_sz
+                }
+                let comp_start_u64 = uerr.checked_add_u64(u64.from(self.data_blocks_offset), blk.compressed_offset)?
+                let comp_end_u64 = uerr.checked_add_u64(comp_start_u64, u64.from(blk.compressed_size))?
+                if comp_end_u64 > eff_data_end {
+                    fail uerr.UnityError.UnexpectedEof
+                }
+                let comp_slice = Slice.sub(data, usize.trunc(comp_start_u64), usize.trunc(comp_end_u64))
+                let comp_type = btypes.StorageBlockInfo.compression(in blk)?
+
+                match comp_type {
+                    .None => {
+                        if blk_comp_sz < blk_uncomp_sz {
+                            fail uerr.UnityError.UnexpectedEof
+                        }
+                        for j in slice_start..slice_end {
+                            Vec.push(inout out, comp_slice[j])
+                        }
+                    }
+                    .Lz4 => {
+                        let valid_blk = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(blk_uncomp_sz))?
+                        check_lz4_expansion_possible(blk_comp_sz, valid_blk)?
+                        let cur_len = Vec.len(scratch)
+                        if cur_len < valid_blk {
+                            let need = valid_blk - cur_len
+                            Vec.reserve(inout scratch, need)
+                            for _ in 0usize..need {
+                                Vec.push(inout scratch, 0u8)
+                            }
+                        } else if cur_len > valid_blk {
+                            Vec.truncate(inout scratch, valid_blk)
+                        }
+                        var dst = Vec.as_mut_slice(inout scratch)
+                        let written = lz4.decompress_block_into(comp_slice, inout dst) catch |_| {
+                            fail uerr.UnityError.DecompressionFailed
+                        }
+                        if written != valid_blk {
+                            fail uerr.UnityError.DecompressionFailed
+                        }
+                        for j in slice_start..slice_end {
+                            Vec.push(inout out, dst[j])
+                        }
+                    }
+                    .Lz4Hc => {
+                        let valid_blk = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(blk_uncomp_sz))?
+                        check_lz4_expansion_possible(blk_comp_sz, valid_blk)?
+                        let cur_len = Vec.len(scratch)
+                        if cur_len < valid_blk {
+                            let need = valid_blk - cur_len
+                            Vec.reserve(inout scratch, need)
+                            for _ in 0usize..need {
+                                Vec.push(inout scratch, 0u8)
+                            }
+                        } else if cur_len > valid_blk {
+                            Vec.truncate(inout scratch, valid_blk)
+                        }
+                        var dst = Vec.as_mut_slice(inout scratch)
+                        let written = lz4.decompress_block_into(comp_slice, inout dst) catch |_| {
+                            fail uerr.UnityError.DecompressionFailed
+                        }
+                        if written != valid_blk {
+                            fail uerr.UnityError.DecompressionFailed
+                        }
+                        for j in slice_start..slice_end {
+                            Vec.push(inout out, dst[j])
+                        }
+                    }
+                    .Lzma => {
+                        let valid_blk = uerr.UnityLimits.validate_uncompressed_bytes(in limits, u64.from(blk_uncomp_sz))?
+                        let llim = make_lzma_limits(in limits)
+                        let dec = lzma_dec.decode_lzma1_props_stream(
+                            comp_slice,
+                            Option.[usize].Some(valid_blk),
+                            in llim,
+                        ) catch |e| {
+                            fail map_lzma_error(e)
+                        }
+                        for j in slice_start..slice_end {
+                            Vec.push(inout out, dec[j])
+                        }
+                    }
+                }
+            }
+            blk_idx = blk_idx + 1usize
+        }
+
+        if Vec.len(out) != out_len {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        move out
+    }
+
+    // Lazily reads an entire node by index.
+    pub fn read_node(
+        in self: Self,
+        data: view [u8],
+        node_index: usize,
+        in limits: uerr.UnityLimits,
+    ) -> Vec[u8] needs Alloc fails uerr.UnityError {
+        if node_index >= Vec.len(self.nodes) {
+            fail uerr.UnityError.IndexOutOfRange
+        }
+        let off = self.nodes[node_index].offset
+        let sz = self.nodes[node_index].size
+        Self.read_stream_range(in self, data, off, sz, in limits)?
+    }
+
+    // Lazily reads a byte subrange [sub_offset, sub_offset + sub_len) inside a node.
+    pub fn read_node_range(
+        in self: Self,
+        data: view [u8],
+        node_index: usize,
+        sub_offset: u64,
+        sub_len: u64,
+        in limits: uerr.UnityLimits,
+    ) -> Vec[u8] needs Alloc fails uerr.UnityError {
+        if node_index >= Vec.len(self.nodes) {
+            fail uerr.UnityError.IndexOutOfRange
+        }
+        let sub_end = uerr.checked_add_u64(sub_offset, sub_len)?
+        if sub_end > self.nodes[node_index].size {
+            fail uerr.UnityError.UnexpectedEof
+        }
+        let abs_off = uerr.checked_add_u64(self.nodes[node_index].offset, sub_offset)?
+        Self.read_stream_range(in self, data, abs_off, sub_len, in limits)?
+    }
+
+    // Finds a node by path or basename and lazily reads its bytes.
+    pub fn read_node_by_path(
+        in self: Self,
+        data: view [u8],
+        path: Str,
+        in limits: uerr.UnityLimits,
+    ) -> Vec[u8] needs Alloc fails uerr.UnityError {
+        match Self.find_node(in self, path) {
+            .Some(idx) => Self.read_node(in self, data, idx, in limits)?,
+            .None => fail uerr.UnityError.NotFound,
+        }
+    }
+}
+
+// Helper for building deterministic UnityFS v6/v7/v8 bundles (None or LZ4) in tests and tools.
+struct BuilderEntry {
+    path: String,
+    flags: u32,
+    data: Vec[u8],
+}
+
+pub struct UnityBundleBuilder {
+    format_version: u32,
+    unity_version: String,
+    unity_revision: String,
+    block_size: usize,
+    compression: btypes.CompressionType,
+    blocks_info_at_end: bool,
+    pad_blocks_start: bool,
+    entries: Vec[BuilderEntry],
+}
+
+fn push_u16_be(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+}
+
+fn push_u32_be(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+fn push_u64_be(inout out: Vec[u8], v: u64) needs Alloc {
+    push_u32_be(inout out, u32.trunc(v >> 32u64))
+    push_u32_be(inout out, u32.trunc(v & 0xFFFFFFFFu64))
+}
+
+fn push_cstr(inout out: Vec[u8], s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        Vec.push(inout out, s[i])
+    }
+    Vec.push(inout out, 0u8)
+}
+
+fn pad_to_16(inout out: Vec[u8]) needs Alloc {
+    let rem = Vec.len(out) & 15usize
+    if rem != 0usize {
+        let pad = 16usize - rem
+        for _ in 0usize..pad {
+            Vec.push(inout out, 0u8)
+        }
+    }
+}
+
+impl UnityBundleBuilder {
+    pub fn new(format_version: u32, compression: btypes.CompressionType) -> Self needs Alloc {
+        Self.{
+            format_version: format_version,
+            unity_version: String.from_str("5.x.x"),
+            unity_revision: String.from_str("2022.3.10f1"),
+            block_size: 131072usize,
+            compression: compression,
+            blocks_info_at_end: false,
+            pad_blocks_start: format_version >= 7u32,
+            entries: Vec.[BuilderEntry].new(),
+        }
+    }
+
+    pub fn set_block_size(inout self: Self, block_size: usize) {
+        self.block_size = if block_size == 0usize { 65536usize } else { block_size }
+    }
+
+    pub fn set_blocks_info_at_end(inout self: Self, at_end: bool) {
+        self.blocks_info_at_end = at_end
+    }
+
+    pub fn set_pad_blocks_start(inout self: Self, pad: bool) {
+        self.pad_blocks_start = pad
+    }
+
+    pub fn set_unity_revision(inout self: Self, revision: Str) needs Alloc {
+        self.unity_revision = String.from_str(revision)
+    }
+
+    pub fn add_node(inout self: Self, path: Str, flags: u32, payload: view [u8]) needs Alloc {
+        let n = Slice.len(payload)
+        var copy = Vec.[u8].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout copy, payload[i])
+        }
+        Vec.push(
+            inout self.entries,
+            BuilderEntry.{
+                path: String.from_str(path),
+                flags: flags,
+                data: move copy,
+            },
+        )
+    }
+
+    // Serializes the bundle into a UnityFS binary buffer (supports None, LZ4/LZ4HC, and LZMA).
+    pub fn build(in self: Self) -> Vec[u8] needs Alloc fails uerr.UnityError {
+        let comp_mode: u32 = match self.compression {
+            .None => 0u32,
+            .Lzma => 1u32,
+            .Lz4 => 2u32,
+            .Lz4Hc => 3u32,
+        }
+
+        // Concatenate node payloads into the virtual stream.
+        var total_raw: usize = 0usize
+        let num_entries = Vec.len(self.entries)
+        for i in 0usize..num_entries {
+            total_raw = total_raw + Vec.len(self.entries[i].data)
+        }
+        var raw_stream = Vec.[u8].with_capacity(total_raw)
+        var node_offsets = Vec.[u64].with_capacity(num_entries)
+        for i in 0usize..num_entries {
+            Vec.push(inout node_offsets, u64.from(Vec.len(raw_stream)))
+            let n = Vec.len(self.entries[i].data)
+            for j in 0usize..n {
+                Vec.push(inout raw_stream, self.entries[i].data[j])
+            }
+        }
+
+        // Split virtual stream into storage blocks and compress each block.
+        var comp_blocks_data = Vec.[u8].new()
+        var blk_u_sizes = Vec.[u32].new()
+        var blk_c_sizes = Vec.[u32].new()
+        var blk_flags = Vec.[u16].new()
+
+        var pos: usize = 0usize
+        loop {
+            if pos >= total_raw {
+                break
+            }
+            let rem = total_raw - pos
+            let chunk_len = if rem < self.block_size { rem } else { self.block_size }
+            let chunk = Slice.sub(Vec.as_slice(raw_stream), pos, pos + chunk_len)
+            if (comp_mode == 2u32) or (comp_mode == 3u32) {
+                let comp = lz4.compress_block(chunk)
+                let c_len = Vec.len(comp)
+                if c_len < chunk_len {
+                    for k in 0usize..c_len {
+                        Vec.push(inout comp_blocks_data, comp[k])
+                    }
+                    Vec.push(inout blk_u_sizes, u32.trunc(chunk_len))
+                    Vec.push(inout blk_c_sizes, u32.trunc(c_len))
+                    Vec.push(inout blk_flags, u16.trunc(comp_mode))
+                } else {
+                    for k in 0usize..chunk_len {
+                        Vec.push(inout comp_blocks_data, chunk[k])
+                    }
+                    Vec.push(inout blk_u_sizes, u32.trunc(chunk_len))
+                    Vec.push(inout blk_c_sizes, u32.trunc(chunk_len))
+                    Vec.push(inout blk_flags, 0u16)
+                }
+            } else if comp_mode == 1u32 {
+                let comp = lzma_enc.encode_lzma1_props_stream(chunk, lzma_enc.LzmaEncodeOptions.fast_options()) catch |e| {
+                    fail map_lzma_error(e)
+                }
+                let c_len = Vec.len(comp)
+                for k in 0usize..c_len {
+                    Vec.push(inout comp_blocks_data, comp[k])
+                }
+                Vec.push(inout blk_u_sizes, u32.trunc(chunk_len))
+                Vec.push(inout blk_c_sizes, u32.trunc(c_len))
+                Vec.push(inout blk_flags, 1u16)
+            } else {
+                for k in 0usize..chunk_len {
+                    Vec.push(inout comp_blocks_data, chunk[k])
+                }
+                Vec.push(inout blk_u_sizes, u32.trunc(chunk_len))
+                Vec.push(inout blk_c_sizes, u32.trunc(chunk_len))
+                Vec.push(inout blk_flags, 0u16)
+            }
+            pos = pos + chunk_len
+        }
+
+        // Encode uncompressed blocks info.
+        var info_raw = Vec.[u8].new()
+        for _ in 0usize..16usize {
+            Vec.push(inout info_raw, 0u8)
+        }
+        let n_blocks = Vec.len(blk_u_sizes)
+        push_u32_be(inout info_raw, u32.trunc(n_blocks))
+        for i in 0usize..n_blocks {
+            push_u32_be(inout info_raw, blk_u_sizes[i])
+            push_u32_be(inout info_raw, blk_c_sizes[i])
+            push_u16_be(inout info_raw, blk_flags[i])
+        }
+        push_u32_be(inout info_raw, u32.trunc(num_entries))
+        for i in 0usize..num_entries {
+            push_u64_be(inout info_raw, node_offsets[i])
+            push_u64_be(inout info_raw, u64.from(Vec.len(self.entries[i].data)))
+            push_u32_be(inout info_raw, self.entries[i].flags)
+            push_cstr(inout info_raw, String.as_str(self.entries[i].path))
+        }
+
+        var info_comp = Vec.[u8].new()
+        var info_comp_flag: u32 = 0u32
+        if (comp_mode == 2u32) or (comp_mode == 3u32) {
+            info_comp = lz4.compress_block(Vec.as_slice(info_raw))
+            info_comp_flag = comp_mode
+        } else if comp_mode == 1u32 {
+            info_comp = lzma_enc.encode_lzma1_props_stream(
+                Vec.as_slice(info_raw),
+                lzma_enc.LzmaEncodeOptions.fast_options(),
+            ) catch |e| {
+                fail map_lzma_error(e)
+            }
+            info_comp_flag = 1u32
+        } else {
+            let n_ir = Vec.len(info_raw)
+            Vec.reserve(inout info_comp, n_ir)
+            for i in 0usize..n_ir {
+                Vec.push(inout info_comp, info_raw[i])
+            }
+        }
+
+        var flags = info_comp_flag | btypes.ARCHIVE_FLAG_BLOCKS_AND_DIRECTORY_COMBINED
+        if self.blocks_info_at_end {
+            flags = flags | btypes.ARCHIVE_FLAG_BLOCKS_INFO_AT_THE_END
+        }
+        if self.pad_blocks_start {
+            flags = flags | btypes.ARCHIVE_FLAG_BLOCK_INFO_NEED_PADDING_AT_START
+        }
+
+        // Write header with placeholder total size, then patch total size.
+        var out = Vec.[u8].new()
+        push_cstr(inout out, "UnityFS")
+        push_u32_be(inout out, self.format_version)
+        push_cstr(inout out, String.as_str(self.unity_version))
+        push_cstr(inout out, String.as_str(self.unity_revision))
+        let size_pos = Vec.len(out)
+        push_u64_be(inout out, 0u64)
+        push_u32_be(inout out, u32.trunc(Vec.len(info_comp)))
+        push_u32_be(inout out, u32.trunc(Vec.len(info_raw)))
+        push_u32_be(inout out, flags)
+
+        let rev_ver = btypes.UnityVersion.parse(String.as_str(self.unity_revision))
+        let need_hdr_align = (self.format_version >= 7u32) or
+            ((self.format_version == 6u32) and btypes.UnityVersion.needs_v6_header_align16(in rev_ver))
+        if need_hdr_align {
+            pad_to_16(inout out)
+        }
+        if !self.blocks_info_at_end {
+            let n_ic = Vec.len(info_comp)
+            for i in 0usize..n_ic {
+                Vec.push(inout out, info_comp[i])
+            }
+        }
+        if self.pad_blocks_start {
+            pad_to_16(inout out)
+        }
+        let n_cb = Vec.len(comp_blocks_data)
+        for i in 0usize..n_cb {
+            Vec.push(inout out, comp_blocks_data[i])
+        }
+        if self.blocks_info_at_end {
+            let n_ic = Vec.len(info_comp)
+            for i in 0usize..n_ic {
+                Vec.push(inout out, info_comp[i])
+            }
+        }
+
+        let final_size = u64.from(Vec.len(out))
+        var out_mut = Vec.as_mut_slice(inout out)
+        bin.write_u64_be(inout out_mut, size_pos, final_size)
+        move out
+    }
+}
+
+test "unityfs v6 v7 v8 roundtrip lz4 multi-block lazy random access and lzma block" {
+    let lim = uerr.UnityLimits.default_limits()
+
+    // Build a multi-block v7 LZ4 bundle with blocks info at end and 16-byte padding.
+    var b = UnityBundleBuilder.new(7u32, btypes.CompressionType.Lz4)
+    UnityBundleBuilder.set_block_size(inout b, 256usize)
+    UnityBundleBuilder.set_blocks_info_at_end(inout b, true)
+    UnityBundleBuilder.set_pad_blocks_start(inout b, true)
+
+    var payload_a = Vec.[u8].with_capacity(600usize)
+    for i in 0usize..600usize {
+        Vec.push(inout payload_a, u8.trunc((i % 26usize) + 65usize))
+    }
+    var payload_b = Vec.[u8].with_capacity(420usize)
+    for i in 0usize..420usize {
+        Vec.push(inout payload_b, u8.trunc((i * 7usize) & 0xFFusize))
+    }
+    UnityBundleBuilder.add_node(inout b, "CAB-test01", 4u32, Vec.as_slice(payload_a))
+    UnityBundleBuilder.add_node(inout b, "CAB-test01.resS", 0u32, Vec.as_slice(payload_b))
+
+    let bytes = UnityBundleBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let bundle = UnityBundle.parse_with_limits(Vec.as_slice(bytes), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(bundle.header.format_version == 7u32)
+    assert(UnityBundle.node_count(in bundle) == 2usize)
+    assert(UnityBundle.block_count(in bundle) == 4usize)
+
+    let got_a = UnityBundle.read_node_by_path(in bundle, Vec.as_slice(bytes), "CAB-test01", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got_a) == Vec.as_slice(payload_a))
+
+    // Lazy sub-range read spanning block boundary inside node 1.
+    let sub_b = UnityBundle.read_node_range(in bundle, Vec.as_slice(bytes), 1usize, 100u64, 220u64, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(sub_b) == Slice.sub(Vec.as_slice(payload_b), 100usize, 320usize))
+
+    // Basename lookup ("archive:/CAB-test01/CAB-test01.resS" -> matches "CAB-test01.resS").
+    let got_b = UnityBundle.read_node_by_path(
+        in bundle,
+        Vec.as_slice(bytes),
+        "archive:/CAB-test01/CAB-test01.resS",
+        in lim,
+    ) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got_b) == Vec.as_slice(payload_b))
+
+    // Build a v8 uncompressed bundle with inline blocks info.
+    var b8 = UnityBundleBuilder.new(8u32, btypes.CompressionType.None)
+    UnityBundleBuilder.add_node(inout b8, "asset.bin", 4u32, "unity6-v8-payload")
+    let bytes8 = UnityBundleBuilder.build(in b8) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let bundle8 = UnityBundle.parse(Vec.as_slice(bytes8)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(bundle8.header.format_version == 8u32)
+    let got8 = UnityBundle.read_node(in bundle8, Vec.as_slice(bytes8), 0usize, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got8) == "unity6-v8-payload")
+
+    // Synthesize a UnityFS v6 bundle with an LZMA-compressed storage block ("Hello from UnityFS LZMA1 decoder!").
+    let lzma_props_stream: [u8; 49] = [
+        93u8, 0u8, 16u8, 0u8, 0u8,
+        0u8, 36u8, 25u8, 73u8, 152u8, 111u8, 16u8, 21u8, 136u8, 76u8, 137u8, 252u8, 153u8,
+        228u8, 230u8, 34u8, 89u8, 49u8, 114u8, 161u8, 162u8, 221u8, 202u8, 137u8, 45u8, 3u8,
+        89u8, 79u8, 10u8, 115u8, 74u8, 53u8, 173u8, 128u8, 94u8, 248u8, 205u8, 27u8, 15u8,
+        159u8, 252u8, 49u8, 64u8, 0u8,
+    ]
+    var info_lzma = Vec.[u8].new()
+    for _ in 0usize..16usize {
+        Vec.push(inout info_lzma, 0u8)
+    }
+    push_u32_be(inout info_lzma, 1u32)
+    push_u32_be(inout info_lzma, 33u32)
+    push_u32_be(inout info_lzma, 49u32)
+    push_u16_be(inout info_lzma, 1u16)
+    push_u32_be(inout info_lzma, 1u32)
+    push_u64_be(inout info_lzma, 0u64)
+    push_u64_be(inout info_lzma, 33u64)
+    push_u32_be(inout info_lzma, 4u32)
+    push_cstr(inout info_lzma, "CAB-lzma")
+
+    var lzma_bundle_raw = Vec.[u8].new()
+    push_cstr(inout lzma_bundle_raw, "UnityFS")
+    push_u32_be(inout lzma_bundle_raw, 6u32)
+    push_cstr(inout lzma_bundle_raw, "5.x.x")
+    push_cstr(inout lzma_bundle_raw, "2019.4.40f1")
+    let sz_pos = Vec.len(lzma_bundle_raw)
+    push_u64_be(inout lzma_bundle_raw, 0u64)
+    push_u32_be(inout lzma_bundle_raw, u32.trunc(Vec.len(info_lzma)))
+    push_u32_be(inout lzma_bundle_raw, u32.trunc(Vec.len(info_lzma)))
+    push_u32_be(inout lzma_bundle_raw, btypes.ARCHIVE_FLAG_BLOCKS_AND_DIRECTORY_COMBINED)
+    for i in 0usize..Vec.len(info_lzma) {
+        Vec.push(inout lzma_bundle_raw, info_lzma[i])
+    }
+    for i in 0usize..49usize {
+        Vec.push(inout lzma_bundle_raw, lzma_props_stream[i])
+    }
+    let lzma_total = u64.from(Vec.len(lzma_bundle_raw))
+    var lm_mut = Vec.as_mut_slice(inout lzma_bundle_raw)
+    bin.write_u64_be(inout lm_mut, sz_pos, lzma_total)
+
+    let lb = UnityBundle.parse(Vec.as_slice(lzma_bundle_raw)) catch |_| {
+        assert(false)
+        return
+    }
+    let l_out = UnityBundle.read_node_by_path(in lb, Vec.as_slice(lzma_bundle_raw), "CAB-lzma", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(l_out) == "Hello from UnityFS LZMA1 decoder!")
+
+    // Build and roundtrip a multi-block UnityFS v7 LZMA bundle using stria-lzma encoder + decoder.
+    var b_lzma = UnityBundleBuilder.new(7u32, btypes.CompressionType.Lzma)
+    UnityBundleBuilder.set_block_size(inout b_lzma, 256usize)
+    UnityBundleBuilder.set_blocks_info_at_end(inout b_lzma, true)
+    UnityBundleBuilder.add_node(inout b_lzma, "CAB-enc-a", 4u32, Vec.as_slice(payload_a))
+    UnityBundleBuilder.add_node(inout b_lzma, "CAB-enc-b", 0u32, Vec.as_slice(payload_b))
+    let lzma_rt_raw = UnityBundleBuilder.build(in b_lzma) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let lzma_rt_bundle = UnityBundle.parse_with_limits(Vec.as_slice(lzma_rt_raw), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let lzma_got_a = UnityBundle.read_node_by_path(in lzma_rt_bundle, Vec.as_slice(lzma_rt_raw), "CAB-enc-a", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let lzma_got_b = UnityBundle.read_node_by_path(in lzma_rt_bundle, Vec.as_slice(lzma_rt_raw), "CAB-enc-b", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(lzma_got_a) == Vec.as_slice(payload_a))
+    assert(Vec.as_slice(lzma_got_b) == Vec.as_slice(payload_b))
+}
+
+test "unityfs lazy decompression proof legacy unityraw unityweb and bomb caps" {
+    let lim = uerr.UnityLimits.default_limits()
+
+    // 1. Strict lazy decompression proof: corrupt block 1 bytes and prove node 0 in block 0 still reads cleanly.
+    var b = UnityBundleBuilder.new(7u32, btypes.CompressionType.Lz4)
+    UnityBundleBuilder.set_block_size(inout b, 128usize)
+    var node0_data = Vec.[u8].with_capacity(128usize)
+    var node1_data = Vec.[u8].with_capacity(128usize)
+    for i in 0usize..128usize {
+        Vec.push(inout node0_data, 65u8)
+        Vec.push(inout node1_data, u8.trunc(66usize + (i & 3usize)))
+    }
+    UnityBundleBuilder.add_node(inout b, "node0", 4u32, Vec.as_slice(node0_data))
+    UnityBundleBuilder.add_node(inout b, "node1", 4u32, Vec.as_slice(node1_data))
+    var raw = UnityBundleBuilder.build(in b) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let parsed = UnityBundle.parse_with_limits(Vec.as_slice(raw), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(UnityBundle.block_count(in parsed) == 2usize)
+    // Corrupt block 1 compressed data in-place.
+    let blk1_off = parsed.data_blocks_offset + usize.trunc(parsed.blocks[1usize].compressed_offset)
+    var raw_mut = Vec.as_mut_slice(inout raw)
+    for i in 0usize..usize.from(parsed.blocks[1usize].compressed_size) {
+        raw_mut[blk1_off + i] = 0xFFu8
+    }
+    // Node 0 only touches block 0, so it MUST succeed!
+    let got0 = UnityBundle.read_node(in parsed, Vec.as_slice(raw), 0usize, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got0) == Vec.as_slice(node0_data))
+    // Node 1 touches corrupted block 1, so it MUST fail with DecompressionFailed.
+    var saw_corrupt = false
+    let _ = UnityBundle.read_node(in parsed, Vec.as_slice(raw), 1usize, in lim) catch |e| {
+        saw_corrupt = uerr.UnityError.eq(in e, in uerr.UnityError.DecompressionFailed)
+        Vec.[u8].new()
+    }
+    assert(saw_corrupt)
+
+    // 2. Legacy UnityRaw v3 bundle.
+    var raw_payload = Vec.[u8].new()
+    push_u32_be(inout raw_payload, 1u32) // 1 node
+    push_cstr(inout raw_payload, "raw.bin")
+    let raw_data_off: u32 = 4u32 + 8u32 + 8u32
+    push_u32_be(inout raw_payload, raw_data_off)
+    push_u32_be(inout raw_payload, 7u32)
+    let raw_body = "rawdata"
+    for i in 0usize..7usize { Vec.push(inout raw_payload, raw_body[i]) }
+
+    var uraw = Vec.[u8].new()
+    push_cstr(inout uraw, "UnityRaw")
+    push_u32_be(inout uraw, 3u32)
+    push_cstr(inout uraw, "3.x.x")
+    push_cstr(inout uraw, "4.7.2f1")
+    let uraw_hdr_len = u32.trunc(Vec.len(uraw) + 32usize)
+    let uraw_plen = u32.trunc(Vec.len(raw_payload))
+    push_u32_be(inout uraw, uraw_hdr_len + uraw_plen) // min_streamed
+    push_u32_be(inout uraw, uraw_hdr_len) // header_size
+    push_u32_be(inout uraw, 1u32) // levels_before
+    push_u32_be(inout uraw, 1u32) // level_count
+    push_u32_be(inout uraw, uraw_plen) // comp_size
+    push_u32_be(inout uraw, uraw_plen) // uncomp_size
+    push_u32_be(inout uraw, uraw_hdr_len + uraw_plen) // complete_size
+    push_u32_be(inout uraw, 20u32) // file_info_header_size
+    for i in 0usize..Vec.len(raw_payload) { Vec.push(inout uraw, raw_payload[i]) }
+
+    let b_raw = UnityBundle.parse_with_limits(Vec.as_slice(uraw), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(btypes.BundleSignature.eq(in b_raw.header.signature, in btypes.BundleSignature.UnityRaw))
+    let got_raw = UnityBundle.read_node_by_path(in b_raw, Vec.as_slice(uraw), "raw.bin", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got_raw) == "rawdata")
+
+    // 3. Legacy UnityWeb v3 bundle (LZMA1-compressed payload).
+    let uweb_lzma: [u8; 48] = [
+        93u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 103u8, 254u8, 174u8, 5u8, 182u8, 124u8, 59u8, 201u8, 89u8,
+        176u8, 162u8, 104u8, 16u8, 80u8, 130u8, 205u8, 183u8, 186u8, 107u8, 84u8, 159u8, 193u8, 4u8, 122u8, 46u8,
+        187u8, 82u8, 22u8, 104u8, 149u8, 218u8, 170u8, 62u8, 9u8, 27u8, 199u8, 255u8, 226u8, 6u8, 128u8, 0u8,
+    ]
+    var uweb = Vec.[u8].new()
+    push_cstr(inout uweb, "UnityWeb")
+    push_u32_be(inout uweb, 3u32)
+    push_cstr(inout uweb, "3.x.x")
+    push_cstr(inout uweb, "4.7.2f1")
+    let uweb_hdr_len = u32.trunc(Vec.len(uweb) + 32usize)
+    push_u32_be(inout uweb, uweb_hdr_len + 48u32)
+    push_u32_be(inout uweb, uweb_hdr_len)
+    push_u32_be(inout uweb, 1u32)
+    push_u32_be(inout uweb, 1u32)
+    push_u32_be(inout uweb, 48u32)
+    push_u32_be(inout uweb, 36u32)
+    push_u32_be(inout uweb, uweb_hdr_len + 48u32)
+    push_u32_be(inout uweb, 23u32)
+    for i in 0usize..48usize { Vec.push(inout uweb, uweb_lzma[i]) }
+
+    let b_web = UnityBundle.parse_with_limits(Vec.as_slice(uweb), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(btypes.BundleSignature.eq(in b_web.header.signature, in btypes.BundleSignature.UnityWeb))
+    let got_web = UnityBundle.read_node_by_path(in b_web, Vec.as_slice(uweb), "legacy.txt", in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got_web) == "from-unityweb")
+
+    // 4. Malformed signature and block limit cap.
+    var bad_sig = false
+    let _ = UnityBundle.parse("NotUnity\0\0\0\0") catch |e| {
+        bad_sig = uerr.UnityError.eq(in e, in uerr.UnityError.InvalidSignature)
+        UnityBundle.parse(Vec.as_slice(uraw)) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(bad_sig)
+
+    var tight = uerr.UnityLimits.default_limits()
+    tight.max_blocks = 1usize
+    var saw_blk_lim = false
+    let _ = UnityBundle.parse_with_limits(Vec.as_slice(raw), in tight) catch |e| {
+        saw_blk_lim = uerr.UnityError.eq(in e, in uerr.UnityError.LimitExceeded)
+        UnityBundle.parse(Vec.as_slice(uraw)) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(saw_blk_lim)
+}
+
+test "unityfs v6 2020.3.34 align16 lz4 expansion bomb and trailer boundary guards" {
+    let lim = uerr.UnityLimits.default_limits()
+
+    // 1. UnityFS v6 with 2020.3.34f1 backported 16-byte header alignment roundtrip.
+    var b6 = UnityBundleBuilder.new(6u32, btypes.CompressionType.Lz4)
+    UnityBundleBuilder.set_unity_revision(inout b6, "2020.3.34f1")
+    UnityBundleBuilder.set_blocks_info_at_end(inout b6, false)
+    UnityBundleBuilder.set_pad_blocks_start(inout b6, true)
+    UnityBundleBuilder.add_node(inout b6, "CAB-v6-align", 4u32, "backported-v6-align16-ok")
+    let raw6 = UnityBundleBuilder.build(in b6) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let parsed6 = UnityBundle.parse_with_limits(Vec.as_slice(raw6), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(parsed6.header.format_version == 6u32)
+    let got6 = UnityBundle.read_node(in parsed6, Vec.as_slice(raw6), 0usize, in lim) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(got6) == "backported-v6-align16-ok")
+
+    // 2. Crafted LZ4 storage block claiming 64 MiB uncompressed from 4 compressed bytes must fail fast.
+    var bomb_info = Vec.[u8].new()
+    for _ in 0usize..16usize { Vec.push(inout bomb_info, 0u8) }
+    push_u32_be(inout bomb_info, 1u32) // 1 block
+    push_u32_be(inout bomb_info, 67108864u32) // 64 MiB uncompressed claim
+    push_u32_be(inout bomb_info, 4u32) // 4 compressed bytes (impossible for LZ4!)
+    push_u16_be(inout bomb_info, 2u16) // LZ4
+    push_u32_be(inout bomb_info, 1u32) // 1 node
+    push_u64_be(inout bomb_info, 0u64)
+    push_u64_be(inout bomb_info, 67108864u64)
+    push_u32_be(inout bomb_info, 4u32)
+    push_cstr(inout bomb_info, "bomb")
+
+    var bomb_raw = Vec.[u8].new()
+    push_cstr(inout bomb_raw, "UnityFS")
+    push_u32_be(inout bomb_raw, 6u32)
+    push_cstr(inout bomb_raw, "5.x.x")
+    push_cstr(inout bomb_raw, "2019.4.40f1")
+    let bomb_sz_pos = Vec.len(bomb_raw)
+    push_u64_be(inout bomb_raw, 0u64)
+    push_u32_be(inout bomb_raw, u32.trunc(Vec.len(bomb_info)))
+    push_u32_be(inout bomb_raw, u32.trunc(Vec.len(bomb_info)))
+    push_u32_be(inout bomb_raw, btypes.ARCHIVE_FLAG_BLOCKS_AND_DIRECTORY_COMBINED)
+    for i in 0usize..Vec.len(bomb_info) { Vec.push(inout bomb_raw, bomb_info[i]) }
+    for _ in 0usize..4usize { Vec.push(inout bomb_raw, 0u8) }
+    let bomb_total = u64.from(Vec.len(bomb_raw))
+    var bomb_mut = Vec.as_mut_slice(inout bomb_raw)
+    bin.write_u64_be(inout bomb_mut, bomb_sz_pos, bomb_total)
+
+    let bomb_bundle = UnityBundle.parse_with_limits(Vec.as_slice(bomb_raw), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var saw_bomb = false
+    let _ = UnityBundle.read_node(in bomb_bundle, Vec.as_slice(bomb_raw), 0usize, in lim) catch |e| {
+        saw_bomb = uerr.UnityError.eq(in e, in uerr.UnityError.DecompressionFailed)
+        Vec.[u8].new()
+    }
+    assert(saw_bomb)
+
+    // 3. BlocksInfoAtTheEnd truncation (total_size > data.len) must fail with UnexpectedEof.
+    var b_end = UnityBundleBuilder.new(7u32, btypes.CompressionType.None)
+    UnityBundleBuilder.set_blocks_info_at_end(inout b_end, true)
+    UnityBundleBuilder.add_node(inout b_end, "n", 4u32, "12345678")
+    let full_end = UnityBundleBuilder.build(in b_end) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let trunc_slice = Slice.sub(Vec.as_slice(full_end), 0usize, Vec.len(full_end) - 4usize)
+    var saw_trunc = false
+    let _ = UnityBundle.parse_with_limits(trunc_slice, in lim) catch |e| {
+        saw_trunc = uerr.UnityError.eq(in e, in uerr.UnityError.UnexpectedEof)
+        UnityBundle.parse_with_limits(Vec.as_slice(full_end), in lim) catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(saw_trunc)
+
+    // 4. Storage block claiming compressed_size extending into the trailing blocks_info must fail with UnexpectedEof.
+    var trail_info = Vec.[u8].new()
+    for _ in 0usize..16usize { Vec.push(inout trail_info, 0u8) }
+    push_u32_be(inout trail_info, 1u32)
+    push_u32_be(inout trail_info, 32u32)
+    push_u32_be(inout trail_info, 32u32) // only 4 data bytes exist before blocks_info!
+    push_u16_be(inout trail_info, 0u16)
+    push_u32_be(inout trail_info, 1u32)
+    push_u64_be(inout trail_info, 0u64)
+    push_u64_be(inout trail_info, 32u64)
+    push_u32_be(inout trail_info, 4u32)
+    push_cstr(inout trail_info, "leak")
+
+    var trail_raw = Vec.[u8].new()
+    push_cstr(inout trail_raw, "UnityFS")
+    push_u32_be(inout trail_raw, 7u32)
+    push_cstr(inout trail_raw, "5.x.x")
+    push_cstr(inout trail_raw, "2022.3.10f1")
+    let tr_sz_pos = Vec.len(trail_raw)
+    push_u64_be(inout trail_raw, 0u64)
+    push_u32_be(inout trail_raw, u32.trunc(Vec.len(trail_info)))
+    push_u32_be(inout trail_raw, u32.trunc(Vec.len(trail_info)))
+    push_u32_be(
+        inout trail_raw,
+        btypes.ARCHIVE_FLAG_BLOCKS_AND_DIRECTORY_COMBINED | btypes.ARCHIVE_FLAG_BLOCKS_INFO_AT_THE_END,
+    )
+    pad_to_16(inout trail_raw)
+    for _ in 0usize..4usize { Vec.push(inout trail_raw, 0x41u8) }
+    for i in 0usize..Vec.len(trail_info) { Vec.push(inout trail_raw, trail_info[i]) }
+    let tr_total = u64.from(Vec.len(trail_raw))
+    var tr_mut = Vec.as_mut_slice(inout trail_raw)
+    bin.write_u64_be(inout tr_mut, tr_sz_pos, tr_total)
+
+    let tr_bundle = UnityBundle.parse_with_limits(Vec.as_slice(trail_raw), in lim) catch |_| {
+        assert(false)
+        return
+    }
+    var saw_trailer_guard = false
+    let _ = UnityBundle.read_node(in tr_bundle, Vec.as_slice(trail_raw), 0usize, in lim) catch |e| {
+        saw_trailer_guard = uerr.UnityError.eq(in e, in uerr.UnityError.UnexpectedEof)
+        Vec.[u8].new()
+    }
+    assert(saw_trailer_guard)
+}

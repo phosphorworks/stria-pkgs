@@ -23,6 +23,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `stria-audio`: Dynamic `libpipewire-0.3.so.0` and Linux ALSA `/dev/snd/pcm*` `ioctl` backends, unified fallback facade, and deterministic offline WAV renderer.
 - `stria-codecs`: Pure-Stria PNG Third Edition (with APNG and adaptive filtering), m77 planar pack codec, and WAV/WAVE_FORMAT_EXTENSIBLE/RF64 codecs.
 - `stria-codecs`: Pure-Stria Ogg RFC 3533 demuxer/muxer, Vorbis I decoder with O(N log N) FFT IMDCT, and FMOD FSB5 Vorbis packet rebuilder.
+- `stria-font`: Pure-Stria OpenType 1.9 (`glyf` simple/compound and CFF Type 2 including CID-keyed `FDArray`/`FDSelect`) and TTC parser with `cmap` 0/4/6/10/12/13/14, `kern`, and `GPOS` PairPos kerning.
+- `stria-font`: Analytic coverage, SDF, and MSDF glyph rasterizers, skyline glyph atlas packer, and UTF-8 text layout with wrapping, alignment, hit testing, and caret positioning.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

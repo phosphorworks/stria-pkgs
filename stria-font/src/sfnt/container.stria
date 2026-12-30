@@ -1,0 +1,341 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// SFNT (OpenType 1.9 / TrueType) container and TrueType Collection (TTC) parser.
+
+module sfnt/container
+
+import core/error as ferr
+import std/encoding/bin as bin
+
+// Standard SFNT and TTC magic signatures.
+pub const SFNT_TRUETYPE: u32 = 0x0001_0000u32
+pub const SFNT_OTTO: u32 = 0x4F54_544Fu32
+pub const SFNT_APPLE_TRUE: u32 = 0x7472_7565u32
+pub const TTC_TAG: u32 = 0x7474_6366u32
+pub const TTC_VERSION_1: u32 = 0x0001_0000u32
+pub const TTC_VERSION_2: u32 = 0x0002_0000u32
+
+// Standard OpenType 4-byte table tags.
+pub const TAG_HEAD: u32 = 0x6865_6164u32
+pub const TAG_HHEA: u32 = 0x6868_6561u32
+pub const TAG_HMTX: u32 = 0x686D_7478u32
+pub const TAG_MAXP: u32 = 0x6D61_7870u32
+pub const TAG_OS2: u32 = 0x4F53_2F32u32
+pub const TAG_NAME: u32 = 0x6E61_6D65u32
+pub const TAG_CMAP: u32 = 0x636D_6170u32
+pub const TAG_LOCA: u32 = 0x6C6F_6361u32
+pub const TAG_GLYF: u32 = 0x676C_7966u32
+pub const TAG_CFF: u32 = 0x4346_4620u32
+pub const TAG_KERN: u32 = 0x6B65_726Eu32
+pub const TAG_GPOS: u32 = 0x4750_4F53u32
+pub const TAG_POST: u32 = 0x706F_7374u32
+
+// Builds a 4-byte big-endian OpenType tag from four ASCII bytes.
+pub fn make_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (u32.from(a) << 24u32) |
+    (u32.from(b) << 16u32) |
+    (u32.from(c) << 8u32) |
+    u32.from(d)
+}
+
+fn is_sfnt_version(v: u32) -> bool {
+    (v == SFNT_TRUETYPE) or (v == SFNT_OTTO) or (v == SFNT_APPLE_TRUE)
+}
+
+// One validated entry in an SFNT table directory.
+@flat
+pub struct TableRecord {
+    tag: u32,
+    checksum: u32,
+    offset: usize,
+    length: usize,
+}
+
+// Parsed SFNT table directory for one font face inside a font or TTC buffer.
+pub struct FaceView {
+    sfnt_version: u32,
+    face_offset: usize,
+    tables: Vec[TableRecord],
+}
+
+// Returns the number of font faces stored in data (1 for single SFNT, N for TTC).
+pub fn collection_face_count(data: view [u8], in limits: ferr.FontLimits) -> u32 fails ferr.FontError {
+    let n = Slice.len(data)
+    ferr.FontLimits.validate_file_len(in limits, n)?
+    if n < 12usize {
+        fail ferr.FontError.UnexpectedEof
+    }
+    let sig = bin.read_u32_be(data, 0usize)
+    if sig == TTC_TAG {
+        let ver = bin.read_u32_be(data, 4usize)
+        if (ver != TTC_VERSION_1) and (ver != TTC_VERSION_2) {
+            fail ferr.FontError.UnsupportedFormat
+        }
+        let num_fonts = bin.read_u32_be(data, 8usize)
+        if num_fonts == 0u32 {
+            fail ferr.FontError.InvalidHeader
+        }
+        let table_bytes = ferr.checked_mul_u64(u64.from(num_fonts), 4u64)?
+        let extra_bytes: u64 = if ver == TTC_VERSION_2 { 12u64 } else { 0u64 }
+        let needed = if table_bytes > (0xFFFF_FFFF_FFFF_FFFFu64 - extra_bytes) {
+            fail ferr.FontError.LimitExceeded
+        } else {
+            table_bytes + extra_bytes
+        }
+        if needed > u64.from(n - 12usize) {
+            fail ferr.FontError.UnexpectedEof
+        }
+        return num_fonts
+    }
+    if is_sfnt_version(sig) {
+        return 1u32
+    }
+    fail ferr.FontError.InvalidSignature
+}
+
+fn insertion_sort_records(inout recs: Vec[TableRecord]) {
+    let n = Vec.len(recs)
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            break
+        }
+        let key = recs[i]
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            if recs[j - 1usize].tag <= key.tag {
+                break
+            }
+            recs[j] = recs[j - 1usize]
+            j = j - 1usize
+        }
+        recs[j] = key
+        i = i + 1usize
+    }
+}
+
+fn parse_face_at(data: view [u8], face_offset: usize, in limits: ferr.FontLimits) -> FaceView needs Alloc fails ferr.FontError {
+    let n = Slice.len(data)
+    ferr.FontLimits.validate_file_len(in limits, n)?
+    let _ = ferr.check_bounds(n, face_offset, 12usize)?
+    let sfnt_version = bin.read_u32_be(data, face_offset)
+    if !is_sfnt_version(sfnt_version) {
+        fail ferr.FontError.InvalidSignature
+    }
+    let num_tables = bin.read_u16_be(data, face_offset + 4usize)
+    if num_tables == 0u16 {
+        fail ferr.FontError.InvalidHeader
+    }
+    let dir_off = ferr.checked_add_usize(face_offset, 12usize)?
+    let dir_bytes = usize.from(num_tables) * 16usize
+    let _ = ferr.check_bounds(n, dir_off, dir_bytes)?
+
+    var tables = Vec.[TableRecord].with_capacity(usize.from(num_tables))
+    var sorted = true
+    var prev_tag: u32 = 0u32
+    for i in 0usize..usize.from(num_tables) {
+        let rec_off = dir_off + (i * 16usize)
+        let tag = bin.read_u32_be(data, rec_off)
+        let checksum = bin.read_u32_be(data, rec_off + 4usize)
+        let offset = usize.from(bin.read_u32_be(data, rec_off + 8usize))
+        let length = usize.from(bin.read_u32_be(data, rec_off + 12usize))
+        let _ = ferr.check_bounds(n, offset, length)?
+        if (i > 0usize) and (tag < prev_tag) {
+            sorted = false
+        }
+        prev_tag = tag
+        Vec.push(
+            inout tables,
+            TableRecord.{
+                tag: tag,
+                checksum: checksum,
+                offset: offset,
+                length: length,
+            },
+        )
+    }
+    if !sorted {
+        insertion_sort_records(inout tables)
+    }
+    FaceView.{
+        sfnt_version: sfnt_version,
+        face_offset: face_offset,
+        tables: move tables,
+    }
+}
+
+impl FaceView {
+    // Parses face 0 of a standalone SFNT font or TTC collection.
+    pub fn parse(data: view [u8], in limits: ferr.FontLimits) -> Self needs Alloc fails ferr.FontError {
+        Self.parse_index(data, 0u32, in limits)?
+    }
+
+    // Parses the selected face index from an SFNT font or TTC collection.
+    pub fn parse_index(data: view [u8], face_index: u32, in limits: ferr.FontLimits) -> Self needs Alloc fails ferr.FontError {
+        let count = collection_face_count(data, in limits)?
+        if face_index >= count {
+            fail ferr.FontError.InvalidFaceIndex
+        }
+        let sig = bin.read_u32_be(data, 0usize)
+        let face_offset = if sig == TTC_TAG {
+            let entry_off = 12usize + (usize.from(face_index) * 4usize)
+            usize.from(bin.read_u32_be(data, entry_off))
+        } else {
+            0usize
+        }
+        parse_face_at(data, face_offset, in limits)?
+    }
+
+    // Returns the SFNT version tag (0x00010000, OTTO, or true).
+    pub fn sfnt_version(in self: Self) -> u32 {
+        self.sfnt_version
+    }
+
+    // Returns the number of tables in this face directory.
+    pub fn table_count(in self: Self) -> usize {
+        Vec.len(self.tables)
+    }
+
+    // Binary searches the sorted table directory for tag.
+    pub fn find_table(in self: Self, tag: u32) -> Option[TableRecord] {
+        let recs = Vec.as_slice(self.tables)
+        var lo: usize = 0usize
+        var hi: usize = Slice.len(recs)
+        loop {
+            if lo >= hi {
+                return Option.[TableRecord].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let mid_tag = recs[mid].tag
+            if mid_tag == tag {
+                return Option.[TableRecord].Some(recs[mid])
+            }
+            if mid_tag < tag {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+    }
+
+    // Returns true when the face contains a table with tag.
+    pub fn has_table(in self: Self, tag: u32) -> bool {
+        match Self.find_table(in self, tag) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    // Returns a subslice of data for tag when present.
+    pub fn table_slice(in self: Self, data: view [u8], tag: u32) -> Option[view [u8]] {
+        match Self.find_table(in self, tag) {
+            .Some(rec) => {
+                let end = rec.offset + rec.length
+                if end > Slice.len(data) {
+                    Option.[view [u8]].None
+                } else {
+                    Option.[view [u8]].Some(Slice.sub(data, rec.offset, end))
+                }
+            },
+            .None => Option.[view [u8]].None,
+        }
+    }
+
+    // Returns a subslice of data for a required table, or fails with MissingTable.
+    pub fn require_table(in self: Self, data: view [u8], tag: u32) -> view [u8] fails ferr.FontError {
+        match Self.table_slice(in self, data, tag) {
+            .Some(s) => s,
+            .None => fail ferr.FontError.MissingTable,
+        }
+    }
+}
+
+test "sfnt container single face and ttc v1 and v2 parsing" {
+    // Build a minimal 2-table SFNT face inside a TTC v2 container with 2 faces.
+    var buf = Vec.[u8].new()
+    // TTC header: "ttcf", v2.0, numFonts=2, offsets=[32, 32], ulDsigTag=0, len=0, off=0
+    let hdr: [u8; 32] = [
+        0x74u8, 0x74u8, 0x63u8, 0x66u8,
+        0x00u8, 0x02u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x00u8, 0x00u8, 0x00u8, 0x20u8,
+        0x00u8, 0x00u8, 0x00u8, 0x20u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    Vec.extend_from_slice(inout buf, Slice.as_view(hdr))
+    // SFNT offset table at 32: OTTO, numTables=2 (intentionally unsorted: maxp then head)
+    let sfnt: [u8; 44] = [
+        0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8,
+        0x00u8, 0x02u8, 0x00u8, 0x20u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        // Record 0: "maxp", checksum=0, offset=76, len=6
+        0x6Du8, 0x61u8, 0x78u8, 0x70u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x4Cu8,
+        0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        // Record 1: "head", checksum=0, offset=82, len=4
+        0x68u8, 0x65u8, 0x61u8, 0x64u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x04u8,
+    ]
+    Vec.extend_from_slice(inout buf, Slice.as_view(sfnt))
+    // 10 payload bytes (6 for maxp, 4 for head).
+    for i in 0u8..10u8 {
+        Vec.push(inout buf, i + 1u8)
+    }
+
+    let lim = ferr.FontLimits.default_limits()
+    let data = Vec.as_slice(buf)
+    let count = collection_face_count(data, in lim) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(count == 2u32)
+
+    let face = FaceView.parse_index(data, 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FaceView.sfnt_version(in face) == SFNT_OTTO)
+    assert(FaceView.table_count(in face) == 2usize)
+    assert(FaceView.has_table(in face, TAG_HEAD))
+    assert(FaceView.has_table(in face, TAG_MAXP))
+    assert(!FaceView.has_table(in face, TAG_CMAP))
+
+    let head_slice = FaceView.require_table(in face, data, TAG_HEAD) catch |_| {
+        assert(false)
+        return
+    }
+    assert((Slice.len(head_slice) == 4usize) and (head_slice[0usize] == 7u8))
+
+    var oob_face = false
+    let _ = FaceView.parse_index(data, 2u32, in lim) catch |e| {
+        oob_face = ferr.FontError.eq(in e, in ferr.FontError.InvalidFaceIndex)
+        return
+    }
+    assert(oob_face)
+}
+
+test "ttc v2 truncated dsig header is rejected" {
+    // TTC v2.0 with 1 face requires 12 + 4 + 12 = 28 bytes; supply only 16 bytes.
+    let truncated: [u8; 16] = [
+        0x74u8, 0x74u8, 0x63u8, 0x66u8,
+        0x00u8, 0x02u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x10u8,
+    ]
+    let lim = ferr.FontLimits.default_limits()
+    var hit_eof = false
+    let _ = collection_face_count(Slice.as_view(truncated), in lim) catch |e| {
+        hit_eof = ferr.FontError.eq(in e, in ferr.FontError.UnexpectedEof)
+        0u32
+    }
+    assert(hit_eof)
+}

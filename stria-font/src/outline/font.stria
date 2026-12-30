@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-level Font type unifying SFNT metadata, cmap, kerning, and TrueType/CFF outline extraction.
+
+module outline/font
+
+import core/error as ferr
+import core/types as cty
+import outline/cff as cff
+import outline/glyf as glyf
+import sfnt/container as sfnt
+import sfnt/tables as tbl
+
+pub struct Font {
+    data: Vec[u8],
+    limits: ferr.FontLimits,
+    face: sfnt.FaceView,
+    metrics: cty.FontMetrics,
+    names: tbl.FontNames,
+    num_glyphs: u16,
+    hmtx: tbl.HmtxInfo,
+    cmap: tbl.CmapTable,
+    kern: Option[tbl.KernTable],
+    has_gpos: bool,
+    gpos: tbl.GposKern,
+    glyf_src: Option[glyf.GlyfSource],
+    has_cff: bool,
+    cff_font: cff.CffFont,
+}
+
+impl Font {
+    // Returns the number of faces in a font file or TrueType Collection (TTC).
+    pub fn collection_count(data: view [u8]) -> u32 fails ferr.FontError {
+        let lim = ferr.FontLimits.default_limits()
+        sfnt.collection_face_count(data, in lim)?
+    }
+
+    // Parses face 0 of a TrueType, OpenType CFF, or TTC font using default limits.
+    pub fn from_bytes(data: view [u8]) -> Self needs Alloc fails ferr.FontError {
+        let lim = ferr.FontLimits.default_limits()
+        Self.from_collection_index(data, 0u32, in lim)?
+    }
+
+    // Parses face 0 using explicit safety limits.
+    pub fn from_bytes_with_limits(data: view [u8], in limits: ferr.FontLimits) -> Self needs Alloc fails ferr.FontError {
+        Self.from_collection_index(data, 0u32, in limits)?
+    }
+
+    // Parses the face at face_index from a standalone font or TTC collection.
+    pub fn from_collection_index(
+        data: view [u8],
+        face_index: u32,
+        in limits: ferr.FontLimits,
+    ) -> Self needs Alloc fails ferr.FontError {
+        ferr.FontLimits.validate_file_len(in limits, Slice.len(data))?
+        let face = sfnt.FaceView.parse_index(data, face_index, in limits)?
+
+        let head_slice = sfnt.FaceView.require_table(in face, data, sfnt.TAG_HEAD)?
+        let head = tbl.parse_head(head_slice)?
+
+        let hhea_slice = sfnt.FaceView.require_table(in face, data, sfnt.TAG_HHEA)?
+        let hhea = tbl.parse_hhea(hhea_slice)?
+
+        let maxp_slice = sfnt.FaceView.require_table(in face, data, sfnt.TAG_MAXP)?
+        let maxp = tbl.parse_maxp(maxp_slice, in limits)?
+
+        let hmtx_rec = match sfnt.FaceView.find_table(in face, sfnt.TAG_HMTX) {
+            .Some(r) => r,
+            .None => fail ferr.FontError.MissingTable,
+        }
+        let hmtx = tbl.parse_hmtx(in hmtx_rec, hhea.number_of_h_metrics, maxp.num_glyphs)?
+
+        let cmap_rec = match sfnt.FaceView.find_table(in face, sfnt.TAG_CMAP) {
+            .Some(r) => r,
+            .None => fail ferr.FontError.MissingTable,
+        }
+        let cmap = tbl.parse_cmap(data, in cmap_rec)?
+
+        // Parse optional metadata tables gracefully.
+        var opt_os2 = Option.[tbl.Os2Table].None
+        match sfnt.FaceView.table_slice(in face, data, sfnt.TAG_OS2) {
+            .Some(s) => {
+                var parsed_ok = true
+                let ok = tbl.parse_os2(s) catch |_| {
+                    parsed_ok = false
+                    tbl.Os2Table.{
+                        version: 0u16,
+                        weight_class: 400u16,
+                        width_class: 5u16,
+                        fs_selection: 0u16,
+                        typo_ascender: hhea.ascender,
+                        typo_descender: hhea.descender,
+                        typo_line_gap: hhea.line_gap,
+                        win_ascent: 0u16,
+                        win_descent: 0u16,
+                        x_height: 0i16,
+                        cap_height: 0i16,
+                        has_heights: false,
+                    }
+                }
+                if parsed_ok {
+                    opt_os2 = Option.[tbl.Os2Table].Some(ok)
+                }
+            },
+            .None => {},
+        }
+
+        var opt_post = Option.[tbl.PostMetrics].None
+        match sfnt.FaceView.table_slice(in face, data, sfnt.TAG_POST) {
+            .Some(s) => {
+                var parsed_ok = true
+                let ok = tbl.parse_post_metrics(s) catch |_| {
+                    parsed_ok = false
+                    tbl.PostMetrics.{ underline_position: 0i16, underline_thickness: 0i16 }
+                }
+                if parsed_ok {
+                    opt_post = Option.[tbl.PostMetrics].Some(ok)
+                }
+            },
+            .None => {},
+        }
+
+        let metrics = tbl.build_font_metrics(in head, in hhea, opt_os2, opt_post)
+
+        let names = match sfnt.FaceView.table_slice(in face, data, sfnt.TAG_NAME) {
+            .Some(s) => tbl.parse_font_names(s),
+            .None => tbl.FontNames.{
+                family: String.new(),
+                subfamily: String.new(),
+                full_name: String.new(),
+            },
+        }
+
+        let kern = match sfnt.FaceView.find_table(in face, sfnt.TAG_KERN) {
+            .Some(r) => tbl.parse_kern(data, in r),
+            .None => Option.[tbl.KernTable].None,
+        }
+
+        var has_gpos = false
+        var gpos = tbl.GposKern.empty()
+        match sfnt.FaceView.find_table(in face, sfnt.TAG_GPOS) {
+            .Some(r) => {
+                match tbl.parse_gpos_kern(data, in r) {
+                    .Some(parsed_gpos) => {
+                        has_gpos = true
+                        gpos = move parsed_gpos
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+
+        // Outline tables: prefer CFF when present, otherwise TrueType loca+glyf.
+        var glyf_src = Option.[glyf.GlyfSource].None
+        var has_cff = false
+        var cff_font = cff.CffFont.empty()
+        match sfnt.FaceView.find_table(in face, sfnt.TAG_CFF) {
+            .Some(r) => {
+                let parsed_cff = cff.parse_cff(data, in r, in limits)?
+                if cff.CffFont.glyph_count(in parsed_cff) != u32.from(maxp.num_glyphs) {
+                    fail ferr.FontError.InvalidTable
+                }
+                has_cff = true
+                cff_font = move parsed_cff
+            },
+            .None => {
+                let loca_rec = match sfnt.FaceView.find_table(in face, sfnt.TAG_LOCA) {
+                    .Some(r) => r,
+                    .None => fail ferr.FontError.MissingTable,
+                }
+                let glyf_rec = match sfnt.FaceView.find_table(in face, sfnt.TAG_GLYF) {
+                    .Some(r) => r,
+                    .None => fail ferr.FontError.MissingTable,
+                }
+                let gs = glyf.parse_glyf_source(in loca_rec, in glyf_rec, maxp.num_glyphs, head.index_to_loc_format)?
+                glyf_src = Option.[glyf.GlyfSource].Some(gs)
+            },
+        }
+
+        var owned = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout owned, data)
+
+        Self.{
+            data: move owned,
+            limits: limits,
+            face: move face,
+            metrics: metrics,
+            names: move names,
+            num_glyphs: maxp.num_glyphs,
+            hmtx: hmtx,
+            cmap: cmap,
+            kern: kern,
+            has_gpos: has_gpos,
+            gpos: move gpos,
+            glyf_src: glyf_src,
+            has_cff: has_cff,
+            cff_font: move cff_font,
+        }
+    }
+
+    pub fn metrics(in self: Self) -> cty.FontMetrics {
+        self.metrics
+    }
+
+    pub fn limits(in self: Self) -> ferr.FontLimits {
+        self.limits
+    }
+
+    pub fn num_glyphs(in self: Self) -> u16 {
+        self.num_glyphs
+    }
+
+    pub fn is_cff(in self: Self) -> bool {
+        self.has_cff
+    }
+
+    pub fn family_name(in self: Self) -> Str {
+        String.as_str(self.names.family)
+    }
+
+    pub fn subfamily_name(in self: Self) -> Str {
+        String.as_str(self.names.subfamily)
+    }
+
+    pub fn full_name(in self: Self) -> Str {
+        String.as_str(self.names.full_name)
+    }
+
+    pub fn scale_for_px(in self: Self, px_size: f32) -> f32 {
+        cty.FontMetrics.scale_for_px(in self.metrics, px_size)
+    }
+
+    // Maps a Unicode scalar value to a GlyphId, returning None when unmapped or out of range.
+    pub fn lookup_glyph_id(in self: Self, codepoint: u32) -> Option[cty.GlyphId] {
+        match tbl.CmapTable.lookup(in self.cmap, Vec.as_slice(self.data), codepoint) {
+            .Some(g) => {
+                if g.id < self.num_glyphs {
+                    Option.[cty.GlyphId].Some(g)
+                } else {
+                    Option.[cty.GlyphId].None
+                }
+            },
+            .None => Option.[cty.GlyphId].None,
+        }
+    }
+
+    // Maps a Unicode scalar value to a GlyphId, returning .notdef (0) when unmapped.
+    pub fn glyph_id(in self: Self, codepoint: u32) -> cty.GlyphId {
+        match Self.lookup_glyph_id(in self, codepoint) {
+            .Some(g) => g,
+            .None => cty.GlyphId.notdef(),
+        }
+    }
+
+    // Maps a Unicode scalar value plus variation selector via cmap Format 14.
+    pub fn glyph_id_variation(in self: Self, codepoint: u32, variation_selector: u32) -> Option[cty.GlyphId] {
+        match tbl.CmapTable.lookup_variation(in self.cmap, Vec.as_slice(self.data), codepoint, variation_selector) {
+            .NonDefault(g) => {
+                if (g.id > 0u16) and (g.id < self.num_glyphs) {
+                    Option.[cty.GlyphId].Some(g)
+                } else {
+                    Option.[cty.GlyphId].None
+                }
+            },
+            .UseDefault => Self.lookup_glyph_id(in self, codepoint),
+            .NotFound => Option.[cty.GlyphId].None,
+        }
+    }
+
+    // Returns horizontal metrics for gid in font design units.
+    pub fn h_metrics(in self: Self, gid: cty.GlyphId) -> cty.HMetrics fails ferr.FontError {
+        tbl.HmtxInfo.lookup(in self.hmtx, Vec.as_slice(self.data), gid)?
+    }
+
+    // Returns horizontal kerning adjustment in font design units for (left, right).
+    // Uses GPOS PairPos when present, and falls back to the legacy kern table otherwise.
+    pub fn kerning_units(in self: Self, left: cty.GlyphId, right: cty.GlyphId) -> i32 {
+        if self.has_gpos {
+            return tbl.GposKern.lookup(in self.gpos, Vec.as_slice(self.data), left, right)
+        }
+        match self.kern {
+            .Some(k) => i32.from(tbl.KernTable.lookup(in k, Vec.as_slice(self.data), left, right)),
+            .None => 0,
+        }
+    }
+
+    // Returns horizontal kerning adjustment scaled to px_size.
+    pub fn kerning_f32(in self: Self, left: cty.GlyphId, right: cty.GlyphId, px_size: f32) -> f32 {
+        let units = Self.kerning_units(in self, left, right)
+        if units == 0 {
+            return 0.0f32
+        }
+        f32.from(units) * Self.scale_for_px(in self, px_size)
+    }
+
+    // Extracts the glyph outline for gid into an existing OutlinePath buffer.
+    pub fn glyph_outline_into(
+        in self: Self,
+        gid: cty.GlyphId,
+        inout out: cty.OutlinePath,
+    ) needs Alloc fails ferr.FontError {
+        if self.has_cff {
+            cff.CffFont.extract_outline(in self.cff_font, Vec.as_slice(self.data), gid, in self.limits, inout out)?
+            return
+        }
+        match self.glyf_src {
+            .Some(gs) => {
+                let _ = glyf.extract_glyf_outline(Vec.as_slice(self.data), in gs, gid, in self.limits, inout out)?
+                return
+            },
+            .None => {
+                fail ferr.FontError.MissingTable
+            },
+        }
+    }
+
+    // Extracts and returns a new OutlinePath for gid in font design units (Y-up).
+    pub fn glyph_outline(in self: Self, gid: cty.GlyphId) -> cty.OutlinePath needs Alloc fails ferr.FontError {
+        var path = cty.OutlinePath.new()
+        Self.glyph_outline_into(in self, gid, inout path)?
+        move path
+    }
+}
+
+// Helper for building a minimal valid TrueType font in tests.
+fn t_u16(inout b: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout b, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout b, u8.trunc(v & 0xFFu16))
+}
+
+fn t_i16(inout b: Vec[u8], v: i16) needs Alloc {
+    t_u16(inout b, bitcast.[u16](v))
+}
+
+fn t_u32(inout b: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout b, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout b, u8.trunc(v & 0xFFu32))
+}
+
+fn build_synthetic_ttf() -> Vec[u8] needs Alloc {
+    // 3 glyphs: 0=.notdef(empty), 1='A'(600x700 box), 2='V'(600x700 triangle)
+    // Tables: cmap, glyf, head, hhea, hmtx, kern, loca, maxp (8 tables, sorted by tag)
+    var cmap = Vec.[u8].new()
+    t_u16(inout cmap, 0u16)
+    t_u16(inout cmap, 1u16)
+    t_u16(inout cmap, 3u16)
+    t_u16(inout cmap, 1u16)
+    t_u32(inout cmap, 12u32)
+    // Format 4: 'A'(65)->1, 'V'(86)->2, sentinel 0xFFFF
+    t_u16(inout cmap, 4u16)
+    t_u16(inout cmap, 38u16)
+    t_u16(inout cmap, 0u16)
+    t_u16(inout cmap, 6u16) // segCountX2 = 3*2
+    t_u16(inout cmap, 4u16)
+    t_u16(inout cmap, 1u16)
+    t_u16(inout cmap, 2u16)
+    t_u16(inout cmap, 65u16)
+    t_u16(inout cmap, 86u16)
+    t_u16(inout cmap, 0xFFFFu16)
+    t_u16(inout cmap, 0u16)
+    t_u16(inout cmap, 65u16)
+    t_u16(inout cmap, 86u16)
+    t_u16(inout cmap, 0xFFFFu16)
+    t_i16(inout cmap, -64i16) // 65 - 64 = 1
+    t_i16(inout cmap, -84i16) // 86 - 84 = 2
+    t_i16(inout cmap, 1i16)
+    t_u16(inout cmap, 0u16)
+    t_u16(inout cmap, 0u16)
+    t_u16(inout cmap, 0u16)
+
+    // glyf: glyph 0 empty, glyph 1 rectangle (50,0)-(550,700), glyph 2 triangle (50,700)-(300,0)-(550,700)
+    var glyf_b = Vec.[u8].new()
+    let g1_off = Vec.len(glyf_b)
+    t_i16(inout glyf_b, 1i16)
+    t_i16(inout glyf_b, 50i16)
+    t_i16(inout glyf_b, 0i16)
+    t_i16(inout glyf_b, 550i16)
+    t_i16(inout glyf_b, 700i16)
+    t_u16(inout glyf_b, 3u16)
+    t_u16(inout glyf_b, 0u16)
+    // 4 on-curve points using 16-bit deltas (flags=0x01)
+    for _ in 0usize..4usize {
+        Vec.push(inout glyf_b, 0x01u8)
+    }
+    t_i16(inout glyf_b, 50i16)
+    t_i16(inout glyf_b, 500i16)
+    t_i16(inout glyf_b, 0i16)
+    t_i16(inout glyf_b, -500i16)
+    t_i16(inout glyf_b, 0i16)
+    t_i16(inout glyf_b, 0i16)
+    t_i16(inout glyf_b, 700i16)
+    t_i16(inout glyf_b, 0i16)
+
+    let g2_off = Vec.len(glyf_b)
+    t_i16(inout glyf_b, 1i16)
+    t_i16(inout glyf_b, 50i16)
+    t_i16(inout glyf_b, 0i16)
+    t_i16(inout glyf_b, 550i16)
+    t_i16(inout glyf_b, 700i16)
+    t_u16(inout glyf_b, 2u16)
+    t_u16(inout glyf_b, 0u16)
+    for _ in 0usize..3usize {
+        Vec.push(inout glyf_b, 0x01u8)
+    }
+    t_i16(inout glyf_b, 50i16)
+    t_i16(inout glyf_b, 250i16)
+    t_i16(inout glyf_b, 250i16)
+    t_i16(inout glyf_b, 700i16)
+    t_i16(inout glyf_b, -700i16)
+    t_i16(inout glyf_b, 700i16)
+    let g3_end = Vec.len(glyf_b)
+
+    var head = Vec.[u8].new()
+    Vec.resize(inout head, 54usize, 0u8)
+    head[12usize] = 0x5Fu8
+    head[13usize] = 0x0Fu8
+    head[14usize] = 0x3Cu8
+    head[15usize] = 0xF5u8
+    // unitsPerEm = 1000
+    head[18usize] = 0x03u8
+    head[19usize] = 0xE8u8
+    // indexToLocFormat = 1 (32-bit)
+    head[51usize] = 1u8
+
+    var hhea = Vec.[u8].new()
+    Vec.resize(inout hhea, 36usize, 0u8)
+    // ascender = 800 (0x0320), descender = -200 (0xFF38), lineGap = 0, numberOfHMetrics = 3
+    hhea[4usize] = 0x03u8
+    hhea[5usize] = 0x20u8
+    hhea[6usize] = 0xFFu8
+    hhea[7usize] = 0x38u8
+    hhea[35usize] = 3u8
+
+    var hmtx = Vec.[u8].new()
+    t_u16(inout hmtx, 500u16)
+    t_i16(inout hmtx, 0i16)
+    t_u16(inout hmtx, 600u16)
+    t_i16(inout hmtx, 50i16)
+    t_u16(inout hmtx, 600u16)
+    t_i16(inout hmtx, 50i16)
+
+    var kern = Vec.[u8].new()
+    t_u16(inout kern, 0u16)
+    t_u16(inout kern, 1u16)
+    t_u16(inout kern, 0u16)
+    t_u16(inout kern, 20u16)
+    t_u16(inout kern, 1u16) // format 0 horizontal
+    t_u16(inout kern, 1u16) // nPairs = 1
+    t_u16(inout kern, 6u16)
+    t_u16(inout kern, 0u16)
+    t_u16(inout kern, 0u16)
+    t_u16(inout kern, 1u16) // 'A'
+    t_u16(inout kern, 2u16) // 'V'
+    t_i16(inout kern, -75i16)
+
+    var loca = Vec.[u8].new()
+    t_u32(inout loca, 0u32)
+    t_u32(inout loca, u32.trunc(g1_off))
+    t_u32(inout loca, u32.trunc(g2_off))
+    t_u32(inout loca, u32.trunc(g3_end))
+
+    var maxp = Vec.[u8].new()
+    t_u32(inout maxp, 0x0001_0000u32)
+    t_u16(inout maxp, 3u16)
+
+    let tags: [u32; 8] = [
+        sfnt.TAG_CMAP,
+        sfnt.TAG_GLYF,
+        sfnt.TAG_HEAD,
+        sfnt.TAG_HHEA,
+        sfnt.TAG_HMTX,
+        sfnt.TAG_KERN,
+        sfnt.TAG_LOCA,
+        sfnt.TAG_MAXP,
+    ]
+    let lens: [usize; 8] = [
+        Vec.len(cmap),
+        Vec.len(glyf_b),
+        Vec.len(head),
+        Vec.len(hhea),
+        Vec.len(hmtx),
+        Vec.len(kern),
+        Vec.len(loca),
+        Vec.len(maxp),
+    ]
+
+    var out = Vec.[u8].new()
+    t_u32(inout out, sfnt.SFNT_TRUETYPE)
+    t_u16(inout out, 8u16)
+    t_u16(inout out, 128u16)
+    t_u16(inout out, 3u16)
+    t_u16(inout out, 0u16)
+
+    var cur_off: usize = 12usize + (8usize * 16usize)
+    for i in 0usize..8usize {
+        t_u32(inout out, tags[i])
+        t_u32(inout out, 0u32)
+        t_u32(inout out, u32.trunc(cur_off))
+        t_u32(inout out, u32.trunc(lens[i]))
+        cur_off = cur_off + lens[i]
+    }
+    Vec.extend_from_slice(inout out, Vec.as_slice(cmap))
+    Vec.extend_from_slice(inout out, Vec.as_slice(glyf_b))
+    Vec.extend_from_slice(inout out, Vec.as_slice(head))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hhea))
+    Vec.extend_from_slice(inout out, Vec.as_slice(hmtx))
+    Vec.extend_from_slice(inout out, Vec.as_slice(kern))
+    Vec.extend_from_slice(inout out, Vec.as_slice(loca))
+    Vec.extend_from_slice(inout out, Vec.as_slice(maxp))
+    move out
+}
+
+test "high-level font parsing metrics kerning and outlines" {
+    let bytes = build_synthetic_ttf()
+    let font = Font.from_bytes(Vec.as_slice(bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!Font.is_cff(in font))
+    assert(Font.num_glyphs(in font) == 3u16)
+    let m = Font.metrics(in font)
+    assert((m.units_per_em == 1000u16) and (m.ascender == 800i16) and (m.descender == -200i16))
+
+    let ga = Font.glyph_id(in font, 65u32)
+    let gv = Font.glyph_id(in font, 86u32)
+    assert((ga.id == 1u16) and (gv.id == 2u16))
+    assert(Font.kerning_units(in font, ga, gv) == -75)
+    assert(Font.kerning_f32(in font, ga, gv, 20.0f32) == -1.5f32)
+
+    let hm = Font.h_metrics(in font, ga) catch |_| {
+        assert(false)
+        return
+    }
+    assert((hm.advance_width == 600u16) and (hm.left_side_bearing == 50i16))
+
+    let path = Font.glyph_outline(in font, ga) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!cty.OutlinePath.is_empty(in path))
+    let bb = cty.OutlinePath.bounds(in path)
+    assert((bb.x_min == 50.0f32) and (bb.x_max == 550.0f32))
+    assert((bb.y_min == 0.0f32) and (bb.y_max == 700.0f32))
+}

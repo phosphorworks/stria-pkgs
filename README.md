@@ -3,8 +3,8 @@
 
 # stria-pkgs
 
-This repository provides first-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio, and
-media codecs.
+This repository provides first-party pure-Stria library packages for XML parsing, Linux windowing, graphics, audio,
+media codecs, and OpenType font rendering.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -16,6 +16,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_codecs` | `stria-codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
 | `stria_vulkan` | `stria-vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless rendering. |
 | `stria_audio` | `stria-audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
+| `stria_font` | `stria-font/` | Active | Provides pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parsing, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlases, and text layout. |
 
 ## Build
 
@@ -60,6 +61,7 @@ wayland = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char
 vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-vulkan" }
 audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-audio" }
 codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-codecs" }
+font = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-font" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "stria-xml" }
 ```
 

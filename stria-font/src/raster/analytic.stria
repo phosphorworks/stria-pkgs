@@ -1,0 +1,529 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Exact single-pass analytic anti-aliased scanline coverage rasterizer with reusable scratch buffer.
+
+module raster/analytic
+
+import core/error as ferr
+import core/types as cty
+import outline/font as font_mod
+import raster/flatten as flt
+import std/math as math
+
+// Reusable scratch workspace that avoids per-glyph heap allocations during batch rasterization.
+pub struct RasterScratch {
+    path: cty.OutlinePath,
+    segs: Vec[flt.LineSeg],
+    accum: Vec[f32],
+    pixels: Vec[u8],
+}
+
+impl RasterScratch {
+    pub fn new() -> Self {
+        Self.{
+            path: cty.OutlinePath.new(),
+            segs: Vec.[flt.LineSeg].new(),
+            accum: Vec.[f32].new(),
+            pixels: Vec.[u8].new(),
+        }
+    }
+
+    pub fn with_capacity(seg_cap: usize, pixel_cap: usize) -> Self needs Alloc {
+        Self.{
+            path: cty.OutlinePath.with_capacity(seg_cap),
+            segs: Vec.[flt.LineSeg].with_capacity(seg_cap),
+            accum: Vec.[f32].with_capacity(pixel_cap),
+            pixels: Vec.[u8].with_capacity(pixel_cap),
+        }
+    }
+}
+
+fn ensure_zeroed_accum(inout accum: Vec[f32], needed: usize) needs Alloc {
+    if Vec.len(accum) < needed {
+        Vec.resize(inout accum, needed, 0.0f32)
+    }
+    var s = Vec.as_mut_slice(inout accum)
+    for i in 0usize..needed {
+        s[i] = 0.0f32
+    }
+}
+
+fn flatten_scratch_path(
+    inout scratch: RasterScratch,
+    scale: f32,
+    subpx_x: f32,
+    in limits: ferr.FontLimits,
+) -> flt.PixelBounds needs Alloc fails ferr.FontError {
+    Vec.clear(inout scratch.segs)
+    flt.validate_path_scale(in scratch.path, scale, subpx_x, in limits)?
+    let count = Vec.len(scratch.path.cmds)
+    if (scale == 0.0f32) or (count == 0usize) {
+        return flt.PixelBounds.empty_box()
+    }
+    let max_segs = flt.max_segments_for_limits(in limits)
+    var cur = flt.FlattenCursor.new(scale, subpx_x, 0.25f32, max_segs)
+    for i in 0usize..count {
+        let cmd = scratch.path.cmds[i]
+        flt.FlattenCursor.push_cmd(inout cur, cmd, inout scratch.segs)?
+    }
+    flt.FlattenCursor.finish(inout cur, inout scratch.segs)?
+}
+
+// Single shared signed-area scanline accumulator reading scratch.segs into scratch.accum.
+fn accumulate_scratch_segs(
+    inout scratch: RasterScratch,
+    origin_x: f32,
+    origin_y: f32,
+    width: u32,
+    height: u32,
+) needs Alloc {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let stride = w + 1usize
+    let needed = stride * h
+    ensure_zeroed_accum(inout scratch.accum, needed)
+
+    let wf = f32.from(width)
+    let hf = f32.from(height)
+    let seg_count = Vec.len(scratch.segs)
+
+    for s_idx in 0usize..seg_count {
+        let seg = scratch.segs[s_idx]
+        let x0 = seg.x0 - origin_x
+        let y0 = seg.y0 - origin_y
+        let x1 = seg.x1 - origin_x
+        let y1 = seg.y1 - origin_y
+
+        var sx = x0
+        var sy = y0
+        var ex = x1
+        var ey = y1
+        var dir: f32 = 1.0f32
+        if y1 < y0 {
+            sx = x1
+            sy = y1
+            ex = x0
+            ey = y0
+            dir = -1.0f32
+        }
+
+        let dy_seg = ey - sy
+        if dy_seg <= 1.0e-6f32 {
+            continue
+        }
+        if (ey <= 0.0f32) or (sy >= hf) {
+            continue
+        }
+
+        let inv_dy = (ex - sx) / dy_seg
+        if !math.is_finite_f32(inv_dy) {
+            continue
+        }
+
+        let row_start_f = math.floor_f32(if sy < 0.0f32 { 0.0f32 } else { sy })
+        let row_end_f = math.ceil_f32(if ey > hf { hf } else { ey })
+        var row_start = usize.trunc(if row_start_f < 0.0f32 { 0.0f32 } else { row_start_f })
+        var row_end = usize.trunc(if row_end_f < 0.0f32 { 0.0f32 } else { row_end_f })
+        if row_end > h {
+            row_end = h
+        }
+        if row_start >= row_end {
+            continue
+        }
+
+        for row in row_start..row_end {
+            let yf = f32.from(row)
+            let y_top = if sy > yf { sy } else { yf }
+            let y_bot = if ey < (yf + 1.0f32) { ey } else { yf + 1.0f32 }
+            let h_row = y_bot - y_top
+            if h_row <= 0.0f32 {
+                continue
+            }
+
+            let xa = if y_top == sy { sx } else { sx + ((y_top - sy) * inv_dy) }
+            let xb = if y_bot == ey { ex } else { sx + ((y_bot - sy) * inv_dy) }
+            let xl = if xa < xb { xa } else { xb }
+            let xr = if xa < xb { xb } else { xa }
+            let row_base = row * stride
+
+            if xr <= 0.0f32 {
+                scratch.accum[row_base] = scratch.accum[row_base] + (dir * h_row)
+                continue
+            }
+            if xl >= wf {
+                continue
+            }
+
+            let ix0_i = i32.trunc(math.floor_f32(xl))
+            let ix1_i = i32.trunc(math.floor_f32(xr))
+
+            if ix0_i == ix1_i {
+                if (ix0_i >= 0) and (usize.from(ix0_i) < w) {
+                    let ix = usize.from(ix0_i)
+                    let mid = 0.5f32 * (xl + xr)
+                    let cov = dir * h_row * ((f32.from(ix0_i) + 1.0f32) - mid)
+                    scratch.accum[row_base + ix] = scratch.accum[row_base + ix] + cov
+                    scratch.accum[row_base + ix + 1usize] = scratch.accum[row_base + ix + 1usize] + ((dir * h_row) - cov)
+                }
+                continue
+            }
+
+            // Multi-column crossing: distribute exact trapezoid area across each intersected pixel column.
+            let span_x = xr - xl
+            let inv_span = 1.0f32 / span_x
+
+            if xl < 0.0f32 {
+                let left_h = h_row * ((0.0f32 - xl) * inv_span)
+                scratch.accum[row_base] = scratch.accum[row_base] + (dir * left_h)
+            }
+
+            let c_start_i = if ix0_i < 0 { 0 } else { ix0_i }
+            let c_end_i = if ix1_i >= i32.trunc(w) { i32.trunc(w) - 1 } else { ix1_i }
+            var cx_i = c_start_i
+            loop {
+                if cx_i > c_end_i {
+                    break
+                }
+                let xf = f32.from(cx_i)
+                let seg_l = if xl > xf { xl } else { xf }
+                let seg_r = if xr < (xf + 1.0f32) { xr } else { xf + 1.0f32 }
+                let dx_col = seg_r - seg_l
+                if dx_col > 0.0f32 {
+                    let dh = h_row * (dx_col * inv_span)
+                    let mid = 0.5f32 * (seg_l + seg_r)
+                    let cov = dir * dh * ((xf + 1.0f32) - mid)
+                    let ix = usize.from(cx_i)
+                    scratch.accum[row_base + ix] = scratch.accum[row_base + ix] + cov
+                    scratch.accum[row_base + ix + 1usize] = scratch.accum[row_base + ix + 1usize] + ((dir * dh) - cov)
+                }
+                cx_i = cx_i + 1
+            }
+        }
+    }
+}
+
+fn prefix_sum_to_slice(in accum: Vec[f32], width: u32, height: u32, inout pixels: view mut [u8]) {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let stride = w + 1usize
+    let acc = Vec.as_slice(accum)
+    for row in 0usize..h {
+        let acc_base = row * stride
+        let px_base = row * w
+        var sum: f32 = 0.0f32
+        for x in 0usize..w {
+            sum = sum + acc[acc_base + x]
+            let a = math.abs_f32(sum)
+            let clamped = if a > 1.0f32 { 1.0f32 } else { a }
+            let q = i32.trunc((clamped * 255.0f32) + 0.5f32)
+            pixels[px_base + x] = u8.trunc(if q > 255 { 255 } else if q < 0 { 0 } else { q })
+        }
+    }
+}
+
+fn prefix_sum_into_scratch_pixels(inout scratch: RasterScratch, width: u32, height: u32) {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let stride = w + 1usize
+    for row in 0usize..h {
+        let acc_base = row * stride
+        let px_base = row * w
+        var sum: f32 = 0.0f32
+        for x in 0usize..w {
+            sum = sum + scratch.accum[acc_base + x]
+            let a = math.abs_f32(sum)
+            let clamped = if a > 1.0f32 { 1.0f32 } else { a }
+            let q = i32.trunc((clamped * 255.0f32) + 0.5f32)
+            scratch.pixels[px_base + x] = u8.trunc(if q > 255 { 255 } else if q < 0 { 0 } else { q })
+        }
+    }
+}
+
+fn validate_raster_params(px_size: f32, subpx_x: f32) fails ferr.FontError {
+    if (!math.is_finite_f32(px_size)) or (px_size < 0.0f32) or (!math.is_finite_f32(subpx_x)) {
+        fail ferr.FontError.InvalidDimensions
+    }
+}
+
+// Rasterizes an OutlinePath at scale and subpixel horizontal offset into an R8 coverage bitmap.
+pub fn rasterize_outline(
+    in path: cty.OutlinePath,
+    scale: f32,
+    subpx_x: f32,
+    in limits: ferr.FontLimits,
+    inout scratch: RasterScratch,
+) -> cty.BitmapR8 needs Alloc fails ferr.FontError {
+    validate_raster_params(scale, subpx_x)?
+    let bb = flt.flatten_outline_checked(in path, scale, subpx_x, 0.25f32, in limits, inout scratch.segs)?
+    let rect = match flt.bounds_to_bitmap_rect(in bb, 0.0f32, in limits)? {
+        .Some(r) => r,
+        .None => {
+            return cty.BitmapR8.empty()
+        },
+    }
+    let (x0_i, y0_i, width, height) = rect
+
+    var bmp = cty.BitmapR8.new(width, height, x0_i, -y0_i, in limits)?
+    accumulate_scratch_segs(inout scratch, f32.from(x0_i), f32.from(y0_i), width, height)
+    var px = Vec.as_mut_slice(inout bmp.pixels)
+    prefix_sum_to_slice(in scratch.accum, width, height, inout px)
+    move bmp
+}
+
+// Rasterizes a glyph into a caller-owned pixel buffer (zero heap allocations when buffers have capacity).
+pub fn rasterize_glyph_into(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    subpx_x: f32,
+    inout scratch: RasterScratch,
+    inout out_pixels: Vec[u8],
+) -> cty.GlyphMetrics needs Alloc fails ferr.FontError {
+    validate_raster_params(px_size, subpx_x)?
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let hm = font_mod.Font.h_metrics(in font, gid)?
+    let adv = f32.from(hm.advance_width) * scale
+    let lsb = f32.from(hm.left_side_bearing) * scale
+
+    if px_size == 0.0f32 {
+        Vec.clear(inout out_pixels)
+        return cty.GlyphMetrics.{
+            advance_width: 0.0f32,
+            left_side_bearing: 0.0f32,
+            width: 0u32,
+            height: 0u32,
+            bearing_x: 0,
+            bearing_y: 0,
+        }
+    }
+
+    let lim = font_mod.Font.limits(in font)
+    font_mod.Font.glyph_outline_into(in font, gid, inout scratch.path)?
+    let bb = flatten_scratch_path(inout scratch, scale, subpx_x, in lim)?
+    let rect = match flt.bounds_to_bitmap_rect(in bb, 0.0f32, in lim)? {
+        .Some(r) => r,
+        .None => {
+            Vec.clear(inout out_pixels)
+            return cty.GlyphMetrics.{
+                advance_width: adv,
+                left_side_bearing: lsb,
+                width: 0u32,
+                height: 0u32,
+                bearing_x: 0,
+                bearing_y: 0,
+            }
+        },
+    }
+    let (x0_i, y0_i, width, height) = rect
+
+    let byte_len = ferr.FontLimits.validate_bitmap(in lim, width, height, 1usize)?
+    Vec.resize(inout out_pixels, byte_len, 0u8)
+    accumulate_scratch_segs(inout scratch, f32.from(x0_i), f32.from(y0_i), width, height)
+    var px = Vec.as_mut_slice(inout out_pixels)
+    prefix_sum_to_slice(in scratch.accum, width, height, inout px)
+    cty.GlyphMetrics.{
+        advance_width: adv,
+        left_side_bearing: lsb,
+        width: width,
+        height: height,
+        bearing_x: x0_i,
+        bearing_y: -y0_i,
+    }
+}
+
+// Rasterizes a glyph directly into scratch.pixels so callers holding a single RasterScratch avoid aliasing.
+pub fn rasterize_glyph_to_scratch(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    subpx_x: f32,
+    inout scratch: RasterScratch,
+) -> cty.GlyphMetrics needs Alloc fails ferr.FontError {
+    validate_raster_params(px_size, subpx_x)?
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let hm = font_mod.Font.h_metrics(in font, gid)?
+    let adv = f32.from(hm.advance_width) * scale
+    let lsb = f32.from(hm.left_side_bearing) * scale
+
+    if px_size == 0.0f32 {
+        Vec.clear(inout scratch.pixels)
+        return cty.GlyphMetrics.{
+            advance_width: 0.0f32,
+            left_side_bearing: 0.0f32,
+            width: 0u32,
+            height: 0u32,
+            bearing_x: 0,
+            bearing_y: 0,
+        }
+    }
+
+    let lim = font_mod.Font.limits(in font)
+    font_mod.Font.glyph_outline_into(in font, gid, inout scratch.path)?
+    let bb = flatten_scratch_path(inout scratch, scale, subpx_x, in lim)?
+    let rect = match flt.bounds_to_bitmap_rect(in bb, 0.0f32, in lim)? {
+        .Some(r) => r,
+        .None => {
+            Vec.clear(inout scratch.pixels)
+            return cty.GlyphMetrics.{
+                advance_width: adv,
+                left_side_bearing: lsb,
+                width: 0u32,
+                height: 0u32,
+                bearing_x: 0,
+                bearing_y: 0,
+            }
+        },
+    }
+    let (x0_i, y0_i, width, height) = rect
+
+    let byte_len = ferr.FontLimits.validate_bitmap(in lim, width, height, 1usize)?
+    Vec.resize(inout scratch.pixels, byte_len, 0u8)
+    accumulate_scratch_segs(inout scratch, f32.from(x0_i), f32.from(y0_i), width, height)
+    prefix_sum_into_scratch_pixels(inout scratch, width, height)
+    cty.GlyphMetrics.{
+        advance_width: adv,
+        left_side_bearing: lsb,
+        width: width,
+        height: height,
+        bearing_x: x0_i,
+        bearing_y: -y0_i,
+    }
+}
+
+// Rasterizes a glyph at px_size with optional subpixel horizontal offset into an owned BitmapR8.
+pub fn rasterize_glyph(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    subpx_x: f32,
+    inout scratch: RasterScratch,
+) -> (cty.GlyphMetrics, cty.BitmapR8) needs Alloc fails ferr.FontError {
+    var pixels = Vec.[u8].new()
+    let m = rasterize_glyph_into(in font, gid, px_size, subpx_x, inout scratch, inout pixels)?
+    let bmp = cty.BitmapR8.{
+        width: m.width,
+        height: m.height,
+        bearing_x: m.bearing_x,
+        bearing_y: m.bearing_y,
+        pixels: move pixels,
+    }
+    (m, move bmp)
+}
+
+test "analytic coverage square hole and subpixel anti-aliasing" {
+    // Outer 10x10 square [0,10]x[0,10] with inner 4x4 hole [3,7]x[3,7] (opposite winding).
+    var p = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout p, 0.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout p, 10.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout p, 10.0f32, 10.0f32)
+    cty.OutlinePath.line_to(inout p, 0.0f32, 10.0f32)
+    cty.OutlinePath.close(inout p)
+
+    // Counter-wound hole
+    cty.OutlinePath.move_to(inout p, 3.0f32, 3.0f32)
+    cty.OutlinePath.line_to(inout p, 3.0f32, 7.0f32)
+    cty.OutlinePath.line_to(inout p, 7.0f32, 7.0f32)
+    cty.OutlinePath.line_to(inout p, 7.0f32, 3.0f32)
+    cty.OutlinePath.close(inout p)
+
+    var scratch = RasterScratch.new()
+    let lim = ferr.FontLimits.default_limits()
+    let bmp = rasterize_outline(in p, 1.0f32, 0.0f32, in lim, inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert((bmp.width == 10u32) and (bmp.height == 10u32))
+    let solid = cty.BitmapR8.get_pixel(in bmp, 1u32, 1u32) catch |_| 0u8
+    assert(solid == 255u8)
+    let hole = cty.BitmapR8.get_pixel(in bmp, 5u32, 5u32) catch |_| 255u8
+    assert(hole == 0u8)
+
+    // Subpixel shift by +0.5px should produce half-coverage (~128) on left and right edges.
+    let shifted = rasterize_outline(in p, 1.0f32, 0.5f32, in lim, inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert(shifted.width == 11u32)
+    let left_edge = cty.BitmapR8.get_pixel(in shifted, 0u32, 1u32) catch |_| 0u8
+    let right_edge = cty.BitmapR8.get_pixel(in shifted, 10u32, 1u32) catch |_| 0u8
+    assert((left_edge >= 126u8) and (left_edge <= 129u8))
+    assert((right_edge >= 126u8) and (right_edge <= 129u8))
+}
+
+test "analytic nearly horizontal segment does not poison scanlines" {
+    // Box with top/bottom edges split by a subnormal Y offset (1.0e-40) near y = 0.0.
+    var p = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout p, 0.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout p, 5.0f32, 1.0e-40f32)
+    cty.OutlinePath.line_to(inout p, 10.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout p, 10.0f32, 10.0f32)
+    cty.OutlinePath.line_to(inout p, 5.0f32, 10.0f32)
+    cty.OutlinePath.line_to(inout p, 0.0f32, 10.0f32)
+    cty.OutlinePath.close(inout p)
+
+    var scratch = RasterScratch.new()
+    let lim = ferr.FontLimits.default_limits()
+    let bmp = rasterize_outline(in p, 1.0f32, 0.0f32, in lim, inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert((bmp.width == 10u32) and (bmp.height == 10u32))
+    for y in 1u32..9u32 {
+        for x in 1u32..9u32 {
+            let v = cty.BitmapR8.get_pixel(in bmp, x, y) catch |_| 0u8
+            assert(v == 255u8)
+        }
+    }
+}
+
+test "analytic non-finite parameters huge scale and pre-flatten limit check" {
+    var p = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout p, 0.0f32, 0.0f32)
+    cty.OutlinePath.quad_to(inout p, 50.0f32, 100.0f32, 100.0f32, 0.0f32)
+    cty.OutlinePath.close(inout p)
+
+    var scratch = RasterScratch.new()
+    let lim = ferr.FontLimits.default_limits()
+
+    var hit_nan = false
+    let _ = rasterize_outline(in p, math.nan_f32(), 0.0f32, in lim, inout scratch) catch |e| {
+        hit_nan = ferr.FontError.eq(in e, in ferr.FontError.InvalidDimensions)
+        cty.BitmapR8.empty()
+    }
+    assert(hit_nan)
+
+    var hit_neg = false
+    let _ = rasterize_outline(in p, -10.0f32, 0.0f32, in lim, inout scratch) catch |e| {
+        hit_neg = ferr.FontError.eq(in e, in ferr.FontError.InvalidDimensions)
+        cty.BitmapR8.empty()
+    }
+    assert(hit_neg)
+
+    var hit_subpx_inf = false
+    let _ = rasterize_outline(in p, 1.0f32, math.infinity_f32(), in lim, inout scratch) catch |e| {
+        hit_subpx_inf = ferr.FontError.eq(in e, in ferr.FontError.InvalidDimensions)
+        cty.BitmapR8.empty()
+    }
+    assert(hit_subpx_inf)
+
+    // Pre-flatten scaled bbox limit check rejects 100000x scale immediately with LimitExceeded.
+    var hit_huge = false
+    let _ = rasterize_outline(in p, 100000.0f32, 0.0f32, in lim, inout scratch) catch |e| {
+        hit_huge = ferr.FontError.eq(in e, in ferr.FontError.LimitExceeded)
+        cty.BitmapR8.empty()
+    }
+    assert(hit_huge)
+
+    // Path with NaN coordinate fails cleanly with InvalidOutline.
+    var bad_p = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout bad_p, 0.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout bad_p, math.nan_f32(), 10.0f32)
+    cty.OutlinePath.close(inout bad_p)
+    var hit_bad_p = false
+    let _ = rasterize_outline(in bad_p, 1.0f32, 0.0f32, in lim, inout scratch) catch |e| {
+        hit_bad_p = ferr.FontError.eq(in e, in ferr.FontError.InvalidOutline)
+        cty.BitmapR8.empty()
+    }
+    assert(hit_bad_p)
+}

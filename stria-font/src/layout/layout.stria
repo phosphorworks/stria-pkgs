@@ -1,0 +1,571 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Multi-line UTF-8 text layout, kerning, word wrapping, alignment, measurement, and caret hit-testing.
+
+module layout/layout
+
+import core/types as cty
+import outline/font as font_mod
+import std/math as math
+import std/text/utf8 as utf8
+
+const REPLACEMENT_CP: u32 = 0xFFFDu32
+
+@flat
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+@flat
+pub struct LayoutOptions {
+    px_size: f32,
+    max_width: f32,
+    line_height_scale: f32,
+    align: TextAlign,
+    tab_spaces: u32,
+    enable_kerning: bool,
+}
+
+impl LayoutOptions {
+    pub fn default_options(px_size: f32) -> Self {
+        Self.{
+            px_size: px_size,
+            max_width: 0.0f32,
+            line_height_scale: 1.0f32,
+            align: TextAlign.Left,
+            tab_spaces: 4u32,
+            enable_kerning: true,
+        }
+    }
+
+    pub fn wrapped(px_size: f32, max_width: f32, align: TextAlign) -> Self {
+        Self.{
+            px_size: px_size,
+            max_width: max_width,
+            line_height_scale: 1.0f32,
+            align: align,
+            tab_spaces: 4u32,
+            enable_kerning: true,
+        }
+    }
+}
+
+@flat
+pub struct PositionedGlyph {
+    glyph_id: cty.GlyphId,
+    codepoint: u32,
+    x: f32,
+    y: f32,
+    advance: f32,
+    line_index: u32,
+    char_byte_offset: usize,
+}
+
+@flat
+pub struct LineMetrics {
+    line_index: u32,
+    baseline_y: f32,
+    line_height: f32,
+    width: f32,
+    glyph_start: usize,
+    glyph_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+pub struct TextLayout {
+    glyphs: Vec[PositionedGlyph],
+    lines: Vec[LineMetrics],
+    width: f32,
+    height: f32,
+    line_height: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+@flat
+struct DecodedChar {
+    cp: u32,
+    byte_offset: usize,
+    byte_len: usize,
+}
+
+fn decode_utf8_chars(text: Str) -> Vec[DecodedChar] needs Alloc {
+    let n = Slice.len(text)
+    var out = Vec.[DecodedChar].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(text, pos)
+        if dec.ok {
+            // Collapse CRLF ("\r\n") into a single newline token.
+            if (dec.codepoint == 13u32) and ((pos + 1usize) < n) and (text[pos + 1usize] == 10u8) {
+                Vec.push(inout out, DecodedChar.{ cp: 10u32, byte_offset: pos, byte_len: 2usize })
+                pos = pos + 2usize
+            } else {
+                Vec.push(inout out, DecodedChar.{ cp: dec.codepoint, byte_offset: pos, byte_len: dec.len })
+                pos = pos + dec.len
+            }
+        } else {
+            Vec.push(inout out, DecodedChar.{ cp: REPLACEMENT_CP, byte_offset: pos, byte_len: 1usize })
+            pos = pos + 1usize
+        }
+    }
+    move out
+}
+
+fn glyph_advance_px(in font: font_mod.Font, gid: cty.GlyphId, scale: f32) -> f32 {
+    let hm = font_mod.Font.h_metrics(in font, gid) catch |_| {
+        cty.HMetrics.{ advance_width: 0u16, left_side_bearing: 0i16 }
+    }
+    f32.from(hm.advance_width) * scale
+}
+
+fn is_space_cp(cp: u32) -> bool {
+    (cp == 32u32) or (cp == 9u32)
+}
+
+// Re-lays out a wrapped word fragment at the start of a new line (starting at x = 0).
+fn reflow_line_tail(
+    in font: font_mod.Font,
+    scale: f32,
+    enable_kerning: bool,
+    new_line_idx: u32,
+    new_baseline_y: f32,
+    start_glyph: usize,
+    inout glyphs: Vec[PositionedGlyph],
+) -> (f32, Option[cty.GlyphId]) {
+    let count = Vec.len(glyphs)
+    var pen_x: f32 = 0.0f32
+    var prev_gid = Option.[cty.GlyphId].None
+    for i in start_glyph..count {
+        let gid = glyphs[i].glyph_id
+        if enable_kerning {
+            match prev_gid {
+                .Some(pg) => {
+                    let k = font_mod.Font.kerning_units(in font, pg, gid)
+                    pen_x = pen_x + (f32.from(k) * scale)
+                },
+                .None => {},
+            }
+        }
+        glyphs[i].x = pen_x
+        glyphs[i].y = new_baseline_y
+        glyphs[i].line_index = new_line_idx
+        pen_x = pen_x + glyphs[i].advance
+        prev_gid = Option.[cty.GlyphId].Some(gid)
+    }
+    (pen_x, prev_gid)
+}
+
+// Shapes and lays out UTF-8 text with kerning, tab stops, word wrapping, and alignment.
+pub fn layout_text(in font: font_mod.Font, text: Str, in opts: LayoutOptions) -> TextLayout needs Alloc {
+    if (!math.is_finite_f32(opts.px_size)) or (opts.px_size <= 0.0f32) {
+        return TextLayout.{
+            glyphs: Vec.[PositionedGlyph].new(),
+            lines: Vec.[LineMetrics].new(),
+            width: 0.0f32,
+            height: 0.0f32,
+            line_height: 0.0f32,
+            ascent: 0.0f32,
+            descent: 0.0f32,
+        }
+    }
+    let max_width = if math.is_finite_f32(opts.max_width) and (opts.max_width > 0.0f32) {
+        opts.max_width
+    } else {
+        0.0f32
+    }
+    let lh_scale = if math.is_finite_f32(opts.line_height_scale) and (opts.line_height_scale > 0.0f32) {
+        opts.line_height_scale
+    } else {
+        1.0f32
+    }
+
+    let fm = font_mod.Font.metrics(in font)
+    let scale = font_mod.Font.scale_for_px(in font, opts.px_size)
+    let ascent = f32.from(fm.ascender) * scale
+    let descent = f32.from(fm.descender) * scale
+    let raw_lh = f32.from(cty.FontMetrics.line_height_units(in fm)) * scale
+    let line_height = (if raw_lh > 0.0f32 { raw_lh } else { opts.px_size }) * lh_scale
+
+    let space_gid = font_mod.Font.glyph_id(in font, 32u32)
+    let space_adv_raw = glyph_advance_px(in font, space_gid, scale)
+    let space_adv = if space_adv_raw > 0.0f32 { space_adv_raw } else { opts.px_size * 0.5f32 }
+    let tab_spaces = if opts.tab_spaces > 0u32 { opts.tab_spaces } else { 4u32 }
+    let tab_width_raw = space_adv * f32.from(tab_spaces)
+    let tab_width = if math.is_finite_f32(tab_width_raw) and (tab_width_raw > 0.0f32) {
+        tab_width_raw
+    } else {
+        opts.px_size
+    }
+
+    let chars = decode_utf8_chars(text)
+    let char_count = Vec.len(chars)
+
+    var glyphs = Vec.[PositionedGlyph].with_capacity(char_count)
+    var lines = Vec.[LineMetrics].new()
+
+    var line_idx: u32 = 0u32
+    var baseline_y = ascent
+    var pen_x: f32 = 0.0f32
+    var prev_gid = Option.[cty.GlyphId].None
+    var line_glyph_start: usize = 0usize
+    var line_byte_start: usize = 0usize
+    // Index of the glyph immediately following the last breakable whitespace on the current line.
+    var has_break = false
+    var prev_was_ws = false
+    var break_glyph_idx: usize = 0usize
+    var break_width_before_ws: f32 = 0.0f32
+    var break_byte_end: usize = 0usize
+
+    for i in 0usize..char_count {
+        let ch = chars[i]
+        if ch.cp == 10u32 {
+            // Explicit newline.
+            Vec.push(
+                inout lines,
+                LineMetrics.{
+                    line_index: line_idx,
+                    baseline_y: baseline_y,
+                    line_height: line_height,
+                    width: pen_x,
+                    glyph_start: line_glyph_start,
+                    glyph_end: Vec.len(glyphs),
+                    byte_start: line_byte_start,
+                    byte_end: ch.byte_offset,
+                },
+            )
+            line_idx = line_idx + 1u32
+            baseline_y = baseline_y + line_height
+            pen_x = 0.0f32
+            prev_gid = Option.[cty.GlyphId].None
+            line_glyph_start = Vec.len(glyphs)
+            line_byte_start = ch.byte_offset + ch.byte_len
+            has_break = false
+            prev_was_ws = false
+            continue
+        }
+
+        if ch.cp == 9u32 {
+            // Tab stop.
+            let width_before = pen_x
+            let next_stop = if tab_width > 0.0f32 {
+                (math.floor_f32(pen_x / tab_width) + 1.0f32) * tab_width
+            } else {
+                pen_x
+            }
+            let adv = next_stop - pen_x
+            Vec.push(
+                inout glyphs,
+                PositionedGlyph.{
+                    glyph_id: space_gid,
+                    codepoint: 9u32,
+                    x: pen_x,
+                    y: baseline_y,
+                    advance: adv,
+                    line_index: line_idx,
+                    char_byte_offset: ch.byte_offset,
+                },
+            )
+            pen_x = next_stop
+            prev_gid = Option.[cty.GlyphId].None
+            if !prev_was_ws {
+                break_width_before_ws = width_before
+            }
+            has_break = true
+            prev_was_ws = true
+            break_glyph_idx = Vec.len(glyphs)
+            break_byte_end = ch.byte_offset + ch.byte_len
+            continue
+        }
+
+        let gid = font_mod.Font.glyph_id(in font, ch.cp)
+        var kern_px: f32 = 0.0f32
+        if opts.enable_kerning {
+            match prev_gid {
+                .Some(pg) => {
+                    let k = font_mod.Font.kerning_units(in font, pg, gid)
+                    kern_px = f32.from(k) * scale
+                },
+                .None => {},
+            }
+        }
+        let adv = glyph_advance_px(in font, gid, scale)
+        let is_ws = is_space_cp(ch.cp)
+
+        // Check word-boundary line wrap on non-whitespace glyphs when max_width > 0.
+        if (max_width > 0.0f32) and (!is_ws) and ((pen_x + kern_px + adv) > max_width) and (Vec.len(glyphs) > line_glyph_start) {
+            if has_break and (break_glyph_idx > line_glyph_start) {
+                // Commit line ending at the last whitespace break.
+                let line_end_g = break_glyph_idx
+                let new_line_byte_start = if line_end_g < Vec.len(glyphs) {
+                    glyphs[line_end_g].char_byte_offset
+                } else {
+                    ch.byte_offset
+                }
+                Vec.push(
+                    inout lines,
+                    LineMetrics.{
+                        line_index: line_idx,
+                        baseline_y: baseline_y,
+                        line_height: line_height,
+                        width: break_width_before_ws,
+                        glyph_start: line_glyph_start,
+                        glyph_end: line_end_g,
+                        byte_start: line_byte_start,
+                        byte_end: break_byte_end,
+                    },
+                )
+                line_idx = line_idx + 1u32
+                baseline_y = baseline_y + line_height
+                line_glyph_start = line_end_g
+                line_byte_start = new_line_byte_start
+                has_break = false
+                prev_was_ws = false
+                let (new_x, new_prev) = reflow_line_tail(
+                    in font,
+                    scale,
+                    opts.enable_kerning,
+                    line_idx,
+                    baseline_y,
+                    line_glyph_start,
+                    inout glyphs,
+                )
+                pen_x = new_x
+                prev_gid = new_prev
+                kern_px = 0.0f32
+                if opts.enable_kerning {
+                    match prev_gid {
+                        .Some(pg) => {
+                            let k = font_mod.Font.kerning_units(in font, pg, gid)
+                            kern_px = f32.from(k) * scale
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            // If the reflowed word itself still overflows max_width, break before the current glyph.
+            if ((pen_x + kern_px + adv) > max_width) and (Vec.len(glyphs) > line_glyph_start) {
+                Vec.push(
+                    inout lines,
+                    LineMetrics.{
+                        line_index: line_idx,
+                        baseline_y: baseline_y,
+                        line_height: line_height,
+                        width: pen_x,
+                        glyph_start: line_glyph_start,
+                        glyph_end: Vec.len(glyphs),
+                        byte_start: line_byte_start,
+                        byte_end: ch.byte_offset,
+                    },
+                )
+                line_idx = line_idx + 1u32
+                baseline_y = baseline_y + line_height
+                pen_x = 0.0f32
+                prev_gid = Option.[cty.GlyphId].None
+                line_glyph_start = Vec.len(glyphs)
+                line_byte_start = ch.byte_offset
+                has_break = false
+                prev_was_ws = false
+                kern_px = 0.0f32
+            }
+        }
+
+        let width_before = pen_x
+        pen_x = pen_x + kern_px
+        Vec.push(
+            inout glyphs,
+            PositionedGlyph.{
+                glyph_id: gid,
+                codepoint: ch.cp,
+                x: pen_x,
+                y: baseline_y,
+                advance: adv,
+                line_index: line_idx,
+                char_byte_offset: ch.byte_offset,
+            },
+        )
+        pen_x = pen_x + adv
+        prev_gid = Option.[cty.GlyphId].Some(gid)
+
+        if is_ws {
+            if !prev_was_ws {
+                break_width_before_ws = width_before
+            }
+            has_break = true
+            prev_was_ws = true
+            break_glyph_idx = Vec.len(glyphs)
+            break_byte_end = ch.byte_offset + ch.byte_len
+        } else {
+            prev_was_ws = false
+        }
+    }
+
+    // Commit final line.
+    Vec.push(
+        inout lines,
+        LineMetrics.{
+            line_index: line_idx,
+            baseline_y: baseline_y,
+            line_height: line_height,
+            width: pen_x,
+            glyph_start: line_glyph_start,
+            glyph_end: Vec.len(glyphs),
+            byte_start: line_byte_start,
+            byte_end: Slice.len(text),
+        },
+    )
+
+    var max_line_w: f32 = 0.0f32
+    for li in 0usize..Vec.len(lines) {
+        if lines[li].width > max_line_w {
+            max_line_w = lines[li].width
+        }
+    }
+
+    // Apply horizontal alignment offset per line.
+    let align_box = if max_width > 0.0f32 { max_width } else { max_line_w }
+    match opts.align {
+        .Left => {},
+        .Center => {
+            for li in 0usize..Vec.len(lines) {
+                let shift = (align_box - lines[li].width) * 0.5f32
+                if shift > 0.0f32 {
+                    for g in lines[li].glyph_start..lines[li].glyph_end {
+                        glyphs[g].x = glyphs[g].x + shift
+                    }
+                }
+            }
+        },
+        .Right => {
+            for li in 0usize..Vec.len(lines) {
+                let shift = align_box - lines[li].width
+                if shift > 0.0f32 {
+                    for g in lines[li].glyph_start..lines[li].glyph_end {
+                        glyphs[g].x = glyphs[g].x + shift
+                    }
+                }
+            }
+        },
+    }
+
+    let total_height = f32.from(Vec.len(lines)) * line_height
+    TextLayout.{
+        glyphs: move glyphs,
+        lines: move lines,
+        width: max_line_w,
+        height: total_height,
+        line_height: line_height,
+        ascent: ascent,
+        descent: descent,
+    }
+}
+
+// Measures the bounding width and height of text under opts.
+pub fn measure_text(in font: font_mod.Font, text: Str, in opts: LayoutOptions) -> (f32, f32) needs Alloc {
+    let layout = layout_text(in font, text, in opts)
+    (layout.width, layout.height)
+}
+
+impl TextLayout {
+    // Returns the closest character byte offset for a pointer hit at (x, y).
+    pub fn hit_test(in self: Self, x: f32, y: f32) -> usize {
+        let line_count = Vec.len(self.lines)
+        if line_count == 0usize {
+            return 0usize
+        }
+        var target_line: usize = 0usize
+        if math.is_nan_f32(y) or (y <= 0.0f32) {
+            target_line = 0usize
+        } else if self.line_height > 0.0f32 {
+            let row_f = math.floor_f32(y / self.line_height)
+            if (!math.is_finite_f32(row_f)) or (row_f >= f32.from(line_count)) {
+                target_line = line_count - 1usize
+            } else if row_f <= 0.0f32 {
+                target_line = 0usize
+            } else {
+                target_line = usize.trunc(row_f)
+            }
+        }
+
+        let line = self.lines[target_line]
+        if (line.glyph_start >= line.glyph_end) or math.is_nan_f32(x) {
+            return line.byte_start
+        }
+        if !math.is_finite_f32(x) {
+            return if x < 0.0f32 { line.byte_start } else { line.byte_end }
+        }
+        for i in line.glyph_start..line.glyph_end {
+            let g = self.glyphs[i]
+            let mid = g.x + (g.advance * 0.5f32)
+            if x < mid {
+                return g.char_byte_offset
+            }
+        }
+        line.byte_end
+    }
+
+    // Returns (caret_x, baseline_y) for the given byte offset into the source text.
+    pub fn caret_position(in self: Self, byte_offset: usize) -> (f32, f32) {
+        let line_count = Vec.len(self.lines)
+        if line_count == 0usize {
+            return (0.0f32, self.ascent)
+        }
+        for li in 0usize..line_count {
+            let line = self.lines[li]
+            let has_next = (li + 1usize) < line_count
+            let next_start = if has_next { self.lines[li + 1usize].byte_start } else { line.byte_end }
+            // On a soft-wrap boundary (line.byte_end == next.byte_start), place byte_offset on the next line's start.
+            let end_exclusive = has_next and (line.byte_end == next_start)
+            let on_this_line = if end_exclusive {
+                (byte_offset >= line.byte_start) and (byte_offset < line.byte_end)
+            } else {
+                (byte_offset >= line.byte_start) and (byte_offset <= line.byte_end)
+            }
+            if on_this_line {
+                for i in line.glyph_start..line.glyph_end {
+                    let g = self.glyphs[i]
+                    if g.char_byte_offset >= byte_offset {
+                        return (g.x, line.baseline_y)
+                    }
+                }
+                if line.glyph_start < line.glyph_end {
+                    let last = self.glyphs[line.glyph_end - 1usize]
+                    return (last.x + last.advance, line.baseline_y)
+                }
+                return (0.0f32, line.baseline_y)
+            }
+            // Snap offsets inside an explicit newline/CRLF separator gap to the end of line li.
+            if has_next and (byte_offset > line.byte_end) and (byte_offset < next_start) {
+                if line.glyph_start < line.glyph_end {
+                    let last = self.glyphs[line.glyph_end - 1usize]
+                    return (last.x + last.advance, line.baseline_y)
+                }
+                return (0.0f32, line.baseline_y)
+            }
+        }
+        let last_line = self.lines[line_count - 1usize]
+        if last_line.glyph_start < last_line.glyph_end {
+            let last = self.glyphs[last_line.glyph_end - 1usize]
+            return (last.x + last.advance, last_line.baseline_y)
+        }
+        (0.0f32, last_line.baseline_y)
+    }
+}
+
+test "utf8 decoder invalid byte replacement and crlf normalization" {
+    // Valid "A\r\n" + invalid byte 0xFF + "B"
+    let raw: [u8; 5] = [65u8, 13u8, 10u8, 0xFFu8, 66u8]
+    let chars = decode_utf8_chars(Slice.as_view(raw))
+    assert(Vec.len(chars) == 4usize)
+    assert(chars[0usize].cp == 65u32)
+    assert((chars[1usize].cp == 10u32) and (chars[1usize].byte_len == 2usize))
+    assert(chars[2usize].cp == REPLACEMENT_CP)
+    assert(chars[3usize].cp == 66u32)
+}

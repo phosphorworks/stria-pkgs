@@ -8,7 +8,11 @@ module net/transport
 import net/discovery as disc
 import std/encoding/bin as bin
 import std/net/unix as unix
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+@target(os = .Linux)
 import std/os/linux as linux
+import std/os/posix as posix
 import wire/codec as wc
 import wire/types as wt
 
@@ -45,6 +49,12 @@ struct RecvBuf {
     bytes: [u8; 16384],
 }
 
+@target(os = .FreeBSD)
+@flat
+struct RandSeedBuf {
+    bytes: [u8; 8],
+}
+
 fn close_fd_range(inout fds: Vec[i32], start: usize) {
     loop {
         if Vec.len(fds) <= start {
@@ -53,7 +63,7 @@ fn close_fd_range(inout fds: Vec[i32], start: usize) {
         match Vec.pop(inout fds) {
             .Some(fd) => {
                 if fd >= 0 {
-                    let _ = linux.close(fd)
+                    let _ = posix.close_fd(fd)
                 }
             }
             .None => {
@@ -63,22 +73,358 @@ fn close_fd_range(inout fds: Vec[i32], start: usize) {
     }
 }
 
+fn os_is_eintr(code: i32) -> bool {
+    match target.os {
+        .Linux => code == linux.EINTR,
+        .FreeBSD => code == freebsd.EINTR,
+        _ => false,
+    }
+}
+
+fn os_is_wouldblock(code: i32) -> bool {
+    match target.os {
+        .Linux => (code == linux.EAGAIN) or (code == linux.EWOULDBLOCK),
+        .FreeBSD => (code == freebsd.EAGAIN) or (code == freebsd.EWOULDBLOCK),
+        _ => false,
+    }
+}
+
+fn os_is_econnreset(code: i32) -> bool {
+    match target.os {
+        .Linux => code == linux.ECONNRESET,
+        .FreeBSD => code == freebsd.ECONNRESET,
+        _ => false,
+    }
+}
+
+fn dup_fd_cloexec(src_fd: i32) -> i32 {
+    match target.os {
+        .Linux => linux.fcntl_dupfd_cloexec(src_fd, 0),
+        .FreeBSD => freebsd.fcntl_dupfd_cloexec(src_fd, 0),
+        _ => -45,
+    }
+}
+
+fn os_ensure_cloexec(fd: i32) -> i32 {
+    match target.os {
+        .Linux => {
+            let cur = linux.fcntl_getfd(fd)
+            if cur < 0 {
+                return cur
+            }
+            if (cur & linux.FD_CLOEXEC) == 0 {
+                let set_rc = linux.fcntl_setfd(fd, cur | linux.FD_CLOEXEC)
+                if set_rc < 0 {
+                    return set_rc
+                }
+            }
+            0
+        }
+        .FreeBSD => {
+            let cur = freebsd.fcntl_getfd(fd)
+            if cur < 0 {
+                return cur
+            }
+            if (cur & freebsd.FD_CLOEXEC) == 0 {
+                let set_rc = freebsd.fcntl_setfd(fd, cur | freebsd.FD_CLOEXEC)
+                if set_rc < 0 {
+                    return set_rc
+                }
+            }
+            0
+        }
+        _ => -45,
+    }
+}
+
+fn os_poll_out(fd: i32) -> (i32, bool) {
+    match target.os {
+        .Linux => {
+            let (rc, revents) = linux.poll1(fd, linux.POLLOUT, -1)
+            (rc, ((revents & linux.POLLERR) != 0) or ((revents & linux.POLLHUP) != 0))
+        }
+        .FreeBSD => {
+            let (rc, revents) = freebsd.poll1(fd, freebsd.POLLOUT, -1)
+            (rc, ((revents & freebsd.POLLERR) != 0) or ((revents & freebsd.POLLHUP) != 0))
+        }
+        _ => (-45, false),
+    }
+}
+
+fn os_poll_in(fd: i32, timeout_ms: i32) -> (i32, bool) {
+    match target.os {
+        .Linux => {
+            let (rc, revents) = linux.poll1(fd, linux.POLLIN, timeout_ms)
+            let closed = ((revents & linux.POLLIN) == 0) and
+                (((revents & linux.POLLHUP) != 0) or ((revents & linux.POLLERR) != 0))
+            (rc, closed)
+        }
+        .FreeBSD => {
+            let (rc, revents) = freebsd.poll1(fd, freebsd.POLLIN, timeout_ms)
+            let closed = ((revents & freebsd.POLLIN) == 0) and
+                (((revents & freebsd.POLLHUP) != 0) or ((revents & freebsd.POLLERR) != 0))
+            (rc, closed)
+        }
+        _ => (-45, false),
+    }
+}
+
+fn os_encode_scm_rights(
+    inout cbuf: ScmBuf,
+    fds: view [i32],
+    start: usize,
+    count: usize,
+) -> usize fails TransportError {
+    if count == 0usize {
+        return 0usize
+    }
+    let data_bytes = count * 4usize
+    match target.os {
+        .Linux => {
+            let clen = linux.cmsg_len(data_bytes)
+            let cspace = linux.cmsg_space(data_bytes)
+            if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CTRL_BUF_SIZE) {
+                fail TransportError.TooManyFds
+            }
+            var cm = Slice.as_mut(inout cbuf.bytes)
+            bin.write_u64_le(inout cm, 0usize, u64.from(clen))
+            bin.write_i32_le(inout cm, 8usize, linux.SOL_SOCKET)
+            bin.write_i32_le(inout cm, 12usize, linux.SCM_RIGHTS)
+            for i in 0usize..count {
+                bin.write_i32_le(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), fds[start + i])
+            }
+            cspace
+        }
+        .FreeBSD => {
+            let clen = freebsd.cmsg_len(data_bytes)
+            let cspace = freebsd.cmsg_space(data_bytes)
+            let data_off = freebsd.cmsg_align(freebsd.CMSGHDR_SIZE)
+            if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CTRL_BUF_SIZE) {
+                fail TransportError.TooManyFds
+            }
+            var cm = Slice.as_mut(inout cbuf.bytes)
+            bin.write_u32_le(inout cm, 0usize, u32.trunc(clen))
+            bin.write_i32_le(inout cm, 4usize, freebsd.SOL_SOCKET)
+            bin.write_i32_le(inout cm, 8usize, freebsd.SCM_RIGHTS)
+            for i in 0usize..count {
+                bin.write_i32_le(inout cm, data_off + (i * 4usize), fds[start + i])
+            }
+            cspace
+        }
+        _ => fail TransportError.IoError(45),
+    }
+}
+
+fn os_sendmsg(fd: i32, payload: view [u8], ctrl: view [u8]) -> i64 {
+    match target.os {
+        .Linux => linux.sendmsg(fd, payload, ctrl, linux.MSG_NOSIGNAL),
+        .FreeBSD => freebsd.sendmsg(fd, payload, ctrl, freebsd.MSG_NOSIGNAL),
+        _ => -45i64,
+    }
+}
+
+fn os_recvmsg_and_decode_fds(
+    fd: i32,
+    inout payload_mut: view mut [u8],
+    inout in_fds: Vec[i32],
+) -> i64 needs Alloc fails TransportError {
+    var cbuf = ScmBuf.{ ..zeroed }
+    var ctrl_mut = Slice.as_mut(inout cbuf.bytes)
+    let fd_start = Vec.len(in_fds)
+    match target.os {
+        .Linux => {
+            let (nr, ctrl_len, msg_flags) = linux.recvmsg(fd, inout payload_mut, inout ctrl_mut, linux.MSG_CMSG_CLOEXEC)
+            if nr <= 0i64 {
+                return nr
+            }
+            let cv = Slice.as_view(cbuf.bytes)
+            var malformed = ctrl_len > SCM_CTRL_BUF_SIZE
+            let scan_len = if ctrl_len > SCM_CTRL_BUF_SIZE { SCM_CTRL_BUF_SIZE } else { ctrl_len }
+            var off: usize = 0usize
+            loop {
+                if (off + linux.CMSGHDR_SIZE) > scan_len {
+                    break
+                }
+                let clen = usize.trunc(bin.read_u64_le(cv, off))
+                let clevel = bin.read_i32_le(cv, off + 8usize)
+                let ctype = bin.read_i32_le(cv, off + 12usize)
+                if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
+                    malformed = true
+                    break
+                }
+                if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
+                    let data_len = clen - linux.CMSGHDR_SIZE
+                    if (data_len % 4usize) != 0usize {
+                        malformed = true
+                    }
+                    let count = data_len / 4usize
+                    for i in 0usize..count {
+                        let rfd = bin.read_i32_le(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
+                        Vec.push(inout in_fds, rfd)
+                    }
+                }
+                let step = linux.cmsg_align(clen)
+                if (step == 0usize) or (step > (scan_len - off)) {
+                    break
+                }
+                off = off + step
+            }
+            if (msg_flags & linux.MSG_CTRUNC) != 0 {
+                close_fd_range(inout in_fds, fd_start)
+                fail TransportError.ControlTruncated
+            }
+            if malformed {
+                close_fd_range(inout in_fds, fd_start)
+                fail TransportError.MalformedControl
+            }
+            for i in fd_start..Vec.len(in_fds) {
+                let rfd = in_fds[i]
+                if rfd < 0 {
+                    close_fd_range(inout in_fds, fd_start)
+                    fail TransportError.BadFd
+                }
+                let rc = os_ensure_cloexec(rfd)
+                if rc < 0 {
+                    close_fd_range(inout in_fds, fd_start)
+                    fail TransportError.IoError(-rc)
+                }
+            }
+            nr
+        }
+        .FreeBSD => {
+            let (nr, ctrl_len, msg_flags) = freebsd.recvmsg(fd, inout payload_mut, inout ctrl_mut, freebsd.MSG_CMSG_CLOEXEC)
+            if nr <= 0i64 {
+                return nr
+            }
+            let cv = Slice.as_view(cbuf.bytes)
+            let hdr_aligned = freebsd.cmsg_align(freebsd.CMSGHDR_SIZE)
+            var malformed = ctrl_len > SCM_CTRL_BUF_SIZE
+            let scan_len = if ctrl_len > SCM_CTRL_BUF_SIZE { SCM_CTRL_BUF_SIZE } else { ctrl_len }
+            var off: usize = 0usize
+            loop {
+                if (off + hdr_aligned) > scan_len {
+                    break
+                }
+                let clen = usize.from(bin.read_u32_le(cv, off))
+                let clevel = bin.read_i32_le(cv, off + 4usize)
+                let ctype = bin.read_i32_le(cv, off + 8usize)
+                if (clen < hdr_aligned) or (clen > (scan_len - off)) {
+                    malformed = true
+                    break
+                }
+                if (clevel == freebsd.SOL_SOCKET) and (ctype == freebsd.SCM_RIGHTS) {
+                    let data_len = clen - hdr_aligned
+                    if (data_len % 4usize) != 0usize {
+                        malformed = true
+                    }
+                    let count = data_len / 4usize
+                    for i in 0usize..count {
+                        let rfd = bin.read_i32_le(cv, off + hdr_aligned + (i * 4usize))
+                        Vec.push(inout in_fds, rfd)
+                    }
+                }
+                let step = freebsd.cmsg_align(clen)
+                if (step == 0usize) or (step > (scan_len - off)) {
+                    break
+                }
+                off = off + step
+            }
+            if (msg_flags & freebsd.MSG_CTRUNC) != 0 {
+                close_fd_range(inout in_fds, fd_start)
+                fail TransportError.ControlTruncated
+            }
+            if malformed {
+                close_fd_range(inout in_fds, fd_start)
+                fail TransportError.MalformedControl
+            }
+            for i in fd_start..Vec.len(in_fds) {
+                let rfd = in_fds[i]
+                if rfd < 0 {
+                    close_fd_range(inout in_fds, fd_start)
+                    fail TransportError.BadFd
+                }
+                let rc = os_ensure_cloexec(rfd)
+                if rc < 0 {
+                    close_fd_range(inout in_fds, fd_start)
+                    fail TransportError.IoError(-rc)
+                }
+            }
+            nr
+        }
+        _ => -45i64,
+    }
+}
+
 fn set_fd_nonblocking_and_cloexec(fd: i32) fails TransportError {
-    let fd_flags = linux.fcntl_getfd(fd)
-    if fd_flags < 0 {
-        fail TransportError.IoError(-fd_flags)
+    match target.os {
+        .Linux => {
+            let fd_flags = linux.fcntl_getfd(fd)
+            if fd_flags < 0 {
+                fail TransportError.IoError(-fd_flags)
+            }
+            let rc_fd = linux.fcntl_setfd(fd, fd_flags | linux.FD_CLOEXEC)
+            if rc_fd < 0 {
+                fail TransportError.IoError(-rc_fd)
+            }
+            let fl = linux.fcntl_getfl(fd)
+            if fl < 0 {
+                fail TransportError.IoError(-fl)
+            }
+            let rc_fl = linux.fcntl_setfl(fd, fl | linux.O_NONBLOCK)
+            if rc_fl < 0 {
+                fail TransportError.IoError(-rc_fl)
+            }
+        }
+        .FreeBSD => {
+            let fd_flags = freebsd.fcntl_getfd(fd)
+            if fd_flags < 0 {
+                fail TransportError.IoError(-fd_flags)
+            }
+            let rc_fd = freebsd.fcntl_setfd(fd, fd_flags | freebsd.FD_CLOEXEC)
+            if rc_fd < 0 {
+                fail TransportError.IoError(-rc_fd)
+            }
+            let fl = freebsd.fcntl_getfl(fd)
+            if fl < 0 {
+                fail TransportError.IoError(-fl)
+            }
+            let rc_fl = freebsd.fcntl_setfl(fd, fl | freebsd.O_NONBLOCK)
+            if rc_fl < 0 {
+                fail TransportError.IoError(-rc_fl)
+            }
+        }
+        _ => fail TransportError.IoError(45),
     }
-    let rc_fd = linux.fcntl_setfd(fd, fd_flags | linux.FD_CLOEXEC)
-    if rc_fd < 0 {
-        fail TransportError.IoError(-rc_fd)
-    }
-    let fl = linux.fcntl_getfl(fd)
-    if fl < 0 {
-        fail TransportError.IoError(-fl)
-    }
-    let rc_fl = linux.fcntl_setfl(fd, fl | linux.O_NONBLOCK)
-    if rc_fl < 0 {
-        fail TransportError.IoError(-rc_fl)
+}
+
+fn create_test_fd(prefix: Str) -> i32 needs Alloc {
+    match target.os {
+        .Linux => linux.memfd_create(prefix, linux.MFD_CLOEXEC),
+        .FreeBSD => {
+            let pid = freebsd.getpid()
+            var rb = RandSeedBuf.{ ..zeroed }
+            let flags = (freebsd.O_RDWR | freebsd.O_CREAT) | (freebsd.O_EXCL | freebsd.O_CLOEXEC)
+            for attempt in 0u32..32u32 {
+                var rm = Slice.as_mut(inout rb.bytes)
+                let _ = freebsd.getrandom(inout rm, 0u32)
+                var rnd: u64 = 0u64
+                for i in 0usize..8usize {
+                    rnd = rnd | (u64.from(rb.bytes[i]) << u64.from(i * 8usize))
+                }
+                let p = String.fmt("/tmp/{}-{}-{}-{}", prefix, pid, rnd, attempt)
+                let fd = freebsd.openat(freebsd.AT_FDCWD, String.as_str(p), flags, 0x180u32)
+                if fd == -freebsd.EEXIST {
+                    continue
+                }
+                if fd < 0 {
+                    return -1
+                }
+                let _ = freebsd.unlinkat(freebsd.AT_FDCWD, String.as_str(p), 0)
+                return fd
+            }
+            -1
+        }
+        _ => -1,
     }
 }
 
@@ -119,7 +465,7 @@ impl Transport {
         }
         let fd = unix.UnixStream.raw_fd(in stream)
         Transport.from_raw_fd(fd) catch |e| {
-            let _ = linux.close(fd)
+            let _ = posix.close_fd(fd)
             fail e
         }
     }
@@ -141,13 +487,13 @@ impl Transport {
         let fda = unix.UnixStream.raw_fd(in a)
         let fdb = unix.UnixStream.raw_fd(in b)
         let ta = Transport.from_raw_fd(fda) catch |e| {
-            let _ = linux.close(fda)
-            let _ = linux.close(fdb)
+            let _ = posix.close_fd(fda)
+            let _ = posix.close_fd(fdb)
             fail e
         }
         let tb = Transport.from_raw_fd(fdb) catch |e| {
-            let _ = linux.close(fda)
-            let _ = linux.close(fdb)
+            let _ = posix.close_fd(fda)
+            let _ = posix.close_fd(fdb)
             fail e
         }
         (move ta, move tb)
@@ -186,7 +532,7 @@ impl Transport {
                 close_fd_range(inout tr.out_fds, fd_start)
                 fail TransportError.BadFd
             }
-            let duped = linux.fcntl_dupfd_cloexec(src_fd, 0)
+            let duped = dup_fd_cloexec(src_fd)
             if duped < 0 {
                 close_fd_range(inout tr.out_fds, fd_start)
                 fail TransportError.IoError(-duped)
@@ -235,33 +581,17 @@ impl Transport {
             }
 
             var cbuf = ScmBuf.{ ..zeroed }
-            var ctrl_len: usize = 0usize
-            if batch_fds > 0usize {
-                let data_bytes = batch_fds * 4usize
-                let clen = linux.cmsg_len(data_bytes)
-                let cspace = linux.cmsg_space(data_bytes)
-                if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CTRL_BUF_SIZE) {
-                    fail TransportError.TooManyFds
-                }
-                var cm = Slice.as_mut(inout cbuf.bytes)
-                bin.write_u64_le(inout cm, 0usize, u64.from(clen))
-                bin.write_i32_le(inout cm, 8usize, linux.SOL_SOCKET)
-                bin.write_i32_le(inout cm, 12usize, linux.SCM_RIGHTS)
-                for i in 0usize..batch_fds {
-                    bin.write_i32_le(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), tr.out_fds[tr.out_fd_pos + i])
-                }
-                ctrl_len = cspace
-            }
+            let ctrl_len = os_encode_scm_rights(inout cbuf, Vec.as_slice(tr.out_fds), tr.out_fd_pos, batch_fds)?
 
             let payload_slice = Slice.sub(Vec.as_slice(tr.out_bytes), tr.out_pos, tr.out_pos + send_len)
             let ctrl_slice = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
-            let nw = linux.sendmsg(tr.fd, payload_slice, ctrl_slice, linux.MSG_NOSIGNAL)
+            let nw = os_sendmsg(tr.fd, payload_slice, ctrl_slice)
             if nw < 0i64 {
                 let code = i32.trunc(-nw)
-                if code == linux.EINTR {
+                if os_is_eintr(code) {
                     continue
                 }
-                if (code == linux.EAGAIN) or (code == linux.EWOULDBLOCK) {
+                if os_is_wouldblock(code) {
                     return false
                 }
                 fail TransportError.IoError(code)
@@ -274,7 +604,7 @@ impl Transport {
             for i in 0usize..batch_fds {
                 let sent_fd = tr.out_fds[tr.out_fd_pos + i]
                 if sent_fd >= 0 {
-                    let _ = linux.close(sent_fd)
+                    let _ = posix.close_fd(sent_fd)
                 }
             }
             tr.out_fd_pos = tr.out_fd_pos + batch_fds
@@ -287,15 +617,15 @@ impl Transport {
             if Transport.flush_nonblocking(inout tr)? {
                 return
             }
-            let (rc, revents) = linux.poll1(tr.fd, linux.POLLOUT, -1)
+            let (rc, peer_closed) = os_poll_out(tr.fd)
             if rc < 0 {
                 let code = -rc
-                if code == linux.EINTR {
+                if os_is_eintr(code) {
                     continue
                 }
                 fail TransportError.IoError(code)
             }
-            if ((revents & linux.POLLERR) != 0) or ((revents & linux.POLLHUP) != 0) {
+            if peer_closed {
                 fail TransportError.PeerClosed
             }
         }
@@ -305,80 +635,19 @@ impl Transport {
         if tr.fd < 0 {
             fail TransportError.BadFd
         }
+        let fd = tr.fd
         var rbuf = RecvBuf.{ ..zeroed }
-        var cbuf = ScmBuf.{ ..zeroed }
         var payload_mut = Slice.as_mut(inout rbuf.bytes)
-        var ctrl_mut = Slice.as_mut(inout cbuf.bytes)
-        let fd_start = Vec.len(tr.in_fds)
-
-        let (nr, ctrl_len, msg_flags) = linux.recvmsg(tr.fd, inout payload_mut, inout ctrl_mut, linux.MSG_CMSG_CLOEXEC)
+        let nr = os_recvmsg_and_decode_fds(fd, inout payload_mut, inout tr.in_fds)?
         if nr < 0i64 {
             let code = i32.trunc(-nr)
-            if (code == linux.EAGAIN) or (code == linux.EWOULDBLOCK) or (code == linux.EINTR) {
+            if os_is_wouldblock(code) or os_is_eintr(code) {
                 return 0usize
             }
             fail TransportError.IoError(code)
         }
         if nr == 0i64 {
             fail TransportError.PeerClosed
-        }
-
-        let cv = Slice.as_view(cbuf.bytes)
-        var malformed = ctrl_len > SCM_CTRL_BUF_SIZE
-        let scan_len = if ctrl_len > SCM_CTRL_BUF_SIZE { SCM_CTRL_BUF_SIZE } else { ctrl_len }
-        var off: usize = 0usize
-        loop {
-            if (off + linux.CMSGHDR_SIZE) > scan_len {
-                break
-            }
-            let clen = usize.trunc(bin.read_u64_le(cv, off))
-            let clevel = bin.read_i32_le(cv, off + 8usize)
-            let ctype = bin.read_i32_le(cv, off + 12usize)
-            if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
-                malformed = true
-                break
-            }
-            if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
-                let data_len = clen - linux.CMSGHDR_SIZE
-                if (data_len % 4usize) != 0usize {
-                    malformed = true
-                }
-                let count = data_len / 4usize
-                for i in 0usize..count {
-                    let rfd = bin.read_i32_le(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
-                    Vec.push(inout tr.in_fds, rfd)
-                }
-            }
-            let step = linux.cmsg_align(clen)
-            if (step == 0usize) or (step > (scan_len - off)) {
-                break
-            }
-            off = off + step
-        }
-
-        if (msg_flags & linux.MSG_CTRUNC) != 0 {
-            close_fd_range(inout tr.in_fds, fd_start)
-            fail TransportError.ControlTruncated
-        }
-        if malformed {
-            close_fd_range(inout tr.in_fds, fd_start)
-            fail TransportError.MalformedControl
-        }
-
-        for i in fd_start..Vec.len(tr.in_fds) {
-            let rfd = tr.in_fds[i]
-            if rfd < 0 {
-                close_fd_range(inout tr.in_fds, fd_start)
-                fail TransportError.BadFd
-            }
-            let cur = linux.fcntl_getfd(rfd)
-            if cur < 0 {
-                close_fd_range(inout tr.in_fds, fd_start)
-                fail TransportError.IoError(-cur)
-            }
-            if (cur & linux.FD_CLOEXEC) == 0 {
-                let _ = linux.fcntl_setfd(rfd, cur | linux.FD_CLOEXEC)
-            }
         }
 
         let got = usize.trunc(nr)
@@ -393,10 +662,10 @@ impl Transport {
         if tr.fd < 0 {
             fail TransportError.BadFd
         }
-        let (rc, revents) = linux.poll1(tr.fd, linux.POLLIN, timeout_ms)
+        let (rc, peer_closed) = os_poll_in(tr.fd, timeout_ms)
         if rc < 0 {
             let code = -rc
-            if code == linux.EINTR {
+            if os_is_eintr(code) {
                 return 0usize
             }
             fail TransportError.IoError(code)
@@ -404,7 +673,7 @@ impl Transport {
         if rc == 0 {
             return 0usize
         }
-        if ((revents & linux.POLLIN) == 0) and (((revents & linux.POLLHUP) != 0) or ((revents & linux.POLLERR) != 0)) {
+        if peer_closed {
             fail TransportError.PeerClosed
         }
         var total: usize = 0usize
@@ -420,7 +689,7 @@ impl Transport {
                             stop_after_eof = true
                         }
                         .IoError(code) => {
-                            if code == linux.ECONNRESET {
+                            if os_is_econnreset(code) {
                                 stop_after_eof = true
                             } else {
                                 fail TransportError.IoError(code)
@@ -498,19 +767,19 @@ impl Transport {
 
     pub fn close(inout tr: Transport) {
         if tr.fd >= 0 {
-            let _ = linux.close(tr.fd)
+            let _ = posix.close_fd(tr.fd)
             tr.fd = -1
         }
         for i in tr.out_fd_pos..Vec.len(tr.out_fds) {
             if tr.out_fds[i] >= 0 {
-                let _ = linux.close(tr.out_fds[i])
+                let _ = posix.close_fd(tr.out_fds[i])
             }
         }
         Vec.clear(inout tr.out_fds)
         tr.out_fd_pos = 0usize
         for i in tr.in_fd_pos..Vec.len(tr.in_fds) {
             if tr.in_fds[i] >= 0 {
-                let _ = linux.close(tr.in_fds[i])
+                let _ = posix.close_fd(tr.in_fds[i])
             }
         }
         Vec.clear(inout tr.in_fds)
@@ -528,10 +797,10 @@ test "net transport pair sends framed messages and SCM_RIGHTS FDs" {
     defer Transport.close(inout client)
     defer Transport.close(inout server)
 
-    let mfd = linux.memfd_create("stria_wl_tr_test", linux.MFD_CLOEXEC)
+    let mfd = create_test_fd("stria_wl_tr_test")
     assert(mfd >= 0)
     defer {
-        let _ = linux.close(mfd)
+        let _ = posix.close_fd(mfd)
     }
 
     var w = wc.MsgWriter.new()
@@ -567,7 +836,7 @@ test "net transport pair sends framed messages and SCM_RIGHTS FDs" {
 
     let rx_fd = Transport.pop_fd(inout server) catch |_| -1
     assert((rx_fd >= 0) and (rx_fd != mfd))
-    let _ = linux.close(rx_fd)
+    let _ = posix.close_fd(rx_fd)
 }
 
 test "net transport flushes more than MAX_BATCH_FDS without stranding FDs" {
@@ -580,10 +849,10 @@ test "net transport flushes more than MAX_BATCH_FDS without stranding FDs" {
     defer Transport.close(inout client)
     defer Transport.close(inout server)
 
-    let mfd = linux.memfd_create("stria_wl_batch30", linux.MFD_CLOEXEC)
+    let mfd = create_test_fd("stria_wl_batch30")
     assert(mfd >= 0)
     defer {
-        let _ = linux.close(mfd)
+        let _ = posix.close_fd(mfd)
     }
 
     var w = wc.MsgWriter.new()
@@ -624,7 +893,7 @@ test "net transport flushes more than MAX_BATCH_FDS without stranding FDs" {
             if rfd < 0 {
                 break
             }
-            let _ = linux.close(rfd)
+            let _ = posix.close_fd(rfd)
             received_fds = received_fds + 1usize
         }
         if (received_msgs == 30usize) and (received_fds == 30usize) {

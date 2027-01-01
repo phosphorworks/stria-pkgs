@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// Sealed MemFd-backed MIT-SHM v1.2 AttachFd multi-buffered pixel pool with
+// Shared-memory-backed MIT-SHM v1.2 AttachFd multi-buffered pixel pool with
 // ShmCompletion busy tracking, resize, and core PutImage chunked fallback.
 
 module surface/shm
@@ -11,6 +11,11 @@ import net/transport as tr
 import protocol/core as core_proto
 import protocol/shm as shm_proto
 import std/core as core
+@target(os = .FreeBSD)
+import std/env/vars as env_vars
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+import std/os/posix as posix
 import std/sys/mmap as mmap
 import wire/setup as setup
 import wire/types as wt
@@ -36,7 +41,7 @@ pub struct ShmSlot {
 pub struct ShmPool {
     shm_opcode: u8,
     shmseg: shm_proto.ShmSeg,
-    memfd: mmap.MemFd,
+    backing_fd: i32,
     mapping: mmap.Mapping,
     capacity_bytes: usize,
     width: u16,
@@ -56,8 +61,98 @@ fn checked_mul_limit(a: usize, b: usize, limit: usize) -> usize fails ShmError {
     a * b
 }
 
+@target(os = .FreeBSD)
+@flat
+struct RandSeedBuf {
+    bytes: [u8; 8],
+}
+
+@target(os = .FreeBSD)
+fn create_unlinked_shm_in_dir(dir: Str, name: Str, total_bytes: usize) -> i32 needs Alloc {
+    let pid = freebsd.getpid()
+    var rb = RandSeedBuf.{ ..zeroed }
+    let flags = (freebsd.O_RDWR | freebsd.O_CREAT) | (freebsd.O_EXCL | freebsd.O_CLOEXEC)
+    for attempt in 0u32..32u32 {
+        var rm = Slice.as_mut(inout rb.bytes)
+        let _ = freebsd.getrandom(inout rm, 0u32)
+        var rnd: u64 = 0u64
+        for i in 0usize..8usize {
+            rnd = rnd | (u64.from(rb.bytes[i]) << u64.from(i * 8usize))
+        }
+        let p = String.fmt("{}/{}-{}-{}-{}", dir, name, pid, rnd, attempt)
+        let fd = freebsd.openat(freebsd.AT_FDCWD, String.as_str(p), flags, 0x180u32)
+        if fd == -freebsd.EEXIST {
+            continue
+        }
+        if fd < 0 {
+            return fd
+        }
+        let urc = freebsd.unlinkat(freebsd.AT_FDCWD, String.as_str(p), 0)
+        if (urc < 0) and (urc != -freebsd.ENOENT) {
+            let _ = freebsd.close(fd)
+            return urc
+        }
+        let trc = freebsd.ftruncate(fd, i64.trunc(total_bytes))
+        if trc < 0 {
+            let _ = freebsd.close(fd)
+            return trc
+        }
+        return fd
+    }
+    -freebsd.EEXIST
+}
+
+fn create_shm_backing_fd(name: Str, total_bytes: usize) -> i32 needs Alloc fails ShmError {
+    match target.os {
+        .Linux => {
+            var mfd = mmap.MemFd.create_with_flags(
+                name,
+                total_bytes,
+                mmap.MFD_CLOEXEC | mmap.MFD_ALLOW_SEALING,
+            ) catch |e| {
+                fail ShmError.Os(e)
+            }
+            mmap.MemFd.add_seals(in mfd, mmap.F_SEAL_SHRINK) catch |e| {
+                let _ = mmap.MemFd.close(inout mfd)
+                fail ShmError.Os(e)
+            }
+            mfd.fd
+        }
+        .FreeBSD => {
+            match env_vars.get("XDG_RUNTIME_DIR") {
+                .Some(d) => {
+                    if Slice.len(String.as_str(d)) > 0usize {
+                        let fd = create_unlinked_shm_in_dir(String.as_str(d), name, total_bytes)
+                        if fd >= 0 {
+                            return fd
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match env_vars.get("TMPDIR") {
+                .Some(d) => {
+                    if Slice.len(String.as_str(d)) > 0usize {
+                        let fd = create_unlinked_shm_in_dir(String.as_str(d), name, total_bytes)
+                        if fd >= 0 {
+                            return fd
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let fd = create_unlinked_shm_in_dir("/tmp", name, total_bytes)
+            if fd < 0 {
+                fail ShmError.Os(-fd)
+            }
+            fd
+        }
+        _ => fail ShmError.Os(45),
+    }
+}
+
 impl ShmPool {
-    // Creates a sealed MemFd backing store and attaches it to the X server via MIT-SHM v1.2 AttachFd.
+    // Creates a shared-memory backing store and attaches it to the X server via MIT-SHM v1.2 AttachFd.
     pub fn create(
         inout conn: conn_mod.Connection,
         shm_opcode: u8,
@@ -73,38 +168,28 @@ impl ShmPool {
         let frame_bytes = checked_mul_limit(stride, usize.from(height), MAX_SHM_BYTES)?
         let total_bytes = checked_mul_limit(frame_bytes, slot_count, MAX_SHM_BYTES)?
 
-        var mfd = mmap.MemFd.create_with_flags(
-            "stria-x11-shm",
-            total_bytes,
-            mmap.MFD_CLOEXEC | mmap.MFD_ALLOW_SEALING,
-        ) catch |e| {
-            fail ShmError.Os(e)
-        }
-        mmap.MemFd.add_seals(in mfd, mmap.F_SEAL_SHRINK) catch |e| {
-            let _ = mmap.MemFd.close(inout mfd)
-            fail ShmError.Os(e)
-        }
+        let backing_fd = create_shm_backing_fd("stria-x11-shm", total_bytes)?
         let mapping = mmap.Mapping.map_file(
-            mfd.fd,
+            backing_fd,
             total_bytes,
             mmap.PROT_READ | mmap.PROT_WRITE,
             mmap.MAP_SHARED,
             0i64,
         ) catch |e| {
-            let _ = mmap.MemFd.close(inout mfd)
+            let _ = posix.close_fd(backing_fd)
             fail ShmError.Os(e)
         }
 
         let seg_id = conn_mod.Connection.alloc_xid(inout conn) catch |e| {
             var m_drop = mapping
             let _ = mmap.Mapping.unmap(inout m_drop)
-            let _ = mmap.MemFd.close(inout mfd)
+            let _ = posix.close_fd(backing_fd)
             fail ShmError.Conn(e)
         }
-        let _ = shm_proto.attach_fd(inout conn, shm_opcode, seg_id, mfd.fd, true) catch |e| {
+        let _ = shm_proto.attach_fd(inout conn, shm_opcode, seg_id, backing_fd, true) catch |e| {
             var m_drop = mapping
             let _ = mmap.Mapping.unmap(inout m_drop)
-            let _ = mmap.MemFd.close(inout mfd)
+            let _ = posix.close_fd(backing_fd)
             fail ShmError.Conn(e)
         }
 
@@ -120,7 +205,7 @@ impl ShmPool {
         ShmPool.{
             shm_opcode: shm_opcode,
             shmseg: seg_id,
-            memfd: mfd,
+            backing_fd: backing_fd,
             mapping: mapping,
             capacity_bytes: total_bytes,
             width: width,
@@ -292,11 +377,14 @@ impl ShmPool {
             let _ = shm_proto.detach(inout conn, p.shm_opcode, p.shmseg) catch |_| conn_mod.Cookie.none()
         }
         let _ = mmap.Mapping.unmap(inout p.mapping)
-        let _ = mmap.MemFd.close(inout p.memfd)
+        if p.backing_fd >= 0 {
+            let _ = posix.close_fd(p.backing_fd)
+            p.backing_fd = -1
+        }
 
         let fresh_slots = core.replace(inout fresh.slots, Vec.[ShmSlot].new())
         p.shmseg = fresh.shmseg
-        p.memfd = fresh.memfd
+        p.backing_fd = fresh.backing_fd
         p.mapping = fresh.mapping
         p.capacity_bytes = fresh.capacity_bytes
         p.width = fresh.width
@@ -312,7 +400,10 @@ impl ShmPool {
         }
         Vec.clear(inout p.slots)
         let _ = mmap.Mapping.unmap(inout p.mapping)
-        let _ = mmap.MemFd.close(inout p.memfd)
+        if p.backing_fd >= 0 {
+            let _ = posix.close_fd(p.backing_fd)
+            p.backing_fd = -1
+        }
     }
 }
 

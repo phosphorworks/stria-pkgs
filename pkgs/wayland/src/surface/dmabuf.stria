@@ -12,7 +12,11 @@ import protocol/wp/linux_drm_syncobj as wl_syncobj
 import protocol/zwp/linux_dmabuf as wl_dmabuf
 import std/collections/fixed_vec as fixed_vec
 import std/encoding/bin as bin
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+@target(os = .Linux)
 import std/os/linux as linux
+import std/os/posix as posix
 import std/sys/mmap as mmap
 import wire/types as wt
 
@@ -110,6 +114,62 @@ pub struct DmaBufFeedback {
     complete: bool,
 }
 
+fn fstat_size_and_mode(fd: i32) -> (i64, u32) {
+    match target.os {
+        .Linux => linux.fstat_size_and_mode(fd),
+        .FreeBSD => freebsd.fstat_size_and_mode(fd),
+        _ => (-45i64, 0u32),
+    }
+}
+
+@target(os = .FreeBSD)
+@flat
+struct RandSeedBuf {
+    bytes: [u8; 8],
+}
+
+fn create_test_shm_fd(prefix: Str, size: usize) -> i32 needs Alloc {
+    match target.os {
+        .Linux => {
+            let mfd = mmap.MemFd.create(prefix, size) catch |_| {
+                return -1
+            }
+            mfd.fd
+        }
+        .FreeBSD => {
+            let pid = freebsd.getpid()
+            var rb = RandSeedBuf.{ ..zeroed }
+            let flags = (freebsd.O_RDWR | freebsd.O_CREAT) | (freebsd.O_EXCL | freebsd.O_CLOEXEC)
+            for attempt in 0u32..32u32 {
+                var rm = Slice.as_mut(inout rb.bytes)
+                let _ = freebsd.getrandom(inout rm, 0u32)
+                var rnd: u64 = 0u64
+                for i in 0usize..8usize {
+                    rnd = rnd | (u64.from(rb.bytes[i]) << u64.from(i * 8usize))
+                }
+                let p = String.fmt("/tmp/stria-{}-{}-{}-{}", prefix, pid, rnd, attempt)
+                let fd = freebsd.openat(freebsd.AT_FDCWD, String.as_str(p), flags, 0x180u32)
+                if fd == -freebsd.EEXIST {
+                    continue
+                }
+                if fd < 0 {
+                    return -1
+                }
+                let _ = freebsd.unlinkat(freebsd.AT_FDCWD, String.as_str(p), 0)
+                if size > 0usize {
+                    if freebsd.ftruncate(fd, i64.trunc(size)) < 0 {
+                        let _ = freebsd.close(fd)
+                        return -1
+                    }
+                }
+                return fd
+            }
+            -1
+        }
+        _ => -1,
+    }
+}
+
 impl DmaBufFeedback {
     pub fn new() -> DmaBufFeedback needs Alloc {
         DmaBufFeedback.{
@@ -131,7 +191,7 @@ impl DmaBufFeedback {
     ) needs Alloc fails DmaBufError {
         defer {
             if fd >= 0 {
-                let _ = linux.close(fd)
+                let _ = posix.close_fd(fd)
             }
         }
         if fd < 0 {
@@ -141,7 +201,7 @@ impl DmaBufFeedback {
         if (nbytes == 0usize) or ((nbytes % 16usize) != 0usize) or (nbytes > MAX_FORMAT_TABLE_BYTES) {
             fail DmaBufError.InvalidFormatTable
         }
-        let (st_size, _) = linux.fstat_size_and_mode(fd)
+        let (st_size, _) = fstat_size_and_mode(fd)
         if st_size < 0i64 {
             fail DmaBufError.Os(i32.trunc(-st_size))
         }
@@ -402,11 +462,10 @@ impl SyncobjSurface {
 }
 
 test "surface dmabuf feedback tranches replace on done and supports checks active tranches" {
-    var mfd = mmap.MemFd.create("dmabuf-fmt-table", 32usize) catch |_| {
-        assert(false)
-        return
-    }
-    var m = mmap.Mapping.map_file(mfd.fd, 32usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+    let mfd = create_test_shm_fd("dmabuf-fmt-table", 32usize)
+    assert(mfd >= 0)
+    var m = mmap.Mapping.map_file(mfd, 32usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+        let _ = posix.close_fd(mfd)
         assert(false)
         return
     }
@@ -421,7 +480,7 @@ test "surface dmabuf feedback tranches replace on done and supports checks activ
     DmaBufFeedback.apply_event(
         inout fb,
         wl_dmabuf.ZwpLinuxDmabufFeedbackV1Event.FormatTable(wl_dmabuf.ZwpLinuxDmabufFeedbackV1FormatTableEvent.{
-            fd: mfd.fd,
+            fd: mfd,
             size: 32u32,
         }),
     ) catch |_| {
@@ -473,13 +532,11 @@ test "surface dmabuf feedback tranches replace on done and supports checks activ
 }
 
 test "surface dmabuf rejects truncated fd and v1 create_immed and tests SyncobjSurface" {
-    var small = mmap.MemFd.create("dmabuf-small", 16usize) catch |_| {
-        assert(false)
-        return
-    }
+    let small_fd = create_test_shm_fd("dmabuf-small", 16usize)
+    assert(small_fd >= 0)
     var fb = DmaBufFeedback.new()
     var rejected_trunc = false
-    DmaBufFeedback.load_format_table_fd(inout fb, small.fd, 32u32) catch |e| {
+    DmaBufFeedback.load_format_table_fd(inout fb, small_fd, 32u32) catch |e| {
         match e {
             .InvalidFormatTable => {
                 rejected_trunc = true
@@ -503,16 +560,14 @@ test "surface dmabuf rejects truncated fd and v1 create_immed and tests SyncobjS
     let sync_mgr = conn_mod.Connection.alloc_id(inout conn, wt.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32) catch |_| 0u32
     let surf_id = conn_mod.Connection.alloc_id(inout conn, wt.IFACE_WL_SURFACE, 7u32) catch |_| 0u32
 
-    var plane_fd = mmap.MemFd.create("dmabuf-plane", 4096usize) catch |_| {
-        assert(false)
-        return
-    }
+    let plane_fd = create_test_shm_fd("dmabuf-plane", 4096usize)
+    assert(plane_fd >= 0)
     defer {
-        let _ = mmap.MemFd.close(inout plane_fd)
+        let _ = posix.close_fd(plane_fd)
     }
 
     var desc = DmaBufDesc.new(64, 64, DRM_FORMAT_ARGB8888, 0u32)
-    DmaBufDesc.add_plane(inout desc, plane_fd.fd, 0u32, 0u32, 256u32, DRM_FORMAT_MOD_LINEAR) catch |_| {
+    DmaBufDesc.add_plane(inout desc, plane_fd, 0u32, 0u32, 256u32, DRM_FORMAT_MOD_LINEAR) catch |_| {
         assert(false)
     }
 
@@ -530,7 +585,7 @@ test "surface dmabuf rejects truncated fd and v1 create_immed and tests SyncobjS
         assert(false)
         return
     }
-    let tl_id = SyncobjSurface.import_timeline(inout conn, sync_mgr, plane_fd.fd) catch |_| 0u32
+    let tl_id = SyncobjSurface.import_timeline(inout conn, sync_mgr, plane_fd) catch |_| 0u32
     assert(tl_id != 0u32)
     SyncobjSurface.set_acquire_point(in ssurf, inout conn, tl_id, 0x0001_0000_0000_0005u64) catch |_| {
         assert(false)

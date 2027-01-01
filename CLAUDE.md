@@ -20,7 +20,7 @@ fit each prompt.
 
 ## Overview
 
-First-party pure-Stria library packages for XML, Wayland, Vulkan, audio, codecs, fonts, BCn textures, LZMA, Unity
+First-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, fonts, BCn textures, LZMA, Unity
 containers, SDL3-style platform shells, and 2D rendering.
 Every package is a member of the root Stria virtual workspace (`stria.toml`).
 Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
@@ -33,15 +33,16 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `pkgs/xml/` | Pure-Stria XML 1.0 and Namespaces 1.0 streaming pull parser, arena DOM, query helpers, and writer |
 | `pkgs/wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
 | `pkgs/wayland/tools/scanner/` | Pure-Stria Wayland XML protocol scanner built on `pkgs/xml` |
+| `pkgs/x11/` | Pure-Stria zero-FFI X11R7.7 client (`stria_x11`) with MIT-SHM, DRI3/Present, RandR, XInput2, XKB, ICCCM/EWMH, and selection/XDND support |
 | `pkgs/codecs/` | Pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs |
-| `pkgs/vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, WSI/DMA-BUF helpers, and headless offscreen rendering |
+| `pkgs/vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, Wayland/X11 WSI and DMA-BUF helpers, and headless offscreen rendering |
 | `pkgs/vulkan/tools/scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `pkgs/xml` |
 | `pkgs/audio/` | Lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA `ioctl` backends, and deterministic offline renderer |
 | `pkgs/font/` | Pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parser, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlas, and text layout |
 | `pkgs/bcn/` | Pure-Stria Khronos/D3D BC1 through BC7 texture block codecs (BC1 to BC5, BC6H UF16/SF16, BC7 modes 0 to 7) and pixel conversion |
 | `pkgs/lzma/` | Pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked encoder and decoder |
 | `pkgs/unity/` | Pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `pkgs/lzma` and `pkgs/bcn` |
-| `pkgs/platform/` | Pure-Stria SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing platform layer over `pkgs/wayland`, `pkgs/vulkan`, and `pkgs/audio` |
+| `pkgs/platform/` | Pure-Stria SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing layer over `pkgs/wayland`, `pkgs/x11`, `pkgs/vulkan`, and `pkgs/audio` (`STRIA_VIDEO_DRIVER` supported) |
 | `pkgs/2d/` | Pure-Stria zero-GC 2D sprite, shape, curve, atlas, BMFont, SDF/MSDF text, and multi-frame Vulkan rendering library |
 | `examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
 | `examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
@@ -61,6 +62,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/xml
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/wayland
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/wayland/tools/scanner
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/x11
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/vulkan
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/vulkan/tools/scanner
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/audio

@@ -1,0 +1,1410 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-level X11 Client facade: pipelined extension probing and atom interning,
+// window management, cursor/clipboard/XDND, RandR monitors, XSETTINGS/Xft.dpi
+// scale tracking, and full GE_GENERIC / core / extension event pump.
+
+module client/client
+
+import client/cursor as cur
+import client/events as ev
+import client/selection as sel
+import client/window as win_mod
+import input/keymap as km_mod
+import input/keysyms as ks_mod
+import net/connection as conn_mod
+import protocol/bigreq as bigreq
+import protocol/core as core_proto
+import protocol/dri3 as dri3_proto
+import protocol/ewmh as ewmh
+import protocol/present as present_proto
+import protocol/randr as randr_proto
+import protocol/render as render_proto
+import protocol/shm as shm_proto
+import protocol/sync as sync_proto
+import protocol/xcmisc as xcmisc
+import protocol/xfixes as xfixes_proto
+import protocol/xinput as xi_proto
+import protocol/xkb as xkb_proto
+import std/core as core
+import wire/codec as wc
+import wire/types as wt
+
+@flat
+pub struct Extensions {
+    has_bigreq: bool,
+    bigreq_opcode: u8,
+    has_xcmisc: bool,
+    xcmisc_opcode: u8,
+    has_shm: bool,
+    shm_opcode: u8,
+    shm_first_event: u8,
+    shm_major: u16,
+    shm_minor: u16,
+    has_dri3: bool,
+    dri3_opcode: u8,
+    dri3_major: u32,
+    dri3_minor: u32,
+    has_present: bool,
+    present_opcode: u8,
+    present_major: u32,
+    present_minor: u32,
+    has_sync: bool,
+    sync_opcode: u8,
+    sync_major: u8,
+    sync_minor: u8,
+    has_randr: bool,
+    randr_opcode: u8,
+    randr_first_event: u8,
+    randr_major: u32,
+    randr_minor: u32,
+    has_xinput: bool,
+    xinput_opcode: u8,
+    xinput_major: u16,
+    xinput_minor: u16,
+    has_xkb: bool,
+    xkb_opcode: u8,
+    xkb_first_event: u8,
+    has_render: bool,
+    render_opcode: u8,
+    render_argb32_format: render_proto.PictFormat,
+    has_xfixes: bool,
+    xfixes_opcode: u8,
+    xfixes_first_event: u8,
+}
+
+impl Extensions {
+    pub fn empty() -> Extensions {
+        Extensions.{
+            has_bigreq: false,
+            bigreq_opcode: 0u8,
+            has_xcmisc: false,
+            xcmisc_opcode: 0u8,
+            has_shm: false,
+            shm_opcode: 0u8,
+            shm_first_event: 0u8,
+            shm_major: 0u16,
+            shm_minor: 0u16,
+            has_dri3: false,
+            dri3_opcode: 0u8,
+            dri3_major: 0u32,
+            dri3_minor: 0u32,
+            has_present: false,
+            present_opcode: 0u8,
+            present_major: 0u32,
+            present_minor: 0u32,
+            has_sync: false,
+            sync_opcode: 0u8,
+            sync_major: 0u8,
+            sync_minor: 0u8,
+            has_randr: false,
+            randr_opcode: 0u8,
+            randr_first_event: 0u8,
+            randr_major: 0u32,
+            randr_minor: 0u32,
+            has_xinput: false,
+            xinput_opcode: 0u8,
+            xinput_major: 0u16,
+            xinput_minor: 0u16,
+            has_xkb: false,
+            xkb_opcode: 0u8,
+            xkb_first_event: 0u8,
+            has_render: false,
+            render_opcode: 0u8,
+            render_argb32_format: wt.NONE,
+            has_xfixes: false,
+            xfixes_opcode: 0u8,
+            xfixes_first_event: 0u8,
+        }
+    }
+}
+
+@flat
+struct ScrollAxisTracker {
+    source_id: u16,
+    axis_index: u16,
+    scroll_type: u16,
+    increment: f64,
+    has_last: bool,
+    last_value: f64,
+}
+
+pub struct Client {
+    conn: conn_mod.Connection,
+    ext: Extensions,
+    atoms: ewmh.StandardAtoms,
+    keymap: km_mod.Keymap,
+    repeat_detector: km_mod.RepeatDetector,
+    cursors: cur.CursorManager,
+    selection: sel.SelectionManager,
+    windows: Vec[win_mod.Window],
+    monitors: Vec[ev.MonitorInfo],
+    scroll_axes: Vec[ScrollAxisTracker],
+    events: Vec[ev.X11Event],
+    event_pos: usize,
+    scale_120: u32,
+    dpi: f64,
+    xsettings_owner: wt.Window,
+}
+
+impl Client {
+    pub fn connect_default() -> Client needs Alloc fails conn_mod.ConnError {
+        let conn = conn_mod.Connection.connect_default()?
+        Client.from_connection(move conn)?
+    }
+
+    pub fn connect_display(display_str: Str) -> Client needs Alloc fails conn_mod.ConnError {
+        let conn = conn_mod.Connection.connect_display(display_str)?
+        Client.from_connection(move conn)?
+    }
+
+    // Initializes a Client over an already-handshaked Connection by batch-probing
+    // all extensions, batch-interning all atoms, loading keymap/monitors/DPI.
+    pub fn from_connection(move conn_in: conn_mod.Connection) -> Client needs Alloc fails conn_mod.ConnError {
+        var conn = move conn_in
+        let ext_names: [Str; 11] = [
+            bigreq.EXTENSION_NAME,
+            xcmisc.EXTENSION_NAME,
+            shm_proto.EXTENSION_NAME,
+            dri3_proto.EXTENSION_NAME,
+            present_proto.EXTENSION_NAME,
+            sync_proto.EXTENSION_NAME,
+            randr_proto.EXTENSION_NAME,
+            xi_proto.EXTENSION_NAME,
+            xkb_proto.EXTENSION_NAME,
+            render_proto.EXTENSION_NAME,
+            xfixes_proto.EXTENSION_NAME,
+        ]
+        let infos = conn_mod.Connection.query_extensions_batch(inout conn, Slice.as_view(ext_names)) catch |e| {
+            conn_mod.Connection.close(inout conn)
+            fail e
+        }
+        var ext = Extensions.empty()
+
+        if infos[0].present {
+            ext.has_bigreq = true
+            ext.bigreq_opcode = infos[0].major_opcode
+            let _ = bigreq.enable(inout conn, ext.bigreq_opcode) catch |_| 0u32
+        }
+        if infos[1].present {
+            ext.has_xcmisc = true
+            ext.xcmisc_opcode = infos[1].major_opcode
+            let _ = xcmisc.get_version(inout conn, ext.xcmisc_opcode, 1u16, 1u16) catch |_|
+            xcmisc.VersionReply.{ server_major: 0u16, server_minor: 0u16 }
+        }
+        if infos[2].present {
+            ext.has_shm = true
+            ext.shm_opcode = infos[2].major_opcode
+            ext.shm_first_event = infos[2].first_event
+            let v = shm_proto.query_version(inout conn, ext.shm_opcode) catch |_|
+            shm_proto.QueryVersionReply.{
+                shared_pixmaps: false,
+                major_version: 0u16,
+                minor_version: 0u16,
+                uid: 0u16,
+                gid: 0u16,
+                pixmap_format: 0u8,
+            }
+            ext.shm_major = v.major_version
+            ext.shm_minor = v.minor_version
+        }
+        if infos[3].present {
+            ext.has_dri3 = true
+            ext.dri3_opcode = infos[3].major_opcode
+            let v = dri3_proto.query_version(inout conn, ext.dri3_opcode, 1u32, 4u32) catch |_|
+            dri3_proto.VersionReply.{ major_version: 0u32, minor_version: 0u32 }
+            ext.dri3_major = v.major_version
+            ext.dri3_minor = v.minor_version
+        }
+        if infos[4].present {
+            ext.has_present = true
+            ext.present_opcode = infos[4].major_opcode
+            let v = present_proto.query_version(inout conn, ext.present_opcode, 1u32, 4u32) catch |_|
+            present_proto.VersionReply.{ major_version: 0u32, minor_version: 0u32 }
+            ext.present_major = v.major_version
+            ext.present_minor = v.minor_version
+        }
+        if infos[5].present {
+            ext.has_sync = true
+            ext.sync_opcode = infos[5].major_opcode
+            let v = sync_proto.initialize(inout conn, ext.sync_opcode, 3u8, 1u8) catch |_|
+            sync_proto.VersionReply.{ major_version: 0u8, minor_version: 0u8 }
+            ext.sync_major = v.major_version
+            ext.sync_minor = v.minor_version
+        }
+        if infos[6].present {
+            ext.has_randr = true
+            ext.randr_opcode = infos[6].major_opcode
+            ext.randr_first_event = infos[6].first_event
+            let v = randr_proto.query_version(inout conn, ext.randr_opcode, 1u32, 5u32) catch |_|
+            randr_proto.VersionReply.{ major_version: 0u32, minor_version: 0u32 }
+            ext.randr_major = v.major_version
+            ext.randr_minor = v.minor_version
+        }
+        if infos[7].present {
+            ext.has_xinput = true
+            ext.xinput_opcode = infos[7].major_opcode
+            let v = xi_proto.xi_query_version(inout conn, ext.xinput_opcode, 2u16, 4u16) catch |_|
+            xi_proto.VersionReply.{ major_version: 0u16, minor_version: 0u16 }
+            ext.xinput_major = v.major_version
+            ext.xinput_minor = v.minor_version
+        }
+        var detectable_repeat = false
+        if infos[8].present {
+            ext.has_xkb = true
+            ext.xkb_opcode = infos[8].major_opcode
+            ext.xkb_first_event = infos[8].first_event
+            let u = xkb_proto.use_extension(inout conn, ext.xkb_opcode, 1u16, 0u16) catch |_|
+            xkb_proto.UseExtensionReply.{ supported: false, server_major: 0u16, server_minor: 0u16 }
+            if u.supported {
+                let pf = xkb_proto.per_client_flags(
+                    inout conn,
+                    ext.xkb_opcode,
+                    xkb_proto.USE_CORE_KBD,
+                    xkb_proto.PER_CLIENT_FLAG_DETECTABLE_AUTO_REPEAT,
+                    xkb_proto.PER_CLIENT_FLAG_DETECTABLE_AUTO_REPEAT,
+                ) catch |_|
+                xkb_proto.PerClientFlagsReply.{
+                    supported: 0u32,
+                    value: 0u32,
+                    auto_ctrls: 0u32,
+                    auto_ctrls_values: 0u32,
+                }
+                detectable_repeat = (pf.value & xkb_proto.PER_CLIENT_FLAG_DETECTABLE_AUTO_REPEAT) != 0u32
+                let ev_mask = xkb_proto.EVENT_TYPE_STATE_NOTIFY | xkb_proto.EVENT_TYPE_MAP_NOTIFY
+                let _ = xkb_proto.select_events(
+                    inout conn,
+                    ext.xkb_opcode,
+                    xkb_proto.USE_CORE_KBD,
+                    ev_mask,
+                    xkb_proto.MAP_PART_KEY_SYMS,
+                    xkb_proto.MAP_PART_KEY_SYMS,
+                ) catch |_| conn_mod.Cookie.none()
+            }
+        }
+        if infos[9].present {
+            ext.has_render = true
+            ext.render_opcode = infos[9].major_opcode
+            let _ = render_proto.query_version(inout conn, ext.render_opcode, 0u32, 11u32) catch |_|
+            render_proto.VersionReply.{ major_version: 0u32, minor_version: 0u32 }
+            let fmts = render_proto.query_pict_formats(inout conn, ext.render_opcode) catch |_|
+            Vec.[render_proto.PictFormInfo].new()
+            match render_proto.find_argb32_format(Vec.as_slice(fmts)) {
+                .Some(pid) => {
+                    ext.render_argb32_format = pid
+                }
+                .None => {}
+            }
+        }
+        if infos[10].present {
+            ext.has_xfixes = true
+            ext.xfixes_opcode = infos[10].major_opcode
+            ext.xfixes_first_event = infos[10].first_event
+            let _ = xfixes_proto.query_version(inout conn, ext.xfixes_opcode, 5u32, 0u32) catch |_|
+            xfixes_proto.VersionReply.{ major_version: 0u32, minor_version: 0u32 }
+        }
+
+        let atoms = ewmh.StandardAtoms.intern_all(inout conn) catch |e| {
+            conn_mod.Connection.close(inout conn)
+            fail e
+        }
+        let cursors = cur.CursorManager.new(
+            ext.render_opcode,
+            ext.render_argb32_format,
+            ext.xfixes_opcode,
+        )
+        var km = km_mod.Keymap.empty()
+        km_mod.Keymap.set_detectable_auto_repeat(inout km, detectable_repeat)
+
+        var client = Client.{
+            conn: move conn,
+            ext: ext,
+            atoms: atoms,
+            keymap: move km,
+            repeat_detector: km_mod.RepeatDetector.new(),
+            cursors: move cursors,
+            selection: sel.SelectionManager.new(),
+            windows: Vec.[win_mod.Window].new(),
+            monitors: Vec.[ev.MonitorInfo].new(),
+            scroll_axes: Vec.[ScrollAxisTracker].new(),
+            events: Vec.[ev.X11Event].new(),
+            event_pos: 0usize,
+            scale_120: 120u32,
+            dpi: 96.0,
+            xsettings_owner: wt.NONE,
+        }
+
+        Client.reload_keymap(inout client)
+        Client.init_randr(inout client)
+        Client.init_xinput_scroll_axes(inout client)
+        Client.init_dpi_subscriptions(inout client)
+        Client.refresh_dpi_and_scale(inout client)
+        move client
+    }
+
+    pub fn extensions(in cl: Client) -> Extensions {
+        cl.ext
+    }
+
+    pub fn atoms(in cl: Client) -> ewmh.StandardAtoms {
+        cl.atoms
+    }
+
+    pub fn scale_120(in cl: Client) -> u32 {
+        cl.scale_120
+    }
+
+    pub fn dpi(in cl: Client) -> f64 {
+        cl.dpi
+    }
+
+    pub fn monitors(in cl: Client) -> view [ev.MonitorInfo] {
+        Vec.as_slice(cl.monitors)
+    }
+
+    pub fn windows(in cl: Client) -> view [win_mod.Window] {
+        Vec.as_slice(cl.windows)
+    }
+
+    pub fn reload_keymap(inout cl: Client) needs Alloc {
+        let min_kc = conn_mod.Connection.min_keycode(in cl.conn)
+        let max_kc = conn_mod.Connection.max_keycode(in cl.conn)
+        if max_kc < min_kc {
+            return
+        }
+        let count = u8.trunc((u32.from(max_kc) - u32.from(min_kc)) + 1u32)
+        var rep = core_proto.get_keyboard_mapping(inout cl.conn, min_kc, count) catch |_| {
+            return
+        }
+        let ksyms = core.replace(inout rep.keysyms, Vec.[wt.Keysym].new())
+        km_mod.Keymap.load_core_mapping(
+            inout cl.keymap,
+            min_kc,
+            max_kc,
+            rep.keysyms_per_keycode,
+            move ksyms,
+        )
+    }
+
+    fn init_randr(inout cl: Client) needs Alloc {
+        if !cl.ext.has_randr {
+            return
+        }
+        let root = conn_mod.Connection.root_window(in cl.conn)
+        let rr_op = cl.ext.randr_opcode
+        let mask = randr_proto.NOTIFY_MASK_SCREEN_CHANGE |
+        randr_proto.NOTIFY_MASK_CRTC_CHANGE |
+        randr_proto.NOTIFY_MASK_OUTPUT_CHANGE
+        let _ = randr_proto.select_input(inout cl.conn, rr_op, root, mask) catch |_| conn_mod.Cookie.none()
+        Client.refresh_monitors(inout cl)
+    }
+
+    pub fn refresh_monitors(inout cl: Client) needs Alloc {
+        if !cl.ext.has_randr {
+            return
+        }
+        let root = conn_mod.Connection.root_window(in cl.conn)
+        let rr_op = cl.ext.randr_opcode
+        Vec.clear(inout cl.monitors)
+        if (cl.ext.randr_major > 1u32) or ((cl.ext.randr_major == 1u32) and (cl.ext.randr_minor >= 5u32)) {
+            let rep = randr_proto.get_monitors(inout cl.conn, rr_op, root, true) catch |_| {
+                return
+            }
+            for i in 0usize..Vec.len(rep.monitors) {
+                let mname = core_proto.get_atom_name(inout cl.conn, rep.monitors[i].name_atom) catch |_|
+                String.from_str("monitor")
+                Vec.push(inout cl.monitors, ev.MonitorInfo.{
+                    name: move mname,
+                    primary: rep.monitors[i].primary,
+                    x: rep.monitors[i].x,
+                    y: rep.monitors[i].y,
+                    width: rep.monitors[i].width,
+                    height: rep.monitors[i].height,
+                    width_mm: rep.monitors[i].width_mm,
+                    height_mm: rep.monitors[i].height_mm,
+                    refresh_mhz: 60000u32,
+                })
+            }
+        }
+    }
+
+    fn init_xinput_scroll_axes(inout cl: Client) needs Alloc {
+        if !cl.ext.has_xinput {
+            return
+        }
+        let xi_op = cl.ext.xinput_opcode
+        let devs = xi_proto.xi_query_device(inout cl.conn, xi_op, xi_proto.DEVICE_ALL) catch |_| {
+            return
+        }
+        Vec.clear(inout cl.scroll_axes)
+        for i in 0usize..Vec.len(devs) {
+            for j in 0usize..Vec.len(devs[i].scrolls) {
+                let sc = devs[i].scrolls[j]
+                // Seed last_value from the matching ValuatorClass so the first scroll tick is not dropped.
+                var has_val = false
+                var init_val = 0.0
+                for k in 0usize..Vec.len(devs[i].valuators) {
+                    let vc = devs[i].valuators[k]
+                    if (vc.number == sc.number) and ((vc.source_id == sc.source_id) or (!has_val)) {
+                        has_val = true
+                        init_val = vc.value
+                    }
+                }
+                Vec.push(inout cl.scroll_axes, ScrollAxisTracker.{
+                    source_id: sc.source_id,
+                    axis_index: sc.number,
+                    scroll_type: sc.scroll_type,
+                    increment: if sc.increment != 0.0 { sc.increment } else { 1.0 },
+                    has_last: has_val,
+                    last_value: init_val,
+                })
+            }
+        }
+        let root = conn_mod.Connection.root_window(in cl.conn)
+        let raw_mask = xi_proto.xi_mask_bit(xi_proto.EVT_DEVICE_CHANGED) |
+        xi_proto.xi_mask_bit(xi_proto.EVT_RAW_MOTION) |
+        xi_proto.xi_mask_bit(xi_proto.EVT_RAW_BUTTON_PRESS) |
+        xi_proto.xi_mask_bit(xi_proto.EVT_RAW_BUTTON_RELEASE)
+        let _ = xi_proto.xi_select_events(
+            inout cl.conn,
+            xi_op,
+            root,
+            xi_proto.DEVICE_ALL_MASTER,
+            raw_mask,
+        ) catch |_| conn_mod.Cookie.none()
+    }
+
+    fn init_dpi_subscriptions(inout cl: Client) needs Alloc {
+        let root = conn_mod.Connection.root_window(in cl.conn)
+        let prop_mask: [u32; 1] = [core_proto.EVENT_MASK_PROPERTY_CHANGE]
+        let _ = core_proto.change_window_attributes(
+            inout cl.conn,
+            root,
+            core_proto.CW_EVENT_MASK,
+            Slice.as_view(prop_mask),
+        ) catch |_| conn_mod.Cookie.none()
+        if cl.ext.has_xfixes {
+            let xf_op = cl.ext.xfixes_opcode
+            let xsel_atom = cl.atoms.xsettings_selection
+            let sel_mask = xfixes_proto.SELECTION_EVENT_MASK_SET_OWNER |
+            xfixes_proto.SELECTION_EVENT_MASK_OWNER_DESTROY |
+            xfixes_proto.SELECTION_EVENT_MASK_CLIENT_CLOSE
+            let _ = xfixes_proto.select_selection_input(
+                inout cl.conn,
+                xf_op,
+                root,
+                xsel_atom,
+                sel_mask,
+            ) catch |_| conn_mod.Cookie.none()
+        }
+    }
+
+    pub fn refresh_dpi_and_scale(inout cl: Client) needs Alloc {
+        var new_dpi = 96.0
+        var new_scale: u32 = 120u32
+        var found = false
+        let xsel_atom = cl.atoms.xsettings_selection
+        let xset_atom = cl.atoms.xsettings_settings
+
+        // 1. Check XSETTINGS owner window property and subscribe to live PropertyNotify updates.
+        let owner = core_proto.get_selection_owner(inout cl.conn, xsel_atom) catch |_| wt.NONE
+        if owner != wt.NONE {
+            if owner != cl.xsettings_owner {
+                let is_own = match Client.find_window_index(in cl, owner) {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if !is_own {
+                    let prop_mask: [u32; 1] = [core_proto.EVENT_MASK_PROPERTY_CHANGE]
+                    let _ = core_proto.change_window_attributes(
+                        inout cl.conn,
+                        owner,
+                        core_proto.CW_EVENT_MASK,
+                        Slice.as_view(prop_mask),
+                    ) catch |_| conn_mod.Cookie.none()
+                }
+            }
+            cl.xsettings_owner = owner
+            let prop = core_proto.get_property(
+                inout cl.conn,
+                false,
+                owner,
+                xset_atom,
+                xset_atom,
+                0u32,
+                16384u32,
+            ) catch |_| core_proto.PropertyReply.{
+                format: 0u8,
+                type_atom: wt.NONE,
+                bytes_after: 0u32,
+                value_len: 0u32,
+                data: Vec.[u8].new(),
+            }
+            if Vec.len(prop.data) >= 12usize {
+                let xs = ewmh.parse_xsettings(Vec.as_slice(prop.data)) catch |_|
+                ewmh.XSettingsValues.{
+                    serial: 0u32,
+                    has_window_scaling_factor: false,
+                    window_scaling_factor: 1,
+                    has_xft_dpi: false,
+                    xft_dpi_1024: 0,
+                }
+                match ewmh.XSettingsValues.scale_120(in xs) {
+                    .Some(sc) => {
+                        new_scale = sc
+                        found = true
+                    }
+                    .None => {}
+                }
+                match ewmh.XSettingsValues.dpi_f64(in xs) {
+                    .Some(d) => {
+                        new_dpi = d
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        // 2. Fallback to root RESOURCE_MANAGER `Xft.dpi`.
+        if !found {
+            let root = conn_mod.Connection.root_window(in cl.conn)
+            let rm = core_proto.get_property(
+                inout cl.conn,
+                false,
+                root,
+                wt.ATOM_RESOURCE_MANAGER,
+                wt.ATOM_STRING,
+                0u32,
+                16384u32,
+            ) catch |_| core_proto.PropertyReply.{
+                format: 0u8,
+                type_atom: wt.NONE,
+                bytes_after: 0u32,
+                value_len: 0u32,
+                data: Vec.[u8].new(),
+            }
+            if Vec.len(rm.data) > 0usize {
+                let txt = String.from_str(Vec.as_slice(rm.data))
+                match ewmh.parse_resource_manager_xft_dpi(String.as_str(txt)) {
+                    .Some(d) => {
+                        new_dpi = d
+                        new_scale = ewmh.dpi_to_scale_120(d)
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        let changed = new_scale != cl.scale_120
+        cl.scale_120 = new_scale
+        cl.dpi = new_dpi
+        if changed {
+            for i in 0usize..Vec.len(cl.windows) {
+                cl.windows[i].scale_120 = new_scale
+                Vec.push(inout cl.events, ev.X11Event.ScaleChanged(ev.ScaleEvent.{
+                    window: cl.windows[i].id,
+                    scale_120: new_scale,
+                    dpi: new_dpi,
+                }))
+            }
+        }
+    }
+
+    pub fn create_window(
+        inout cl: Client,
+        in opts: win_mod.WindowOptions,
+    ) -> wt.Window needs Alloc fails conn_mod.ConnError {
+        let atoms_copy = cl.atoms
+        let sync_op = cl.ext.sync_opcode
+        let scale = cl.scale_120
+        let w = win_mod.Window.create(
+            inout cl.conn,
+            in atoms_copy,
+            sync_op,
+            scale,
+            in opts,
+        )?
+        let wid = w.id
+        if cl.ext.has_xinput {
+            let xi_op = cl.ext.xinput_opcode
+            let xi_mask = xi_proto.xi_mask_bit(xi_proto.EVT_MOTION) |
+            xi_proto.xi_mask_bit(xi_proto.EVT_BUTTON_PRESS) |
+            xi_proto.xi_mask_bit(xi_proto.EVT_BUTTON_RELEASE) |
+            xi_proto.xi_mask_bit(xi_proto.EVT_TOUCH_BEGIN) |
+            xi_proto.xi_mask_bit(xi_proto.EVT_TOUCH_UPDATE) |
+            xi_proto.xi_mask_bit(xi_proto.EVT_TOUCH_END)
+            let _ = xi_proto.xi_select_events(
+                inout cl.conn,
+                xi_op,
+                wid,
+                xi_proto.DEVICE_ALL_MASTER,
+                xi_mask,
+            ) catch |_| conn_mod.Cookie.none()
+        }
+        Vec.push(inout cl.windows, w)
+        wid
+    }
+
+    pub fn find_window_index(in cl: Client, wid: wt.Window) -> Option[usize] {
+        for i in 0usize..Vec.len(cl.windows) {
+            if cl.windows[i].id == wid {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn map_window(inout cl: Client, wid: wt.Window) needs Alloc fails conn_mod.ConnError {
+        match Client.find_window_index(in cl, wid) {
+            .Some(i) => {
+                var w = cl.windows[i]
+                win_mod.Window.map(inout w, inout cl.conn)?
+                cl.windows[i] = w
+            }
+            .None => {}
+        }
+    }
+
+    pub fn ack_sync_request(inout cl: Client, wid: wt.Window) needs Alloc fails conn_mod.ConnError {
+        let sync_op = cl.ext.sync_opcode
+        match Client.find_window_index(in cl, wid) {
+            .Some(i) => {
+                var w = cl.windows[i]
+                win_mod.Window.ack_sync_request(inout w, inout cl.conn, sync_op)?
+                cl.windows[i] = w
+            }
+            .None => {}
+        }
+    }
+
+    pub fn destroy_window(inout cl: Client, wid: wt.Window) needs Alloc {
+        let sync_op = cl.ext.sync_opcode
+        match Client.find_window_index(in cl, wid) {
+            .Some(i) => {
+                var w = cl.windows[i]
+                win_mod.Window.destroy(inout w, inout cl.conn, sync_op)
+                let last = Vec.len(cl.windows) - 1usize
+                cl.windows[i] = cl.windows[last]
+                let _ = Vec.pop(inout cl.windows)
+            }
+            .None => {}
+        }
+    }
+
+    pub fn set_glyph_cursor(
+        inout cl: Client,
+        wid: wt.Window,
+        glyph: u16,
+    ) needs Alloc fails conn_mod.ConnError {
+        var cursors = core.replace(inout cl.cursors, cur.CursorManager.new(0u8, wt.NONE, 0u8))
+        let cid = cur.CursorManager.get_glyph_cursor(inout cursors, inout cl.conn, glyph) catch |e| {
+            cl.cursors = move cursors
+            fail e
+        }
+        cl.cursors = move cursors
+        cur.CursorManager.set_window_cursor(inout cl.conn, wid, cid)?
+    }
+
+    pub fn hide_cursor(inout cl: Client, wid: wt.Window) needs Alloc fails conn_mod.ConnError {
+        var cursors = core.replace(inout cl.cursors, cur.CursorManager.new(0u8, wt.NONE, 0u8))
+        cur.CursorManager.hide_cursor(inout cursors, inout cl.conn, wid) catch |e| {
+            cl.cursors = move cursors
+            fail e
+        }
+        cl.cursors = move cursors
+    }
+
+    pub fn show_cursor(inout cl: Client, wid: wt.Window) needs Alloc fails conn_mod.ConnError {
+        var cursors = core.replace(inout cl.cursors, cur.CursorManager.new(0u8, wt.NONE, 0u8))
+        cur.CursorManager.show_cursor(in cursors, inout cl.conn, wid) catch |e| {
+            cl.cursors = move cursors
+            fail e
+        }
+        cl.cursors = move cursors
+    }
+
+    pub fn set_clipboard_utf8(
+        inout cl: Client,
+        owner: wt.Window,
+        text: Str,
+        time_ms: wt.Timestamp,
+    ) needs Alloc fails conn_mod.ConnError {
+        let cb_atom = cl.atoms.clipboard
+        let utf8_atom = cl.atoms.utf8_string
+        var selection = core.replace(inout cl.selection, sel.SelectionManager.new())
+        sel.SelectionManager.own_selection(
+            inout selection,
+            inout cl.conn,
+            owner,
+            cb_atom,
+            utf8_atom,
+            text,
+            time_ms,
+        ) catch |e| {
+            cl.selection = move selection
+            fail e
+        }
+        cl.selection = move selection
+    }
+
+    pub fn request_clipboard_utf8(
+        inout cl: Client,
+        requestor: wt.Window,
+        time_ms: wt.Timestamp,
+    ) needs Alloc fails conn_mod.ConnError {
+        let atoms_copy = cl.atoms
+        sel.SelectionManager.request_selection(
+            inout cl.conn,
+            in atoms_copy,
+            requestor,
+            atoms_copy.clipboard,
+            atoms_copy.utf8_string,
+            time_ms,
+        )?
+    }
+
+    fn emit_key(
+        inout cl: Client,
+        window: wt.Window,
+        keycode: u8,
+        state: u16,
+        time_ms: wt.Timestamp,
+        pressed: bool,
+        repeated: bool,
+    ) needs Alloc {
+        let keysym = km_mod.Keymap.lookup_keysym(in cl.keymap, keycode, state)
+        let utf8 = if pressed { ks_mod.keysym_to_utf8(keysym) } else { String.new() }
+        Vec.push(inout cl.events, ev.X11Event.Key(ev.KeyEvent.{
+            window: window,
+            keycode: keycode,
+            evdev_key: km_mod.x11_keycode_to_evdev(keycode),
+            keysym: keysym,
+            utf8: move utf8,
+            pressed: pressed,
+            repeated: repeated,
+            modifiers: state,
+            time_ms: time_ms,
+        }))
+    }
+
+    fn flush_pending_repeat(inout cl: Client) needs Alloc {
+        match km_mod.RepeatDetector.flush(inout cl.repeat_detector) {
+            .Some(pr) => Client.emit_key(inout cl, pr.window, pr.keycode, pr.state, pr.time_ms, false, false),
+            .None => {}
+        }
+    }
+
+    fn handle_xi_motion_scroll(inout cl: Client, in dev: xi_proto.XiDeviceEvent) needs Alloc {
+        var dx = 0.0
+        var dy = 0.0
+        var has_scroll = false
+        for i in 0usize..Vec.len(dev.valuators) {
+            let sample = dev.valuators[i]
+            for j in 0usize..Vec.len(cl.scroll_axes) {
+                if (cl.scroll_axes[j].source_id == dev.source_id) and
+                    (cl.scroll_axes[j].axis_index == sample.axis_index)
+                {
+                    if cl.scroll_axes[j].has_last {
+                        let delta = (sample.value - cl.scroll_axes[j].last_value) / cl.scroll_axes[j].increment
+                        if cl.scroll_axes[j].scroll_type == xi_proto.SCROLL_TYPE_HORIZONTAL {
+                            dx = dx + delta
+                        } else {
+                            dy = dy + delta
+                        }
+                        has_scroll = true
+                    }
+                    cl.scroll_axes[j].last_value = sample.value
+                    cl.scroll_axes[j].has_last = true
+                }
+            }
+        }
+        if has_scroll and ((dx != 0.0) or (dy != 0.0)) {
+            Vec.push(inout cl.events, ev.X11Event.PointerScroll(ev.PointerScrollEvent.{
+                window: dev.event,
+                dx: dx,
+                dy: dy,
+                smooth: true,
+                time_ms: dev.time,
+            }))
+        }
+    }
+
+    fn dispatch_generic_event(inout cl: Client, in raw: conn_mod.RawEvent) needs Alloc {
+        let ord = conn_mod.Connection.byte_order(in cl.conn)
+        if cl.ext.has_present and (raw.data_byte == cl.ext.present_opcode) {
+            match present_proto.decode_generic_event(in raw, ord) catch |_| .None {
+                .Some(.CompleteNotify(c)) => {
+                    Vec.push(inout cl.events, ev.X11Event.PresentComplete(ev.PresentCompleteEvent.{
+                        window: c.window,
+                        serial: c.serial,
+                        kind: c.kind,
+                        mode: c.mode,
+                        ust: c.ust,
+                        msc: c.msc,
+                    }))
+                }
+                .Some(.IdleNotify(id)) => {
+                    Vec.push(inout cl.events, ev.X11Event.PresentIdle(ev.PresentIdleEvent.{
+                        window: id.window,
+                        serial: id.serial,
+                        pixmap: id.pixmap,
+                        idle_fence: id.idle_fence,
+                    }))
+                }
+                _ => {}
+            }
+            return
+        }
+        if cl.ext.has_xinput and (raw.data_byte == cl.ext.xinput_opcode) {
+            match xi_proto.decode_generic_event(in raw, ord) catch |_| .None {
+                .Some(.DeviceChanged(dc)) => {
+                    // Reset or reseed scroll baselines from the new slave device's valuators.
+                    for j in 0usize..Vec.len(cl.scroll_axes) {
+                        if (dc.source_id == 0u16) or (cl.scroll_axes[j].source_id == dc.source_id) {
+                            cl.scroll_axes[j].has_last = false
+                            for k in 0usize..Vec.len(dc.valuators) {
+                                let vc = dc.valuators[k]
+                                if vc.number == cl.scroll_axes[j].axis_index {
+                                    cl.scroll_axes[j].has_last = true
+                                    cl.scroll_axes[j].last_value = vc.value
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                .Some(.Motion(dev)) => {
+                    Client.handle_xi_motion_scroll(inout cl, in dev)
+                    Vec.push(inout cl.events, ev.X11Event.PointerMotion(ev.PointerMotionEvent.{
+                        window: dev.event,
+                        x: dev.event_x,
+                        y: dev.event_y,
+                        root_x: dev.root_x,
+                        root_y: dev.root_y,
+                        modifiers: u16.trunc(dev.mods_effective & 0xFFFFu32),
+                        time_ms: dev.time,
+                    }))
+                }
+                .Some(.ButtonPress(dev)) => {
+                    // Filter XI2 smooth-scroll emulated wheel buttons (XI_POINTER_EMULATED / 4..7).
+                    let is_emulated = (dev.flags & xi_proto.XI_POINTER_EMULATED) != 0u32
+                    let is_wheel = (dev.detail >= 4u32) and (dev.detail <= 7u32)
+                    if (!is_emulated) and (!is_wheel) {
+                        Vec.push(inout cl.events, ev.X11Event.PointerButton(ev.PointerButtonEvent.{
+                            window: dev.event,
+                            button: dev.detail,
+                            pressed: true,
+                            x: dev.event_x,
+                            y: dev.event_y,
+                            modifiers: u16.trunc(dev.mods_effective & 0xFFFFu32),
+                            time_ms: dev.time,
+                        }))
+                    }
+                }
+                .Some(.ButtonRelease(dev)) => {
+                    let is_emulated = (dev.flags & xi_proto.XI_POINTER_EMULATED) != 0u32
+                    let is_wheel = (dev.detail >= 4u32) and (dev.detail <= 7u32)
+                    if (!is_emulated) and (!is_wheel) {
+                        Vec.push(inout cl.events, ev.X11Event.PointerButton(ev.PointerButtonEvent.{
+                            window: dev.event,
+                            button: dev.detail,
+                            pressed: false,
+                            x: dev.event_x,
+                            y: dev.event_y,
+                            modifiers: u16.trunc(dev.mods_effective & 0xFFFFu32),
+                            time_ms: dev.time,
+                        }))
+                    }
+                }
+                .Some(.RawMotion(rm)) => {
+                    var dx = 0.0
+                    var dy = 0.0
+                    var dx_r = 0.0
+                    var dy_r = 0.0
+                    for i in 0usize..Vec.len(rm.valuators) {
+                        if rm.valuators[i].axis_index == 0u16 { dx = rm.valuators[i].value }
+                        if rm.valuators[i].axis_index == 1u16 { dy = rm.valuators[i].value }
+                    }
+                    for i in 0usize..Vec.len(rm.valuators_raw) {
+                        if rm.valuators_raw[i].axis_index == 0u16 { dx_r = rm.valuators_raw[i].value }
+                        if rm.valuators_raw[i].axis_index == 1u16 { dy_r = rm.valuators_raw[i].value }
+                    }
+                    Vec.push(inout cl.events, ev.X11Event.RawPointerMotion(ev.RawMotionEvent.{
+                        device_id: rm.device_id,
+                        dx: dx,
+                        dy: dy,
+                        dx_raw: dx_r,
+                        dy_raw: dy_r,
+                        time_ms: rm.time,
+                    }))
+                }
+                .Some(.TouchBegin(dev)) => {
+                    Vec.push(inout cl.events, ev.X11Event.Touch(ev.TouchEvent.{
+                        window: dev.event,
+                        phase: ev.TOUCH_BEGIN,
+                        touch_id: dev.detail,
+                        x: dev.event_x,
+                        y: dev.event_y,
+                        time_ms: dev.time,
+                    }))
+                }
+                .Some(.TouchUpdate(dev)) => {
+                    Vec.push(inout cl.events, ev.X11Event.Touch(ev.TouchEvent.{
+                        window: dev.event,
+                        phase: ev.TOUCH_UPDATE,
+                        touch_id: dev.detail,
+                        x: dev.event_x,
+                        y: dev.event_y,
+                        time_ms: dev.time,
+                    }))
+                }
+                .Some(.TouchEnd(dev)) => {
+                    Vec.push(inout cl.events, ev.X11Event.Touch(ev.TouchEvent.{
+                        window: dev.event,
+                        phase: ev.TOUCH_END,
+                        touch_id: dev.detail,
+                        x: dev.event_x,
+                        y: dev.event_y,
+                        time_ms: dev.time,
+                    }))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn dispatch_raw_event(inout cl: Client, in raw: conn_mod.RawEvent) needs Alloc fails conn_mod.ConnError {
+        let ord = conn_mod.Connection.byte_order(in cl.conn)
+
+        // Flush pending non-repeat release if the next event is not a KeyPress.
+        if raw.code != wt.EVT_KEY_PRESS {
+            Client.flush_pending_repeat(inout cl)
+        }
+
+        if raw.code == wt.EVT_GE_GENERIC {
+            Client.dispatch_generic_event(inout cl, in raw)
+            return
+        }
+
+        // Extension events (MIT-SHM, RANDR, XKB).
+        if cl.ext.has_shm and (raw.code == (cl.ext.shm_first_event + shm_proto.EVT_COMPLETION_OFFSET)) {
+            let ce = shm_proto.decode_completion_event(in raw, ord) catch |_| {
+                return
+            }
+            Vec.push(inout cl.events, ev.X11Event.ShmCompletion(ev.ShmCompletionEvent.{
+                drawable: ce.drawable,
+                shmseg: ce.shmseg,
+                offset: ce.offset,
+            }))
+            return
+        }
+        if cl.ext.has_randr and
+            ((raw.code == (cl.ext.randr_first_event + randr_proto.EVT_SCREEN_CHANGE_NOTIFY_OFFSET)) or
+                (raw.code == (cl.ext.randr_first_event + randr_proto.EVT_NOTIFY_OFFSET)))
+        {
+            match randr_proto.decode_event(in raw, cl.ext.randr_first_event, ord) catch |_| .None {
+                .Some(.ScreenChangeNotify(sc)) => {
+                    Vec.push(inout cl.events, ev.X11Event.MonitorChanged(ev.MonitorChangeEvent.{
+                        width: sc.width,
+                        height: sc.height,
+                        timestamp: sc.timestamp,
+                    }))
+                }
+                .Some(.OutputChange(oc)) => {
+                    Vec.push(inout cl.events, ev.X11Event.MonitorChanged(ev.MonitorChangeEvent.{
+                        width: 0u16,
+                        height: 0u16,
+                        timestamp: oc.timestamp,
+                    }))
+                }
+                .Some(.CrtcChange(cc)) => {
+                    Vec.push(inout cl.events, ev.X11Event.MonitorChanged(ev.MonitorChangeEvent.{
+                        width: cc.width,
+                        height: cc.height,
+                        timestamp: cc.timestamp,
+                    }))
+                }
+                _ => {}
+            }
+            return
+        }
+        if cl.ext.has_xkb and (raw.code == cl.ext.xkb_first_event) {
+            match xkb_proto.decode_event(in raw, cl.ext.xkb_first_event, ord) catch |_| .None {
+                .Some(.StateNotify(sn)) => {
+                    km_mod.Keymap.update_xkb_state(inout cl.keymap, sn.mods, sn.group)
+                }
+                .Some(.MapNotify(_)) => {
+                    Client.reload_keymap(inout cl)
+                }
+                .Some(.NewKeyboardNotify(_, _, _, _)) => {
+                    Client.reload_keymap(inout cl)
+                }
+                .None => {}
+            }
+            return
+        }
+        if cl.ext.has_xfixes and (raw.code == (cl.ext.xfixes_first_event + xfixes_proto.EVT_SELECTION_NOTIFY_OFFSET)) {
+            match xfixes_proto.decode_selection_notify(in raw, cl.ext.xfixes_first_event, ord) catch |_| .None {
+                .Some(sn) => {
+                    if sn.selection == cl.atoms.xsettings_selection {
+                        Client.refresh_dpi_and_scale(inout cl)
+                    }
+                }
+                .None => {}
+            }
+            return
+        }
+
+        // Core events (2..34).
+        match core_proto.decode_core_event(in raw, ord) catch |_| .None {
+            .Some(.KeyPress(k)) => {
+                if !km_mod.Keymap.is_detectable_auto_repeat(in cl.keymap) {
+                    let (is_rep, flushed) = km_mod.RepeatDetector.on_press(
+                        inout cl.repeat_detector,
+                        k.event,
+                        k.detail,
+                        k.time,
+                    )
+                    match flushed {
+                        .Some(pr) => Client.emit_key(inout cl, pr.window, pr.keycode, pr.state, pr.time_ms, false, false),
+                        .None => {}
+                    }
+                    Client.emit_key(inout cl, k.event, k.detail, k.state, k.time, true, is_rep)
+                } else {
+                    Client.emit_key(inout cl, k.event, k.detail, k.state, k.time, true, false)
+                }
+            }
+            .Some(.KeyRelease(k)) => {
+                if !km_mod.Keymap.is_detectable_auto_repeat(in cl.keymap) {
+                    match km_mod.RepeatDetector.push_release(
+                        inout cl.repeat_detector,
+                        k.event,
+                        k.detail,
+                        k.state,
+                        k.time,
+                    ) {
+                        .Some(pr) => Client.emit_key(inout cl, pr.window, pr.keycode, pr.state, pr.time_ms, false, false),
+                        .None => {}
+                    }
+                } else {
+                    Client.emit_key(inout cl, k.event, k.detail, k.state, k.time, false, false)
+                }
+            }
+            .Some(.ButtonPress(b)) => {
+                if (b.detail >= 4u8) and (b.detail <= 7u8) {
+                    let dx = if b.detail == 6u8 { -1.0 } else if b.detail == 7u8 { 1.0 } else { 0.0 }
+                    let dy = if b.detail == 4u8 { -1.0 } else if b.detail == 5u8 { 1.0 } else { 0.0 }
+                    Vec.push(inout cl.events, ev.X11Event.PointerScroll(ev.PointerScrollEvent.{
+                        window: b.event,
+                        dx: dx,
+                        dy: dy,
+                        smooth: false,
+                        time_ms: b.time,
+                    }))
+                } else {
+                    Vec.push(inout cl.events, ev.X11Event.PointerButton(ev.PointerButtonEvent.{
+                        window: b.event,
+                        button: u32.from(b.detail),
+                        pressed: true,
+                        x: f64.from(b.event_x),
+                        y: f64.from(b.event_y),
+                        modifiers: b.state,
+                        time_ms: b.time,
+                    }))
+                }
+            }
+            .Some(.ButtonRelease(b)) => {
+                if (b.detail < 4u8) or (b.detail > 7u8) {
+                    Vec.push(inout cl.events, ev.X11Event.PointerButton(ev.PointerButtonEvent.{
+                        window: b.event,
+                        button: u32.from(b.detail),
+                        pressed: false,
+                        x: f64.from(b.event_x),
+                        y: f64.from(b.event_y),
+                        modifiers: b.state,
+                        time_ms: b.time,
+                    }))
+                }
+            }
+            .Some(.MotionNotify(m)) => {
+                Vec.push(inout cl.events, ev.X11Event.PointerMotion(ev.PointerMotionEvent.{
+                    window: m.event,
+                    x: f64.from(m.event_x),
+                    y: f64.from(m.event_y),
+                    root_x: f64.from(m.root_x),
+                    root_y: f64.from(m.root_y),
+                    modifiers: m.state,
+                    time_ms: m.time,
+                }))
+            }
+            .Some(.EnterNotify(c)) => {
+                Vec.push(inout cl.events, ev.X11Event.PointerEnter(ev.PointerCrossEvent.{
+                    window: c.event,
+                    x: f64.from(c.event_x),
+                    y: f64.from(c.event_y),
+                    time_ms: c.time,
+                }))
+            }
+            .Some(.LeaveNotify(c)) => {
+                Vec.push(inout cl.events, ev.X11Event.PointerLeave(ev.PointerCrossEvent.{
+                    window: c.event,
+                    x: f64.from(c.event_x),
+                    y: f64.from(c.event_y),
+                    time_ms: c.time,
+                }))
+            }
+            .Some(.FocusIn(f)) => {
+                match Client.find_window_index(in cl, f.event) {
+                    .Some(i) => { cl.windows[i].focused = true }
+                    .None => {}
+                }
+                Vec.push(inout cl.events, ev.X11Event.WindowFocus(ev.FocusEvent.{
+                    window: f.event,
+                    focused: true,
+                }))
+            }
+            .Some(.FocusOut(f)) => {
+                match Client.find_window_index(in cl, f.event) {
+                    .Some(i) => { cl.windows[i].focused = false }
+                    .None => {}
+                }
+                Vec.push(inout cl.events, ev.X11Event.WindowFocus(ev.FocusEvent.{
+                    window: f.event,
+                    focused: false,
+                }))
+            }
+            .Some(.Expose(ex)) => {
+                Vec.push(inout cl.events, ev.X11Event.WindowExpose(ev.ExposeEvent.{
+                    window: ex.window,
+                    x: ex.x,
+                    y: ex.y,
+                    width: ex.width,
+                    height: ex.height,
+                    count: ex.count,
+                }))
+            }
+            .Some(.ConfigureNotify(cfg)) => {
+                match Client.find_window_index(in cl, cfg.window) {
+                    .Some(i) => {
+                        cl.windows[i].x = cfg.x
+                        cl.windows[i].y = cfg.y
+                        cl.windows[i].width = cfg.width
+                        cl.windows[i].height = cfg.height
+                    }
+                    .None => {}
+                }
+                Vec.push(inout cl.events, ev.X11Event.WindowConfigure(ev.ConfigureEvent.{
+                    window: cfg.window,
+                    x: cfg.x,
+                    y: cfg.y,
+                    width: cfg.width,
+                    height: cfg.height,
+                    border_width: cfg.border_width,
+                    override_redirect: cfg.override_redirect,
+                }))
+            }
+            .Some(.PropertyNotify(pn)) => {
+                var selection = core.replace(inout cl.selection, sel.SelectionManager.new())
+                let pn_res = sel.SelectionManager.handle_property_notify(inout selection, inout cl.conn, in pn) catch |e| {
+                    cl.selection = move selection
+                    fail e
+                }
+                cl.selection = move selection
+                match pn_res {
+                    .Some(sd) => {
+                        Vec.push(inout cl.events, ev.X11Event.SelectionReceived(move sd))
+                    }
+                    .None => {}
+                }
+                let wm_state_atom = cl.atoms.net_wm_state
+                if pn.atom == wm_state_atom {
+                    let prop = core_proto.get_property(
+                        inout cl.conn,
+                        false,
+                        pn.window,
+                        wm_state_atom,
+                        wt.ATOM_ATOM,
+                        0u32,
+                        64u32,
+                    ) catch |_| core_proto.PropertyReply.{
+                        format: 0u8,
+                        type_atom: wt.NONE,
+                        bytes_after: 0u32,
+                        value_len: 0u32,
+                        data: Vec.[u8].new(),
+                    }
+                    let flags = ewmh.decode_wm_state_flags(in cl.atoms, Vec.as_slice(prop.data), ord)
+                    match Client.find_window_index(in cl, pn.window) {
+                        .Some(i) => { cl.windows[i].states = flags }
+                        .None => {}
+                    }
+                    Vec.push(inout cl.events, ev.X11Event.WindowStateChanged(ev.StateEvent.{
+                        window: pn.window,
+                        states: flags,
+                    }))
+                } else if (pn.atom == cl.atoms.xsettings_settings) or (pn.atom == wt.ATOM_RESOURCE_MANAGER) {
+                    Client.refresh_dpi_and_scale(inout cl)
+                }
+            }
+            .Some(.SelectionClear(sc)) => {
+                sel.SelectionManager.handle_selection_clear(inout cl.selection, sc.selection)
+                Vec.push(inout cl.events, ev.X11Event.SelectionLost(sc.selection))
+            }
+            .Some(.SelectionRequest(sr)) => {
+                let atoms_copy = cl.atoms
+                let is_own = match Client.find_window_index(in cl, sr.requestor) {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                var selection = core.replace(inout cl.selection, sel.SelectionManager.new())
+                let handled = sel.SelectionManager.handle_selection_request(
+                    inout selection,
+                    inout cl.conn,
+                    in atoms_copy,
+                    in sr,
+                    is_own,
+                ) catch |e| {
+                    cl.selection = move selection
+                    fail e
+                }
+                cl.selection = move selection
+                if !handled {
+                    Vec.push(inout cl.events, ev.X11Event.SelectionRequest(ev.SelectionRequestEvent.{
+                        owner: sr.owner,
+                        requestor: sr.requestor,
+                        selection: sr.selection,
+                        target: sr.target,
+                        property: sr.property,
+                        time_ms: sr.time,
+                    }))
+                }
+            }
+            .Some(.SelectionNotify(sn)) => {
+                let atoms_copy = cl.atoms
+                var selection = core.replace(inout cl.selection, sel.SelectionManager.new())
+                let sn_res = sel.SelectionManager.handle_selection_notify(
+                    inout selection,
+                    inout cl.conn,
+                    in atoms_copy,
+                    in sn,
+                ) catch |e| {
+                    cl.selection = move selection
+                    fail e
+                }
+                cl.selection = move selection
+                match sn_res {
+                    .Some(sd) => Vec.push(inout cl.events, ev.X11Event.SelectionReceived(move sd)),
+                    .None => {}
+                }
+            }
+            .Some(.ClientMessage(cm)) => {
+                if cm.type_atom == cl.atoms.wm_protocols {
+                    let proto = core_proto.client_message_u32(in cm, 0usize, ord)
+                    if proto == cl.atoms.wm_delete_window {
+                        match Client.find_window_index(in cl, cm.window) {
+                            .Some(i) => { cl.windows[i].closed = true }
+                            .None => {}
+                        }
+                        Vec.push(inout cl.events, ev.X11Event.WindowClose(cm.window))
+                    } else if proto == cl.atoms.net_wm_ping {
+                        ewmh.send_net_wm_ping_reply(inout cl.conn, in cm)?
+                    } else if proto == cl.atoms.net_wm_sync_request {
+                        let lo = core_proto.client_message_u32(in cm, 2usize, ord)
+                        let hi = bitcast.[i32](core_proto.client_message_u32(in cm, 3usize, ord))
+                        match Client.find_window_index(in cl, cm.window) {
+                            .Some(i) => win_mod.Window.record_sync_request(inout cl.windows[i], lo, hi),
+                            .None => {}
+                        }
+                    }
+                } else {
+                    let atoms_copy = cl.atoms
+                    var selection = core.replace(inout cl.selection, sel.SelectionManager.new())
+                    let dnd_res = sel.SelectionManager.handle_xdnd_message(
+                        inout selection,
+                        inout cl.conn,
+                        in atoms_copy,
+                        in cm,
+                    ) catch |e| {
+                        cl.selection = move selection
+                        fail e
+                    }
+                    cl.selection = move selection
+                    match dnd_res {
+                        .Some(dnd_ev) => Vec.push(inout cl.events, move dnd_ev),
+                        .None => {}
+                    }
+                }
+            }
+            .Some(.MappingNotify(mn)) => {
+                if mn.request == 1u8 {
+                    Client.reload_keymap(inout cl)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn dispatch_pending(inout cl: Client) -> usize needs Alloc fails conn_mod.ConnError {
+        let _ = conn_mod.Connection.drain_buffered_packets(inout cl.conn)?
+        var count: usize = 0usize
+        loop {
+            match conn_mod.Connection.pop_event(inout cl.conn) {
+                .Some(raw) => {
+                    Client.dispatch_raw_event(inout cl, in raw)?
+                    count = count + 1usize
+                }
+                .None => {
+                    break
+                }
+            }
+        }
+        Client.flush_pending_repeat(inout cl)
+        count
+    }
+
+    pub fn poll_events(inout cl: Client, timeout_ms: i32) -> usize needs Alloc fails conn_mod.ConnError {
+        let _ = conn_mod.Connection.poll_packets(inout cl.conn, timeout_ms)?
+        Client.dispatch_pending(inout cl)?
+    }
+
+    pub fn pop_event(inout cl: Client) -> Option[ev.X11Event] needs Alloc {
+        if cl.event_pos >= Vec.len(cl.events) {
+            return .None
+        }
+        let item = core.replace(inout cl.events[cl.event_pos], ev.X11Event.WindowClose(0u32))
+        cl.event_pos = cl.event_pos + 1usize
+        if cl.event_pos == Vec.len(cl.events) {
+            Vec.clear(inout cl.events)
+            cl.event_pos = 0usize
+        }
+        .Some(move item)
+    }
+
+    pub fn flush(inout cl: Client) fails conn_mod.ConnError {
+        conn_mod.Connection.flush(inout cl.conn)?
+    }
+
+    pub fn roundtrip(inout cl: Client) needs Alloc fails conn_mod.ConnError {
+        conn_mod.Connection.roundtrip(inout cl.conn)?
+    }
+
+    pub fn close(inout cl: Client) needs Alloc {
+        var cursors = core.replace(inout cl.cursors, cur.CursorManager.new(0u8, wt.NONE, 0u8))
+        cur.CursorManager.destroy(inout cursors, inout cl.conn)
+        let sync_op = cl.ext.sync_opcode
+        for i in 0usize..Vec.len(cl.windows) {
+            var w = cl.windows[i]
+            win_mod.Window.destroy(inout w, inout cl.conn, sync_op)
+        }
+        Vec.clear(inout cl.windows)
+        // Best-effort flush so teardown DestroyWindow/Free* requests reach the server.
+        let _ = conn_mod.Connection.flush(inout cl.conn) catch |_| {}
+        conn_mod.Connection.close(inout cl.conn)
+    }
+}
+
+test "client extensions empty state" {
+    let e = Extensions.empty()
+    assert((!e.has_shm) and (!e.has_dri3) and (!e.has_present) and (!e.has_randr))
+}

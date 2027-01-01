@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// X11 keyboard mapping lookup, XKB modifier/group state tracking,
+// evdev scancode translation, and key-repeat deduplication fallback.
+
+module input/keymap
+
+import input/keysyms as ks
+
+// Standard X11 KeyButMask modifier bits.
+pub const MOD_SHIFT: u16 = 1u16 << 0u16
+pub const MOD_LOCK: u16 = 1u16 << 1u16
+pub const MOD_CONTROL: u16 = 1u16 << 2u16
+pub const MOD_MOD1: u16 = 1u16 << 3u16
+pub const MOD_MOD2: u16 = 1u16 << 4u16
+pub const MOD_MOD3: u16 = 1u16 << 5u16
+pub const MOD_MOD4: u16 = 1u16 << 6u16
+pub const MOD_MOD5: u16 = 1u16 << 7u16
+
+// Translates an X11 keycode (min_keycode=8 on evdev-based servers) to a Linux evdev scancode.
+pub fn x11_keycode_to_evdev(keycode: u8) -> u32 {
+    if keycode >= 8u8 {
+        u32.from(keycode - 8u8)
+    } else {
+        0u32
+    }
+}
+
+pub fn evdev_to_x11_keycode(evdev_code: u32) -> u8 {
+    let v = evdev_code + 8u32
+    if v > 255u32 { 255u8 } else { u8.trunc(v) }
+}
+
+pub struct Keymap {
+    min_keycode: u8,
+    max_keycode: u8,
+    keysyms_per_keycode: usize,
+    syms: Vec[u32],
+    xkb_mods: u8,
+    xkb_group: u8,
+    detectable_auto_repeat: bool,
+}
+
+impl Keymap {
+    pub fn empty() -> Keymap needs Alloc {
+        Keymap.{
+            min_keycode: 8u8,
+            max_keycode: 255u8,
+            keysyms_per_keycode: 0usize,
+            syms: Vec.[u32].new(),
+            xkb_mods: 0u8,
+            xkb_group: 0u8,
+            detectable_auto_repeat: false,
+        }
+    }
+
+    pub fn load_core_mapping(
+        inout km: Keymap,
+        min_keycode: u8,
+        max_keycode: u8,
+        keysyms_per_keycode: u8,
+        move keysyms: Vec[u32],
+    ) {
+        km.min_keycode = min_keycode
+        km.max_keycode = max_keycode
+        km.keysyms_per_keycode = usize.from(keysyms_per_keycode)
+        km.syms = move keysyms
+    }
+
+    pub fn update_xkb_state(inout km: Keymap, mods: u8, group: u8) {
+        km.xkb_mods = mods
+        km.xkb_group = group & 0x03u8
+    }
+
+    pub fn set_detectable_auto_repeat(inout km: Keymap, enabled: bool) {
+        km.detectable_auto_repeat = enabled
+    }
+
+    pub fn is_detectable_auto_repeat(in km: Keymap) -> bool {
+        km.detectable_auto_repeat
+    }
+
+    fn raw_sym(in km: Keymap, keycode: u8, col: usize) -> u32 {
+        if (km.keysyms_per_keycode == 0usize) or (keycode < km.min_keycode) or (keycode > km.max_keycode) {
+            return ks.XK_NO_SYMBOL
+        }
+        if col >= km.keysyms_per_keycode {
+            return ks.XK_NO_SYMBOL
+        }
+        let idx = (usize.from(keycode - km.min_keycode) * km.keysyms_per_keycode) + col
+        if idx >= Vec.len(km.syms) {
+            return ks.XK_NO_SYMBOL
+        }
+        km.syms[idx]
+    }
+
+    // Resolves the keysym for a keycode given the X11 event modifier mask.
+    pub fn lookup_keysym(in km: Keymap, keycode: u8, state_mask: u16) -> u32 {
+        if km.keysyms_per_keycode == 0usize {
+            return ks.XK_NO_SYMBOL
+        }
+        let shift = (state_mask & MOD_SHIFT) != 0u16
+        let lock = (state_mask & MOD_LOCK) != 0u16
+        let num_lock = (state_mask & MOD_MOD2) != 0u16
+        // XKB encodes the active group directly in bits 13..14 of core event state
+        // (including group 0). Use ev_group directly so group 0 is never masked by stale xkb_group.
+        let group = usize.from((state_mask >> 13u16) & 0x03u16)
+        var group_base = group * 2usize
+        if (group_base >= km.keysyms_per_keycode) or
+            (Keymap.raw_sym(in km, keycode, group_base) == ks.XK_NO_SYMBOL)
+        {
+            group_base = 0usize
+        }
+
+        let sym0 = Keymap.raw_sym(in km, keycode, group_base)
+        let sym1 = Keymap.raw_sym(in km, keycode, group_base + 1usize)
+
+        // Keypad NumLock / Shift interaction.
+        if ks.is_keypad_nav(sym0) and ks.is_keypad_num(sym1) {
+            return if num_lock != shift { sym1 } else { sym0 }
+        }
+
+        if shift {
+            if sym1 != ks.XK_NO_SYMBOL {
+                return if lock { ks.to_lower_latin1(sym1) } else { sym1 }
+            }
+            return ks.to_upper_latin1(sym0)
+        }
+        if lock {
+            let up = ks.to_upper_latin1(sym0)
+            if up != sym0 {
+                return up
+            }
+            if sym1 != ks.XK_NO_SYMBOL {
+                return sym1
+            }
+        }
+        sym0
+    }
+}
+
+// Deduplicates synthetic KeyRelease+KeyPress auto-repeat pairs when XKB
+// DetectableAutoRepeat is unavailable.
+@flat
+pub struct PendingRelease {
+    valid: bool,
+    window: u32,
+    keycode: u8,
+    state: u16,
+    time_ms: u32,
+}
+
+@flat
+pub struct RepeatDetector {
+    pending: PendingRelease,
+}
+
+impl RepeatDetector {
+    pub fn new() -> RepeatDetector {
+        RepeatDetector.{
+            pending: PendingRelease.{
+                valid: false,
+                window: 0u32,
+                keycode: 0u8,
+                state: 0u16,
+                time_ms: 0u32,
+            },
+        }
+    }
+
+    pub fn has_pending(in d: RepeatDetector) -> bool {
+        d.pending.valid
+    }
+
+    // Stores a KeyRelease, returning any previously buffered release that must be emitted.
+    pub fn push_release(
+        inout d: RepeatDetector,
+        window: u32,
+        keycode: u8,
+        state: u16,
+        time_ms: u32,
+    ) -> Option[PendingRelease] {
+        let prev = if d.pending.valid { .Some(d.pending) } else { .None }
+        d.pending = PendingRelease.{
+            valid: true,
+            window: window,
+            keycode: keycode,
+            state: state,
+            time_ms: time_ms,
+        }
+        prev
+    }
+
+    // Checks an incoming KeyPress against the buffered KeyRelease.
+    // Returns `(is_repeat, flushed_non_matching_release)`.
+    pub fn on_press(
+        inout d: RepeatDetector,
+        window: u32,
+        keycode: u8,
+        time_ms: u32,
+    ) -> (bool, Option[PendingRelease]) {
+        if !d.pending.valid {
+            return (false, .None)
+        }
+        let prev = d.pending
+        d.pending.valid = false
+        if (prev.keycode == keycode) and (prev.window == window) and (prev.time_ms == time_ms) {
+            return (true, .None)
+        }
+        (false, .Some(prev))
+    }
+
+    pub fn flush(inout d: RepeatDetector) -> Option[PendingRelease] {
+        if !d.pending.valid {
+            return .None
+        }
+        let prev = d.pending
+        d.pending.valid = false
+        .Some(prev)
+    }
+}
+
+test "input keymap lookup evdev translation and repeat deduplication" {
+    assert(x11_keycode_to_evdev(38u8) == 30u32) // KEY_A
+    assert(evdev_to_x11_keycode(30u32) == 38u8)
+
+    var km = Keymap.empty()
+    // Keycode 38 -> group0 ['a', 'A'], group1 ['b', 'B']; Keycode 39 -> [KP_Left, KP_4, 0, 0]
+    var syms = Vec.[u32].new()
+    Vec.push(inout syms, 0x61u32)
+    Vec.push(inout syms, 0x41u32)
+    Vec.push(inout syms, 0x62u32)
+    Vec.push(inout syms, 0x42u32)
+    Vec.push(inout syms, ks.XK_KP_LEFT)
+    Vec.push(inout syms, ks.XK_KP_4)
+    Vec.push(inout syms, ks.XK_NO_SYMBOL)
+    Vec.push(inout syms, ks.XK_NO_SYMBOL)
+    Keymap.load_core_mapping(inout km, 38u8, 39u8, 4u8, move syms)
+
+    // Even when xkb_group was previously 1, core event state with group bits == 0 resolves group 0.
+    Keymap.update_xkb_state(inout km, 0u8, 1u8)
+    assert(Keymap.lookup_keysym(in km, 38u8, 0u16) == 0x61u32)
+    assert(Keymap.lookup_keysym(in km, 38u8, 1u16 << 13u16) == 0x62u32)
+    assert(Keymap.lookup_keysym(in km, 38u8, (1u16 << 13u16) | MOD_SHIFT) == 0x42u32)
+    assert(Keymap.lookup_keysym(in km, 38u8, MOD_SHIFT) == 0x41u32)
+    assert(Keymap.lookup_keysym(in km, 38u8, MOD_LOCK) == 0x41u32)
+    assert(Keymap.lookup_keysym(in km, 38u8, MOD_SHIFT | MOD_LOCK) == 0x61u32)
+    assert(Keymap.lookup_keysym(in km, 39u8, 0u16) == ks.XK_KP_LEFT)
+    assert(Keymap.lookup_keysym(in km, 39u8, MOD_MOD2) == ks.XK_KP_4)
+
+    var rd = RepeatDetector.new()
+    let prev0 = RepeatDetector.push_release(inout rd, 0x10u32, 38u8, 0u16, 1000u32)
+    assert(match prev0 { .None => true, .Some(_) => false })
+    let (rep1, fl1) = RepeatDetector.on_press(inout rd, 0x10u32, 38u8, 1000u32)
+    assert(rep1)
+    assert(match fl1 { .None => true, .Some(_) => false })
+
+    // Non-matching timestamp flushes the buffered release cleanly.
+    let _ = RepeatDetector.push_release(inout rd, 0x10u32, 38u8, 0u16, 1050u32)
+    let (rep2, fl2) = RepeatDetector.on_press(inout rd, 0x10u32, 38u8, 1200u32)
+    assert(!rep2)
+    assert(match fl2 { .Some(p) => p.time_ms == 1050u32, .None => false })
+}

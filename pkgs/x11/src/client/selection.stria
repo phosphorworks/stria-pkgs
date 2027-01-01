@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Full X11 CLIPBOARD & PRIMARY selection ownership/request, INCR chunked
+// transfer (incoming and outgoing), and XDND v5 drag-and-drop state machine.
+
+module client/selection
+
+import client/events as ev
+import net/connection as conn_mod
+import protocol/core as core_proto
+import protocol/ewmh as ewmh
+import std/core as core
+import wire/codec as wc
+import wire/types as wt
+
+pub const DEFAULT_INCR_THRESHOLD: usize = 65536usize
+pub const XDND_PROTOCOL_VERSION: u32 = 5u32
+
+struct OwnedSelection {
+    selection: wt.Atom,
+    owner: wt.Window,
+    target_atom: wt.Atom,
+    timestamp: wt.Timestamp,
+    data: Vec[u8],
+}
+
+struct OutgoingIncr {
+    requestor: wt.Window,
+    property: wt.Atom,
+    type_atom: wt.Atom,
+    data: Vec[u8],
+    offset: usize,
+    chunk_size: usize,
+    selected_prop_change: bool,
+    finished: bool,
+}
+
+struct IncomingIncr {
+    window: wt.Window,
+    property: wt.Atom,
+    selection: wt.Atom,
+    target: wt.Atom,
+    buffer: Vec[u8],
+}
+
+pub struct XdndState {
+    active: bool,
+    target_window: wt.Window,
+    source_window: wt.Window,
+    version: u8,
+    root_x: i16,
+    root_y: i16,
+    action: wt.Atom,
+    types: Vec[wt.Atom],
+}
+
+impl XdndState {
+    pub fn empty() -> XdndState needs Alloc {
+        XdndState.{
+            active: false,
+            target_window: wt.NONE,
+            source_window: wt.NONE,
+            version: 0u8,
+            root_x: 0i16,
+            root_y: 0i16,
+            action: wt.NONE,
+            types: Vec.[wt.Atom].new(),
+        }
+    }
+
+    pub fn reset(inout x: XdndState) {
+        x.active = false
+        x.target_window = wt.NONE
+        x.source_window = wt.NONE
+        x.version = 0u8
+        x.root_x = 0i16
+        x.root_y = 0i16
+        x.action = wt.NONE
+        Vec.clear(inout x.types)
+    }
+}
+
+pub struct SelectionManager {
+    owned: Vec[OwnedSelection],
+    outgoing_incrs: Vec[OutgoingIncr],
+    incoming_incrs: Vec[IncomingIncr],
+    incr_threshold: usize,
+    xdnd: XdndState,
+}
+
+fn clone_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(Slice.len(src))
+    for i in 0usize..Slice.len(src) {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+fn clone_atoms(src: view [wt.Atom]) -> Vec[wt.Atom] needs Alloc {
+    var out = Vec.[wt.Atom].with_capacity(Slice.len(src))
+    for i in 0usize..Slice.len(src) {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+impl SelectionManager {
+    pub fn new() -> SelectionManager needs Alloc {
+        SelectionManager.{
+            owned: Vec.[OwnedSelection].new(),
+            outgoing_incrs: Vec.[OutgoingIncr].new(),
+            incoming_incrs: Vec.[IncomingIncr].new(),
+            incr_threshold: DEFAULT_INCR_THRESHOLD,
+            xdnd: XdndState.empty(),
+        }
+    }
+
+    pub fn set_incr_threshold(inout sm: SelectionManager, threshold: usize) {
+        if threshold >= 16usize {
+            sm.incr_threshold = threshold
+        }
+    }
+
+    // Claims ownership of CLIPBOARD or PRIMARY selection with payload data.
+    pub fn own_selection(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        owner: wt.Window,
+        selection: wt.Atom,
+        target_atom: wt.Atom,
+        data: view [u8],
+        time_ms: wt.Timestamp,
+    ) needs Alloc fails conn_mod.ConnError {
+        let _ = core_proto.set_selection_owner(inout conn, owner, selection, time_ms)?
+        for i in 0usize..Vec.len(sm.owned) {
+            if sm.owned[i].selection == selection {
+                sm.owned[i].owner = owner
+                sm.owned[i].target_atom = target_atom
+                sm.owned[i].timestamp = time_ms
+                sm.owned[i].data = clone_bytes(data)
+                return
+            }
+        }
+        Vec.push(inout sm.owned, OwnedSelection.{
+            selection: selection,
+            owner: owner,
+            target_atom: target_atom,
+            timestamp: time_ms,
+            data: clone_bytes(data),
+        })
+    }
+
+    // Requests selection data (CLIPBOARD, PRIMARY, or XdndSelection).
+    pub fn request_selection(
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        requestor: wt.Window,
+        selection: wt.Atom,
+        target: wt.Atom,
+        time_ms: wt.Timestamp,
+    ) needs Alloc fails conn_mod.ConnError {
+        let _ = core_proto.convert_selection(
+            inout conn,
+            requestor,
+            selection,
+            target,
+            atoms.selection_data,
+            time_ms,
+        )?
+    }
+
+    pub fn handle_selection_clear(inout sm: SelectionManager, selection: wt.Atom) {
+        let n = Vec.len(sm.owned)
+        for i in 0usize..n {
+            if sm.owned[i].selection == selection {
+                let last = n - 1usize
+                if i != last {
+                    let tail = core.replace(inout sm.owned[last], OwnedSelection.{
+                        selection: wt.NONE,
+                        owner: wt.NONE,
+                        target_atom: wt.NONE,
+                        timestamp: 0u32,
+                        data: Vec.[u8].new(),
+                    })
+                    sm.owned[i] = move tail
+                }
+                let _ = Vec.pop(inout sm.owned)
+                return
+            }
+        }
+    }
+
+    fn find_owned(in sm: SelectionManager, selection: wt.Atom) -> Option[usize] {
+        for i in 0usize..Vec.len(sm.owned) {
+            if sm.owned[i].selection == selection {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    // Handles an incoming SelectionRequest by serving TARGETS, TIMESTAMP, or
+    // payload bytes (switching automatically to INCR chunked transfer when large).
+    // When `is_own_window` is true, does not modify CW_EVENT_MASK on the requestor
+    // so our own window's event mask is never clobbered.
+    pub fn handle_selection_request(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        in req: core_proto.SelectionRequestEvent,
+        is_own_window: bool,
+    ) -> bool needs Alloc fails conn_mod.ConnError {
+        let idx = match SelectionManager.find_owned(in sm, req.selection) {
+            .Some(i) => i,
+            .None => {
+                return false
+            }
+        }
+        let prop = if req.property != wt.NONE { req.property } else { req.target }
+        var reply_prop = wt.NONE
+
+        if req.target == atoms.targets {
+            let targets: [wt.Atom; 4] = [
+                atoms.targets,
+                atoms.timestamp,
+                sm.owned[idx].target_atom,
+                wt.ATOM_STRING,
+            ]
+            let _ = core_proto.change_property_u32(
+                inout conn,
+                core_proto.PROP_MODE_REPLACE,
+                req.requestor,
+                prop,
+                wt.ATOM_ATOM,
+                Slice.as_view(targets),
+            )?
+            reply_prop = prop
+        } else if req.target == atoms.timestamp {
+            let ts: [u32; 1] = [sm.owned[idx].timestamp]
+            let _ = core_proto.change_property_u32(
+                inout conn,
+                core_proto.PROP_MODE_REPLACE,
+                req.requestor,
+                prop,
+                wt.ATOM_INTEGER,
+                Slice.as_view(ts),
+            )?
+            reply_prop = prop
+        } else if (req.target == sm.owned[idx].target_atom) or (req.target == wt.ATOM_STRING) {
+            let total = Vec.len(sm.owned[idx].data)
+            if total > sm.incr_threshold {
+                // Start outgoing INCR transfer. Only subscribe to PropertyChange on foreign
+                // requestor windows; our own windows already listen for PropertyChange.
+                var selected_prop = false
+                if !is_own_window {
+                    let vals: [u32; 1] = [core_proto.EVENT_MASK_PROPERTY_CHANGE]
+                    let _ = core_proto.change_window_attributes(
+                        inout conn,
+                        req.requestor,
+                        core_proto.CW_EVENT_MASK,
+                        Slice.as_view(vals),
+                    )?
+                    selected_prop = true
+                }
+                let sz: [u32; 1] = [u32.trunc(total)]
+                let _ = core_proto.change_property_u32(
+                    inout conn,
+                    core_proto.PROP_MODE_REPLACE,
+                    req.requestor,
+                    prop,
+                    atoms.incr,
+                    Slice.as_view(sz),
+                )?
+                Vec.push(inout sm.outgoing_incrs, OutgoingIncr.{
+                    requestor: req.requestor,
+                    property: prop,
+                    type_atom: req.target,
+                    data: clone_bytes(Vec.as_slice(sm.owned[idx].data)),
+                    offset: 0usize,
+                    chunk_size: sm.incr_threshold,
+                    selected_prop_change: selected_prop,
+                    finished: false,
+                })
+                reply_prop = prop
+            } else {
+                let _ = core_proto.change_property_bytes(
+                    inout conn,
+                    core_proto.PROP_MODE_REPLACE,
+                    req.requestor,
+                    prop,
+                    req.target,
+                    8u8,
+                    Vec.as_slice(sm.owned[idx].data),
+                )?
+                reply_prop = prop
+            }
+        }
+
+        let sn = core_proto.encode_selection_notify_event(
+            conn_mod.Connection.byte_order(in conn),
+            req.time,
+            req.requestor,
+            req.selection,
+            req.target,
+            reply_prop,
+        )
+        let _ = core_proto.send_event(inout conn, false, req.requestor, 0u32, Slice.as_view(sn))?
+        true
+    }
+
+    // Handles SelectionNotify: fetches immediate property data or initiates INCR reception.
+    pub fn handle_selection_notify(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        in sn: core_proto.SelectionNotifyEvent,
+    ) -> Option[ev.SelectionDataEvent] needs Alloc fails conn_mod.ConnError {
+        if sn.property == wt.NONE {
+            return .Some(ev.SelectionDataEvent.{
+                window: sn.requestor,
+                selection: sn.selection,
+                target: sn.target,
+                data: Vec.[u8].new(),
+            })
+        }
+        var prop = core_proto.get_property(
+            inout conn,
+            true,
+            sn.requestor,
+            sn.property,
+            wt.NONE,
+            0u32,
+            0x0010_0000u32,
+        )?
+        if prop.type_atom == atoms.incr {
+            Vec.push(inout sm.incoming_incrs, IncomingIncr.{
+                window: sn.requestor,
+                property: sn.property,
+                selection: sn.selection,
+                target: sn.target,
+                buffer: Vec.[u8].new(),
+            })
+            return .None
+        }
+        let prop_data = core.replace(inout prop.data, Vec.[u8].new())
+        .Some(ev.SelectionDataEvent.{
+            window: sn.requestor,
+            selection: sn.selection,
+            target: sn.target,
+            data: move prop_data,
+        })
+    }
+
+    // Advances incoming or outgoing INCR chunk transfers on PropertyNotify.
+    pub fn handle_property_notify(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in pn: core_proto.PropertyNotifyEvent,
+    ) -> Option[ev.SelectionDataEvent] needs Alloc fails conn_mod.ConnError {
+        // state == 1 -> PropertyDelete (requestor consumed our outgoing INCR chunk).
+        if pn.state == 1u8 {
+            let n = Vec.len(sm.outgoing_incrs)
+            for i in 0usize..n {
+                if (sm.outgoing_incrs[i].requestor == pn.window) and
+                    (sm.outgoing_incrs[i].property == pn.atom)
+                {
+                    let total = Vec.len(sm.outgoing_incrs[i].data)
+                    if sm.outgoing_incrs[i].finished {
+                        let req_win = sm.outgoing_incrs[i].requestor
+                        let clear_mask = sm.outgoing_incrs[i].selected_prop_change
+                        let last = n - 1usize
+                        if i != last {
+                            let tail = core.replace(inout sm.outgoing_incrs[last], OutgoingIncr.{
+                                requestor: wt.NONE,
+                                property: wt.NONE,
+                                type_atom: wt.NONE,
+                                data: Vec.[u8].new(),
+                                offset: 0usize,
+                                chunk_size: 0usize,
+                                selected_prop_change: false,
+                                finished: true,
+                            })
+                            sm.outgoing_incrs[i] = move tail
+                        }
+                        let _ = Vec.pop(inout sm.outgoing_incrs)
+                        if clear_mask {
+                            var still_watching = false
+                            for k in 0usize..Vec.len(sm.outgoing_incrs) {
+                                if (sm.outgoing_incrs[k].requestor == req_win) and
+                                    sm.outgoing_incrs[k].selected_prop_change
+                                {
+                                    still_watching = true
+                                    break
+                                }
+                            }
+                            if !still_watching {
+                                let zero_mask: [u32; 1] = [core_proto.EVENT_MASK_NO_EVENT]
+                                let _ = core_proto.change_window_attributes(
+                                    inout conn,
+                                    req_win,
+                                    core_proto.CW_EVENT_MASK,
+                                    Slice.as_view(zero_mask),
+                                ) catch |_| conn_mod.Cookie.none()
+                            }
+                        }
+                        return .None
+                    }
+                    if sm.outgoing_incrs[i].offset >= total {
+                        // Send zero-length terminating chunk.
+                        let empty = Vec.[u8].new()
+                        let _ = core_proto.change_property_bytes(
+                            inout conn,
+                            core_proto.PROP_MODE_REPLACE,
+                            pn.window,
+                            pn.atom,
+                            sm.outgoing_incrs[i].type_atom,
+                            8u8,
+                            Vec.as_slice(empty),
+                        )?
+                        sm.outgoing_incrs[i].finished = true
+                        return .None
+                    }
+                    let start = sm.outgoing_incrs[i].offset
+                    let rem = total - start
+                    let take = if rem < sm.outgoing_incrs[i].chunk_size {
+                        rem
+                    } else {
+                        sm.outgoing_incrs[i].chunk_size
+                    }
+                    let chunk = Slice.sub(Vec.as_slice(sm.outgoing_incrs[i].data), start, start + take)
+                    let _ = core_proto.change_property_bytes(
+                        inout conn,
+                        core_proto.PROP_MODE_REPLACE,
+                        pn.window,
+                        pn.atom,
+                        sm.outgoing_incrs[i].type_atom,
+                        8u8,
+                        chunk,
+                    )?
+                    sm.outgoing_incrs[i].offset = start + take
+                    return .None
+                }
+            }
+            return .None
+        }
+
+        // state == 0 -> PropertyNewValue (owner wrote the next incoming INCR chunk).
+        let nin = Vec.len(sm.incoming_incrs)
+        for i in 0usize..nin {
+            if (sm.incoming_incrs[i].window == pn.window) and
+                (sm.incoming_incrs[i].property == pn.atom)
+            {
+                let prop = core_proto.get_property(
+                    inout conn,
+                    true,
+                    pn.window,
+                    pn.atom,
+                    wt.NONE,
+                    0u32,
+                    0x0010_0000u32,
+                )?
+                if Vec.len(prop.data) == 0usize {
+                    var completed = core.replace(inout sm.incoming_incrs[i], IncomingIncr.{
+                        window: wt.NONE,
+                        property: wt.NONE,
+                        selection: wt.NONE,
+                        target: wt.NONE,
+                        buffer: Vec.[u8].new(),
+                    })
+                    let last = nin - 1usize
+                    if i != last {
+                        let tail = core.replace(inout sm.incoming_incrs[last], IncomingIncr.{
+                            window: wt.NONE,
+                            property: wt.NONE,
+                            selection: wt.NONE,
+                            target: wt.NONE,
+                            buffer: Vec.[u8].new(),
+                        })
+                        sm.incoming_incrs[i] = move tail
+                    }
+                    let _ = Vec.pop(inout sm.incoming_incrs)
+                    let done_buf = core.replace(inout completed.buffer, Vec.[u8].new())
+                    return .Some(ev.SelectionDataEvent.{
+                        window: completed.window,
+                        selection: completed.selection,
+                        target: completed.target,
+                        data: move done_buf,
+                    })
+                }
+                for b in 0usize..Vec.len(prop.data) {
+                    Vec.push(inout sm.incoming_incrs[i].buffer, prop.data[b])
+                }
+                return .None
+            }
+        }
+        .None
+    }
+
+    // --- XDND v5 state machine ---
+
+    pub fn set_xdnd_aware(
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        window: wt.Window,
+    ) needs Alloc fails conn_mod.ConnError {
+        let ver: [u32; 1] = [XDND_PROTOCOL_VERSION]
+        let _ = core_proto.change_property_u32(
+            inout conn,
+            core_proto.PROP_MODE_REPLACE,
+            window,
+            atoms.xdnd_aware,
+            wt.ATOM_ATOM,
+            Slice.as_view(ver),
+        )?
+    }
+
+    pub fn send_xdnd_status(
+        in sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        accept: bool,
+        action: wt.Atom,
+    ) needs Alloc fails conn_mod.ConnError {
+        if (!sm.xdnd.active) or (sm.xdnd.source_window == wt.NONE) {
+            return
+        }
+        let flags: u32 = if accept { 1u32 } else { 0u32 }
+        let msg = core_proto.encode_client_message(
+            conn_mod.Connection.byte_order(in conn),
+            sm.xdnd.source_window,
+            atoms.xdnd_status,
+            32u8,
+            sm.xdnd.target_window,
+            flags,
+            0u32,
+            0u32,
+            if accept { action } else { wt.NONE },
+        )
+        let _ = core_proto.send_event(inout conn, false, sm.xdnd.source_window, 0u32, Slice.as_view(msg))?
+    }
+
+    pub fn send_xdnd_finished(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        accepted: bool,
+        action: wt.Atom,
+    ) needs Alloc fails conn_mod.ConnError {
+        if sm.xdnd.source_window == wt.NONE {
+            return
+        }
+        let flags: u32 = if accepted { 1u32 } else { 0u32 }
+        let msg = core_proto.encode_client_message(
+            conn_mod.Connection.byte_order(in conn),
+            sm.xdnd.source_window,
+            atoms.xdnd_finished,
+            32u8,
+            sm.xdnd.target_window,
+            flags,
+            if accepted { action } else { wt.NONE },
+            0u32,
+            0u32,
+        )
+        let _ = core_proto.send_event(inout conn, false, sm.xdnd.source_window, 0u32, Slice.as_view(msg))?
+        XdndState.reset(inout sm.xdnd)
+    }
+
+    pub fn handle_xdnd_message(
+        inout sm: SelectionManager,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        in cm: core_proto.ClientMessageEvent,
+    ) -> Option[ev.X11Event] needs Alloc fails conn_mod.ConnError {
+        let ord = conn_mod.Connection.byte_order(in conn)
+        let d0 = core_proto.client_message_u32(in cm, 0usize, ord)
+        let d1 = core_proto.client_message_u32(in cm, 1usize, ord)
+        let d2 = core_proto.client_message_u32(in cm, 2usize, ord)
+        let d3 = core_proto.client_message_u32(in cm, 3usize, ord)
+        let d4 = core_proto.client_message_u32(in cm, 4usize, ord)
+
+        if cm.type_atom == atoms.xdnd_enter {
+            XdndState.reset(inout sm.xdnd)
+            sm.xdnd.active = true
+            sm.xdnd.target_window = cm.window
+            sm.xdnd.source_window = d0
+            sm.xdnd.version = u8.trunc((d1 >> 24u32) & 0xFFu32)
+            let more_than_3 = (d1 & 1u32) != 0u32
+            if more_than_3 {
+                let prop = core_proto.get_property(
+                    inout conn,
+                    false,
+                    d0,
+                    atoms.xdnd_type_list,
+                    wt.ATOM_ATOM,
+                    0u32,
+                    256u32,
+                )?
+                let count = Vec.len(prop.data) / 4usize
+                for i in 0usize..count {
+                    let a = wc.read_u32(Vec.as_slice(prop.data), i * 4usize, ord)
+                    if a != wt.NONE {
+                        Vec.push(inout sm.xdnd.types, a)
+                    }
+                }
+            } else {
+                if d2 != wt.NONE { Vec.push(inout sm.xdnd.types, d2) }
+                if d3 != wt.NONE { Vec.push(inout sm.xdnd.types, d3) }
+                if d4 != wt.NONE { Vec.push(inout sm.xdnd.types, d4) }
+            }
+            return .Some(ev.X11Event.DndEnter(ev.DndEnterEvent.{
+                window: cm.window,
+                source: d0,
+                version: sm.xdnd.version,
+                types: clone_atoms(Vec.as_slice(sm.xdnd.types)),
+            }))
+        }
+
+        if cm.type_atom == atoms.xdnd_position {
+            let rx = bitcast.[i16](u16.trunc((d2 >> 16u32) & 0xFFFFu32))
+            let ry = bitcast.[i16](u16.trunc(d2 & 0xFFFFu32))
+            sm.xdnd.source_window = d0
+            sm.xdnd.root_x = rx
+            sm.xdnd.root_y = ry
+            sm.xdnd.action = d4
+            return .Some(ev.X11Event.DndPosition(ev.DndPositionEvent.{
+                window: cm.window,
+                source: d0,
+                root_x: rx,
+                root_y: ry,
+                action: d4,
+                time_ms: d3,
+            }))
+        }
+
+        if cm.type_atom == atoms.xdnd_leave {
+            XdndState.reset(inout sm.xdnd)
+            return .Some(ev.X11Event.DndLeave(cm.window))
+        }
+
+        if cm.type_atom == atoms.xdnd_drop {
+            return .Some(ev.X11Event.DndDrop(ev.DndDropEvent.{
+                window: cm.window,
+                source: d0,
+                time_ms: d2,
+            }))
+        }
+        .None
+    }
+}
+
+test "client selection manager initializes cleanly" {
+    var sm = SelectionManager.new()
+    SelectionManager.set_incr_threshold(inout sm, 128usize)
+    assert(sm.incr_threshold == 128usize)
+    assert(!sm.xdnd.active)
+}

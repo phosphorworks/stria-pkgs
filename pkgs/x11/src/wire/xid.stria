@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// X11 XID allocator supporting resource-id-base/mask stepping (including
+// non-contiguous masks) and XC-MISC GetXIDRange refill.
+
+module wire/xid
+
+import wire/types as wt
+
+fn count_trailing_zeros_u32(v: u32) -> u32 {
+    if v == 0u32 {
+        return 32u32
+    }
+    var n: u32 = 0u32
+    var x = v
+    loop {
+        if (x & 1u32) != 0u32 {
+            break
+        }
+        x = x >> 1u32
+        n = n + 1u32
+    }
+    n
+}
+
+fn popcount_u32(v: u32) -> u32 {
+    var x = v
+    var c: u32 = 0u32
+    loop {
+        if x == 0u32 {
+            break
+        }
+        x = x & (x - 1u32)
+        c = c + 1u32
+    }
+    c
+}
+
+// Deposits the low bits of `index` into the set bit positions of `mask`.
+fn scatter_bits(index: u32, mask: u32) -> u32 {
+    var out: u32 = 0u32
+    var m = mask
+    var idx = index
+    var bit: u32 = 0u32
+    loop {
+        if (m == 0u32) or (idx == 0u32) {
+            break
+        }
+        if (m & 1u32) != 0u32 {
+            if (idx & 1u32) != 0u32 {
+                out = out | (1u32 << bit)
+            }
+            idx = idx >> 1u32
+        }
+        m = m >> 1u32
+        bit = bit + 1u32
+    }
+    out
+}
+
+@flat
+pub struct XidAllocator {
+    base: u32,
+    mask: u32,
+    shift: u32,
+    inc: u32,
+    contiguous: bool,
+    max_index: u32,
+    next_index: u32,
+    exhausted: bool,
+    // XC-MISC range state when refilled.
+    in_range: bool,
+    range_cur: u32,
+    range_rem: u32,
+}
+
+impl XidAllocator {
+    pub fn new(resource_id_base: u32, resource_id_mask: u32) -> XidAllocator {
+        let shift = count_trailing_zeros_u32(resource_id_mask)
+        let inc = if resource_id_mask == 0u32 { 0u32 } else { 1u32 << shift }
+        let bits = popcount_u32(resource_id_mask)
+        let shifted = if shift < 32u32 { resource_id_mask >> shift } else { 0u32 }
+        let max_idx = if bits == 0u32 {
+            0u32
+        } else if bits >= 32u32 {
+            0xFFFF_FFFFu32
+        } else {
+            (1u32 << bits) - 1u32
+        }
+        let contiguous = (bits > 0u32) and (shifted == max_idx)
+        let start_idx = if resource_id_base == 0u32 { 1u32 } else { 0u32 }
+        XidAllocator.{
+            base: resource_id_base,
+            mask: resource_id_mask,
+            shift: shift,
+            inc: inc,
+            contiguous: contiguous,
+            max_index: max_idx,
+            next_index: start_idx,
+            exhausted: (resource_id_mask == 0u32) or (start_idx > max_idx),
+            in_range: false,
+            range_cur: 0u32,
+            range_rem: 0u32,
+        }
+    }
+
+    pub fn base(in a: XidAllocator) -> u32 {
+        a.base
+    }
+
+    pub fn mask(in a: XidAllocator) -> u32 {
+        a.mask
+    }
+
+    pub fn shift(in a: XidAllocator) -> u32 {
+        a.shift
+    }
+
+    pub fn remaining(in a: XidAllocator) -> u32 {
+        if a.in_range {
+            return a.range_rem
+        }
+        if a.exhausted {
+            return 0u32
+        }
+        (a.max_index - a.next_index) + 1u32
+    }
+
+    pub fn needs_refill(in a: XidAllocator) -> bool {
+        XidAllocator.remaining(in a) == 0u32
+    }
+
+    // Loads a fresh XID range returned by XC-MISC GetXIDRange.
+    pub fn refill_range(inout a: XidAllocator, start_id: u32, count: u32) {
+        a.in_range = true
+        a.range_cur = start_id
+        a.range_rem = count
+        a.exhausted = count == 0u32
+    }
+
+    pub fn alloc(inout a: XidAllocator) -> wt.Xid fails wt.WireError {
+        if a.in_range {
+            if a.range_rem == 0u32 {
+                fail wt.WireError.XidExhausted
+            }
+            let xid = a.range_cur
+            a.range_cur = a.range_cur + a.inc
+            a.range_rem = a.range_rem - 1u32
+            if a.range_rem == 0u32 {
+                a.exhausted = true
+            }
+            return xid
+        }
+        if a.exhausted {
+            fail wt.WireError.XidExhausted
+        }
+        let idx = a.next_index
+        let xid = if a.contiguous {
+            a.base | (idx << a.shift)
+        } else {
+            a.base | scatter_bits(idx, a.mask)
+        }
+        if idx == a.max_index {
+            a.exhausted = true
+        } else {
+            a.next_index = idx + 1u32
+        }
+        xid
+    }
+}
+
+test "xid allocator contiguous non-contiguous and XC-MISC refill" {
+    // Contiguous shifted mask (base=0x0400_0000, mask=0x0000_000C -> 4 IDs stepping by 4).
+    var a = XidAllocator.new(0x0400_0000u32, 0x0000_000Cu32)
+    assert(XidAllocator.shift(in a) == 2u32)
+    assert(XidAllocator.remaining(in a) == 4u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_0000u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_0004u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_0008u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_000Cu32)
+    assert(XidAllocator.needs_refill(in a))
+
+    var got_exhausted = false
+    let _ = XidAllocator.alloc(inout a) catch |e| {
+        match e {
+            .XidExhausted => {
+                got_exhausted = true
+            }
+            _ => {}
+        }
+        0u32
+    }
+    assert(got_exhausted)
+
+    // Refill via XC-MISC GetXIDRange.
+    XidAllocator.refill_range(inout a, 0x0400_0100u32, 2u32)
+    assert(XidAllocator.remaining(in a) == 2u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_0100u32)
+    assert((XidAllocator.alloc(inout a) catch |_| 0u32) == 0x0400_0104u32)
+    assert(XidAllocator.needs_refill(in a))
+
+    // Non-contiguous mask (bits 0 and 2 -> 0, 1, 4, 5).
+    var nc = XidAllocator.new(0x0200_0000u32, 0x0000_0005u32)
+    assert((XidAllocator.alloc(inout nc) catch |_| 0u32) == 0x0200_0000u32)
+    assert((XidAllocator.alloc(inout nc) catch |_| 0u32) == 0x0200_0001u32)
+    assert((XidAllocator.alloc(inout nc) catch |_| 0u32) == 0x0200_0004u32)
+    assert((XidAllocator.alloc(inout nc) catch |_| 0u32) == 0x0200_0005u32)
+    assert(XidAllocator.needs_refill(in nc))
+}

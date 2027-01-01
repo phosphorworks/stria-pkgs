@@ -1,0 +1,500 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// DRI3 + Present zero-copy DMA-BUF surface lifecycle manager: imports DMA-BUF
+// FDs via PixmapFromBuffers/PixmapFromBuffer, presents via Present.Pixmap, and
+// tracks PresentIdleNotify / PresentCompleteNotify slot release.
+
+module surface/dri3
+
+import net/connection as conn_mod
+import net/transport as tr
+import protocol/core as core_proto
+import protocol/dri3 as dri3_proto
+import protocol/present as present_proto
+import std/os/linux as linux
+import wire/setup as setup
+import wire/types as wt
+
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0u64
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+pub enum Dri3Error {
+    Conn(conn_mod.ConnError),
+    InvalidSlot,
+    InvalidPlanes,
+    SlotBusy,
+}
+
+@flat
+pub struct Dri3Slot {
+    pixmap: wt.Pixmap,
+    width: u16,
+    height: u16,
+    depth: u8,
+    bpp: u8,
+    busy: bool,
+    last_serial: u32,
+}
+
+pub struct Dri3Surface {
+    window: wt.Window,
+    dri3_opcode: u8,
+    dri3_minor: u32,
+    present_opcode: u8,
+    present_event_id: wt.Xid,
+    next_serial: u32,
+    last_completed_serial: u32,
+    last_msc: u64,
+    last_ust: u64,
+    slots: Vec[Dri3Slot],
+}
+
+impl Dri3Surface {
+    pub fn create(
+        inout conn: conn_mod.Connection,
+        window: wt.Window,
+        dri3_opcode: u8,
+        dri3_minor: u32,
+        present_opcode: u8,
+    ) -> Dri3Surface needs Alloc fails Dri3Error {
+        let eid = conn_mod.Connection.alloc_xid(inout conn) catch |e| {
+            fail Dri3Error.Conn(e)
+        }
+        let mask = present_proto.EVENT_MASK_CONFIGURE_NOTIFY |
+        present_proto.EVENT_MASK_COMPLETE_NOTIFY |
+        present_proto.EVENT_MASK_IDLE_NOTIFY
+        let _ = present_proto.select_input(inout conn, present_opcode, eid, window, mask) catch |e| {
+            fail Dri3Error.Conn(e)
+        }
+        Dri3Surface.{
+            window: window,
+            dri3_opcode: dri3_opcode,
+            dri3_minor: dri3_minor,
+            present_opcode: present_opcode,
+            present_event_id: eid,
+            next_serial: 1u32,
+            last_completed_serial: 0u32,
+            last_msc: 0u64,
+            last_ust: 0u64,
+            slots: Vec.[Dri3Slot].new(),
+        }
+    }
+
+    pub fn slot_count(in s: Dri3Surface) -> usize {
+        Vec.len(s.slots)
+    }
+
+    pub fn last_msc(in s: Dri3Surface) -> u64 {
+        s.last_msc
+    }
+
+    pub fn last_ust(in s: Dri3Surface) -> u64 {
+        s.last_ust
+    }
+
+    pub fn is_slot_busy(in s: Dri3Surface, slot: usize) -> bool {
+        if slot >= Vec.len(s.slots) {
+            return true
+        }
+        s.slots[slot].busy
+    }
+
+    pub fn find_idle_slot(in s: Dri3Surface) -> Option[usize] {
+        for i in 0usize..Vec.len(s.slots) {
+            if !s.slots[i].busy {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    // Imports a DMA-BUF into a DRI3 Pixmap slot, choosing PixmapFromBuffers only
+    // when DRI3 >= 1.2 is negotiated, and validating v1.0/v1.1 constraints strictly.
+    pub fn import_dmabuf(
+        inout s: Dri3Surface,
+        inout conn: conn_mod.Connection,
+        width: u16,
+        height: u16,
+        depth: u8,
+        bpp: u8,
+        modifier: u64,
+        strides: view [u32],
+        offsets: view [u32],
+        fds: view [i32],
+    ) -> usize needs Alloc fails Dri3Error {
+        let nfds = Slice.len(fds)
+        if (nfds == 0usize) or (nfds > 4usize) or (Slice.len(strides) < nfds) {
+            fail Dri3Error.InvalidPlanes
+        }
+        if s.dri3_minor >= 2u32 {
+            let pid = conn_mod.Connection.alloc_xid(inout conn) catch |e| {
+                fail Dri3Error.Conn(e)
+            }
+            let _ = dri3_proto.pixmap_from_buffers(
+                inout conn,
+                s.dri3_opcode,
+                pid,
+                s.window,
+                width,
+                height,
+                strides,
+                offsets,
+                depth,
+                bpp,
+                modifier,
+                fds,
+            ) catch |e| {
+                fail Dri3Error.Conn(e)
+            }
+            let idx = Vec.len(s.slots)
+            Vec.push(inout s.slots, Dri3Slot.{
+                pixmap: pid,
+                width: width,
+                height: height,
+                depth: depth,
+                bpp: bpp,
+                busy: false,
+                last_serial: 0u32,
+            })
+            return idx
+        }
+
+        // DRI3 v1.0 / v1.1 single-plane fallback: strict validation before XID allocation.
+        if nfds != 1usize {
+            fail Dri3Error.InvalidPlanes
+        }
+        if (Slice.len(offsets) > 0usize) and (offsets[0] != 0u32) {
+            fail Dri3Error.InvalidPlanes
+        }
+        if (modifier != DRM_FORMAT_MOD_INVALID) and (modifier != DRM_FORMAT_MOD_LINEAR) {
+            fail Dri3Error.InvalidPlanes
+        }
+        let stride0 = strides[0]
+        if stride0 > 65535u32 {
+            fail Dri3Error.InvalidPlanes
+        }
+        let h32 = u32.from(height)
+        if (h32 > 0u32) and (stride0 > (0xFFFF_FFFFu32 / h32)) {
+            fail Dri3Error.InvalidPlanes
+        }
+        let size = stride0 * h32
+        let pid = conn_mod.Connection.alloc_xid(inout conn) catch |e| {
+            fail Dri3Error.Conn(e)
+        }
+        let _ = dri3_proto.pixmap_from_buffer(
+            inout conn,
+            s.dri3_opcode,
+            pid,
+            s.window,
+            size,
+            width,
+            height,
+            u16.trunc(stride0),
+            depth,
+            bpp,
+            fds[0],
+        ) catch |e| {
+            fail Dri3Error.Conn(e)
+        }
+        let idx = Vec.len(s.slots)
+        Vec.push(inout s.slots, Dri3Slot.{
+            pixmap: pid,
+            width: width,
+            height: height,
+            depth: depth,
+            bpp: bpp,
+            busy: false,
+            last_serial: 0u32,
+        })
+        idx
+    }
+
+    // Presents a slot via Present.Pixmap and marks the slot busy until IdleNotify.
+    pub fn present_slot(
+        inout s: Dri3Surface,
+        inout conn: conn_mod.Connection,
+        slot: usize,
+        options: u32,
+        target_msc: u64,
+        wait_fence: wt.Xid,
+        idle_fence: wt.Xid,
+    ) -> u32 needs Alloc fails Dri3Error {
+        if slot >= Vec.len(s.slots) {
+            fail Dri3Error.InvalidSlot
+        }
+        if s.slots[slot].busy {
+            fail Dri3Error.SlotBusy
+        }
+        let serial = s.next_serial
+        s.next_serial = s.next_serial + 1u32
+        let _ = present_proto.present_pixmap(
+            inout conn,
+            s.present_opcode,
+            s.window,
+            s.slots[slot].pixmap,
+            serial,
+            wt.NONE,
+            wt.NONE,
+            0i16,
+            0i16,
+            wt.NONE,
+            wait_fence,
+            idle_fence,
+            options,
+            target_msc,
+            0u64,
+            0u64,
+        ) catch |e| {
+            fail Dri3Error.Conn(e)
+        }
+        s.slots[slot].busy = true
+        s.slots[slot].last_serial = serial
+        serial
+    }
+
+    pub fn handle_idle_notify(inout s: Dri3Surface, in ev: present_proto.IdleNotifyEvent) -> bool {
+        if ev.window != s.window {
+            return false
+        }
+        for i in 0usize..Vec.len(s.slots) {
+            if s.slots[i].pixmap == ev.pixmap {
+                s.slots[i].busy = false
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn handle_complete_notify(inout s: Dri3Surface, in ev: present_proto.CompleteNotifyEvent) -> bool {
+        if ev.window != s.window {
+            return false
+        }
+        s.last_completed_serial = ev.serial
+        s.last_msc = ev.msc
+        s.last_ust = ev.ust
+        true
+    }
+
+    pub fn destroy(inout s: Dri3Surface, inout conn: conn_mod.Connection) needs Alloc {
+        for i in 0usize..Vec.len(s.slots) {
+            if s.slots[i].pixmap != wt.NONE {
+                let _ = core_proto.free_pixmap(inout conn, s.slots[i].pixmap) catch |_| conn_mod.Cookie.none()
+            }
+        }
+        Vec.clear(inout s.slots)
+        if s.present_event_id != wt.NONE {
+            let _ = present_proto.select_input(
+                inout conn,
+                s.present_opcode,
+                s.present_event_id,
+                s.window,
+                present_proto.EVENT_MASK_NO_EVENT,
+            ) catch |_| conn_mod.Cookie.none()
+            s.present_event_id = wt.NONE
+        }
+    }
+}
+
+test "surface dri3 import present complete and idle lifecycle" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var server = move s_tr
+    defer tr.Transport.close(inout server)
+
+    let sp = setup.encode_mock_setup_success(
+        wt.ByteOrder.LsbFirst,
+        "Mock",
+        0x0100_0000u32,
+        0x0000_FFFFu32,
+        0x50u32,
+        0x21u32,
+        0x42u32,
+        1920u16,
+        1080u16,
+    )
+    let resp = setup.decode_setup_response(Vec.as_slice(sp), wt.ByteOrder.LsbFirst) catch |_| {
+        assert(false)
+        return
+    }
+    let ok = match resp {
+        .Success(v) => move v,
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    var conn = conn_mod.Connection.from_setup(move c_tr, wt.ByteOrder.LsbFirst, move ok, 0usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer conn_mod.Connection.close(inout conn)
+
+    let dmabuf_fd = linux.memfd_create("stria_x11_dri3_mock", linux.MFD_CLOEXEC)
+    assert(dmabuf_fd >= 0)
+    defer {
+        let _ = linux.close(dmabuf_fd)
+    }
+
+    var surf = Dri3Surface.create(inout conn, 0x100u32, 148u8, 2u32, 149u8) catch |_| {
+        assert(false)
+        return
+    }
+    let strides: [u32; 1] = [512u32]
+    let offsets: [u32; 1] = [0u32]
+    let fds: [i32; 1] = [dmabuf_fd]
+    let slot = Dri3Surface.import_dmabuf(
+        inout surf,
+        inout conn,
+        128u16,
+        128u16,
+        32u8,
+        32u8,
+        DRM_FORMAT_MOD_LINEAR,
+        Slice.as_view(strides),
+        Slice.as_view(offsets),
+        Slice.as_view(fds),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert(slot == 0usize)
+    let ser = Dri3Surface.present_slot(inout surf, inout conn, slot, 0u32, 0u64, 0u32, 0u32) catch |_| 0u32
+    assert((ser == 1u32) and Dri3Surface.is_slot_busy(in surf, slot))
+
+    let comp = present_proto.CompleteNotifyEvent.{
+        kind: 0u8,
+        mode: 1u8,
+        event_id: surf.present_event_id,
+        window: 0x100u32,
+        serial: ser,
+        ust: 9999u64,
+        msc: 120u64,
+    }
+    assert(Dri3Surface.handle_complete_notify(inout surf, in comp))
+    assert(Dri3Surface.last_msc(in surf) == 120u64)
+
+    let idle = present_proto.IdleNotifyEvent.{
+        event_id: surf.present_event_id,
+        window: 0x100u32,
+        serial: ser,
+        pixmap: surf.slots[slot].pixmap,
+        idle_fence: 0u32,
+    }
+    assert(Dri3Surface.handle_idle_notify(inout surf, in idle))
+    assert(!Dri3Surface.is_slot_busy(in surf, slot))
+    Dri3Surface.destroy(inout surf, inout conn)
+
+    // Verify DRI3 v1.0 gating: DRM_FORMAT_MOD_LINEAR uses OP_PIXMAP_FROM_BUFFER (minor 2, not 7)
+    // and invalid v1.0 planes (non-zero offset, non-linear modifier, stride > 65535) fail InvalidPlanes.
+    conn_mod.Connection.flush(inout conn) catch |_| { assert(false) }
+    let _ = tr.Transport.poll_and_read(inout server, 200) catch |_| 0usize
+    tr.Transport.consume_in_bytes(inout server, tr.Transport.pending_in_bytes(in server))
+    loop {
+        let d = tr.Transport.pop_fd(inout server) catch |_| -1
+        if d < 0 { break }
+        let _ = linux.close(d)
+    }
+
+    var surf10 = Dri3Surface.create(inout conn, 0x101u32, 148u8, 0u32, 149u8) catch |_| {
+        assert(false)
+        return
+    }
+    conn_mod.Connection.flush(inout conn) catch |_| { assert(false) }
+    let _ = tr.Transport.poll_and_read(inout server, 200) catch |_| 0usize
+    tr.Transport.consume_in_bytes(inout server, tr.Transport.pending_in_bytes(in server))
+
+    // Non-linear modifier rejected on v1.0.
+    var rejected_mod = false
+    let _ = Dri3Surface.import_dmabuf(
+        inout surf10,
+        inout conn,
+        64u16,
+        64u16,
+        32u8,
+        32u8,
+        0x0100_0000_0000_0001u64,
+        Slice.as_view(strides),
+        Slice.as_view(offsets),
+        Slice.as_view(fds),
+    ) catch |e| {
+        match e {
+            .InvalidPlanes => { rejected_mod = true }
+            _ => {}
+        }
+        0usize
+    }
+    assert(rejected_mod)
+
+    // Non-zero offset rejected on v1.0.
+    let bad_offsets: [u32; 1] = [64u32]
+    var rejected_off = false
+    let _ = Dri3Surface.import_dmabuf(
+        inout surf10,
+        inout conn,
+        64u16,
+        64u16,
+        32u8,
+        32u8,
+        DRM_FORMAT_MOD_LINEAR,
+        Slice.as_view(strides),
+        Slice.as_view(bad_offsets),
+        Slice.as_view(fds),
+    ) catch |e| {
+        match e {
+            .InvalidPlanes => { rejected_off = true }
+            _ => {}
+        }
+        0usize
+    }
+    assert(rejected_off)
+
+    // Stride > 65535 rejected on v1.0.
+    let big_strides: [u32; 1] = [70000u32]
+    var rejected_stride = false
+    let _ = Dri3Surface.import_dmabuf(
+        inout surf10,
+        inout conn,
+        64u16,
+        64u16,
+        32u8,
+        32u8,
+        DRM_FORMAT_MOD_LINEAR,
+        Slice.as_view(big_strides),
+        Slice.as_view(offsets),
+        Slice.as_view(fds),
+    ) catch |e| {
+        match e {
+            .InvalidPlanes => { rejected_stride = true }
+            _ => {}
+        }
+        0usize
+    }
+    assert(rejected_stride)
+
+    // Valid v1.0 + DRM_FORMAT_MOD_LINEAR emits OP_PIXMAP_FROM_BUFFER (minor 2, NOT 7).
+    let slot10 = Dri3Surface.import_dmabuf(
+        inout surf10,
+        inout conn,
+        64u16,
+        64u16,
+        32u8,
+        32u8,
+        DRM_FORMAT_MOD_LINEAR,
+        Slice.as_view(strides),
+        Slice.as_view(offsets),
+        Slice.as_view(fds),
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert(slot10 == 0usize)
+    conn_mod.Connection.flush(inout conn) catch |_| { assert(false) }
+    let _ = tr.Transport.poll_and_read(inout server, 200) catch |_| 0usize
+    let wire = tr.Transport.peek_in_bytes(in server)
+    assert(Slice.len(wire) >= 2usize)
+    assert((wire[0] == 148u8) and (wire[1] == dri3_proto.OP_PIXMAP_FROM_BUFFER))
+    Dri3Surface.destroy(inout surf10, inout conn)
+}

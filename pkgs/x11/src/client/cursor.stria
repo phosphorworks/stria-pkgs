@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// X11 cursor management: standard XC_* glyph cursors, custom ARGB32 XRender
+// cursors, and XFixes hide/show cursor.
+
+module client/cursor
+
+import net/connection as conn_mod
+import protocol/core as core_proto
+import protocol/render as render_proto
+import protocol/xfixes as xfixes_proto
+import wire/types as wt
+
+// Standard X11 cursorfont.h glyph indices.
+pub const XC_X_CURSOR: u16 = 0u16
+pub const XC_ARROW: u16 = 2u16
+pub const XC_BOTTOM_LEFT_CORNER: u16 = 12u16
+pub const XC_BOTTOM_RIGHT_CORNER: u16 = 14u16
+pub const XC_BOTTOM_SIDE: u16 = 16u16
+pub const XC_CROSSHAIR: u16 = 34u16
+pub const XC_FLEUR: u16 = 52u16
+pub const XC_HAND2: u16 = 60u16
+pub const XC_LEFT_PTR: u16 = 68u16
+pub const XC_LEFT_SIDE: u16 = 70u16
+pub const XC_PIRATE: u16 = 88u16
+pub const XC_RIGHT_SIDE: u16 = 96u16
+pub const XC_SB_H_DOUBLE_ARROW: u16 = 108u16
+pub const XC_SB_V_DOUBLE_ARROW: u16 = 116u16
+pub const XC_TOP_LEFT_CORNER: u16 = 134u16
+pub const XC_TOP_RIGHT_CORNER: u16 = 136u16
+pub const XC_TOP_SIDE: u16 = 138u16
+pub const XC_WATCH: u16 = 150u16
+pub const XC_XTERM: u16 = 152u16
+
+@flat
+struct CachedGlyph {
+    glyph: u16,
+    cursor: wt.Cursor,
+}
+
+pub struct CursorManager {
+    cursor_font: wt.Font,
+    render_opcode: u8,
+    argb32_format: render_proto.PictFormat,
+    xfixes_opcode: u8,
+    glyph_cache: Vec[CachedGlyph],
+    hidden_cursor: wt.Cursor,
+}
+
+impl CursorManager {
+    pub fn new(
+        render_opcode: u8,
+        argb32_format: render_proto.PictFormat,
+        xfixes_opcode: u8,
+    ) -> CursorManager needs Alloc {
+        CursorManager.{
+            cursor_font: wt.NONE,
+            render_opcode: render_opcode,
+            argb32_format: argb32_format,
+            xfixes_opcode: xfixes_opcode,
+            glyph_cache: Vec.[CachedGlyph].new(),
+            hidden_cursor: wt.NONE,
+        }
+    }
+
+    pub fn set_extensions(
+        inout cm: CursorManager,
+        render_opcode: u8,
+        argb32_format: render_proto.PictFormat,
+        xfixes_opcode: u8,
+    ) {
+        cm.render_opcode = render_opcode
+        cm.argb32_format = argb32_format
+        cm.xfixes_opcode = xfixes_opcode
+    }
+
+    fn ensure_cursor_font(
+        inout cm: CursorManager,
+        inout conn: conn_mod.Connection,
+    ) -> wt.Font needs Alloc fails conn_mod.ConnError {
+        if cm.cursor_font != wt.NONE {
+            return cm.cursor_font
+        }
+        let fid = conn_mod.Connection.alloc_xid(inout conn)?
+        let _ = core_proto.open_font(inout conn, fid, "cursor")?
+        cm.cursor_font = fid
+        fid
+    }
+
+    // Returns a cached standard XC_* glyph cursor, creating it on first use.
+    pub fn get_glyph_cursor(
+        inout cm: CursorManager,
+        inout conn: conn_mod.Connection,
+        glyph: u16,
+    ) -> wt.Cursor needs Alloc fails conn_mod.ConnError {
+        for i in 0usize..Vec.len(cm.glyph_cache) {
+            if cm.glyph_cache[i].glyph == glyph {
+                return cm.glyph_cache[i].cursor
+            }
+        }
+        let fid = CursorManager.ensure_cursor_font(inout cm, inout conn)?
+        let cid = conn_mod.Connection.alloc_xid(inout conn)?
+        let _ = core_proto.create_glyph_cursor(
+            inout conn,
+            cid,
+            fid,
+            fid,
+            glyph,
+            glyph + 1u16,
+            0u16,
+            0u16,
+            0u16,
+            0xFFFFu16,
+            0xFFFFu16,
+            0xFFFFu16,
+        )?
+        Vec.push(inout cm.glyph_cache, CachedGlyph.{ glyph: glyph, cursor: cid })
+        cid
+    }
+
+    // Creates a custom ARGB32 cursor via XRender CreateCursor (premultiplied ARGB8888 bytes).
+    pub fn create_argb_cursor(
+        in cm: CursorManager,
+        inout conn: conn_mod.Connection,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        argb_bytes: view [u8],
+    ) -> wt.Cursor needs Alloc fails conn_mod.ConnError {
+        if (cm.render_opcode == 0u8) or (cm.argb32_format == wt.NONE) {
+            fail conn_mod.ConnError.Wire(wt.WireError.UnknownOpcode)
+        }
+        let expected = usize.from(width) * usize.from(height) * 4usize
+        if (width == 0u16) or (height == 0u16) or (Slice.len(argb_bytes) < expected) {
+            fail conn_mod.ConnError.Wire(wt.WireError.InvalidLength)
+        }
+        let root = conn_mod.Connection.root_window(in conn)
+        let pid = conn_mod.Connection.alloc_xid(inout conn)?
+        let gc = conn_mod.Connection.alloc_xid(inout conn)?
+        let pic = conn_mod.Connection.alloc_xid(inout conn)?
+        let cid = conn_mod.Connection.alloc_xid(inout conn)?
+
+        let _ = core_proto.create_pixmap(inout conn, 32u8, pid, root, width, height)?
+        let empty_vals = Vec.[u32].new()
+        let _ = core_proto.create_gc(inout conn, gc, pid, 0u32, Vec.as_slice(empty_vals))?
+        let _ = core_proto.put_image(
+            inout conn,
+            core_proto.IMAGE_FORMAT_Z_PIXMAP,
+            pid,
+            gc,
+            width,
+            height,
+            0i16,
+            0i16,
+            0u8,
+            32u8,
+            Slice.sub(argb_bytes, 0usize, expected),
+        )?
+        let _ = render_proto.create_picture(
+            inout conn,
+            cm.render_opcode,
+            pic,
+            pid,
+            cm.argb32_format,
+            0u32,
+            Vec.as_slice(empty_vals),
+        )?
+        let _ = render_proto.create_cursor(inout conn, cm.render_opcode, cid, pic, hotspot_x, hotspot_y)?
+        let _ = render_proto.free_picture(inout conn, cm.render_opcode, pic)?
+        let _ = core_proto.free_gc(inout conn, gc)?
+        let _ = core_proto.free_pixmap(inout conn, pid)?
+        cid
+    }
+
+    pub fn set_window_cursor(
+        inout conn: conn_mod.Connection,
+        window: wt.Window,
+        cursor: wt.Cursor,
+    ) needs Alloc fails conn_mod.ConnError {
+        let vals: [u32; 1] = [cursor]
+        let _ = core_proto.change_window_attributes(
+            inout conn,
+            window,
+            core_proto.CW_CURSOR,
+            Slice.as_view(vals),
+        )?
+    }
+
+    pub fn hide_cursor(
+        inout cm: CursorManager,
+        inout conn: conn_mod.Connection,
+        window: wt.Window,
+    ) needs Alloc fails conn_mod.ConnError {
+        if cm.xfixes_opcode != 0u8 {
+            let _ = xfixes_proto.hide_cursor(inout conn, cm.xfixes_opcode, window)?
+            return
+        }
+        if (cm.hidden_cursor == wt.NONE) and (cm.render_opcode != 0u8) and (cm.argb32_format != wt.NONE) {
+            let blank: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            cm.hidden_cursor = CursorManager.create_argb_cursor(
+                in cm,
+                inout conn,
+                1u16,
+                1u16,
+                0u16,
+                0u16,
+                Slice.as_view(blank),
+            )?
+        }
+        if cm.hidden_cursor != wt.NONE {
+            CursorManager.set_window_cursor(inout conn, window, cm.hidden_cursor)?
+        }
+    }
+
+    pub fn show_cursor(
+        in cm: CursorManager,
+        inout conn: conn_mod.Connection,
+        window: wt.Window,
+    ) needs Alloc fails conn_mod.ConnError {
+        if cm.xfixes_opcode != 0u8 {
+            let _ = xfixes_proto.show_cursor(inout conn, cm.xfixes_opcode, window)?
+            return
+        }
+        CursorManager.set_window_cursor(inout conn, window, wt.NONE)?
+    }
+
+    pub fn destroy(inout cm: CursorManager, inout conn: conn_mod.Connection) needs Alloc {
+        for i in 0usize..Vec.len(cm.glyph_cache) {
+            let _ = core_proto.free_cursor(inout conn, cm.glyph_cache[i].cursor) catch |_| conn_mod.Cookie.none()
+        }
+        Vec.clear(inout cm.glyph_cache)
+        if cm.hidden_cursor != wt.NONE {
+            let _ = core_proto.free_cursor(inout conn, cm.hidden_cursor) catch |_| conn_mod.Cookie.none()
+            cm.hidden_cursor = wt.NONE
+        }
+        if cm.cursor_font != wt.NONE {
+            let _ = core_proto.close_font(inout conn, cm.cursor_font) catch |_| conn_mod.Cookie.none()
+            cm.cursor_font = wt.NONE
+        }
+    }
+}
+
+test "client cursor glyph constants" {
+    assert((XC_LEFT_PTR == 68u16) and (XC_HAND2 == 60u16) and (XC_XTERM == 152u16))
+}

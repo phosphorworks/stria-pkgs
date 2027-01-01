@@ -1,0 +1,1339 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pipelined X11 client connection: setup handshake, 64-bit sequence widening with
+// automatic pre-wrap GetInputFocus sync, async Cookie reply/error demuxing,
+// GE_GENERIC framing, ExtensionCache, AtomCache, and XC-MISC XID refill.
+
+module net/connection
+
+import net/discovery as disc
+import net/transport as tr
+import net/xauth as xauth
+import std/core as core
+import std/os/linux as linux
+import wire/codec as wc
+import wire/setup as setup
+import wire/types as wt
+import wire/xid as xid
+
+const DEFAULT_SYNC_WRAP_THRESHOLD: u64 = 60000u64
+const XCMISC_OP_GET_XID_RANGE: u8 = 1u8
+
+pub struct RawReply {
+    sequence: u64,
+    data_byte: u8,
+    bytes: Vec[u8],
+    fds: Vec[i32],
+}
+
+@flat
+pub struct RawError {
+    sequence: u64,
+    error_code: u8,
+    bad_value: u32,
+    minor_opcode: u16,
+    major_opcode: u8,
+    raw: [u8; 32],
+}
+
+pub struct RawEvent {
+    code: u8,
+    from_send_event: bool,
+    sequence: u64,
+    data_byte: u8,
+    bytes: Vec[u8],
+}
+
+@flat
+pub struct Cookie {
+    sequence: u64,
+    has_reply: bool,
+    reply_fds: usize,
+}
+
+impl Cookie {
+    pub fn none() -> Cookie {
+        Cookie.{ sequence: 0u64, has_reply: false, reply_fds: 0usize }
+    }
+}
+
+@flat
+pub struct ExtensionInfo {
+    present: bool,
+    major_opcode: u8,
+    first_event: u8,
+    first_error: u8,
+}
+
+pub struct ExtensionEntry {
+    name: String,
+    info: ExtensionInfo,
+}
+
+pub struct ExtensionCache {
+    entries: Vec[ExtensionEntry],
+}
+
+impl ExtensionCache {
+    pub fn new() -> ExtensionCache needs Alloc {
+        ExtensionCache.{ entries: Vec.[ExtensionEntry].new() }
+    }
+
+    pub fn get(in c: ExtensionCache, name: Str) -> Option[ExtensionInfo] {
+        for i in 0usize..Vec.len(c.entries) {
+            if String.as_str(c.entries[i].name) == name {
+                return .Some(c.entries[i].info)
+            }
+        }
+        .None
+    }
+
+    pub fn insert(inout c: ExtensionCache, name: Str, info: ExtensionInfo) needs Alloc {
+        for i in 0usize..Vec.len(c.entries) {
+            if String.as_str(c.entries[i].name) == name {
+                c.entries[i].info = info
+                return
+            }
+        }
+        Vec.push(inout c.entries, ExtensionEntry.{
+            name: String.from_str(name),
+            info: info,
+        })
+    }
+}
+
+pub struct AtomEntry {
+    name: String,
+    atom: wt.Atom,
+}
+
+pub struct AtomCache {
+    entries: Vec[AtomEntry],
+}
+
+impl AtomCache {
+    pub fn new() -> AtomCache needs Alloc {
+        var c = AtomCache.{ entries: Vec.[AtomEntry].new() }
+        AtomCache.insert(inout c, "PRIMARY", wt.ATOM_PRIMARY)
+        AtomCache.insert(inout c, "SECONDARY", wt.ATOM_SECONDARY)
+        AtomCache.insert(inout c, "ATOM", wt.ATOM_ATOM)
+        AtomCache.insert(inout c, "CARDINAL", wt.ATOM_CARDINAL)
+        AtomCache.insert(inout c, "INTEGER", wt.ATOM_INTEGER)
+        AtomCache.insert(inout c, "PIXMAP", wt.ATOM_PIXMAP)
+        AtomCache.insert(inout c, "RESOURCE_MANAGER", wt.ATOM_RESOURCE_MANAGER)
+        AtomCache.insert(inout c, "STRING", wt.ATOM_STRING)
+        AtomCache.insert(inout c, "WINDOW", wt.ATOM_WINDOW)
+        AtomCache.insert(inout c, "WM_HINTS", wt.ATOM_WM_HINTS)
+        AtomCache.insert(inout c, "WM_NAME", wt.ATOM_WM_NAME)
+        AtomCache.insert(inout c, "WM_NORMAL_HINTS", wt.ATOM_WM_NORMAL_HINTS)
+        AtomCache.insert(inout c, "WM_SIZE_HINTS", wt.ATOM_WM_SIZE_HINTS)
+        AtomCache.insert(inout c, "WM_CLASS", wt.ATOM_WM_CLASS)
+        AtomCache.insert(inout c, "WM_TRANSIENT_FOR", wt.ATOM_WM_TRANSIENT_FOR)
+        move c
+    }
+
+    pub fn get_atom(in c: AtomCache, name: Str) -> Option[wt.Atom] {
+        for i in 0usize..Vec.len(c.entries) {
+            if String.as_str(c.entries[i].name) == name {
+                return .Some(c.entries[i].atom)
+            }
+        }
+        .None
+    }
+
+    pub fn get_name(in c: AtomCache, atom: wt.Atom) -> Option[Str] {
+        for i in 0usize..Vec.len(c.entries) {
+            if c.entries[i].atom == atom {
+                return .Some(String.as_str(c.entries[i].name))
+            }
+        }
+        .None
+    }
+
+    pub fn insert(inout c: AtomCache, name: Str, atom: wt.Atom) needs Alloc {
+        if atom == wt.NONE {
+            return
+        }
+        for i in 0usize..Vec.len(c.entries) {
+            if String.as_str(c.entries[i].name) == name {
+                c.entries[i].atom = atom
+                return
+            }
+        }
+        Vec.push(inout c.entries, AtomEntry.{
+            name: String.from_str(name),
+            atom: atom,
+        })
+    }
+}
+
+@flat
+struct FdExpectation {
+    sequence: u64,
+    fd_count: usize,
+}
+
+@flat
+struct RawBytes32 {
+    bytes: [u8; 32],
+}
+
+pub enum ConnError {
+    Discovery(disc.DiscoveryError),
+    Transport(tr.TransportError),
+    Wire(wt.WireError),
+    SetupFailed(String),
+    SetupAuthenticate(String),
+    X11Error(RawError),
+    NoScreens,
+    ReplyNotFound,
+}
+
+pub struct Connection {
+    sock: tr.Transport,
+    order: wt.ByteOrder,
+    setup: setup.SetupSuccess,
+    default_screen: usize,
+    xids: xid.XidAllocator,
+    big_requests: bool,
+    max_request_words: u32,
+    xc_misc_opcode: u8,
+    last_seq_sent: u64,
+    last_seq_seen: u64,
+    last_sync_seq: u64,
+    sync_wrap_threshold: u64,
+    pending_replies: Vec[RawReply],
+    pending_errors: Vec[RawError],
+    pending_events: Vec[RawEvent],
+    pending_event_pos: usize,
+    discard_seqs: Vec[u64],
+    fd_expects: Vec[FdExpectation],
+    extensions: ExtensionCache,
+    atoms: AtomCache,
+    scratch: wc.ReqWriter,
+}
+
+// Reconstructs a 64-bit sequence number from a 16-bit wire sequence, widening
+// monotonically forward from `last_seen` within `last_sent` so pipelining
+// >65,535 requests before reading replies never misattributes earlier packets.
+pub fn widen_sequence(seq16: u16, last_seen: u64, last_sent: u64) -> u64 {
+    let high = last_seen & 0xFFFF_FFFF_FFFF_0000u64
+    let seen16 = u16.trunc(last_seen & 0xFFFFu64)
+    var candidate = high | u64.from(seq16)
+    if seq16 < seen16 {
+        if (candidate + 0x1_0000u64) <= last_sent {
+            candidate = candidate + 0x1_0000u64
+        }
+    } else if candidate > last_sent {
+        if candidate >= 0x1_0000u64 {
+            candidate = candidate - 0x1_0000u64
+        }
+    }
+    candidate
+}
+
+fn copy_slice_to_vec(src: view [u8]) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+impl Connection {
+    pub fn from_setup(
+        move sock: tr.Transport,
+        order: wt.ByteOrder,
+        move s: setup.SetupSuccess,
+        default_screen: usize,
+    ) -> Connection needs Alloc fails ConnError {
+        if Vec.len(s.roots) == 0usize {
+            var s_drop = move sock
+            tr.Transport.close(inout s_drop)
+            fail ConnError.NoScreens
+        }
+        let scr = if default_screen < Vec.len(s.roots) { default_screen } else { 0usize }
+        let alloc = xid.XidAllocator.new(s.resource_id_base, s.resource_id_mask)
+        let max_words = u32.from(s.maximum_request_length)
+        Connection.{
+            sock: move sock,
+            order: order,
+            setup: move s,
+            default_screen: scr,
+            xids: alloc,
+            big_requests: false,
+            max_request_words: if max_words > 0u32 { max_words } else { 65535u32 },
+            xc_misc_opcode: 0u8,
+            last_seq_sent: 0u64,
+            last_seq_seen: 0u64,
+            last_sync_seq: 0u64,
+            sync_wrap_threshold: DEFAULT_SYNC_WRAP_THRESHOLD,
+            pending_replies: Vec.[RawReply].new(),
+            pending_errors: Vec.[RawError].new(),
+            pending_events: Vec.[RawEvent].new(),
+            pending_event_pos: 0usize,
+            discard_seqs: Vec.[u64].new(),
+            fd_expects: Vec.[FdExpectation].new(),
+            extensions: ExtensionCache.new(),
+            atoms: AtomCache.new(),
+            scratch: wc.ReqWriter.with_limits(
+                order,
+                false,
+                if max_words > 0u32 { max_words } else { 65535u32 },
+            ),
+        }
+    }
+
+    // Performs the X11 setup handshake on an already-connected Transport.
+    pub fn connect_transport(
+        move sock: tr.Transport,
+        order: wt.ByteOrder,
+        auth_name: Str,
+        auth_data: view [u8],
+        default_screen: usize,
+    ) -> Connection needs Alloc fails ConnError {
+        var s = move sock
+        let req = setup.encode_setup_request(order, auth_name, auth_data)
+        let empty_fds = Vec.[i32].new()
+        tr.Transport.enqueue(inout s, Vec.as_slice(req), Vec.as_slice(empty_fds)) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Transport(e)
+        }
+        tr.Transport.flush(inout s) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Transport(e)
+        }
+        tr.Transport.read_exact(inout s, setup.SETUP_PREFIX_LEN, 10000) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Transport(e)
+        }
+        let total_len = setup.setup_response_total_len(tr.Transport.peek_in_bytes(in s), order) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Wire(e)
+        }
+        tr.Transport.read_exact(inout s, total_len, 10000) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Transport(e)
+        }
+        let resp = setup.decode_setup_response(tr.Transport.peek_in_bytes(in s), order) catch |e| {
+            tr.Transport.close(inout s)
+            fail ConnError.Wire(e)
+        }
+        tr.Transport.consume_in_bytes(inout s, total_len)
+        match resp {
+            .Success(ok) => Connection.from_setup(move s, order, move ok, default_screen)?,
+            .Failed(f) => {
+                tr.Transport.close(inout s)
+                fail ConnError.SetupFailed(String.from_str(String.as_str(f.reason)))
+            }
+            .Authenticate(a) => {
+                tr.Transport.close(inout s)
+                fail ConnError.SetupAuthenticate(String.from_str(String.as_str(a.reason)))
+            }
+        }
+    }
+
+    pub fn connect_display(display_str: Str) -> Connection needs Alloc fails ConnError {
+        let spec = disc.parse_display(display_str) catch |e| {
+            fail ConnError.Discovery(e)
+        }
+        let sock = tr.Transport.connect_spec(in spec) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        var auth_name = String.new()
+        var auth_data = Vec.[u8].new()
+        match xauth.load_auth_for_display(in spec) {
+            .Some(sel) => {
+                if !sel.is_xdm_auth {
+                    auth_name = String.from_str(String.as_str(sel.name))
+                    auth_data = copy_slice_to_vec(Vec.as_slice(sel.data))
+                }
+            }
+            .None => {}
+        }
+        Connection.connect_transport(
+            move sock,
+            wt.ByteOrder.native(),
+            String.as_str(auth_name),
+            Vec.as_slice(auth_data),
+            usize.from(spec.screen),
+        )?
+    }
+
+    pub fn connect_default() -> Connection needs Alloc fails ConnError {
+        let spec = disc.discover_display() catch |e| {
+            fail ConnError.Discovery(e)
+        }
+        let sock = tr.Transport.connect_spec(in spec) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        var auth_name = String.new()
+        var auth_data = Vec.[u8].new()
+        match xauth.load_auth_for_display(in spec) {
+            .Some(sel) => {
+                if !sel.is_xdm_auth {
+                    auth_name = String.from_str(String.as_str(sel.name))
+                    auth_data = copy_slice_to_vec(Vec.as_slice(sel.data))
+                }
+            }
+            .None => {}
+        }
+        Connection.connect_transport(
+            move sock,
+            wt.ByteOrder.native(),
+            String.as_str(auth_name),
+            Vec.as_slice(auth_data),
+            usize.from(spec.screen),
+        )?
+    }
+
+    pub fn raw_fd(in c: Connection) -> i32 {
+        tr.Transport.raw_fd(in c.sock)
+    }
+
+    pub fn byte_order(in c: Connection) -> wt.ByteOrder {
+        c.order
+    }
+
+    pub fn default_screen_index(in c: Connection) -> usize {
+        c.default_screen
+    }
+
+    pub fn root_window(in c: Connection) -> wt.Window {
+        c.setup.roots[c.default_screen].root
+    }
+
+    pub fn root_visual(in c: Connection) -> wt.VisualId {
+        c.setup.roots[c.default_screen].root_visual
+    }
+
+    pub fn root_depth(in c: Connection) -> u8 {
+        c.setup.roots[c.default_screen].root_depth
+    }
+
+    pub fn default_colormap(in c: Connection) -> wt.Colormap {
+        c.setup.roots[c.default_screen].default_colormap
+    }
+
+    pub fn screen_width_px(in c: Connection) -> u16 {
+        c.setup.roots[c.default_screen].width_px
+    }
+
+    pub fn screen_height_px(in c: Connection) -> u16 {
+        c.setup.roots[c.default_screen].height_px
+    }
+
+    pub fn screen_width_mm(in c: Connection) -> u16 {
+        c.setup.roots[c.default_screen].width_mm
+    }
+
+    pub fn screen_height_mm(in c: Connection) -> u16 {
+        c.setup.roots[c.default_screen].height_mm
+    }
+
+    pub fn min_keycode(in c: Connection) -> u8 {
+        c.setup.min_keycode
+    }
+
+    pub fn max_keycode(in c: Connection) -> u8 {
+        c.setup.max_keycode
+    }
+
+    pub fn max_request_words(in c: Connection) -> u32 {
+        c.max_request_words
+    }
+
+    pub fn max_request_bytes(in c: Connection) -> usize {
+        usize.from(c.max_request_words) * 4usize
+    }
+
+    pub fn big_requests_enabled(in c: Connection) -> bool {
+        c.big_requests
+    }
+
+    pub fn last_sequence_sent(in c: Connection) -> u64 {
+        c.last_seq_sent
+    }
+
+    pub fn last_sequence_seen(in c: Connection) -> u64 {
+        c.last_seq_seen
+    }
+
+    pub fn enable_big_requests(inout c: Connection, max_request_words: u32) {
+        c.big_requests = true
+        if max_request_words > c.max_request_words {
+            c.max_request_words = max_request_words
+        }
+        let lim = c.max_request_words
+        wc.ReqWriter.set_limits(inout c.scratch, true, lim)
+    }
+
+    pub fn set_xc_misc_opcode(inout c: Connection, major_opcode: u8) {
+        c.xc_misc_opcode = major_opcode
+    }
+
+    pub fn set_sync_wrap_threshold(inout c: Connection, threshold: u64) {
+        if threshold > 0u64 {
+            c.sync_wrap_threshold = threshold
+        }
+    }
+
+    pub fn new_writer(in c: Connection) -> wc.ReqWriter needs Alloc {
+        wc.ReqWriter.with_limits(c.order, c.big_requests, c.max_request_words)
+    }
+
+    // Allocates an XID, refilling automatically from XC-MISC GetXIDRange if available.
+    pub fn alloc_xid(inout c: Connection) -> wt.Xid needs Alloc fails ConnError {
+        if xid.XidAllocator.needs_refill(in c.xids) and (c.xc_misc_opcode != 0u8) {
+            var w = Connection.new_writer(in c)
+            let st = wc.ReqWriter.begin(inout w, c.xc_misc_opcode, XCMISC_OP_GET_XID_RANGE)
+            wc.ReqWriter.finish(inout w, st) catch |e| {
+                fail ConnError.Wire(e)
+            }
+            let cookie = Connection.send_request(inout c, in w, true)?
+            let rep = Connection.wait_reply(inout c, cookie)?
+            if Vec.len(rep.bytes) < 16usize {
+                fail ConnError.Wire(wt.WireError.Truncated)
+            }
+            let start_id = wc.read_u32(Vec.as_slice(rep.bytes), 8usize, c.order)
+            let count = wc.read_u32(Vec.as_slice(rep.bytes), 12usize, c.order)
+            xid.XidAllocator.refill_range(inout c.xids, start_id, count)
+        }
+        xid.XidAllocator.alloc(inout c.xids) catch |e| {
+            fail ConnError.Wire(e)
+        }
+    }
+
+    fn send_internal_sync(inout c: Connection) needs Alloc fails ConnError {
+        var w = Connection.new_writer(in c)
+        let st = wc.ReqWriter.begin(inout w, wt.OP_GET_INPUT_FOCUS, 0u8)
+        wc.ReqWriter.finish(inout w, st) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        tr.Transport.enqueue_writer(inout c.sock, in w) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        c.last_seq_sent = c.last_seq_sent + 1u64
+        c.last_sync_seq = c.last_seq_sent
+        Vec.push(inout c.discard_seqs, c.last_seq_sent)
+    }
+
+    // Enqueues a framed X11 request and returns its widened 64-bit Cookie.
+    // Injects an automatic GetInputFocus sync before 16-bit sequence wrap.
+    pub fn send_request_with_reply_fds(
+        inout c: Connection,
+        in w: wc.ReqWriter,
+        has_reply: bool,
+        reply_fds: usize,
+    ) -> Cookie needs Alloc fails ConnError {
+        if (!has_reply) and ((c.last_seq_sent - c.last_sync_seq) >= c.sync_wrap_threshold) {
+            Connection.send_internal_sync(inout c)?
+        }
+        tr.Transport.enqueue_writer(inout c.sock, in w) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        c.last_seq_sent = c.last_seq_sent + 1u64
+        let seq = c.last_seq_sent
+        if has_reply {
+            c.last_sync_seq = seq
+        }
+        if reply_fds > 0usize {
+            Vec.push(inout c.fd_expects, FdExpectation.{
+                sequence: seq,
+                fd_count: reply_fds,
+            })
+        }
+        Cookie.{
+            sequence: seq,
+            has_reply: has_reply,
+            reply_fds: reply_fds,
+        }
+    }
+
+    pub fn send_request(
+        inout c: Connection,
+        in w: wc.ReqWriter,
+        has_reply: bool,
+    ) -> Cookie needs Alloc fails ConnError {
+        Connection.send_request_with_reply_fds(inout c, in w, has_reply, 0usize)?
+    }
+
+    pub fn flush(inout c: Connection) fails ConnError {
+        tr.Transport.flush(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    pub fn flush_nonblocking(inout c: Connection) -> bool fails ConnError {
+        tr.Transport.flush_nonblocking(inout c.sock) catch |e| {
+            fail ConnError.Transport(e)
+        }
+    }
+
+    fn take_discard_seq(inout c: Connection, seq: u64) -> bool {
+        for i in 0usize..Vec.len(c.discard_seqs) {
+            if c.discard_seqs[i] == seq {
+                let last = Vec.len(c.discard_seqs) - 1usize
+                c.discard_seqs[i] = c.discard_seqs[last]
+                let _ = Vec.pop(inout c.discard_seqs)
+                return true
+            }
+        }
+        false
+    }
+
+    fn take_expected_fds(inout c: Connection, seq: u64) -> usize {
+        for i in 0usize..Vec.len(c.fd_expects) {
+            if c.fd_expects[i].sequence == seq {
+                let count = c.fd_expects[i].fd_count
+                let last = Vec.len(c.fd_expects) - 1usize
+                c.fd_expects[i] = c.fd_expects[last]
+                let _ = Vec.pop(inout c.fd_expects)
+                return count
+            }
+        }
+        0usize
+    }
+
+    // Parses all complete packets currently buffered in the transport input buffer.
+    pub fn drain_buffered_packets(inout c: Connection) -> usize needs Alloc fails ConnError {
+        var decoded: usize = 0usize
+        loop {
+            let avail = tr.Transport.pending_in_bytes(in c.sock)
+            if avail < wt.BASE_PACKET_SIZE {
+                break
+            }
+            let buf = tr.Transport.peek_in_bytes(in c.sock)
+            let ptype = buf[0]
+            if ptype == wt.PACKET_ERROR {
+                let err_code = buf[1]
+                let seq16 = wc.read_u16(buf, 2usize, c.order)
+                let bad_val = wc.read_u32(buf, 4usize, c.order)
+                let minor_op = wc.read_u16(buf, 8usize, c.order)
+                let major_op = buf[10]
+                var raw_buf = RawBytes32.{ ..zeroed }
+                for i in 0usize..32usize {
+                    raw_buf.bytes[i] = buf[i]
+                }
+                let seq = widen_sequence(seq16, c.last_seq_seen, c.last_seq_sent)
+                if seq > c.last_seq_seen {
+                    c.last_seq_seen = seq
+                }
+                tr.Transport.consume_in_bytes(inout c.sock, 32usize)
+                let _ = Connection.take_expected_fds(inout c, seq)
+                if !Connection.take_discard_seq(inout c, seq) {
+                    Vec.push(inout c.pending_errors, RawError.{
+                        sequence: seq,
+                        error_code: err_code,
+                        bad_value: bad_val,
+                        minor_opcode: minor_op,
+                        major_opcode: major_op,
+                        raw: raw_buf.bytes,
+                    })
+                }
+                decoded = decoded + 1usize
+                continue
+            }
+            if ptype == wt.PACKET_REPLY {
+                let extra_words = usize.from(wc.read_u32(buf, 4usize, c.order))
+                let total = wt.BASE_PACKET_SIZE + (extra_words * 4usize)
+                if avail < total {
+                    break
+                }
+                let data_byte = buf[1]
+                let seq16 = wc.read_u16(buf, 2usize, c.order)
+                let seq = widen_sequence(seq16, c.last_seq_seen, c.last_seq_sent)
+                let discard = Connection.take_discard_seq(inout c, seq)
+                let exp_fds = Connection.take_expected_fds(inout c, seq)
+                // For FD-bearing X11 replies (DRI3/MIT-SHM), data_byte carries `nfd`.
+                // Never pop more FDs than the server declared in `data_byte`.
+                let actual_fds = if exp_fds == 0usize {
+                    0usize
+                } else {
+                    let wire_nfd = usize.from(data_byte)
+                    if wire_nfd < exp_fds { wire_nfd } else { exp_fds }
+                }
+                if seq > c.last_seq_seen {
+                    c.last_seq_seen = seq
+                }
+                if discard {
+                    tr.Transport.consume_in_bytes(inout c.sock, total)
+                    for _ in 0usize..actual_fds {
+                        let dfd = tr.Transport.pop_fd(inout c.sock) catch |_| -1
+                        if dfd >= 0 {
+                            let _ = linux.close(dfd)
+                        }
+                    }
+                    decoded = decoded + 1usize
+                    continue
+                }
+                let bytes = copy_slice_to_vec(Slice.sub(tr.Transport.peek_in_bytes(in c.sock), 0usize, total))
+                tr.Transport.consume_in_bytes(inout c.sock, total)
+
+                var fds = Vec.[i32].with_capacity(actual_fds)
+                for _ in 0usize..actual_fds {
+                    let fd = tr.Transport.pop_fd(inout c.sock) catch |e| {
+                        for j in 0usize..Vec.len(fds) {
+                            if fds[j] >= 0 {
+                                let _ = linux.close(fds[j])
+                            }
+                        }
+                        fail ConnError.Transport(e)
+                    }
+                    Vec.push(inout fds, fd)
+                }
+
+                Vec.push(inout c.pending_replies, RawReply.{
+                    sequence: seq,
+                    data_byte: data_byte,
+                    bytes: move bytes,
+                    fds: move fds,
+                })
+                decoded = decoded + 1usize
+                continue
+            }
+
+            // Event packet (core 2..34, GE_GENERIC 35, or extension >= 64).
+            let from_send = (ptype & wt.EVENT_SEND_EVENT_BIT) != 0u8
+            let code = ptype & wt.EVENT_CODE_MASK
+            var total = wt.BASE_PACKET_SIZE
+            if code == wt.EVT_GE_GENERIC {
+                let extra_words = usize.from(wc.read_u32(buf, 4usize, c.order))
+                total = wt.BASE_PACKET_SIZE + (extra_words * 4usize)
+                if avail < total {
+                    break
+                }
+            }
+            let data_byte = buf[1]
+            let s16 = wc.read_u16(buf, 2usize, c.order)
+            let bytes = copy_slice_to_vec(Slice.sub(buf, 0usize, total))
+            let seq = if code == wt.EVT_KEYMAP_NOTIFY {
+                c.last_seq_seen
+            } else {
+                let w = widen_sequence(s16, c.last_seq_seen, c.last_seq_sent)
+                if w > c.last_seq_seen {
+                    c.last_seq_seen = w
+                }
+                w
+            }
+            tr.Transport.consume_in_bytes(inout c.sock, total)
+            Vec.push(inout c.pending_events, RawEvent.{
+                code: code,
+                from_send_event: from_send,
+                sequence: seq,
+                data_byte: data_byte,
+                bytes: move bytes,
+            })
+            decoded = decoded + 1usize
+        }
+        decoded
+    }
+
+    pub fn poll_packets(inout c: Connection, timeout_ms: i32) -> usize needs Alloc fails ConnError {
+        let already = Connection.drain_buffered_packets(inout c)?
+        if already > 0usize {
+            return already
+        }
+        let n = tr.Transport.poll_and_read(inout c.sock, timeout_ms) catch |e| {
+            fail ConnError.Transport(e)
+        }
+        if n == 0usize {
+            return 0usize
+        }
+        Connection.drain_buffered_packets(inout c)?
+    }
+
+    pub fn pop_event(inout c: Connection) -> Option[RawEvent] needs Alloc {
+        if c.pending_event_pos >= Vec.len(c.pending_events) {
+            return .None
+        }
+        let placeholder = RawEvent.{
+            code: 0u8,
+            from_send_event: false,
+            sequence: 0u64,
+            data_byte: 0u8,
+            bytes: Vec.[u8].new(),
+        }
+        let ev = core.replace(inout c.pending_events[c.pending_event_pos], move placeholder)
+        c.pending_event_pos = c.pending_event_pos + 1usize
+        if c.pending_event_pos == Vec.len(c.pending_events) {
+            Vec.clear(inout c.pending_events)
+            c.pending_event_pos = 0usize
+        }
+        .Some(move ev)
+    }
+
+    pub fn pop_error(inout c: Connection) -> Option[RawError] {
+        if Vec.len(c.pending_errors) == 0usize {
+            return .None
+        }
+        let raw_err = c.pending_errors[0]
+        let n = Vec.len(c.pending_errors)
+        for i in 1usize..n {
+            c.pending_errors[i - 1usize] = c.pending_errors[i]
+        }
+        let _ = Vec.pop(inout c.pending_errors)
+        .Some(raw_err)
+    }
+
+    fn take_reply_for(inout c: Connection, seq: u64) -> Option[RawReply] needs Alloc {
+        let n = Vec.len(c.pending_replies)
+        for i in 0usize..n {
+            if c.pending_replies[i].sequence == seq {
+                let placeholder = RawReply.{
+                    sequence: 0u64,
+                    data_byte: 0u8,
+                    bytes: Vec.[u8].new(),
+                    fds: Vec.[i32].new(),
+                }
+                let rep = core.replace(inout c.pending_replies[i], move placeholder)
+                let last = n - 1usize
+                if i != last {
+                    let tail = core.replace(inout c.pending_replies[last], RawReply.{
+                        sequence: 0u64,
+                        data_byte: 0u8,
+                        bytes: Vec.[u8].new(),
+                        fds: Vec.[i32].new(),
+                    })
+                    c.pending_replies[i] = move tail
+                }
+                let _ = Vec.pop(inout c.pending_replies)
+                return .Some(move rep)
+            }
+        }
+        .None
+    }
+
+    fn take_error_for(inout c: Connection, seq: u64) -> Option[RawError] {
+        let n = Vec.len(c.pending_errors)
+        for i in 0usize..n {
+            if c.pending_errors[i].sequence == seq {
+                let raw_err = c.pending_errors[i]
+                let last = n - 1usize
+                c.pending_errors[i] = c.pending_errors[last]
+                let _ = Vec.pop(inout c.pending_errors)
+                return .Some(raw_err)
+            }
+        }
+        .None
+    }
+
+    // Waits for the reply (or X11 error) matching `cookie`. Buffers unrelated
+    // events and other pipelined replies losslessly.
+    pub fn wait_reply(inout c: Connection, cookie: Cookie) -> RawReply needs Alloc fails ConnError {
+        if !cookie.has_reply {
+            fail ConnError.ReplyNotFound
+        }
+        Connection.flush(inout c)?
+        loop {
+            let _ = Connection.drain_buffered_packets(inout c)?
+            match Connection.take_reply_for(inout c, cookie.sequence) {
+                .Some(rep) => {
+                    return move rep
+                }
+                .None => {}
+            }
+            match Connection.take_error_for(inout c, cookie.sequence) {
+                .Some(raw_err) => {
+                    fail ConnError.X11Error(raw_err)
+                }
+                .None => {}
+            }
+            let n = tr.Transport.poll_and_read(inout c.sock, 10000) catch |e| {
+                fail ConnError.Transport(e)
+            }
+            if n == 0usize {
+                fail ConnError.Transport(tr.TransportError.TimedOut)
+            }
+        }
+    }
+
+    // Synchronizes with the server via GetInputFocus so all earlier requests are
+    // processed and their replies/errors/events have arrived.
+    pub fn roundtrip(inout c: Connection) needs Alloc fails ConnError {
+        var w = Connection.new_writer(in c)
+        let st = wc.ReqWriter.begin(inout w, wt.OP_GET_INPUT_FOCUS, 0u8)
+        wc.ReqWriter.finish(inout w, st) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        let cookie = Connection.send_request(inout c, in w, true)?
+        let _ = Connection.wait_reply(inout c, cookie)?
+    }
+
+    // Synchronizes and fails if the given void-request cookie triggered an X11 error.
+    pub fn check_void(inout c: Connection, cookie: Cookie) needs Alloc fails ConnError {
+        Connection.roundtrip(inout c)?
+        match Connection.take_error_for(inout c, cookie.sequence) {
+            .Some(raw_err) => fail ConnError.X11Error(raw_err),
+            .None => {}
+        }
+    }
+
+    // Sends a single QueryExtension request (pipelinable).
+    pub fn send_query_extension(inout c: Connection, name: Str) -> Cookie needs Alloc fails ConnError {
+        var w = Connection.new_writer(in c)
+        let st = wc.ReqWriter.begin(inout w, wt.OP_QUERY_EXTENSION, 0u8)
+        wc.ReqWriter.put_u16(inout w, u16.trunc(Slice.len(name)))
+        wc.ReqWriter.put_u16(inout w, 0u16)
+        wc.ReqWriter.put_str_raw(inout w, name)
+        wc.ReqWriter.finish(inout w, st) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        Connection.send_request(inout c, in w, true)?
+    }
+
+    pub fn decode_query_extension_reply(in rep: RawReply) -> ExtensionInfo fails ConnError {
+        if Vec.len(rep.bytes) < 12usize {
+            fail ConnError.Wire(wt.WireError.Truncated)
+        }
+        ExtensionInfo.{
+            present: rep.bytes[8] != 0u8,
+            major_opcode: rep.bytes[9],
+            first_event: rep.bytes[10],
+            first_error: rep.bytes[11],
+        }
+    }
+
+    pub fn cached_extension(in c: Connection, name: Str) -> Option[ExtensionInfo] {
+        ExtensionCache.get(in c.extensions, name)
+    }
+
+    pub fn query_extension(inout c: Connection, name: Str) -> ExtensionInfo needs Alloc fails ConnError {
+        match ExtensionCache.get(in c.extensions, name) {
+            .Some(info) => {
+                return info
+            }
+            .None => {}
+        }
+        let cookie = Connection.send_query_extension(inout c, name)?
+        let rep = Connection.wait_reply(inout c, cookie)?
+        let info = Connection.decode_query_extension_reply(in rep)?
+        ExtensionCache.insert(inout c.extensions, name, info)
+        info
+    }
+
+    // Pipelines QueryExtension for all uncached names in a single round-trip.
+    pub fn query_extensions_batch(
+        inout c: Connection,
+        names: view [Str],
+    ) -> Vec[ExtensionInfo] needs Alloc fails ConnError {
+        let count = Slice.len(names)
+        var cookies = Vec.[Cookie].with_capacity(count)
+        var sent_mask = Vec.[bool].with_capacity(count)
+        for i in 0usize..count {
+            match ExtensionCache.get(in c.extensions, names[i]) {
+                .Some(_) => {
+                    Vec.push(inout cookies, Cookie.{ sequence: 0u64, has_reply: false, reply_fds: 0usize })
+                    Vec.push(inout sent_mask, false)
+                }
+                .None => {
+                    let ck = Connection.send_query_extension(inout c, names[i])?
+                    Vec.push(inout cookies, ck)
+                    Vec.push(inout sent_mask, true)
+                }
+            }
+        }
+        Connection.flush(inout c)?
+        var out = Vec.[ExtensionInfo].with_capacity(count)
+        for i in 0usize..count {
+            if sent_mask[i] {
+                let rep = Connection.wait_reply(inout c, cookies[i])?
+                let info = Connection.decode_query_extension_reply(in rep)?
+                ExtensionCache.insert(inout c.extensions, names[i], info)
+                Vec.push(inout out, info)
+            } else {
+                let info = match ExtensionCache.get(in c.extensions, names[i]) {
+                    .Some(v) => v,
+                    .None => ExtensionInfo.{ present: false, major_opcode: 0u8, first_event: 0u8, first_error: 0u8 },
+                }
+                Vec.push(inout out, info)
+            }
+        }
+        move out
+    }
+
+    pub fn send_intern_atom(
+        inout c: Connection,
+        name: Str,
+        only_if_exists: bool,
+    ) -> Cookie needs Alloc fails ConnError {
+        var w = Connection.new_writer(in c)
+        let flag: u8 = if only_if_exists { 1u8 } else { 0u8 }
+        let st = wc.ReqWriter.begin(inout w, wt.OP_INTERN_ATOM, flag)
+        wc.ReqWriter.put_u16(inout w, u16.trunc(Slice.len(name)))
+        wc.ReqWriter.put_u16(inout w, 0u16)
+        wc.ReqWriter.put_str_raw(inout w, name)
+        wc.ReqWriter.finish(inout w, st) catch |e| {
+            fail ConnError.Wire(e)
+        }
+        Connection.send_request(inout c, in w, true)?
+    }
+
+    pub fn cached_atom(in c: Connection, name: Str) -> Option[wt.Atom] {
+        AtomCache.get_atom(in c.atoms, name)
+    }
+
+    pub fn cached_atom_name(in c: Connection, atom: wt.Atom) -> Option[Str] {
+        AtomCache.get_name(in c.atoms, atom)
+    }
+
+    pub fn intern_atom(
+        inout c: Connection,
+        name: Str,
+        only_if_exists: bool,
+    ) -> wt.Atom needs Alloc fails ConnError {
+        match AtomCache.get_atom(in c.atoms, name) {
+            .Some(a) => {
+                return a
+            }
+            .None => {}
+        }
+        let cookie = Connection.send_intern_atom(inout c, name, only_if_exists)?
+        let rep = Connection.wait_reply(inout c, cookie)?
+        if Vec.len(rep.bytes) < 12usize {
+            fail ConnError.Wire(wt.WireError.Truncated)
+        }
+        let atom = wc.read_u32(Vec.as_slice(rep.bytes), 8usize, c.order)
+        if atom != wt.NONE {
+            AtomCache.insert(inout c.atoms, name, atom)
+        }
+        atom
+    }
+
+    // Pipelines InternAtom for all uncached names in a single round-trip.
+    pub fn intern_atoms_batch(
+        inout c: Connection,
+        names: view [Str],
+        only_if_exists: bool,
+    ) -> Vec[wt.Atom] needs Alloc fails ConnError {
+        let count = Slice.len(names)
+        var cookies = Vec.[Cookie].with_capacity(count)
+        var sent_mask = Vec.[bool].with_capacity(count)
+        for i in 0usize..count {
+            match AtomCache.get_atom(in c.atoms, names[i]) {
+                .Some(_) => {
+                    Vec.push(inout cookies, Cookie.{ sequence: 0u64, has_reply: false, reply_fds: 0usize })
+                    Vec.push(inout sent_mask, false)
+                }
+                .None => {
+                    let ck = Connection.send_intern_atom(inout c, names[i], only_if_exists)?
+                    Vec.push(inout cookies, ck)
+                    Vec.push(inout sent_mask, true)
+                }
+            }
+        }
+        Connection.flush(inout c)?
+        var out = Vec.[wt.Atom].with_capacity(count)
+        for i in 0usize..count {
+            if sent_mask[i] {
+                let rep = Connection.wait_reply(inout c, cookies[i])?
+                if Vec.len(rep.bytes) < 12usize {
+                    fail ConnError.Wire(wt.WireError.Truncated)
+                }
+                let atom = wc.read_u32(Vec.as_slice(rep.bytes), 8usize, c.order)
+                if atom != wt.NONE {
+                    AtomCache.insert(inout c.atoms, names[i], atom)
+                }
+                Vec.push(inout out, atom)
+            } else {
+                let atom = match AtomCache.get_atom(in c.atoms, names[i]) {
+                    .Some(a) => a,
+                    .None => wt.NONE,
+                }
+                Vec.push(inout out, atom)
+            }
+        }
+        move out
+    }
+
+    pub fn close(inout c: Connection) {
+        for i in 0usize..Vec.len(c.pending_replies) {
+            for j in 0usize..Vec.len(c.pending_replies[i].fds) {
+                let fd = c.pending_replies[i].fds[j]
+                if fd >= 0 {
+                    let _ = linux.close(fd)
+                }
+            }
+        }
+        Vec.clear(inout c.pending_replies)
+        tr.Transport.close(inout c.sock)
+    }
+}
+
+test "connection sequence widening auto-sync pipelined atoms and GE_GENERIC" {
+    // Sequence widening across 16-bit wrap boundary, including >65,535 pipelined requests.
+    assert(widen_sequence(1u16, 0u64, 1u64) == 1u64)
+    assert(widen_sequence(1u16, 0u64, 70000u64) == 1u64)
+    assert(widen_sequence(0xFFFFu16, 60000u64, 70000u64) == 65535u64)
+    assert(widen_sequence(0u16, 65535u64, 70000u64) == 65536u64)
+    assert(widen_sequence(4464u16, 65536u64, 70000u64) == 70000u64)
+    assert(widen_sequence(0xFFFFu16, 0x1_0005u64, 0x1_0005u64) == 0xFFFFu64)
+    assert(widen_sequence(0x0002u16, 0x1_0000u64, 0x1_0005u64) == 0x1_0002u64)
+
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var server = move s_tr
+    defer tr.Transport.close(inout server)
+
+    let setup_pkt = setup.encode_mock_setup_success(
+        wt.ByteOrder.LsbFirst,
+        "MockX11",
+        0x0100_0000u32,
+        0x0000_00FFu32,
+        0x0000_0050u32,
+        0x0021u32,
+        0x0042u32,
+        1280u16,
+        720u16,
+    )
+    let empty_fds = Vec.[i32].new()
+    tr.Transport.enqueue(inout server, Vec.as_slice(setup_pkt), Vec.as_slice(empty_fds)) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let auth_cookie: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var conn = Connection.connect_transport(
+        move c_tr,
+        wt.ByteOrder.LsbFirst,
+        "MIT-MAGIC-COOKIE-1",
+        Slice.as_view(auth_cookie),
+        0usize,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    defer Connection.close(inout conn)
+    assert(Connection.root_window(in conn) == 0x0000_0050u32)
+
+    // Drain client's setup request on the server side.
+    let _ = tr.Transport.poll_and_read(inout server, 500) catch |_| 0usize
+    let req_n = tr.Transport.pending_in_bytes(in server)
+    assert(req_n == (12usize + 20usize + 4usize))
+    tr.Transport.consume_in_bytes(inout server, req_n)
+
+    // Test auto-sync injection with a small threshold of 2 void requests.
+    Connection.set_sync_wrap_threshold(inout conn, 2u64)
+    var nop = Connection.new_writer(in conn)
+    let st0 = wc.ReqWriter.begin(inout nop, wt.OP_NO_OPERATION, 0u8)
+    wc.ReqWriter.finish(inout nop, st0) catch |_| {
+        assert(false)
+    }
+    let c1 = Connection.send_request(inout conn, in nop, false) catch |_| {
+        assert(false)
+        return
+    }
+    let c2 = Connection.send_request(inout conn, in nop, false) catch |_| {
+        assert(false)
+        return
+    }
+    // Third void request triggers automatic GetInputFocus sync at seq 3, then NoOp at seq 4.
+    let c3 = Connection.send_request(inout conn, in nop, false) catch |_| {
+        assert(false)
+        return
+    }
+    assert((c1.sequence == 1u64) and (c2.sequence == 2u64) and (c3.sequence == 4u64))
+    Connection.flush(inout conn) catch |_| {
+        assert(false)
+    }
+
+    // Verify server received: NoOp, NoOp, GetInputFocus (43), NoOp.
+    let _ = tr.Transport.poll_and_read(inout server, 500) catch |_| 0usize
+    let sbuf = tr.Transport.peek_in_bytes(in server)
+    assert(Slice.len(sbuf) == 16usize)
+    assert(sbuf[0] == wt.OP_NO_OPERATION)
+    assert(sbuf[4] == wt.OP_NO_OPERATION)
+    assert(sbuf[8] == wt.OP_GET_INPUT_FOCUS)
+    assert(sbuf[12] == wt.OP_NO_OPERATION)
+    tr.Transport.consume_in_bytes(inout server, 16usize)
+
+    // Server replies to auto-sync seq 3 + sends a 40-byte GE_GENERIC event (extra_words=2).
+    var srep = wc.ReqWriter.new(wt.ByteOrder.LsbFirst)
+    wc.ReqWriter.put_u8(inout srep, wt.PACKET_REPLY)
+    wc.ReqWriter.put_u8(inout srep, 0u8)
+    wc.ReqWriter.put_u16(inout srep, 3u16)
+    wc.ReqWriter.put_u32(inout srep, 0u32)
+    wc.ReqWriter.put_pad(inout srep, 24usize)
+
+    // GE_GENERIC event (opcode 35, ext 131, extra_words 2 -> 40 bytes total)
+    wc.ReqWriter.put_u8(inout srep, wt.EVT_GE_GENERIC)
+    wc.ReqWriter.put_u8(inout srep, 131u8)
+    wc.ReqWriter.put_u16(inout srep, 4u16)
+    wc.ReqWriter.put_u32(inout srep, 2u32)
+    wc.ReqWriter.put_u16(inout srep, 6u16) // evtype
+    wc.ReqWriter.put_pad(inout srep, 22usize)
+    wc.ReqWriter.put_u32(inout srep, 0x1122_3344u32)
+    wc.ReqWriter.put_u32(inout srep, 0x5566_7788u32)
+
+    tr.Transport.enqueue_writer(inout server, in srep) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let n_pkts = Connection.poll_packets(inout conn, 500) catch |_| 0usize
+    assert(n_pkts == 2usize)
+    match Connection.pop_event(inout conn) {
+        .Some(ev) => {
+            assert(ev.code == wt.EVT_GE_GENERIC)
+            assert(ev.data_byte == 131u8)
+            assert(Vec.len(ev.bytes) == 40usize)
+            assert(wc.read_u32(Vec.as_slice(ev.bytes), 32usize, wt.ByteOrder.LsbFirst) == 0x1122_3344u32)
+        }
+        .None => assert(false),
+    }
+}
+
+test "connection pipelined 16-bit sequence wrap and FD nfd=0 safety and close cleanup" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var server = move s_tr
+    defer tr.Transport.close(inout server)
+
+    let sp = setup.encode_mock_setup_success(
+        wt.ByteOrder.LsbFirst,
+        "Mock",
+        0x0100_0000u32,
+        0x0000_00FFu32,
+        0x50u32,
+        0x21u32,
+        0x42u32,
+        800u16,
+        600u16,
+    )
+    let resp = setup.decode_setup_response(Vec.as_slice(sp), wt.ByteOrder.LsbFirst) catch |_| {
+        assert(false)
+        return
+    }
+    let ok = match resp {
+        .Success(v) => move v,
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    var conn = Connection.from_setup(move c_tr, wt.ByteOrder.LsbFirst, move ok, 0usize) catch |_| {
+        assert(false)
+        return
+    }
+
+    // 1. Simulate >65,536 pipelined requests sent before reading replies (seq 1, 65535, 65536, 65540).
+    conn.last_seq_sent = 65540u64
+    conn.last_seq_seen = 0u64
+    let seqs: [u16; 4] = [1u16, 0xFFFFu16, 0u16, 4u16]
+    var rbuf = wc.ReqWriter.new(wt.ByteOrder.LsbFirst)
+    for i in 0usize..4usize {
+        wc.ReqWriter.put_u8(inout rbuf, wt.PACKET_REPLY)
+        wc.ReqWriter.put_u8(inout rbuf, u8.trunc(i + 10usize))
+        wc.ReqWriter.put_u16(inout rbuf, seqs[i])
+        wc.ReqWriter.put_u32(inout rbuf, 0u32)
+        wc.ReqWriter.put_pad(inout rbuf, 24usize)
+    }
+    tr.Transport.enqueue_writer(inout server, in rbuf) catch |_| { assert(false) }
+    tr.Transport.flush(inout server) catch |_| { assert(false) }
+    let n = Connection.poll_packets(inout conn, 500) catch |_| 0usize
+    assert(n == 4usize)
+    let rep1 = Connection.wait_reply(inout conn, Cookie.{ sequence: 1u64, has_reply: true, reply_fds: 0usize }) catch |_| {
+        assert(false)
+        return
+    }
+    let rep2 = Connection.wait_reply(inout conn, Cookie.{ sequence: 65535u64, has_reply: true, reply_fds: 0usize }) catch |_| {
+        assert(false)
+        return
+    }
+    let rep3 = Connection.wait_reply(inout conn, Cookie.{ sequence: 65536u64, has_reply: true, reply_fds: 0usize }) catch |_| {
+        assert(false)
+        return
+    }
+    let rep4 = Connection.wait_reply(inout conn, Cookie.{ sequence: 65540u64, has_reply: true, reply_fds: 0usize }) catch |_| {
+        assert(false)
+        return
+    }
+    assert((rep1.data_byte == 10u8) and (rep2.data_byte == 11u8) and (rep3.data_byte == 12u8) and (rep4.data_byte == 13u8))
+
+    // 2. FD-expected reply with server nfd (data_byte) == 0 must NOT steal an unrelated FD.
+    let mfd = linux.memfd_create("stria_x11_nfd0_guard", linux.MFD_CLOEXEC)
+    assert(mfd >= 0)
+    defer {
+        let _ = linux.close(mfd)
+    }
+    conn.last_seq_sent = 65542u64
+    Vec.push(inout conn.fd_expects, FdExpectation.{ sequence: 65541u64, fd_count: 1usize })
+    Vec.push(inout conn.fd_expects, FdExpectation.{ sequence: 65542u64, fd_count: 1usize })
+    var fd_reps = wc.ReqWriter.new(wt.ByteOrder.LsbFirst)
+    // Reply 65541: data_byte = 0 (no FD attached)
+    wc.ReqWriter.put_u8(inout fd_reps, wt.PACKET_REPLY)
+    wc.ReqWriter.put_u8(inout fd_reps, 0u8)
+    wc.ReqWriter.put_u16(inout fd_reps, 5u16)
+    wc.ReqWriter.put_u32(inout fd_reps, 0u32)
+    wc.ReqWriter.put_pad(inout fd_reps, 24usize)
+    // Reply 65542: data_byte = 1 (carries the 1 FD)
+    wc.ReqWriter.put_u8(inout fd_reps, wt.PACKET_REPLY)
+    wc.ReqWriter.put_u8(inout fd_reps, 1u8)
+    wc.ReqWriter.put_u16(inout fd_reps, 6u16)
+    wc.ReqWriter.put_u32(inout fd_reps, 0u32)
+    wc.ReqWriter.put_pad(inout fd_reps, 24usize)
+    wc.ReqWriter.put_fd(inout fd_reps, mfd)
+    tr.Transport.enqueue_writer(inout server, in fd_reps) catch |_| { assert(false) }
+    tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+    let n2 = Connection.poll_packets(inout conn, 500) catch |_| 0usize
+    assert(n2 == 2usize)
+    let r_nfd0 = Connection.wait_reply(inout conn, Cookie.{ sequence: 65541u64, has_reply: true, reply_fds: 1usize }) catch |_| {
+        assert(false)
+        return
+    }
+    assert((r_nfd0.data_byte == 0u8) and (Vec.len(r_nfd0.fds) == 0usize))
+    // Leave r_nfd1 (seq 65542) in pending_replies so Connection.close verifies FD cleanup too!
+    assert((Vec.len(conn.pending_replies) == 1usize) and (Vec.len(conn.pending_replies[0].fds) == 1usize))
+    let pending_fd = conn.pending_replies[0].fds[0]
+    Connection.close(inout conn)
+    // Confirm Connection.close actually closed pending_fd (EBADF on fcntl_getfd).
+    assert(linux.fcntl_getfd(pending_fd) < 0)
+
+    // 3. Connection.from_setup with 0 screens closes the moved-in Transport FD cleanly.
+    let (c2, s2) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var srv2 = move s2
+    defer tr.Transport.close(inout srv2)
+    let c2_fd = tr.Transport.raw_fd(in c2)
+    let empty_setup = setup.SetupSuccess.{
+        protocol_major: 11u16,
+        protocol_minor: 0u16,
+        release_number: 1u32,
+        resource_id_base: 0x0100_0000u32,
+        resource_id_mask: 0xFFu32,
+        motion_buffer_size: 0u32,
+        maximum_request_length: 65535u16,
+        image_byte_order: 0u8,
+        bitmap_bit_order: 0u8,
+        bitmap_scanline_unit: 32u8,
+        bitmap_scanline_pad: 32u8,
+        min_keycode: 8u8,
+        max_keycode: 255u8,
+        vendor: String.new(),
+        pixmap_formats: Vec.[setup.PixmapFormat].new(),
+        roots: Vec.[setup.Screen].new(),
+    }
+    var got_noscreens = false
+    let _ = Connection.from_setup(move c2, wt.ByteOrder.LsbFirst, move empty_setup, 0usize) catch |e| {
+        match e {
+            .NoScreens => { got_noscreens = true }
+            _ => {}
+        }
+        return
+    }
+    assert(got_noscreens)
+    assert(linux.fcntl_getfd(c2_fd) < 0)
+}

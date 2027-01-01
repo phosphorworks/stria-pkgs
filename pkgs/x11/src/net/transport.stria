@@ -1,0 +1,685 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Non-blocking buffered AF_UNIX + TCP X11 wire transport with batched SCM_RIGHTS FD passing.
+
+module net/transport
+
+import net/discovery as disc
+import std/dns as dns
+import std/encoding/bin as bin
+import std/net/addr as addr
+import std/net/tcp as tcp
+import std/net/unix as unix
+import std/os/linux as linux
+import wire/codec as wc
+
+pub const MAX_BATCH_FDS: usize = 28usize
+const SCM_CTRL_BUF_SIZE: usize = 1024usize
+const COMPACT_THRESHOLD: usize = 8192usize
+
+pub enum TransportError {
+    Discovery(disc.DiscoveryError),
+    ConnectFailed(i32),
+    ResolveFailed,
+    IoError(i32),
+    TimedOut,
+    PeerClosed,
+    ControlTruncated,
+    MalformedControl,
+    TooManyFds,
+    FdsUnsupportedOnTcp,
+    MissingFd,
+    BadFd,
+}
+
+@flat
+@align(8)
+struct ScmBuf {
+    bytes: [u8; 1024],
+}
+
+@flat
+struct RecvBuf {
+    bytes: [u8; 16384],
+}
+
+fn close_fd_range(inout fds: Vec[i32], start: usize) {
+    loop {
+        if Vec.len(fds) <= start {
+            break
+        }
+        match Vec.pop(inout fds) {
+            .Some(fd) => {
+                if fd >= 0 {
+                    let _ = linux.close(fd)
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+fn set_fd_nonblocking_and_cloexec(fd: i32) fails TransportError {
+    let fd_flags = linux.fcntl_getfd(fd)
+    if fd_flags < 0 {
+        fail TransportError.IoError(-fd_flags)
+    }
+    let rc_fd = linux.fcntl_setfd(fd, fd_flags | linux.FD_CLOEXEC)
+    if rc_fd < 0 {
+        fail TransportError.IoError(-rc_fd)
+    }
+    let fl = linux.fcntl_getfl(fd)
+    if fl < 0 {
+        fail TransportError.IoError(-fl)
+    }
+    let rc_fl = linux.fcntl_setfl(fd, fl | linux.O_NONBLOCK)
+    if rc_fl < 0 {
+        fail TransportError.IoError(-rc_fl)
+    }
+}
+
+fn read_hosts_file_linux() -> Option[String] needs Alloc {
+    let fd = linux.openat(linux.AT_FDCWD, "/etc/hosts", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd < 0 {
+        return .None
+    }
+    defer {
+        let _ = linux.close(fd)
+    }
+    var out = Vec.[u8].new()
+    var rbuf = RecvBuf.{ ..zeroed }
+    loop {
+        if Vec.len(out) >= (256usize * 1024usize) {
+            break
+        }
+        var dst = Slice.as_mut(inout rbuf.bytes)
+        let n = linux.read_mut(fd, inout dst)
+        if n < 0i64 {
+            let code = i32.trunc(-n)
+            if code == linux.EINTR {
+                continue
+            }
+            return .None
+        }
+        if n == 0i64 {
+            break
+        }
+        let got = usize.trunc(n)
+        for i in 0usize..got {
+            Vec.push(inout out, rbuf.bytes[i])
+        }
+    }
+    .Some(String.from_str(Vec.as_slice(out)))
+}
+
+fn resolve_tcp_target(host: Str, port: u16) -> addr.SocketAddr needs Alloc fails TransportError {
+    match addr.IpV4.parse(host) {
+        .Some(v4) => {
+            return addr.SocketAddr.V4(addr.SocketAddrV4.new(v4, port))
+        }
+        .None => {}
+    }
+    let parsed_v6 = addr.Ipv6Addr.parse(host) catch |_| {
+        if (host == "localhost") or (Slice.len(host) == 0usize) {
+            return addr.SocketAddr.V4(addr.SocketAddrV4.localhost(port))
+        }
+        let hosts_text = match read_hosts_file_linux() {
+            .Some(t) => move t,
+            .None => fail TransportError.ResolveFailed,
+        }
+        let entries = dns.parse_hosts_file(String.as_str(hosts_text))
+        let ips = dns.lookup_hosts(Vec.as_slice(entries), host)
+        if Vec.len(ips) == 0usize {
+            fail TransportError.ResolveFailed
+        }
+        match ips[0] {
+            .V4(v4) => {
+                return addr.SocketAddr.V4(addr.SocketAddrV4.new(v4, port))
+            }
+            .V6(v6) => {
+                return addr.SocketAddr.V6(addr.SocketAddrV6.new(v6, port, 0u32, 0u32))
+            }
+        }
+    }
+    addr.SocketAddr.V6(addr.SocketAddrV6.new(parsed_v6, port, 0u32, 0u32))
+}
+
+pub struct Transport {
+    fd: i32,
+    is_unix: bool,
+    out_bytes: Vec[u8],
+    out_pos: usize,
+    out_fds: Vec[i32],
+    out_fd_pos: usize,
+    in_bytes: Vec[u8],
+    in_pos: usize,
+    in_fds: Vec[i32],
+    in_fd_pos: usize,
+}
+
+impl Transport {
+    pub fn from_raw_fd(fd: i32, is_unix: bool) -> Transport needs Alloc fails TransportError {
+        if fd < 0 {
+            fail TransportError.BadFd
+        }
+        set_fd_nonblocking_and_cloexec(fd)?
+        Transport.{
+            fd: fd,
+            is_unix: is_unix,
+            out_bytes: Vec.[u8].new(),
+            out_pos: 0usize,
+            out_fds: Vec.[i32].new(),
+            out_fd_pos: 0usize,
+            in_bytes: Vec.[u8].new(),
+            in_pos: 0usize,
+            in_fds: Vec.[i32].new(),
+            in_fd_pos: 0usize,
+        }
+    }
+
+    pub fn connect_unix(path: Str) -> Transport needs Alloc fails TransportError {
+        let stream = unix.UnixStream.connect(path) catch |e| {
+            fail TransportError.ConnectFailed(e)
+        }
+        let fd = unix.UnixStream.raw_fd(in stream)
+        Transport.from_raw_fd(fd, true) catch |e| {
+            let _ = linux.close(fd)
+            fail e
+        }
+    }
+
+    pub fn connect_tcp(host: Str, port: u16) -> Transport needs Alloc fails TransportError {
+        let sa = resolve_tcp_target(host, port)?
+        let stream = tcp.TcpStream.connect_addr(sa) catch |e| {
+            fail TransportError.ConnectFailed(e)
+        }
+        let fd = tcp.TcpStream.raw_fd(in stream)
+        Transport.from_raw_fd(fd, false) catch |e| {
+            let _ = linux.close(fd)
+            fail e
+        }
+    }
+
+    pub fn connect_spec(in spec: disc.DisplaySpec) -> Transport needs Alloc fails TransportError {
+        if spec.is_unix {
+            Transport.connect_unix(String.as_str(spec.unix_path))?
+        } else {
+            Transport.connect_tcp(String.as_str(spec.host), spec.tcp_port)?
+        }
+    }
+
+    pub fn pair() -> (Transport, Transport) needs Alloc fails TransportError {
+        let (a, b) = unix.UnixStream.pair() catch |e| {
+            fail TransportError.ConnectFailed(e)
+        }
+        let fda = unix.UnixStream.raw_fd(in a)
+        let fdb = unix.UnixStream.raw_fd(in b)
+        let ta = Transport.from_raw_fd(fda, true) catch |e| {
+            let _ = linux.close(fda)
+            let _ = linux.close(fdb)
+            fail e
+        }
+        let tb = Transport.from_raw_fd(fdb, true) catch |e| {
+            let _ = linux.close(fda)
+            let _ = linux.close(fdb)
+            fail e
+        }
+        (move ta, move tb)
+    }
+
+    pub fn raw_fd(in tr: Transport) -> i32 {
+        tr.fd
+    }
+
+    pub fn is_unix_socket(in tr: Transport) -> bool {
+        tr.is_unix
+    }
+
+    pub fn pending_out_bytes(in tr: Transport) -> usize {
+        Vec.len(tr.out_bytes) - tr.out_pos
+    }
+
+    pub fn pending_out_fds(in tr: Transport) -> usize {
+        Vec.len(tr.out_fds) - tr.out_fd_pos
+    }
+
+    pub fn pending_in_bytes(in tr: Transport) -> usize {
+        Vec.len(tr.in_bytes) - tr.in_pos
+    }
+
+    pub fn pending_in_fds(in tr: Transport) -> usize {
+        Vec.len(tr.in_fds) - tr.in_fd_pos
+    }
+
+    pub fn enqueue(
+        inout tr: Transport,
+        bytes: view [u8],
+        fds: view [i32],
+    ) needs Alloc fails TransportError {
+        let nfds = Slice.len(fds)
+        if (nfds > 0usize) and (!tr.is_unix) {
+            fail TransportError.FdsUnsupportedOnTcp
+        }
+        let fd_start = Vec.len(tr.out_fds)
+        for i in 0usize..nfds {
+            let src_fd = fds[i]
+            if src_fd < 0 {
+                close_fd_range(inout tr.out_fds, fd_start)
+                fail TransportError.BadFd
+            }
+            let duped = linux.fcntl_dupfd_cloexec(src_fd, 0)
+            if duped < 0 {
+                close_fd_range(inout tr.out_fds, fd_start)
+                fail TransportError.IoError(-duped)
+            }
+            Vec.push(inout tr.out_fds, duped)
+        }
+        let nbytes = Slice.len(bytes)
+        for i in 0usize..nbytes {
+            Vec.push(inout tr.out_bytes, bytes[i])
+        }
+    }
+
+    pub fn enqueue_writer(inout tr: Transport, in w: wc.ReqWriter) needs Alloc fails TransportError {
+        Transport.enqueue(inout tr, wc.ReqWriter.as_bytes(in w), wc.ReqWriter.as_fds(in w))?
+    }
+
+    pub fn flush_nonblocking(inout tr: Transport) -> bool fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        loop {
+            let rem_bytes = Vec.len(tr.out_bytes) - tr.out_pos
+            let rem_fds = Vec.len(tr.out_fds) - tr.out_fd_pos
+            if rem_bytes == 0usize {
+                Vec.clear(inout tr.out_bytes)
+                tr.out_pos = 0usize
+                if rem_fds == 0usize {
+                    Vec.clear(inout tr.out_fds)
+                    tr.out_fd_pos = 0usize
+                    return true
+                }
+                fail TransportError.TooManyFds
+            }
+
+            let batch_fds = if rem_fds > MAX_BATCH_FDS { MAX_BATCH_FDS } else { rem_fds }
+            let extra_fds = rem_fds - batch_fds
+            let extra_batches = (extra_fds + (MAX_BATCH_FDS - 1usize)) / MAX_BATCH_FDS
+            let send_len = if extra_batches == 0usize {
+                rem_bytes
+            } else if rem_bytes > extra_batches {
+                rem_bytes - extra_batches
+            } else {
+                1usize
+            }
+
+            var cbuf = ScmBuf.{ ..zeroed }
+            var ctrl_len: usize = 0usize
+            if batch_fds > 0usize {
+                let data_bytes = batch_fds * 4usize
+                let clen = linux.cmsg_len(data_bytes)
+                let cspace = linux.cmsg_space(data_bytes)
+                if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CTRL_BUF_SIZE) {
+                    fail TransportError.TooManyFds
+                }
+                var cm = Slice.as_mut(inout cbuf.bytes)
+                bin.write_u64_le(inout cm, 0usize, u64.from(clen))
+                bin.write_i32_le(inout cm, 8usize, linux.SOL_SOCKET)
+                bin.write_i32_le(inout cm, 12usize, linux.SCM_RIGHTS)
+                for i in 0usize..batch_fds {
+                    bin.write_i32_le(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), tr.out_fds[tr.out_fd_pos + i])
+                }
+                ctrl_len = cspace
+            }
+
+            let payload_slice = Slice.sub(Vec.as_slice(tr.out_bytes), tr.out_pos, tr.out_pos + send_len)
+            let ctrl_slice = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
+            let nw = linux.sendmsg(tr.fd, payload_slice, ctrl_slice, linux.MSG_NOSIGNAL)
+            if nw < 0i64 {
+                let code = i32.trunc(-nw)
+                if code == linux.EINTR {
+                    continue
+                }
+                if (code == linux.EAGAIN) or (code == linux.EWOULDBLOCK) {
+                    return false
+                }
+                fail TransportError.IoError(code)
+            }
+            if nw == 0i64 {
+                return false
+            }
+
+            tr.out_pos = tr.out_pos + usize.trunc(nw)
+            for i in 0usize..batch_fds {
+                let sent_fd = tr.out_fds[tr.out_fd_pos + i]
+                if sent_fd >= 0 {
+                    let _ = linux.close(sent_fd)
+                }
+            }
+            tr.out_fd_pos = tr.out_fd_pos + batch_fds
+        }
+        false
+    }
+
+    pub fn flush(inout tr: Transport) fails TransportError {
+        loop {
+            if Transport.flush_nonblocking(inout tr)? {
+                return
+            }
+            let (rc, revents) = linux.poll1(tr.fd, linux.POLLOUT, -1)
+            if rc < 0 {
+                let code = -rc
+                if code == linux.EINTR {
+                    continue
+                }
+                fail TransportError.IoError(code)
+            }
+            if ((revents & linux.POLLERR) != 0) or ((revents & linux.POLLHUP) != 0) {
+                fail TransportError.PeerClosed
+            }
+        }
+    }
+
+    pub fn read_nonblocking(inout tr: Transport) -> usize needs Alloc fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        var rbuf = RecvBuf.{ ..zeroed }
+        var cbuf = ScmBuf.{ ..zeroed }
+        var payload_mut = Slice.as_mut(inout rbuf.bytes)
+        var ctrl_mut = Slice.as_mut(inout cbuf.bytes)
+        let fd_start = Vec.len(tr.in_fds)
+
+        let (nr, ctrl_len, msg_flags) = loop {
+            let res = linux.recvmsg(tr.fd, inout payload_mut, inout ctrl_mut, linux.MSG_CMSG_CLOEXEC)
+            if res.0 < 0i64 {
+                let code = i32.trunc(-res.0)
+                if code == linux.EINTR {
+                    continue
+                }
+            }
+            break res
+        }
+        if nr < 0i64 {
+            let code = i32.trunc(-nr)
+            if (code == linux.EAGAIN) or (code == linux.EWOULDBLOCK) {
+                return 0usize
+            }
+            fail TransportError.IoError(code)
+        }
+        if nr == 0i64 {
+            fail TransportError.PeerClosed
+        }
+
+        if tr.is_unix and (ctrl_len > 0usize) {
+            let cv = Slice.as_view(cbuf.bytes)
+            var malformed = ctrl_len > SCM_CTRL_BUF_SIZE
+            let scan_len = if ctrl_len > SCM_CTRL_BUF_SIZE { SCM_CTRL_BUF_SIZE } else { ctrl_len }
+            var off: usize = 0usize
+            loop {
+                if (off + linux.CMSGHDR_SIZE) > scan_len {
+                    break
+                }
+                let clen = usize.trunc(bin.read_u64_le(cv, off))
+                let clevel = bin.read_i32_le(cv, off + 8usize)
+                let ctype = bin.read_i32_le(cv, off + 12usize)
+                if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
+                    malformed = true
+                    break
+                }
+                if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
+                    let data_len = clen - linux.CMSGHDR_SIZE
+                    if (data_len % 4usize) != 0usize {
+                        malformed = true
+                    }
+                    let count = data_len / 4usize
+                    for i in 0usize..count {
+                        let rfd = bin.read_i32_le(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
+                        Vec.push(inout tr.in_fds, rfd)
+                    }
+                }
+                let step = linux.cmsg_align(clen)
+                if (step == 0usize) or (step > (scan_len - off)) {
+                    break
+                }
+                off = off + step
+            }
+
+            if (msg_flags & linux.MSG_CTRUNC) != 0 {
+                close_fd_range(inout tr.in_fds, fd_start)
+                fail TransportError.ControlTruncated
+            }
+            if malformed {
+                close_fd_range(inout tr.in_fds, fd_start)
+                fail TransportError.MalformedControl
+            }
+            for i in fd_start..Vec.len(tr.in_fds) {
+                let rfd = tr.in_fds[i]
+                if rfd < 0 {
+                    close_fd_range(inout tr.in_fds, fd_start)
+                    fail TransportError.BadFd
+                }
+                let cur = linux.fcntl_getfd(rfd)
+                if cur < 0 {
+                    close_fd_range(inout tr.in_fds, fd_start)
+                    fail TransportError.IoError(-cur)
+                }
+                if (cur & linux.FD_CLOEXEC) == 0 {
+                    let _ = linux.fcntl_setfd(rfd, cur | linux.FD_CLOEXEC)
+                }
+            }
+        }
+
+        let got = usize.trunc(nr)
+        let rv = Slice.as_view(rbuf.bytes)
+        for i in 0usize..got {
+            Vec.push(inout tr.in_bytes, rv[i])
+        }
+        got
+    }
+
+    pub fn poll_and_read(inout tr: Transport, timeout_ms: i32) -> usize needs Alloc fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        let deadline_ns = if timeout_ms > 0 {
+            linux.clock_monotonic_ns() + (i64.from(timeout_ms) * 1_000_000i64)
+        } else {
+            0i64
+        }
+        var wait_ms = timeout_ms
+        var revents = 0
+        loop {
+            let (rc, rev) = linux.poll1(tr.fd, linux.POLLIN, wait_ms)
+            if rc < 0 {
+                let code = -rc
+                if code == linux.EINTR {
+                    if timeout_ms > 0 {
+                        let rem_ns = deadline_ns - linux.clock_monotonic_ns()
+                        if rem_ns <= 0i64 {
+                            return 0usize
+                        }
+                        wait_ms = i32.trunc((rem_ns + 999_999i64) / 1_000_000i64)
+                    }
+                    continue
+                }
+                fail TransportError.IoError(code)
+            }
+            if rc == 0 {
+                return 0usize
+            }
+            revents = rev
+            break
+        }
+        if ((revents & linux.POLLIN) == 0) and (((revents & linux.POLLHUP) != 0) or ((revents & linux.POLLERR) != 0)) {
+            fail TransportError.PeerClosed
+        }
+        var total: usize = 0usize
+        loop {
+            var stop_after_eof = false
+            let n = Transport.read_nonblocking(inout tr) catch |e| {
+                if total > 0usize {
+                    match e {
+                        .PeerClosed => {
+                            stop_after_eof = true
+                        }
+                        .IoError(code) => {
+                            if code == linux.ECONNRESET {
+                                stop_after_eof = true
+                            } else {
+                                fail TransportError.IoError(code)
+                            }
+                        }
+                        _ => fail e,
+                    }
+                } else {
+                    fail e
+                }
+                0usize
+            }
+            if stop_after_eof or (n == 0usize) {
+                break
+            }
+            total = total + n
+        }
+        total
+    }
+
+    pub fn read_exact(inout tr: Transport, needed: usize, timeout_ms: i32) needs Alloc fails TransportError {
+        let deadline_ns = if timeout_ms > 0 {
+            linux.clock_monotonic_ns() + (i64.from(timeout_ms) * 1_000_000i64)
+        } else {
+            0i64
+        }
+        loop {
+            if Transport.pending_in_bytes(in tr) >= needed {
+                return
+            }
+            var wait_ms = timeout_ms
+            if timeout_ms > 0 {
+                let rem_ns = deadline_ns - linux.clock_monotonic_ns()
+                if rem_ns <= 0i64 {
+                    fail TransportError.TimedOut
+                }
+                wait_ms = i32.trunc((rem_ns + 999_999i64) / 1_000_000i64)
+            }
+            let got = Transport.poll_and_read(inout tr, wait_ms)?
+            if (got == 0usize) and (Transport.pending_in_bytes(in tr) < needed) {
+                if timeout_ms < 0 {
+                    continue
+                }
+                fail TransportError.TimedOut
+            }
+        }
+    }
+
+    pub fn peek_in_bytes(in tr: Transport) -> view [u8] {
+        Slice.sub(Vec.as_slice(tr.in_bytes), tr.in_pos, Vec.len(tr.in_bytes))
+    }
+
+    pub fn consume_in_bytes(inout tr: Transport, count: usize) {
+        let avail = Vec.len(tr.in_bytes) - tr.in_pos
+        let step = if count > avail { avail } else { count }
+        tr.in_pos = tr.in_pos + step
+        if tr.in_pos == Vec.len(tr.in_bytes) {
+            Vec.clear(inout tr.in_bytes)
+            tr.in_pos = 0usize
+        } else if tr.in_pos >= COMPACT_THRESHOLD {
+            let rem = Vec.len(tr.in_bytes) - tr.in_pos
+            for i in 0usize..rem {
+                tr.in_bytes[i] = tr.in_bytes[tr.in_pos + i]
+            }
+            for _ in 0usize..tr.in_pos {
+                let _ = Vec.pop(inout tr.in_bytes)
+            }
+            tr.in_pos = 0usize
+        }
+    }
+
+    pub fn pop_fd(inout tr: Transport) -> i32 fails TransportError {
+        if tr.in_fd_pos >= Vec.len(tr.in_fds) {
+            fail TransportError.MissingFd
+        }
+        let fd = tr.in_fds[tr.in_fd_pos]
+        tr.in_fd_pos = tr.in_fd_pos + 1usize
+        if tr.in_fd_pos == Vec.len(tr.in_fds) {
+            Vec.clear(inout tr.in_fds)
+            tr.in_fd_pos = 0usize
+        }
+        fd
+    }
+
+    pub fn close(inout tr: Transport) {
+        if tr.fd >= 0 {
+            let _ = linux.close(tr.fd)
+            tr.fd = -1
+        }
+        for i in tr.out_fd_pos..Vec.len(tr.out_fds) {
+            if tr.out_fds[i] >= 0 {
+                let _ = linux.close(tr.out_fds[i])
+            }
+        }
+        Vec.clear(inout tr.out_fds)
+        tr.out_fd_pos = 0usize
+        for i in tr.in_fd_pos..Vec.len(tr.in_fds) {
+            if tr.in_fds[i] >= 0 {
+                let _ = linux.close(tr.in_fds[i])
+            }
+        }
+        Vec.clear(inout tr.in_fds)
+        tr.in_fd_pos = 0usize
+    }
+}
+
+test "net transport pair sends bytes and SCM_RIGHTS FDs" {
+    let (c0, s0) = Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = move c0
+    var server = move s0
+    defer Transport.close(inout client)
+    defer Transport.close(inout server)
+
+    let mfd = linux.memfd_create("stria_x11_tr_test", linux.MFD_CLOEXEC)
+    assert(mfd >= 0)
+    defer {
+        let _ = linux.close(mfd)
+    }
+
+    let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let fds: [i32; 1] = [mfd]
+    Transport.enqueue(inout client, Slice.as_view(payload), Slice.as_view(fds)) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    let got = Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    assert(got == 4usize)
+    assert(Transport.pending_in_fds(in server) == 1usize)
+    let peek = Transport.peek_in_bytes(in server)
+    assert((peek[0] == 1u8) and (peek[3] == 4u8))
+    Transport.consume_in_bytes(inout server, 4usize)
+    assert(Transport.pending_in_bytes(in server) == 0usize)
+
+    let rx_fd = Transport.pop_fd(inout server) catch |_| -1
+    assert((rx_fd >= 0) and (rx_fd != mfd))
+    let _ = linux.close(rx_fd)
+
+    // Timeout returns TimedOut (not PeerClosed) while peer stays open.
+    var got_timeout = false
+    Transport.read_exact(inout server, 4usize, 10) catch |e| {
+        match e {
+            .TimedOut => {
+                got_timeout = true
+            }
+            _ => {}
+        }
+    }
+    assert(got_timeout)
+}

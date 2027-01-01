@@ -1,0 +1,417 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-level X11 Window abstraction: 32-bit ARGB TrueColor visual + Colormap,
+// ICCCM/EWMH/Motif properties, _NET_WM_SYNC_REQUEST counter & ack, and DPI scale_120.
+
+module client/window
+
+import client/selection as sel
+import net/connection as conn_mod
+import protocol/core as core_proto
+import protocol/ewmh as ewmh
+import protocol/sync as sync_proto
+import std/os/linux as linux
+import wire/setup as setup
+import wire/types as wt
+
+pub struct WindowOptions {
+    title: String,
+    app_id: String,
+    width: u16,
+    height: u16,
+    min_width: u32,
+    min_height: u32,
+    max_width: u32,
+    max_height: u32,
+    resizable: bool,
+    fullscreen: bool,
+    maximized: bool,
+    borderless: bool,
+    transparent_argb32: bool,
+    sync_resize: bool,
+    enable_xdnd: bool,
+}
+
+impl WindowOptions {
+    pub fn default(title: Str, width: u16, height: u16) -> WindowOptions needs Alloc {
+        WindowOptions.{
+            title: String.from_str(title),
+            app_id: String.from_str("stria_x11"),
+            width: width,
+            height: height,
+            min_width: 0u32,
+            min_height: 0u32,
+            max_width: 0u32,
+            max_height: 0u32,
+            resizable: true,
+            fullscreen: false,
+            maximized: false,
+            borderless: false,
+            transparent_argb32: true,
+            sync_resize: true,
+            enable_xdnd: true,
+        }
+    }
+}
+
+@flat
+pub struct Window {
+    id: wt.Window,
+    colormap: wt.Colormap,
+    owns_colormap: bool,
+    visual_id: wt.VisualId,
+    depth: u8,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    states: u32,
+    scale_120: u32,
+    sync_counter: sync_proto.Counter,
+    pending_sync_lo: u32,
+    pending_sync_hi: i32,
+    has_pending_sync: bool,
+    focused: bool,
+    mapped: bool,
+    closed: bool,
+}
+
+impl Window {
+    pub fn create(
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        sync_opcode: u8,
+        initial_scale_120: u32,
+        in opts: WindowOptions,
+    ) -> Window needs Alloc fails conn_mod.ConnError {
+        let root = conn_mod.Connection.root_window(in conn)
+        let scr_idx = conn_mod.Connection.default_screen_index(in conn)
+        var visual_id = conn_mod.Connection.root_visual(in conn)
+        var depth = conn_mod.Connection.root_depth(in conn)
+        var colormap = conn_mod.Connection.default_colormap(in conn)
+        var owns_cmap = false
+
+        if opts.transparent_argb32 {
+            match setup.find_argb32_visual(in conn.setup.roots[scr_idx]) {
+                .Some(v32) => {
+                    visual_id = v32.visual_id
+                    depth = 32u8
+                    colormap = conn_mod.Connection.alloc_xid(inout conn)?
+                    let _ = core_proto.create_colormap(
+                        inout conn,
+                        core_proto.COLORMAP_ALLOC_NONE,
+                        colormap,
+                        root,
+                        visual_id,
+                    )?
+                    owns_cmap = true
+                }
+                .None => {}
+            }
+        }
+
+        let wid = conn_mod.Connection.alloc_xid(inout conn)?
+        let event_mask = core_proto.EVENT_MASK_KEY_PRESS |
+        core_proto.EVENT_MASK_KEY_RELEASE |
+        core_proto.EVENT_MASK_BUTTON_PRESS |
+        core_proto.EVENT_MASK_BUTTON_RELEASE |
+        core_proto.EVENT_MASK_ENTER_WINDOW |
+        core_proto.EVENT_MASK_LEAVE_WINDOW |
+        core_proto.EVENT_MASK_POINTER_MOTION |
+        core_proto.EVENT_MASK_EXPOSURE |
+        core_proto.EVENT_MASK_STRUCTURE_NOTIFY |
+        core_proto.EVENT_MASK_FOCUS_CHANGE |
+        core_proto.EVENT_MASK_PROPERTY_CHANGE
+
+        // Ascending bit order: CW_BACK_PIXEL (1), CW_BORDER_PIXEL (3), CW_EVENT_MASK (11), CW_COLORMAP (13).
+        let value_mask = core_proto.CW_BACK_PIXEL |
+        core_proto.CW_BORDER_PIXEL |
+        core_proto.CW_EVENT_MASK |
+        core_proto.CW_COLORMAP
+        let values: [u32; 4] = [0u32, 0u32, event_mask, colormap]
+        let _ = core_proto.create_window(
+            inout conn,
+            depth,
+            wid,
+            root,
+            0i16,
+            0i16,
+            opts.width,
+            opts.height,
+            0u16,
+            core_proto.WINDOW_CLASS_INPUT_OUTPUT,
+            visual_id,
+            value_mask,
+            Slice.as_view(values),
+        )?
+
+        var sync_counter: sync_proto.Counter = wt.NONE
+        if opts.sync_resize and (sync_opcode != 0u8) {
+            sync_counter = conn_mod.Connection.alloc_xid(inout conn)?
+            let _ = sync_proto.create_counter(
+                inout conn,
+                sync_opcode,
+                sync_counter,
+                sync_proto.SyncInt64.{ hi: 0, lo: 0u32 },
+            )?
+            ewmh.set_sync_request_counter(inout conn, in atoms, wid, sync_counter)?
+        }
+
+        if sync_counter != wt.NONE {
+            let protos: [wt.Atom; 3] = [
+                atoms.wm_delete_window,
+                atoms.net_wm_ping,
+                atoms.net_wm_sync_request,
+            ]
+            ewmh.set_wm_protocols(inout conn, in atoms, wid, Slice.as_view(protos))?
+        } else {
+            let protos: [wt.Atom; 2] = [atoms.wm_delete_window, atoms.net_wm_ping]
+            ewmh.set_wm_protocols(inout conn, in atoms, wid, Slice.as_view(protos))?
+        }
+
+        ewmh.set_title(inout conn, in atoms, wid, String.as_str(opts.title))?
+        ewmh.set_wm_class(inout conn, wid, String.as_str(opts.app_id), String.as_str(opts.app_id))?
+        ewmh.set_window_type(inout conn, in atoms, wid, atoms.net_wm_window_type_normal)?
+        let pid = linux.getpid()
+        if pid > 0 {
+            ewmh.set_wm_pid(inout conn, in atoms, wid, u32.trunc(pid))?
+        }
+
+        if !opts.resizable {
+            let w32 = u32.from(opts.width)
+            let h32 = u32.from(opts.height)
+            ewmh.set_wm_normal_hints(inout conn, wid, w32, h32, w32, h32)?
+        } else if (opts.min_width > 0u32) or (opts.min_height > 0u32) or
+            (opts.max_width > 0u32) or (opts.max_height > 0u32)
+        {
+            ewmh.set_wm_normal_hints(
+                inout conn,
+                wid,
+                opts.min_width,
+                opts.min_height,
+                opts.max_width,
+                opts.max_height,
+            )?
+        }
+
+        if opts.borderless {
+            ewmh.set_motif_decorations(inout conn, in atoms, wid, false)?
+        }
+
+        var init_states: u32 = 0u32
+        var state_atoms = Vec.[wt.Atom].new()
+        if opts.fullscreen {
+            Vec.push(inout state_atoms, atoms.net_wm_state_fullscreen)
+            init_states = init_states | ewmh.WM_STATE_FULLSCREEN
+        }
+        if opts.maximized {
+            Vec.push(inout state_atoms, atoms.net_wm_state_maximized_horz)
+            Vec.push(inout state_atoms, atoms.net_wm_state_maximized_vert)
+            init_states = init_states | ewmh.WM_STATE_MAXIMIZED_HORZ | ewmh.WM_STATE_MAXIMIZED_VERT
+        }
+        if Vec.len(state_atoms) > 0usize {
+            let _ = core_proto.change_property_u32(
+                inout conn,
+                core_proto.PROP_MODE_REPLACE,
+                wid,
+                atoms.net_wm_state,
+                wt.ATOM_ATOM,
+                Vec.as_slice(state_atoms),
+            )?
+        }
+
+        if opts.enable_xdnd {
+            sel.SelectionManager.set_xdnd_aware(inout conn, in atoms, wid)?
+        }
+
+        Window.{
+            id: wid,
+            colormap: colormap,
+            owns_colormap: owns_cmap,
+            visual_id: visual_id,
+            depth: depth,
+            x: 0i16,
+            y: 0i16,
+            width: opts.width,
+            height: opts.height,
+            states: init_states,
+            scale_120: if initial_scale_120 >= 60u32 { initial_scale_120 } else { 120u32 },
+            sync_counter: sync_counter,
+            pending_sync_lo: 0u32,
+            pending_sync_hi: 0,
+            has_pending_sync: false,
+            focused: false,
+            mapped: false,
+            closed: false,
+        }
+    }
+
+    pub fn id(in w: Window) -> wt.Window {
+        w.id
+    }
+
+    pub fn depth(in w: Window) -> u8 {
+        w.depth
+    }
+
+    pub fn visual_id(in w: Window) -> wt.VisualId {
+        w.visual_id
+    }
+
+    pub fn width(in w: Window) -> u16 {
+        w.width
+    }
+
+    pub fn height(in w: Window) -> u16 {
+        w.height
+    }
+
+    pub fn scale_120(in w: Window) -> u32 {
+        w.scale_120
+    }
+
+    pub fn scale_factor(in w: Window) -> f64 {
+        f64.from(w.scale_120) / 120.0
+    }
+
+    pub fn map(inout w: Window, inout conn: conn_mod.Connection) needs Alloc fails conn_mod.ConnError {
+        let _ = core_proto.map_window(inout conn, w.id)?
+        w.mapped = true
+    }
+
+    pub fn unmap(inout w: Window, inout conn: conn_mod.Connection) needs Alloc fails conn_mod.ConnError {
+        let _ = core_proto.unmap_window(inout conn, w.id)?
+        w.mapped = false
+    }
+
+    pub fn set_title(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        title: Str,
+    ) needs Alloc fails conn_mod.ConnError {
+        ewmh.set_title(inout conn, in atoms, w.id, title)?
+    }
+
+    pub fn set_fullscreen(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        enabled: bool,
+    ) needs Alloc fails conn_mod.ConnError {
+        let act = if enabled { ewmh.NET_WM_STATE_ADD } else { ewmh.NET_WM_STATE_REMOVE }
+        ewmh.send_net_wm_state(inout conn, in atoms, w.id, act, atoms.net_wm_state_fullscreen, wt.NONE)?
+    }
+
+    pub fn set_maximized(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        enabled: bool,
+    ) needs Alloc fails conn_mod.ConnError {
+        let act = if enabled { ewmh.NET_WM_STATE_ADD } else { ewmh.NET_WM_STATE_REMOVE }
+        ewmh.send_net_wm_state(
+            inout conn,
+            in atoms,
+            w.id,
+            act,
+            atoms.net_wm_state_maximized_horz,
+            atoms.net_wm_state_maximized_vert,
+        )?
+    }
+
+    pub fn set_borderless(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        borderless: bool,
+    ) needs Alloc fails conn_mod.ConnError {
+        ewmh.set_motif_decorations(inout conn, in atoms, w.id, !borderless)?
+    }
+
+    pub fn set_min_max_size(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        min_w: u32,
+        min_h: u32,
+        max_w: u32,
+        max_h: u32,
+    ) needs Alloc fails conn_mod.ConnError {
+        ewmh.set_wm_normal_hints(inout conn, w.id, min_w, min_h, max_w, max_h)?
+    }
+
+    pub fn set_icon(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        width: u32,
+        height: u32,
+        argb_pixels: view [u32],
+    ) needs Alloc fails conn_mod.ConnError {
+        ewmh.set_wm_icon_argb(inout conn, in atoms, w.id, width, height, argb_pixels)?
+    }
+
+    pub fn begin_move_resize(
+        in w: Window,
+        inout conn: conn_mod.Connection,
+        in atoms: ewmh.StandardAtoms,
+        x_root: i32,
+        y_root: i32,
+        direction: u32,
+        button: u32,
+    ) needs Alloc fails conn_mod.ConnError {
+        ewmh.send_net_wm_moveresize(inout conn, in atoms, w.id, x_root, y_root, direction, button)?
+    }
+
+    pub fn record_sync_request(inout w: Window, lo: u32, hi: i32) {
+        w.pending_sync_lo = lo
+        w.pending_sync_hi = hi
+        w.has_pending_sync = true
+    }
+
+    pub fn ack_sync_request(
+        inout w: Window,
+        inout conn: conn_mod.Connection,
+        sync_opcode: u8,
+    ) needs Alloc fails conn_mod.ConnError {
+        if (!w.has_pending_sync) or (w.sync_counter == wt.NONE) or (sync_opcode == 0u8) {
+            return
+        }
+        let _ = sync_proto.set_counter(
+            inout conn,
+            sync_opcode,
+            w.sync_counter,
+            sync_proto.SyncInt64.{ hi: w.pending_sync_hi, lo: w.pending_sync_lo },
+        )?
+        w.has_pending_sync = false
+    }
+
+    pub fn destroy(
+        inout w: Window,
+        inout conn: conn_mod.Connection,
+        sync_opcode: u8,
+    ) needs Alloc {
+        if (w.sync_counter != wt.NONE) and (sync_opcode != 0u8) {
+            let _ = sync_proto.destroy_counter(inout conn, sync_opcode, w.sync_counter) catch |_| conn_mod.Cookie.none()
+            w.sync_counter = wt.NONE
+        }
+        if w.id != wt.NONE {
+            let _ = core_proto.destroy_window(inout conn, w.id) catch |_| conn_mod.Cookie.none()
+            w.id = wt.NONE
+        }
+        if w.owns_colormap and (w.colormap != wt.NONE) {
+            let _ = core_proto.free_colormap(inout conn, w.colormap) catch |_| conn_mod.Cookie.none()
+            w.colormap = wt.NONE
+            w.owns_colormap = false
+        }
+        w.closed = true
+    }
+}
+
+test "client window options default values" {
+    let opts = WindowOptions.default("Demo", 800u16, 600u16)
+    assert(String.as_str(opts.title) == "Demo")
+    assert((opts.width == 800u16) and (opts.height == 600u16))
+    assert(opts.transparent_argb32 and opts.resizable and opts.sync_resize and opts.enable_xdnd)
+}

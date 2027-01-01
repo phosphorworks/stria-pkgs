@@ -1,0 +1,2065 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria X11 platform backend with zero-copy multi-buffered Vulkan DMA-BUF
+// presentation via DRI3 + Present, automatic OffscreenTarget -> MIT-SHM v1.2
+// AttachFd fallback, core chunked PutImage fallback for TCP/non-SHM servers,
+// dynamic resize with _NET_WM_SYNC_REQUEST acknowledgement, Linux evdev
+// gamepads, and zero-allocation event translation into EventQueue & InputState.
+
+module platform/x11
+
+import core/error as perr
+import gpu/device as gdev
+import gpu/pass as gpass
+import gpu/types as gt
+import input/state as istate
+import input/types as it
+import platform/wayland as pwl
+import platform/window as pwin
+import std/core as core
+import vulkan/commands/pool as vk_pool
+import vulkan/commands/sync as vk_sync
+import vulkan/headless/target as vk_target
+import vulkan/raw/enums as raw_en
+import vulkan/wsi/dmabuf as vk_dmabuf
+import wayland/input/evdev/codes as ec
+import wayland/input/evdev/manager as ev_mgr
+import x11/client/client as x11_client
+import x11/client/events as x11_ev
+import x11/client/window as x11_win
+import x11/input/keymap as x11_km
+import x11/net/connection as x11_conn
+import x11/net/transport as x11_tr
+import x11/protocol/core as x11_core
+import x11/protocol/ewmh as x11_ewmh
+import x11/protocol/present as x11_present
+import x11/surface/dri3 as x11_dri3
+import x11/surface/shm as x11_shm
+import x11/wire/setup as x11_setup
+import x11/wire/types as x11_wt
+
+// ---- Zero-copy Vulkan DMA-BUF -> DRI3 + Present swapchain ----
+
+struct Dri3RingSlot {
+    export: vk_dmabuf.DmaBufExport,
+    dri3_slot: usize,
+    cmd: vk_pool.CommandBuffer,
+    fence: vk_sync.Fence,
+    submitted: bool,
+    busy: bool,
+    current_layout: i32,
+}
+
+struct Dri3Ring {
+    surface: x11_dri3.Dri3Surface,
+    slots: Vec[Dri3RingSlot],
+    width: u16,
+    height: u16,
+    depth: u8,
+    vk_format: i32,
+    format: gt.TextureFormat,
+}
+
+fn destroy_dri3_ring_slots(
+    inout slots: Vec[Dri3RingSlot],
+    in gpu: gdev.GpuDevice,
+) {
+    loop {
+        match Vec.pop(inout slots) {
+            .None => {
+                break
+            }
+            .Some(slot_in) => {
+                var s = move slot_in
+                vk_sync.Fence.destroy(inout s.fence, in gpu.vk_device)
+                vk_pool.CommandBuffer.free(inout s.cmd, in gpu.vk_device)
+                vk_dmabuf.DmaBufExport.destroy(inout s.export, in gpu.vk_device)
+            }
+        }
+    }
+}
+
+fn destroy_dri3_ring(
+    inout ring: Dri3Ring,
+    in gpu: gdev.GpuDevice,
+    inout conn: x11_conn.Connection,
+) needs Alloc {
+    destroy_dri3_ring_slots(inout ring.slots, in gpu)
+    x11_dri3.Dri3Surface.destroy(inout ring.surface, inout conn)
+}
+
+// Synchronizes with the X11 server and drains pending errors, returning false if the
+// roundtrip fails or any request sent after `seq_before` triggered an X11 error.
+fn sync_and_check_errors_after(inout conn: x11_conn.Connection, seq_before: u64) -> bool needs Alloc {
+    var ok = true
+    x11_conn.Connection.roundtrip(inout conn) catch |_| {
+        ok = false
+    }
+    loop {
+        match x11_conn.Connection.pop_error(inout conn) {
+            .None => {
+                break
+            }
+            .Some(raw_err) => {
+                if raw_err.sequence > seq_before {
+                    ok = false
+                }
+            }
+        }
+    }
+    ok
+}
+
+// Validates a TrueColor X11 visual's RGB channel masks and maps it to the exact matching
+// Vulkan DMA-BUF format so red and blue channels are never swapped.
+pub fn visual_to_dri3_format(in vis: x11_setup.VisualType) -> Option[(i32, gt.TextureFormat)] {
+    if vis.class_id != x11_wt.VISUAL_TRUE_COLOR {
+        return .None
+    }
+    if (vis.red_mask == 0x00FF_0000u32) and
+        (vis.green_mask == 0x0000_FF00u32) and
+        (vis.blue_mask == 0x0000_00FFu32) {
+        return .Some((raw_en.VK_FORMAT_B8G8R8A8_UNORM, gt.TextureFormat.Bgra8Unorm))
+    }
+    if (vis.red_mask == 0x0000_00FFu32) and
+        (vis.green_mask == 0x0000_FF00u32) and
+        (vis.blue_mask == 0x00FF_0000u32) {
+        return .Some((raw_en.VK_FORMAT_R8G8B8A8_UNORM, gt.TextureFormat.Rgba8Unorm))
+    }
+    .None
+}
+
+fn create_dri3_ring_for_format(
+    in gpu: gdev.GpuDevice,
+    inout cli: x11_client.Client,
+    wid: x11_wt.Window,
+    width: u16,
+    height: u16,
+    depth: u8,
+    vk_format: i32,
+    tex_format: gt.TextureFormat,
+    slot_count: usize,
+) -> Option[Dri3Ring] needs Alloc {
+    if (width == 0u16) or (height == 0u16) or (slot_count == 0usize) {
+        return .None
+    }
+    let ext = x11_client.Client.extensions(in cli)
+    let seq_before = x11_conn.Connection.last_sequence_sent(in cli.conn)
+    var surf = x11_dri3.Dri3Surface.create(
+        inout cli.conn,
+        wid,
+        ext.dri3_opcode,
+        ext.dri3_minor,
+        ext.present_opcode,
+    ) catch |_| {
+        return .None
+    }
+
+    let wu = u32.from(width)
+    let hu = u32.from(height)
+    var slots = Vec.[Dri3RingSlot].with_capacity(slot_count)
+    for _ in 0usize..slot_count {
+        var exp = vk_dmabuf.DmaBufExport.create_linear(
+            in gpu.vk_device,
+            wu,
+            hu,
+            vk_format,
+            raw_en.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | raw_en.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        ) catch |_| {
+            destroy_dri3_ring_slots(inout slots, in gpu)
+            x11_dri3.Dri3Surface.destroy(inout surf, inout cli.conn)
+            return .None
+        }
+        let strides: [u32; 1] = [exp.stride]
+        let offsets: [u32; 1] = [exp.offset]
+        let fds: [i32; 1] = [exp.fd]
+        let dri3_slot = x11_dri3.Dri3Surface.import_dmabuf(
+            inout surf,
+            inout cli.conn,
+            width,
+            height,
+            depth,
+            32u8,
+            exp.modifier,
+            Slice.as_view(strides),
+            Slice.as_view(offsets),
+            Slice.as_view(fds),
+        ) catch |_| {
+            vk_dmabuf.DmaBufExport.destroy(inout exp, in gpu.vk_device)
+            destroy_dri3_ring_slots(inout slots, in gpu)
+            x11_dri3.Dri3Surface.destroy(inout surf, inout cli.conn)
+            return .None
+        }
+        var cmd = vk_pool.CommandPool.allocate_primary(in gpu.cmd_pool, in gpu.vk_device) catch |_| {
+            vk_dmabuf.DmaBufExport.destroy(inout exp, in gpu.vk_device)
+            destroy_dri3_ring_slots(inout slots, in gpu)
+            x11_dri3.Dri3Surface.destroy(inout surf, inout cli.conn)
+            return .None
+        }
+        let fence = vk_sync.Fence.create(in gpu.vk_device, true) catch |_| {
+            vk_pool.CommandBuffer.free(inout cmd, in gpu.vk_device)
+            vk_dmabuf.DmaBufExport.destroy(inout exp, in gpu.vk_device)
+            destroy_dri3_ring_slots(inout slots, in gpu)
+            x11_dri3.Dri3Surface.destroy(inout surf, inout cli.conn)
+            return .None
+        }
+        Vec.push(inout slots, Dri3RingSlot.{
+            export: move exp,
+            dri3_slot: dri3_slot,
+            cmd: move cmd,
+            fence: move fence,
+            submitted: false,
+            busy: false,
+            current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        })
+    }
+
+    // Validate that Present.SelectInput and DRI3.PixmapFromBuffer(s) succeeded server-side.
+    if !sync_and_check_errors_after(inout cli.conn, seq_before) {
+        let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
+        destroy_dri3_ring_slots(inout slots, in gpu)
+        x11_dri3.Dri3Surface.destroy(inout surf, inout cli.conn)
+        return .None
+    }
+
+    .Some(Dri3Ring.{
+        surface: move surf,
+        slots: move slots,
+        width: width,
+        height: height,
+        depth: depth,
+        vk_format: vk_format,
+        format: tex_format,
+    })
+}
+
+fn try_create_dri3_ring(
+    in gpu: gdev.GpuDevice,
+    inout cli: x11_client.Client,
+    wid: x11_wt.Window,
+    visual_id: x11_wt.VisualId,
+    width: u16,
+    height: u16,
+    depth: u8,
+    slot_count: usize,
+) -> Option[Dri3Ring] needs Alloc {
+    let ext = x11_client.Client.extensions(in cli)
+    if (!gpu.info.supports_dmabuf) or
+        (!ext.has_dri3) or
+        (!ext.has_present) or
+        (!x11_tr.Transport.is_unix_socket(in cli.conn.sock)) {
+        return .None
+    }
+    let scr_idx = x11_conn.Connection.default_screen_index(in cli.conn)
+    if scr_idx >= Vec.len(cli.conn.setup.roots) {
+        return .None
+    }
+    let (vk_format, tex_format) = match x11_setup.find_visual(in cli.conn.setup.roots[scr_idx], visual_id) {
+        .Some((_, vis)) => match visual_to_dri3_format(in vis) {
+            .Some(pair) => pair,
+            .None => {
+                return .None
+            }
+        },
+        .None => {
+            return .None
+        }
+    }
+    create_dri3_ring_for_format(
+        in gpu,
+        inout cli,
+        wid,
+        width,
+        height,
+        depth,
+        vk_format,
+        tex_format,
+        slot_count,
+    )
+}
+
+// ---- OffscreenTarget -> MIT-SHM v1.2 AttachFd swapchain ----
+
+struct X11ShmSwapchain {
+    target: vk_target.OffscreenTarget,
+    pool: x11_shm.ShmPool,
+    gc: x11_wt.GContext,
+    cmd: vk_pool.CommandBuffer,
+    fence: vk_sync.Fence,
+    bgra_buf: Vec[u8],
+    width: u16,
+    height: u16,
+    depth: u8,
+    current_layout: i32,
+    frame_open: bool,
+}
+
+fn create_window_gc(inout conn: x11_conn.Connection, wid: x11_wt.Window) -> x11_wt.GContext needs Alloc fails perr.PlatformError {
+    let gc = x11_conn.Connection.alloc_xid(inout conn) catch |e| {
+        fail perr.PlatformError.from_x11(move e)
+    }
+    let vals: [u32; 1] = [0u32]
+    let _ = x11_core.create_gc(inout conn, gc, wid, x11_core.GC_GRAPHICS_EXPOSURES, Slice.as_view(vals)) catch |e| {
+        fail perr.PlatformError.from_x11(move e)
+    }
+    gc
+}
+
+fn has_shm_attach_fd(in cli: x11_client.Client) -> bool {
+    let ext = x11_client.Client.extensions(in cli)
+    if (!ext.has_shm) or (!x11_tr.Transport.is_unix_socket(in cli.conn.sock)) {
+        return false
+    }
+    (ext.shm_major > 1u16) or ((ext.shm_major == 1u16) and (ext.shm_minor >= 2u16))
+}
+
+fn try_create_shm_swapchain(
+    in gpu: gdev.GpuDevice,
+    inout cli: x11_client.Client,
+    wid: x11_wt.Window,
+    width: u16,
+    height: u16,
+    depth: u8,
+) -> Option[X11ShmSwapchain] needs Alloc {
+    if (width == 0u16) or (height == 0u16) or (!has_shm_attach_fd(in cli)) {
+        return .None
+    }
+    let ext = x11_client.Client.extensions(in cli)
+    let wu = u32.from(width)
+    let hu = u32.from(height)
+    let seq_before = x11_conn.Connection.last_sequence_sent(in cli.conn)
+    let gc = create_window_gc(inout cli.conn, wid) catch |_| {
+        return .None
+    }
+    var target = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, wu, hu) catch |_| {
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        return .None
+    }
+    var pool = x11_shm.ShmPool.create(inout cli.conn, ext.shm_opcode, width, height, depth, 2usize) catch |_| {
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        return .None
+    }
+    // Validate that CreateGC and MIT-SHM.AttachFd succeeded server-side before committing to SHM.
+    if !sync_and_check_errors_after(inout cli.conn, seq_before) {
+        x11_shm.ShmPool.destroy(inout pool, inout cli.conn)
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        return .None
+    }
+    var cmd = vk_pool.CommandPool.allocate_primary(in gpu.cmd_pool, in gpu.vk_device) catch |_| {
+        x11_shm.ShmPool.destroy(inout pool, inout cli.conn)
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        return .None
+    }
+    let fence = vk_sync.Fence.create(in gpu.vk_device, true) catch |_| {
+        vk_pool.CommandBuffer.free(inout cmd, in gpu.vk_device)
+        x11_shm.ShmPool.destroy(inout pool, inout cli.conn)
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        return .None
+    }
+    let byte_len = usize.from(width) * usize.from(height) * 4usize
+    var bgra_buf = Vec.[u8].with_capacity(byte_len)
+    Vec.resize(inout bgra_buf, byte_len, 0u8)
+    .Some(X11ShmSwapchain.{
+        target: move target,
+        pool: move pool,
+        gc: gc,
+        cmd: move cmd,
+        fence: move fence,
+        bgra_buf: move bgra_buf,
+        width: width,
+        height: height,
+        depth: depth,
+        current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        frame_open: false,
+    })
+}
+
+fn release_x11_shm_slot(inout shm_sc: X11ShmSwapchain, slot_idx: usize) {
+    if slot_idx < Vec.len(shm_sc.pool.slots) {
+        let off = u32.trunc(shm_sc.pool.slots[slot_idx].offset)
+        let seg = x11_shm.ShmPool.shmseg(in shm_sc.pool)
+        let _ = x11_shm.ShmPool.mark_completed(inout shm_sc.pool, seg, off)
+    }
+    shm_sc.frame_open = false
+}
+
+// ---- OffscreenTarget -> Core PutImage chunked fallback swapchain ----
+
+struct X11CoreSwapchain {
+    target: vk_target.OffscreenTarget,
+    gc: x11_wt.GContext,
+    cmd: vk_pool.CommandBuffer,
+    fence: vk_sync.Fence,
+    bgra_buf: Vec[u8],
+    width: u16,
+    height: u16,
+    depth: u8,
+    current_layout: i32,
+    frame_open: bool,
+}
+
+fn create_core_swapchain(
+    in gpu: gdev.GpuDevice,
+    inout cli: x11_client.Client,
+    wid: x11_wt.Window,
+    width: u16,
+    height: u16,
+    depth: u8,
+) -> X11CoreSwapchain needs Alloc fails perr.PlatformError {
+    if (width == 0u16) or (height == 0u16) {
+        fail perr.PlatformError.InvalidArgument
+    }
+    let wu = u32.from(width)
+    let hu = u32.from(height)
+    let gc = create_window_gc(inout cli.conn, wid)?
+    var target = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, wu, hu) catch |e| {
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        fail perr.PlatformError.from_vk(move e)
+    }
+    var cmd = vk_pool.CommandPool.allocate_primary(in gpu.cmd_pool, in gpu.vk_device) catch |e| {
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        fail perr.PlatformError.from_vk(move e)
+    }
+    let fence = vk_sync.Fence.create(in gpu.vk_device, true) catch |e| {
+        vk_pool.CommandBuffer.free(inout cmd, in gpu.vk_device)
+        vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
+        let _ = x11_core.free_gc(inout cli.conn, gc) catch |_| x11_conn.Cookie.none()
+        fail perr.PlatformError.from_vk(move e)
+    }
+    let byte_len = usize.from(width) * usize.from(height) * 4usize
+    var bgra_buf = Vec.[u8].with_capacity(byte_len)
+    Vec.resize(inout bgra_buf, byte_len, 0u8)
+    X11CoreSwapchain.{
+        target: move target,
+        gc: gc,
+        cmd: move cmd,
+        fence: move fence,
+        bgra_buf: move bgra_buf,
+        width: width,
+        height: height,
+        depth: depth,
+        current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        frame_open: false,
+    }
+}
+
+// Swizzles tightly packed RGBA8 pixels into little-endian BGRA8/BGRX8 ZPixmap bytes.
+pub fn swizzle_rgba_to_bgra(
+    pixels: view [u8],
+    depth: u8,
+    inout dst: Vec[u8],
+) needs Alloc {
+    let total = Slice.len(pixels)
+    let pixel_count = total / 4usize
+    let out_len = pixel_count * 4usize
+    if Vec.len(dst) != out_len {
+        Vec.resize(inout dst, out_len, 0u8)
+    }
+    var dmut = Vec.as_mut_slice(inout dst)
+    let keep_alpha = depth == 32u8
+    for i in 0usize..pixel_count {
+        let o = i * 4usize
+        dmut[o] = pixels[o + 2usize]
+        dmut[o + 1usize] = pixels[o + 1usize]
+        dmut[o + 2usize] = pixels[o]
+        dmut[o + 3usize] = if keep_alpha { pixels[o + 3usize] } else { 0xFFu8 }
+    }
+}
+
+enum X11Swapchain {
+    Dri3(Dri3Ring),
+    Shm(X11ShmSwapchain),
+    Core(X11CoreSwapchain),
+    None,
+}
+
+// Linear acquisition outcome for X11 frames.
+pub linear enum X11FrameAcquire {
+    Ready(pwin.SwapchainFrame, gpass.GpuCommandBuffer),
+    Skip,
+}
+
+// Mutable event-translation tracking state for an X11 window.
+@flat
+pub struct X11EventState {
+    window_id: x11_wt.Window,
+    last_mouse_x: f32,
+    last_mouse_y: f32,
+    has_mouse_pos: bool,
+    was_focused: bool,
+    was_fullscreen: bool,
+    has_active_touch: bool,
+    active_touch_id: u32,
+    frame_ready: bool,
+    need_sync_ack_now: bool,
+    resized_in_batch: bool,
+}
+
+impl X11EventState {
+    pub fn new(wid: x11_wt.Window, focused: bool, fullscreen: bool) -> X11EventState {
+        X11EventState.{
+            window_id: wid,
+            last_mouse_x: 0.0f32,
+            last_mouse_y: 0.0f32,
+            has_mouse_pos: false,
+            was_focused: focused,
+            was_fullscreen: fullscreen,
+            has_active_touch: false,
+            active_touch_id: 0u32,
+            frame_ready: true,
+            need_sync_ack_now: false,
+            resized_in_batch: false,
+        }
+    }
+
+    pub fn should_ack_sync_immediately(in st: X11EventState) -> bool {
+        st.need_sync_ack_now and (!st.resized_in_batch)
+    }
+}
+
+// Maps X11 KeyButMask bits to platform KeyMods.
+pub fn translate_x11_mods(x11_mods: u16) -> it.KeyMods {
+    var bits: u32 = 0u32
+    if (x11_mods & x11_km.MOD_SHIFT) != 0u16 { bits = bits | it.MOD_SHIFT }
+    if (x11_mods & x11_km.MOD_CONTROL) != 0u16 { bits = bits | it.MOD_CTRL }
+    if (x11_mods & x11_km.MOD_MOD1) != 0u16 { bits = bits | it.MOD_ALT }
+    if (x11_mods & x11_km.MOD_MOD4) != 0u16 { bits = bits | it.MOD_SUPER }
+    if (x11_mods & x11_km.MOD_LOCK) != 0u16 { bits = bits | it.MOD_CAPS }
+    if (x11_mods & x11_km.MOD_MOD2) != 0u16 { bits = bits | it.MOD_NUM }
+    it.KeyMods.from_bits(bits)
+}
+
+// Maps X11 pointer button numbers (1=Left, 2=Middle, 3=Right, 8=X1, 9=X2) to MouseButton.
+pub fn x11_button_to_mouse(button: u32) -> Option[it.MouseButton] {
+    if button == 1u32 { return .Some(it.MouseButton.Left) }
+    if button == 2u32 { return .Some(it.MouseButton.Middle) }
+    if button == 3u32 { return .Some(it.MouseButton.Right) }
+    if button == 8u32 { return .Some(it.MouseButton.X1) }
+    if button == 9u32 { return .Some(it.MouseButton.X2) }
+    .None
+}
+
+fn push_and_apply(inout queue: it.EventQueue, inout input: istate.InputState, ev: it.Event) {
+    it.EventQueue.push(inout queue, ev)
+    istate.InputState.apply_event(inout input, in ev)
+}
+
+// Translates a single X11Event into EventQueue and InputState updates.
+// When `allow_raw_motion` is false, RawPointerMotion is skipped to avoid double-counting
+// with window-local PointerMotion events delivered in the same poll batch.
+pub fn translate_x11_event(
+    move ev: x11_ev.X11Event,
+    inout st: X11EventState,
+    inout win: pwin.Window,
+    inout queue: it.EventQueue,
+    inout input: istate.InputState,
+    allow_raw_motion: bool,
+) {
+    let wid = st.window_id
+    match move ev {
+        .WindowClose(w) => {
+            if w == wid {
+                win.close_requested = true
+                push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested)
+            }
+        }
+        .WindowConfigure(cfg_ev) => {
+            if cfg_ev.window == wid {
+                let old_w = win.width
+                let old_h = win.height
+                let nw = i32.from(cfg_ev.width)
+                let nh = i32.from(cfg_ev.height)
+                if nw > 0 { win.width = nw }
+                if nh > 0 { win.height = nh }
+                if (win.width != old_w) or (win.height != old_h) {
+                    st.resized_in_batch = true
+                    push_and_apply(inout queue, inout input, it.Event.WindowResized(win.width, win.height))
+                    push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(win.width, win.height))
+                } else {
+                    st.need_sync_ack_now = true
+                }
+                st.frame_ready = true
+            }
+        }
+        .WindowExpose(ex) => {
+            if (ex.window == wid) and (ex.count == 0u16) {
+                st.frame_ready = true
+                push_and_apply(inout queue, inout input, it.Event.WindowExposed)
+            }
+        }
+        .WindowFocus(fe) => {
+            if (fe.window == wid) and (fe.focused != st.was_focused) {
+                st.was_focused = fe.focused
+                win.focused = fe.focused
+                if fe.focused {
+                    push_and_apply(inout queue, inout input, it.Event.WindowFocusGained)
+                } else {
+                    push_and_apply(inout queue, inout input, it.Event.WindowFocusLost)
+                }
+            }
+        }
+        .WindowStateChanged(se) => {
+            if se.window == wid {
+                let fs = (se.states & x11_ewmh.WM_STATE_FULLSCREEN) != 0u32
+                if fs != st.was_fullscreen {
+                    st.was_fullscreen = fs
+                    win.fullscreen = fs
+                    push_and_apply(inout queue, inout input, it.Event.WindowFullscreenChanged(fs))
+                }
+            }
+        }
+        .ScaleChanged(sc) => {
+            if (sc.window == wid) and (sc.scale_120 > 0u32) and (sc.scale_120 != win.scale_120) {
+                win.scale_120 = sc.scale_120
+                push_and_apply(inout queue, inout input, it.Event.WindowScaleChanged(sc.scale_120))
+            }
+        }
+        .Key(ke) => {
+            if ke.window == wid {
+                let data = it.KeyEventData.{
+                    key: it.KeyCode.from_raw(ke.evdev_key),
+                    keysym: ke.keysym,
+                    mods: translate_x11_mods(ke.modifiers),
+                    repeat: ke.repeated,
+                    timestamp_ms: ke.time_ms,
+                }
+                if ke.pressed {
+                    push_and_apply(inout queue, inout input, it.Event.KeyDown(data))
+                    let utf8_s = String.as_str(ke.utf8)
+                    if Slice.len(utf8_s) > 0usize {
+                        push_and_apply(inout queue, inout input, it.Event.TextInput(it.TextInputPayload.from_str(utf8_s)))
+                    }
+                } else {
+                    push_and_apply(inout queue, inout input, it.Event.KeyUp(data))
+                }
+            }
+        }
+        .PointerEnter(pe) => {
+            if pe.window == wid {
+                let fx = f32.trunc(pe.x)
+                let fy = f32.trunc(pe.y)
+                st.last_mouse_x = fx
+                st.last_mouse_y = fy
+                st.has_mouse_pos = true
+                push_and_apply(inout queue, inout input, it.Event.MouseEntered(fx, fy))
+            }
+        }
+        .PointerLeave(pl) => {
+            if pl.window == wid {
+                push_and_apply(inout queue, inout input, it.Event.MouseLeft)
+            }
+        }
+        .PointerMotion(pm) => {
+            if pm.window == wid {
+                let fx = f32.trunc(pm.x)
+                let fy = f32.trunc(pm.y)
+                let dx = if st.has_mouse_pos { fx - st.last_mouse_x } else { 0.0f32 }
+                let dy = if st.has_mouse_pos { fy - st.last_mouse_y } else { 0.0f32 }
+                st.last_mouse_x = fx
+                st.last_mouse_y = fy
+                st.has_mouse_pos = true
+                push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
+                    x: fx,
+                    y: fy,
+                    dx: dx,
+                    dy: dy,
+                    timestamp_ms: pm.time_ms,
+                }))
+            }
+        }
+        .RawPointerMotion(rm) => {
+            if allow_raw_motion and win.focused {
+                let dx_src = if (rm.dx != 0.0) or (rm.dy != 0.0) { rm.dx } else { rm.dx_raw }
+                let dy_src = if (rm.dx != 0.0) or (rm.dy != 0.0) { rm.dy } else { rm.dy_raw }
+                let dx = f32.trunc(dx_src)
+                let dy = f32.trunc(dy_src)
+                if (dx != 0.0f32) or (dy != 0.0f32) {
+                    push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
+                        x: st.last_mouse_x,
+                        y: st.last_mouse_y,
+                        dx: dx,
+                        dy: dy,
+                        timestamp_ms: rm.time_ms,
+                    }))
+                }
+            }
+        }
+        .PointerButton(pb) => {
+            if pb.window == wid {
+                let fx = f32.trunc(pb.x)
+                let fy = f32.trunc(pb.y)
+                st.last_mouse_x = fx
+                st.last_mouse_y = fy
+                st.has_mouse_pos = true
+                match x11_button_to_mouse(pb.button) {
+                    .Some(btn) => {
+                        let md = it.MouseButtonData.{
+                            button: btn,
+                            x: fx,
+                            y: fy,
+                            timestamp_ms: pb.time_ms,
+                        }
+                        if pb.pressed {
+                            push_and_apply(inout queue, inout input, it.Event.MouseButtonDown(md))
+                        } else {
+                            push_and_apply(inout queue, inout input, it.Event.MouseButtonUp(md))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .PointerScroll(ps) => {
+            if ps.window == wid {
+                let dx = f32.trunc(ps.dx)
+                let dy = f32.trunc(ps.dy)
+                if (dx != 0.0f32) or (dy != 0.0f32) {
+                    push_and_apply(inout queue, inout input, it.Event.MouseWheel(it.MouseWheelData.{
+                        dx: dx,
+                        dy: dy,
+                        timestamp_ms: ps.time_ms,
+                    }))
+                }
+            }
+        }
+        .Touch(te) => {
+            if te.window == wid {
+                let fx = f32.trunc(te.x)
+                let fy = f32.trunc(te.y)
+                if te.phase == x11_ev.TOUCH_BEGIN {
+                    if !st.has_active_touch {
+                        st.has_active_touch = true
+                        st.active_touch_id = te.touch_id
+                        let dx = if st.has_mouse_pos { fx - st.last_mouse_x } else { 0.0f32 }
+                        let dy = if st.has_mouse_pos { fy - st.last_mouse_y } else { 0.0f32 }
+                        st.last_mouse_x = fx
+                        st.last_mouse_y = fy
+                        st.has_mouse_pos = true
+                        push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
+                            x: fx,
+                            y: fy,
+                            dx: dx,
+                            dy: dy,
+                            timestamp_ms: te.time_ms,
+                        }))
+                        push_and_apply(inout queue, inout input, it.Event.MouseButtonDown(it.MouseButtonData.{
+                            button: it.MouseButton.Left,
+                            x: fx,
+                            y: fy,
+                            timestamp_ms: te.time_ms,
+                        }))
+                    }
+                } else if te.phase == x11_ev.TOUCH_UPDATE {
+                    if st.has_active_touch and (te.touch_id == st.active_touch_id) {
+                        let dx = if st.has_mouse_pos { fx - st.last_mouse_x } else { 0.0f32 }
+                        let dy = if st.has_mouse_pos { fy - st.last_mouse_y } else { 0.0f32 }
+                        st.last_mouse_x = fx
+                        st.last_mouse_y = fy
+                        st.has_mouse_pos = true
+                        push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
+                            x: fx,
+                            y: fy,
+                            dx: dx,
+                            dy: dy,
+                            timestamp_ms: te.time_ms,
+                        }))
+                    }
+                } else if te.phase == x11_ev.TOUCH_END {
+                    if st.has_active_touch and (te.touch_id == st.active_touch_id) {
+                        st.has_active_touch = false
+                        st.last_mouse_x = fx
+                        st.last_mouse_y = fy
+                        st.has_mouse_pos = true
+                        push_and_apply(inout queue, inout input, it.Event.MouseButtonUp(it.MouseButtonData.{
+                            button: it.MouseButton.Left,
+                            x: fx,
+                            y: fy,
+                            timestamp_ms: te.time_ms,
+                        }))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Translates a single Linux evdev GamepadEvent into EventQueue and InputState updates.
+pub fn translate_gamepad_event(
+    move ge: ev_mgr.GamepadEvent,
+    inout queue: it.EventQueue,
+    inout input: istate.InputState,
+) {
+    match move ge {
+        .Connected(gid, _) => {
+            push_and_apply(inout queue, inout input, it.Event.GamepadAdded(gid))
+        }
+        .Disconnected(gid) => {
+            push_and_apply(inout queue, inout input, it.Event.GamepadRemoved(gid))
+        }
+        .Button(gid, pad_bit, down) => {
+            match it.GamepadButton.from_evdev_pad_bit(pad_bit) {
+                .Some(gb) => {
+                    let data = it.GamepadButtonData.{ gamepad_id: gid, button: gb }
+                    if down {
+                        push_and_apply(inout queue, inout input, it.Event.GamepadButtonDown(data))
+                    } else {
+                        push_and_apply(inout queue, inout input, it.Event.GamepadButtonUp(data))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Axis(gid, abs_code, val) => {
+            if (abs_code == ec.ABS_HAT0X) or (abs_code == ec.ABS_HAT0Y) {
+                pwl.emit_dpad_hat_events(inout queue, inout input, gid, abs_code, val)
+            } else {
+                match it.GamepadAxis.from_evdev_abs(abs_code) {
+                    .Some(ax) => {
+                        push_and_apply(inout queue, inout input, it.Event.GamepadAxisMotion(it.GamepadAxisData.{
+                            gamepad_id: gid,
+                            axis: ax,
+                            value: val,
+                        }))
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+// Copies initial X11 window dimensions, DPI scale, and state flags into a platform Window.
+pub fn sync_window_from_x11_state(
+    in x_win: x11_win.Window,
+    focused: bool,
+    fullscreen: bool,
+    inout win: pwin.Window,
+) {
+    if x_win.width > 0u16 { win.width = i32.from(x_win.width) }
+    if x_win.height > 0u16 { win.height = i32.from(x_win.height) }
+    if x_win.scale_120 > 0u32 { win.scale_120 = x_win.scale_120 }
+    win.focused = focused
+    win.fullscreen = fullscreen
+    win.close_requested = x_win.closed
+}
+
+fn clamp_u16_dim(v: i32, fallback: u16) -> u16 {
+    if v <= 0 {
+        return fallback
+    }
+    if v > 65535 {
+        return 65535u16
+    }
+    u16.trunc(v)
+}
+
+fn mark_x11_swapchain_present_complete(
+    inout sc: X11Swapchain,
+    in ev: x11_ev.PresentCompleteEvent,
+) {
+    let taken = core.replace(inout sc, X11Swapchain.None)
+    match move taken {
+        .Dri3(ring_in) => {
+            var ring = move ring_in
+            let p_ev = x11_present.CompleteNotifyEvent.{
+                kind: ev.kind,
+                mode: ev.mode,
+                event_id: ring.surface.present_event_id,
+                window: ev.window,
+                serial: ev.serial,
+                ust: ev.ust,
+                msc: ev.msc,
+            }
+            let _ = x11_dri3.Dri3Surface.handle_complete_notify(inout ring.surface, in p_ev)
+            let _ = core.replace(inout sc, X11Swapchain.Dri3(move ring))
+        }
+        other => {
+            let _ = core.replace(inout sc, move other)
+        }
+    }
+}
+
+fn mark_x11_swapchain_present_idle(
+    inout sc: X11Swapchain,
+    in ev: x11_ev.PresentIdleEvent,
+) {
+    let taken = core.replace(inout sc, X11Swapchain.None)
+    match move taken {
+        .Dri3(ring_in) => {
+            var ring = move ring_in
+            let p_ev = x11_present.IdleNotifyEvent.{
+                event_id: ring.surface.present_event_id,
+                window: ev.window,
+                serial: ev.serial,
+                pixmap: ev.pixmap,
+                idle_fence: ev.idle_fence,
+            }
+            let _ = x11_dri3.Dri3Surface.handle_idle_notify(inout ring.surface, in p_ev)
+            for i in 0usize..Vec.len(ring.slots) {
+                let ds = ring.slots[i].dri3_slot
+                if (ds < Vec.len(ring.surface.slots)) and (ring.surface.slots[ds].pixmap == ev.pixmap) {
+                    ring.slots[i].busy = false
+                    break
+                }
+            }
+            let _ = core.replace(inout sc, X11Swapchain.Dri3(move ring))
+        }
+        other => {
+            let _ = core.replace(inout sc, move other)
+        }
+    }
+}
+
+fn mark_x11_swapchain_shm_complete(
+    inout sc: X11Swapchain,
+    in ev: x11_ev.ShmCompletionEvent,
+) {
+    let taken = core.replace(inout sc, X11Swapchain.None)
+    match move taken {
+        .Shm(shm_in) => {
+            var shm_sc = move shm_in
+            let _ = x11_shm.ShmPool.mark_completed(inout shm_sc.pool, ev.shmseg, ev.offset)
+            let _ = core.replace(inout sc, X11Swapchain.Shm(move shm_sc))
+        }
+        other => {
+            let _ = core.replace(inout sc, move other)
+        }
+    }
+}
+
+fn dispatch_batch_event(
+    move ev: x11_ev.X11Event,
+    inout swapchain: X11Swapchain,
+    inout st: X11EventState,
+    inout win: pwin.Window,
+    inout queue: it.EventQueue,
+    inout input: istate.InputState,
+    allow_raw: bool,
+) {
+    let wid = st.window_id
+    match move ev {
+        .PresentComplete(pc) => {
+            if pc.window == wid {
+                mark_x11_swapchain_present_complete(inout swapchain, in pc)
+                st.frame_ready = true
+            }
+        }
+        .PresentIdle(pi) => {
+            if pi.window == wid {
+                mark_x11_swapchain_present_idle(inout swapchain, in pi)
+            }
+        }
+        .ShmCompletion(sc) => {
+            if sc.drawable == wid {
+                mark_x11_swapchain_shm_complete(inout swapchain, in sc)
+            }
+        }
+        other => {
+            translate_x11_event(move other, inout st, inout win, inout queue, inout input, allow_raw)
+        }
+    }
+}
+
+// X11 window and swapchain presenter with raw Client escape hatch.
+pub struct X11Presenter {
+    client: x11_client.Client,
+    window_id: x11_wt.Window,
+    win_idx: usize,
+    swapchain: X11Swapchain,
+    present_path: pwin.PresentPath,
+    format: gt.TextureFormat,
+    present_mode: gt.PresentMode,
+    ev_state: X11EventState,
+    batch_events: Vec[x11_ev.X11Event],
+    ordered_events: Vec[x11_ev.X11Event],
+    gamepads: ev_mgr.EvdevManager,
+    gamepad_events: Vec[ev_mgr.GamepadEvent],
+}
+
+impl X11Presenter {
+    pub fn create(
+        in cfg: pwin.WindowConfig,
+        in gpu: gdev.GpuDevice,
+    ) -> X11Presenter needs Alloc fails perr.PlatformError {
+        let init_w = clamp_u16_dim(cfg.width, 640u16)
+        let init_h = clamp_u16_dim(cfg.height, 480u16)
+        var cli = x11_client.Client.connect_default() catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+
+        var wopts = x11_win.WindowOptions.default(String.as_str(cfg.title), init_w, init_h)
+        wopts.app_id = String.from_str(String.as_str(cfg.app_id))
+        wopts.resizable = cfg.resizable
+        wopts.fullscreen = cfg.fullscreen
+
+        let wid = x11_client.Client.create_window(inout cli, in wopts) catch |e| {
+            x11_client.Client.close(inout cli)
+            fail perr.PlatformError.from_x11(move e)
+        }
+        x11_client.Client.map_window(inout cli, wid) catch |e| {
+            x11_client.Client.close(inout cli)
+            fail perr.PlatformError.from_x11(move e)
+        }
+        x11_client.Client.flush(inout cli) catch |e| {
+            x11_client.Client.close(inout cli)
+            fail perr.PlatformError.from_x11(move e)
+        }
+        let _ = x11_client.Client.roundtrip(inout cli) catch |_| {}
+        let _ = x11_client.Client.dispatch_pending(inout cli) catch |_| 0usize
+
+        let win_idx = match x11_client.Client.find_window_index(in cli, wid) {
+            .Some(idx) => idx,
+            .None => {
+                x11_client.Client.close(inout cli)
+                fail perr.PlatformError.ResourceNotFound
+            }
+        }
+        let xw = cli.windows[win_idx]
+        let cur_w = if xw.width > 0u16 { xw.width } else { init_w }
+        let cur_h = if xw.height > 0u16 { xw.height } else { init_h }
+        let depth = xw.depth
+        let visual_id = xw.visual_id
+        let slot_count = if gpu.max_frames_in_flight < 2u32 { 2usize } else { usize.from(gpu.max_frames_in_flight) }
+
+        var swapchain = X11Swapchain.None
+        var path = pwin.PresentPath.X11PutImage
+        var fmt = gt.TextureFormat.Rgba8Unorm
+        var has_sc = false
+
+        if cfg.prefer_dmabuf and (!cfg.force_shm) {
+            match try_create_dri3_ring(in gpu, inout cli, wid, visual_id, cur_w, cur_h, depth, slot_count) {
+                .Some(ring) => {
+                    fmt = ring.format
+                    path = pwin.PresentPath.X11Dri3Present
+                    swapchain = X11Swapchain.Dri3(move ring)
+                    has_sc = true
+                }
+                .None => {}
+            }
+        }
+        if !has_sc {
+            match try_create_shm_swapchain(in gpu, inout cli, wid, cur_w, cur_h, depth) {
+                .Some(shm_sc) => {
+                    fmt = gt.TextureFormat.Rgba8Unorm
+                    path = pwin.PresentPath.X11Shm
+                    swapchain = X11Swapchain.Shm(move shm_sc)
+                    has_sc = true
+                }
+                .None => {}
+            }
+        }
+        if !has_sc {
+            let core_sc = create_core_swapchain(in gpu, inout cli, wid, cur_w, cur_h, depth) catch |e| {
+                x11_client.Client.close(inout cli)
+                fail e
+            }
+            fmt = gt.TextureFormat.Rgba8Unorm
+            path = pwin.PresentPath.X11PutImage
+            swapchain = X11Swapchain.Core(move core_sc)
+        }
+        let _ = x11_client.Client.flush(inout cli) catch |_| {}
+
+        var gp_events = Vec.[ev_mgr.GamepadEvent].new()
+        var gp = if cfg.enable_gamepad {
+            var mgr = ev_mgr.EvdevManager.new(0.12f32)
+            ev_mgr.EvdevManager.scan(inout mgr, inout gp_events)
+            move mgr
+        } else {
+            ev_mgr.EvdevManager.disabled(0.12f32)
+        }
+        let _ = ev_mgr.EvdevManager.gamepad_count(in gp)
+
+        let init_focused = xw.focused
+        let init_fs = (xw.states & x11_ewmh.WM_STATE_FULLSCREEN) != 0u32
+        X11Presenter.{
+            client: move cli,
+            window_id: wid,
+            win_idx: win_idx,
+            swapchain: move swapchain,
+            present_path: path,
+            format: fmt,
+            present_mode: cfg.present_mode,
+            ev_state: X11EventState.new(wid, init_focused, init_fs),
+            batch_events: Vec.[x11_ev.X11Event].with_capacity(64usize),
+            ordered_events: Vec.[x11_ev.X11Event].with_capacity(64usize),
+            gamepads: move gp,
+            gamepad_events: move gp_events,
+        }
+    }
+
+    // Propagates initial X11 window dimensions, DPI scale, and state flags into win.
+    pub fn sync_initial_window(in p: X11Presenter, inout win: pwin.Window) {
+        if p.win_idx < Vec.len(p.client.windows) {
+            let xw = p.client.windows[p.win_idx]
+            sync_window_from_x11_state(in xw, p.ev_state.was_focused, p.ev_state.was_fullscreen, inout win)
+        }
+    }
+
+    pub fn present_path(in p: X11Presenter) -> pwin.PresentPath {
+        p.present_path
+    }
+
+    pub fn format(in p: X11Presenter) -> gt.TextureFormat {
+        p.format
+    }
+
+    pub fn set_title(inout p: X11Presenter, title: Str) needs Alloc fails perr.PlatformError {
+        if p.win_idx >= Vec.len(p.client.windows) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let xw = p.client.windows[p.win_idx]
+        let atoms_copy = p.client.atoms
+        x11_win.Window.set_title(in xw, inout p.client.conn, in atoms_copy, title) catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+        x11_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+    }
+
+    pub fn set_fullscreen(inout p: X11Presenter, fullscreen: bool) needs Alloc fails perr.PlatformError {
+        if p.win_idx >= Vec.len(p.client.windows) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let xw = p.client.windows[p.win_idx]
+        let atoms_copy = p.client.atoms
+        x11_win.Window.set_fullscreen(in xw, inout p.client.conn, in atoms_copy, fullscreen) catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+        x11_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+    }
+
+    // Polls X11 and evdev events in FIFO order into EventQueue & InputState.
+    pub fn poll_events(
+        inout p: X11Presenter,
+        inout win: pwin.Window,
+        inout queue: it.EventQueue,
+        inout input: istate.InputState,
+        timeout_ms: i32,
+    ) needs Alloc fails perr.PlatformError {
+        let _ = x11_client.Client.poll_events(inout p.client, timeout_ms) catch |e| {
+            fail perr.PlatformError.from_x11(move e)
+        }
+
+        let wid = p.window_id
+        var batch = core.replace(inout p.batch_events, Vec.[x11_ev.X11Event].new())
+        var ordered = core.replace(inout p.ordered_events, Vec.[x11_ev.X11Event].new())
+        Vec.clear(inout batch)
+        Vec.clear(inout ordered)
+        var has_window_motion = false
+        loop {
+            match x11_client.Client.pop_event(inout p.client) {
+                .None => {
+                    break
+                }
+                .Some(ev_item) => {
+                    match move ev_item {
+                        .PointerMotion(pm) => {
+                            if pm.window == wid {
+                                has_window_motion = true
+                            }
+                            Vec.push(inout batch, x11_ev.X11Event.PointerMotion(pm))
+                        }
+                        other => {
+                            Vec.push(inout batch, move other)
+                        }
+                    }
+                }
+            }
+        }
+        // Reverse into ordered so Vec.pop yields exact FIFO order without copying strings.
+        loop {
+            match Vec.pop(inout batch) {
+                .None => { break }
+                .Some(item) => Vec.push(inout ordered, move item),
+            }
+        }
+
+        let allow_raw = !has_window_motion
+        var ev_st = p.ev_state
+        ev_st.need_sync_ack_now = false
+        ev_st.resized_in_batch = false
+        loop {
+            match Vec.pop(inout ordered) {
+                .None => { break }
+                .Some(ev_item) => {
+                    dispatch_batch_event(
+                        move ev_item,
+                        inout p.swapchain,
+                        inout ev_st,
+                        inout win,
+                        inout queue,
+                        inout input,
+                        allow_raw,
+                    )
+                }
+            }
+        }
+        let _ = core.replace(inout p.batch_events, move batch)
+        let _ = core.replace(inout p.ordered_events, move ordered)
+        p.ev_state = ev_st
+
+        if X11EventState.should_ack_sync_immediately(in p.ev_state) {
+            let _ = x11_client.Client.ack_sync_request(inout p.client, wid) catch |_| {}
+            let _ = x11_client.Client.flush(inout p.client) catch |_| {}
+        }
+        p.ev_state.need_sync_ack_now = false
+        p.ev_state.resized_in_batch = false
+
+        // Poll Linux evdev gamepads and drain queued events in FIFO order.
+        var gp_evs = core.replace(inout p.gamepad_events, Vec.[ev_mgr.GamepadEvent].new())
+        ev_mgr.EvdevManager.poll(inout p.gamepads, inout gp_evs)
+        var gp_ordered = Vec.[ev_mgr.GamepadEvent].with_capacity(Vec.len(gp_evs))
+        loop {
+            match Vec.pop(inout gp_evs) {
+                .None => { break }
+                .Some(ge) => Vec.push(inout gp_ordered, move ge),
+            }
+        }
+        loop {
+            match Vec.pop(inout gp_ordered) {
+                .None => { break }
+                .Some(ge) => translate_gamepad_event(move ge, inout queue, inout input),
+            }
+        }
+        let _ = core.replace(inout p.gamepad_events, move gp_evs)
+
+        if (p.win_idx < Vec.len(p.client.windows)) and
+            p.client.windows[p.win_idx].closed and
+            (!win.close_requested) {
+            win.close_requested = true
+            push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested)
+        }
+    }
+
+    // Resizes the active swapchain to match window dimensions if needed.
+    fn ensure_size(inout p: X11Presenter, in gpu: gdev.GpuDevice, w: i32, h: i32) needs Alloc fails perr.PlatformError {
+        if (w <= 0) or (h <= 0) {
+            return
+        }
+        let w16 = clamp_u16_dim(w, 1u16)
+        let h16 = clamp_u16_dim(h, 1u16)
+        let wu = u32.from(w16)
+        let hu = u32.from(h16)
+
+        let taken = core.replace(inout p.swapchain, X11Swapchain.None)
+        match move taken {
+            .Dri3(ring_in) => {
+                var ring = move ring_in
+                if (ring.width != w16) or (ring.height != h16) {
+                    gdev.GpuDevice.wait_idle(in gpu) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                        fail e
+                    }
+                    let count = Vec.len(ring.slots)
+                    let wid = p.window_id
+                    match create_dri3_ring_for_format(
+                        in gpu,
+                        inout p.client,
+                        wid,
+                        w16,
+                        h16,
+                        ring.depth,
+                        ring.vk_format,
+                        ring.format,
+                        count,
+                    ) {
+                        .Some(fresh) => {
+                            destroy_dri3_ring(inout ring, in gpu, inout p.client.conn)
+                            let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move fresh))
+                            return
+                        }
+                        .None => {
+                            let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                            fail perr.PlatformError.WindowFailed
+                        }
+                    }
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+            }
+            .Shm(shm_in) => {
+                var shm_sc = move shm_in
+                if (shm_sc.width != w16) or (shm_sc.height != h16) {
+                    gdev.GpuDevice.wait_idle(in gpu) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                        fail e
+                    }
+                    var fresh_tgt = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, wu, hu) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                        fail perr.PlatformError.from_vk(move e)
+                    }
+                    x11_shm.ShmPool.resize(inout shm_sc.pool, inout p.client.conn, w16, h16) catch |e| {
+                        vk_target.OffscreenTarget.destroy(inout fresh_tgt, in gpu.vk_device)
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                        fail perr.PlatformError.from_x11_shm(move e)
+                    }
+                    vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
+                    shm_sc.target = move fresh_tgt
+                    shm_sc.width = w16
+                    shm_sc.height = h16
+                    shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+                    shm_sc.frame_open = false
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+            }
+            .Core(core_in) => {
+                var core_sc = move core_in
+                if (core_sc.width != w16) or (core_sc.height != h16) {
+                    gdev.GpuDevice.wait_idle(in gpu) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                        fail e
+                    }
+                    let fresh_tgt = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, wu, hu) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                        fail perr.PlatformError.from_vk(move e)
+                    }
+                    vk_target.OffscreenTarget.destroy(inout core_sc.target, in gpu.vk_device)
+                    core_sc.target = move fresh_tgt
+                    core_sc.width = w16
+                    core_sc.height = h16
+                    core_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+                    core_sc.frame_open = false
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+            }
+            .None => {}
+        }
+    }
+
+    // Acquires an X11 swapchain frame and begins its reusable command buffer.
+    pub fn acquire(
+        inout p: X11Presenter,
+        in gpu: gdev.GpuDevice,
+        in win: pwin.Window,
+    ) -> X11FrameAcquire needs Alloc fails perr.PlatformError {
+        let fifo_paced = match p.present_mode {
+            .Fifo => true,
+            .Mailbox | .Immediate => false,
+        }
+        let is_dri3 = match p.present_path {
+            .X11Dri3Present => true,
+            _ => false,
+        }
+        if is_dri3 and fifo_paced and (!p.ev_state.frame_ready) {
+            return X11FrameAcquire.Skip
+        }
+        X11Presenter.ensure_size(inout p, in gpu, win.width, win.height)?
+        let taken = core.replace(inout p.swapchain, X11Swapchain.None)
+        match move taken {
+            .Dri3(ring_in) => {
+                var ring = move ring_in
+                var found: usize = Vec.len(ring.slots)
+                for i in 0usize..Vec.len(ring.slots) {
+                    let ds = ring.slots[i].dri3_slot
+                    if (!ring.slots[i].busy) and (!x11_dri3.Dri3Surface.is_slot_busy(in ring.surface, ds)) {
+                        found = i
+                        break
+                    }
+                }
+                if found >= Vec.len(ring.slots) {
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    return X11FrameAcquire.Skip
+                }
+                if ring.slots[found].submitted {
+                    vk_sync.Fence.wait(in ring.slots[found].fence, in gpu.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                        fail perr.PlatformError.from_vk(move e)
+                    }
+                    ring.slots[found].submitted = false
+                }
+                let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in ring.slots[found].cmd) catch |e| {
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    fail e
+                }
+                ring.slots[found].busy = true
+                let frame = pwin.SwapchainFrame.{
+                    slot_index: found,
+                    image: ring.slots[found].export.image.handle,
+                    view_h: ring.slots[found].export.view_h.handle,
+                    width: u32.from(ring.width),
+                    height: u32.from(ring.height),
+                    format: ring.format,
+                    current_layout: ring.slots[found].current_layout,
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                X11FrameAcquire.Ready(frame, move cmd)
+            }
+            .Shm(shm_in) => {
+                var shm_sc = move shm_in
+                if shm_sc.frame_open {
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    return X11FrameAcquire.Skip
+                }
+                match x11_shm.ShmPool.acquire_slot(inout shm_sc.pool) {
+                    .Some(shm_slot) => {
+                        let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in shm_sc.cmd) catch |e| {
+                            release_x11_shm_slot(inout shm_sc, shm_slot)
+                            let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                            fail e
+                        }
+                        shm_sc.frame_open = true
+                        let frame = pwin.SwapchainFrame.{
+                            slot_index: shm_slot,
+                            image: shm_sc.target.image.handle,
+                            view_h: shm_sc.target.view_h.handle,
+                            width: u32.from(shm_sc.width),
+                            height: u32.from(shm_sc.height),
+                            format: gt.TextureFormat.Rgba8Unorm,
+                            current_layout: shm_sc.current_layout,
+                        }
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                        X11FrameAcquire.Ready(frame, move cmd)
+                    }
+                    .None => {
+                        let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                        X11FrameAcquire.Skip
+                    }
+                }
+            }
+            .Core(core_in) => {
+                var core_sc = move core_in
+                if core_sc.frame_open {
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    return X11FrameAcquire.Skip
+                }
+                let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in core_sc.cmd) catch |e| {
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    fail e
+                }
+                core_sc.frame_open = true
+                let frame = pwin.SwapchainFrame.{
+                    slot_index: 0usize,
+                    image: core_sc.target.image.handle,
+                    view_h: core_sc.target.view_h.handle,
+                    width: u32.from(core_sc.width),
+                    height: u32.from(core_sc.height),
+                    format: gt.TextureFormat.Rgba8Unorm,
+                    current_layout: core_sc.current_layout,
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                X11FrameAcquire.Ready(frame, move cmd)
+            }
+            .None => X11FrameAcquire.Skip,
+        }
+    }
+
+    // Releases an X11 swapchain slot whose linear command buffer was already discarded.
+    pub fn cancel_aborted_target(
+        inout p: X11Presenter,
+        frame: pwin.SwapchainFrame,
+    ) {
+        let taken = core.replace(inout p.swapchain, X11Swapchain.None)
+        match move taken {
+            .Dri3(ring_in) => {
+                var ring = move ring_in
+                if (frame.slot_index < Vec.len(ring.slots)) and
+                    (frame.image == ring.slots[frame.slot_index].export.image.handle) {
+                    ring.slots[frame.slot_index].busy = false
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+            }
+            .Shm(shm_in) => {
+                var shm_sc = move shm_in
+                if frame.image == shm_sc.target.image.handle {
+                    release_x11_shm_slot(inout shm_sc, frame.slot_index)
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+            }
+            .Core(core_in) => {
+                var core_sc = move core_in
+                if frame.image == core_sc.target.image.handle {
+                    core_sc.frame_open = false
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+            }
+            .None => {}
+        }
+    }
+
+    // Cancels an acquired X11 frame, resetting its command buffer and releasing its swapchain slot.
+    pub fn cancel(
+        inout p: X11Presenter,
+        frame: pwin.SwapchainFrame,
+        move cmd: gpass.GpuCommandBuffer,
+    ) {
+        gpass.GpuCommandBuffer.discard(move cmd)
+        X11Presenter.cancel_aborted_target(inout p, frame)
+    }
+
+    // Finalizes, submits, and presents the frame to the X11 server, releasing the slot on failure.
+    pub fn submit_and_present(
+        inout p: X11Presenter,
+        in gpu: gdev.GpuDevice,
+        frame: pwin.SwapchainFrame,
+        move cmd: gpass.GpuCommandBuffer,
+    ) needs Alloc fails perr.PlatformError {
+        let wid = p.window_id
+        let pmode = p.present_mode
+        let taken = core.replace(inout p.swapchain, X11Swapchain.None)
+        match move taken {
+            .Dri3(ring_in) => {
+                var ring = move ring_in
+                let idx = frame.slot_index
+                if (idx >= Vec.len(ring.slots)) or (frame.image != ring.slots[idx].export.image.handle) {
+                    gpass.GpuCommandBuffer.discard(move cmd)
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    fail perr.PlatformError.OutOfDate
+                }
+                gpass.GpuCommandBuffer.transition_raw_image(
+                    in cmd,
+                    ring.slots[idx].export.image.handle,
+                    frame.current_layout,
+                    raw_en.VK_IMAGE_LAYOUT_GENERAL,
+                ) catch |e| {
+                    gpass.GpuCommandBuffer.discard(move cmd)
+                    ring.slots[idx].busy = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    fail e
+                }
+                gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in ring.slots[idx].fence) catch |e| {
+                    ring.slots[idx].busy = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    fail e
+                }
+                ring.slots[idx].current_layout = raw_en.VK_IMAGE_LAYOUT_GENERAL
+
+                let (options, target_msc, pace_fifo) = match pmode {
+                    .Immediate => (x11_present.OPTION_ASYNC, 0u64, false),
+                    .Mailbox => (x11_present.OPTION_NONE, 0u64, false),
+                    .Fifo => {
+                        let msc = x11_dri3.Dri3Surface.last_msc(in ring.surface)
+                        let next_msc = if msc > 0u64 { msc + 1u64 } else { 0u64 }
+                        (x11_present.OPTION_NONE, next_msc, true)
+                    }
+                }
+                let dri3_slot = ring.slots[idx].dri3_slot
+                let _ = x11_dri3.Dri3Surface.present_slot(
+                    inout ring.surface,
+                    inout p.client.conn,
+                    dri3_slot,
+                    options,
+                    target_msc,
+                    x11_wt.NONE,
+                    x11_wt.NONE,
+                ) catch |e| {
+                    ring.slots[idx].busy = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+                    fail perr.PlatformError.from_x11_dri3(move e)
+                }
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Dri3(move ring))
+
+                let _ = x11_client.Client.ack_sync_request(inout p.client, wid) catch |_| {}
+                x11_client.Client.flush(inout p.client) catch |e| {
+                    fail perr.PlatformError.from_x11(move e)
+                }
+                if pace_fifo {
+                    p.ev_state.frame_ready = false
+                }
+            }
+            .Shm(shm_in) => {
+                var shm_sc = move shm_in
+                let slot = frame.slot_index
+                if (!shm_sc.frame_open) or
+                    (frame.image != shm_sc.target.image.handle) or
+                    (slot >= x11_shm.ShmPool.slot_count(in shm_sc.pool)) {
+                    gpass.GpuCommandBuffer.discard(move cmd)
+                    if frame.image == shm_sc.target.image.handle {
+                        release_x11_shm_slot(inout shm_sc, slot)
+                    }
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.OutOfDate
+                }
+                gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in shm_sc.fence) catch |e| {
+                    release_x11_shm_slot(inout shm_sc, slot)
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    fail e
+                }
+                shm_sc.current_layout = frame.current_layout
+                let read_layout = shm_sc.current_layout
+                let pixels = vk_target.OffscreenTarget.readback_rgba(
+                    inout shm_sc.target,
+                    in gpu.vk_device,
+                    in gpu.cmd_pool,
+                    read_layout,
+                ) catch |e| {
+                    release_x11_shm_slot(inout shm_sc, slot)
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.from_vk(move e)
+                }
+                shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+
+                var bgra = core.replace(inout shm_sc.bgra_buf, Vec.[u8].new())
+                swizzle_rgba_to_bgra(Vec.as_slice(pixels), shm_sc.depth, inout bgra)
+                let copy_res = x11_shm.ShmPool.copy_frame(inout shm_sc.pool, slot, Vec.as_slice(bgra)) catch |e| {
+                    let _ = core.replace(inout shm_sc.bgra_buf, move bgra)
+                    release_x11_shm_slot(inout shm_sc, slot)
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.from_x11_shm(move e)
+                }
+                let _ = copy_res
+                let _ = core.replace(inout shm_sc.bgra_buf, move bgra)
+
+                let _ = x11_shm.ShmPool.present_slot(
+                    in shm_sc.pool,
+                    inout p.client.conn,
+                    wid,
+                    shm_sc.gc,
+                    slot,
+                    0i16,
+                    0i16,
+                ) catch |e| {
+                    release_x11_shm_slot(inout shm_sc, slot)
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.from_x11_shm(move e)
+                }
+                shm_sc.frame_open = false
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Shm(move shm_sc))
+
+                let _ = x11_client.Client.ack_sync_request(inout p.client, wid) catch |_| {}
+                x11_client.Client.flush(inout p.client) catch |e| {
+                    fail perr.PlatformError.from_x11(move e)
+                }
+            }
+            .Core(core_in) => {
+                var core_sc = move core_in
+                if (!core_sc.frame_open) or (frame.image != core_sc.target.image.handle) {
+                    gpass.GpuCommandBuffer.discard(move cmd)
+                    if frame.image == core_sc.target.image.handle {
+                        core_sc.frame_open = false
+                    }
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    fail perr.PlatformError.OutOfDate
+                }
+                gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in core_sc.fence) catch |e| {
+                    core_sc.frame_open = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    fail e
+                }
+                core_sc.current_layout = frame.current_layout
+                let read_layout = core_sc.current_layout
+                let pixels = vk_target.OffscreenTarget.readback_rgba(
+                    inout core_sc.target,
+                    in gpu.vk_device,
+                    in gpu.cmd_pool,
+                    read_layout,
+                ) catch |e| {
+                    core_sc.frame_open = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    fail perr.PlatformError.from_vk(move e)
+                }
+                core_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+
+                var bgra = core.replace(inout core_sc.bgra_buf, Vec.[u8].new())
+                swizzle_rgba_to_bgra(Vec.as_slice(pixels), core_sc.depth, inout bgra)
+                let _ = x11_shm.put_image_chunked(
+                    inout p.client.conn,
+                    wid,
+                    core_sc.gc,
+                    core_sc.depth,
+                    core_sc.width,
+                    core_sc.height,
+                    0i16,
+                    0i16,
+                    Vec.as_slice(bgra),
+                ) catch |e| {
+                    let _ = core.replace(inout core_sc.bgra_buf, move bgra)
+                    core_sc.frame_open = false
+                    let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+                    fail perr.PlatformError.from_x11_shm(move e)
+                }
+                let _ = core.replace(inout core_sc.bgra_buf, move bgra)
+                core_sc.frame_open = false
+                let _ = core.replace(inout p.swapchain, X11Swapchain.Core(move core_sc))
+
+                let _ = x11_client.Client.ack_sync_request(inout p.client, wid) catch |_| {}
+                x11_client.Client.flush(inout p.client) catch |e| {
+                    fail perr.PlatformError.from_x11(move e)
+                }
+            }
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+                fail perr.PlatformError.InvalidState
+            }
+        }
+    }
+
+    pub fn destroy(inout p: X11Presenter, in gpu: gdev.GpuDevice) needs Alloc {
+        let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
+        let taken = core.replace(inout p.swapchain, X11Swapchain.None)
+        match move taken {
+            .Dri3(ring_in) => {
+                var ring = move ring_in
+                destroy_dri3_ring(inout ring, in gpu, inout p.client.conn)
+            }
+            .Shm(shm_in) => {
+                var shm_sc = move shm_in
+                vk_sync.Fence.destroy(inout shm_sc.fence, in gpu.vk_device)
+                vk_pool.CommandBuffer.free(inout shm_sc.cmd, in gpu.vk_device)
+                x11_shm.ShmPool.destroy(inout shm_sc.pool, inout p.client.conn)
+                if shm_sc.gc != x11_wt.NONE {
+                    let _ = x11_core.free_gc(inout p.client.conn, shm_sc.gc) catch |_| x11_conn.Cookie.none()
+                    shm_sc.gc = x11_wt.NONE
+                }
+                vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
+            }
+            .Core(core_in) => {
+                var core_sc = move core_in
+                vk_sync.Fence.destroy(inout core_sc.fence, in gpu.vk_device)
+                vk_pool.CommandBuffer.free(inout core_sc.cmd, in gpu.vk_device)
+                if core_sc.gc != x11_wt.NONE {
+                    let _ = x11_core.free_gc(inout p.client.conn, core_sc.gc) catch |_| x11_conn.Cookie.none()
+                    core_sc.gc = x11_wt.NONE
+                }
+                vk_target.OffscreenTarget.destroy(inout core_sc.target, in gpu.vk_device)
+            }
+            .None => {}
+        }
+        ev_mgr.EvdevManager.close(inout p.gamepads)
+        x11_client.Client.close(inout p.client)
+    }
+}
+
+test "x11 modifier button swizzle and initial window sync helpers" {
+    let mods = translate_x11_mods(x11_km.MOD_SHIFT | x11_km.MOD_CONTROL | x11_km.MOD_MOD1 | x11_km.MOD_MOD4 | x11_km.MOD_LOCK | x11_km.MOD_MOD2)
+    assert(it.KeyMods.shift(mods) and it.KeyMods.ctrl(mods) and it.KeyMods.alt(mods))
+    assert(it.KeyMods.super_key(mods) and it.KeyMods.caps(mods) and it.KeyMods.num(mods))
+
+    assert(match x11_button_to_mouse(1u32) { .Some(.Left) => true, _ => false })
+    assert(match x11_button_to_mouse(2u32) { .Some(.Middle) => true, _ => false })
+    assert(match x11_button_to_mouse(3u32) { .Some(.Right) => true, _ => false })
+    assert(match x11_button_to_mouse(4u32) { .None => true, _ => false })
+    assert(match x11_button_to_mouse(8u32) { .Some(.X1) => true, _ => false })
+    assert(match x11_button_to_mouse(9u32) { .Some(.X2) => true, _ => false })
+
+    // RGBA -> BGRA swizzle preserves alpha on 32-bit depth and forces 0xFF on 24-bit depth.
+    let src_px: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0xAAu8, 0xBBu8, 0xCCu8, 0x80u8]
+    var dst32 = Vec.[u8].new()
+    swizzle_rgba_to_bgra(Slice.as_view(src_px), 32u8, inout dst32)
+    assert((dst32[0] == 0x33u8) and (dst32[1] == 0x22u8) and (dst32[2] == 0x11u8) and (dst32[3] == 0x44u8))
+    assert((dst32[4] == 0xCCu8) and (dst32[5] == 0xBBu8) and (dst32[6] == 0xAAu8) and (dst32[7] == 0x80u8))
+
+    var dst24 = Vec.[u8].new()
+    swizzle_rgba_to_bgra(Slice.as_view(src_px), 24u8, inout dst24)
+    assert((dst24[0] == 0x33u8) and (dst24[1] == 0x22u8) and (dst24[2] == 0x11u8) and (dst24[3] == 0xFFu8))
+    assert(dst24[7] == 0xFFu8)
+
+    assert(clamp_u16_dim(0, 640u16) == 640u16)
+    assert(clamp_u16_dim(-10, 480u16) == 480u16)
+    assert(clamp_u16_dim(100000, 640u16) == 65535u16)
+    assert(clamp_u16_dim(1920, 640u16) == 1920u16)
+
+    let cfg = pwin.WindowConfig.x11("x11-test", 800, 600)
+    var win = pwin.Window.new(in cfg, pwin.PlatformBackendKind.X11, pwin.PresentPath.X11Dri3Present)
+    let xw = x11_win.Window.{
+        id: 0x100u32,
+        colormap: 0u32,
+        owns_colormap: false,
+        visual_id: 0x42u32,
+        depth: 32u8,
+        x: 0i16,
+        y: 0i16,
+        width: 1280u16,
+        height: 720u16,
+        states: x11_ewmh.WM_STATE_FULLSCREEN,
+        scale_120: 180u32,
+        sync_counter: 0u32,
+        pending_sync_lo: 0u32,
+        pending_sync_hi: 0,
+        has_pending_sync: false,
+        focused: false,
+        mapped: true,
+        closed: true,
+    }
+    sync_window_from_x11_state(in xw, false, true, inout win)
+    assert((pwin.Window.width(in win) == 1280) and (pwin.Window.height(in win) == 720))
+    assert(pwin.Window.scale_120(in win) == 180u32)
+    assert((!pwin.Window.is_focused(in win)) and pwin.Window.is_fullscreen(in win) and pwin.Window.close_requested(in win))
+}
+
+test "x11 event translation covers window keyboard pointer raw motion scroll touch and gamepad" {
+    let wid: x11_wt.Window = 0x200u32
+    let cfg = pwin.WindowConfig.x11("x11-ev-test", 800, 600)
+    var win = pwin.Window.new(in cfg, pwin.PlatformBackendKind.X11, pwin.PresentPath.X11Shm)
+    var st = X11EventState.new(wid, true, false)
+    var q = it.EventQueue.with_capacity(64usize, it.OverflowPolicy.DropOldest)
+    var inp = istate.InputState.new()
+    istate.InputState.begin_frame(inout inp)
+
+    // 1. Configure resize emits WindowResized + WindowPixelSizeChanged.
+    let ev_cfg = x11_ev.X11Event.WindowConfigure(x11_ev.ConfigureEvent.{
+        window: wid,
+        x: 10i16,
+        y: 20i16,
+        width: 1024u16,
+        height: 768u16,
+        border_width: 0u16,
+        override_redirect: false,
+    })
+    translate_x11_event(move ev_cfg, inout st, inout win, inout q, inout inp, true)
+    assert((win.width == 1024) and (win.height == 768))
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowResized(1024, 768)) => true, _ => false })
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowPixelSizeChanged(1024, 768)) => true, _ => false })
+
+    // 2. Expose with count == 0 emits WindowExposed; count > 0 is coalesced.
+    let ev_ex1 = x11_ev.X11Event.WindowExpose(x11_ev.ExposeEvent.{ window: wid, x: 0u16, y: 0u16, width: 100u16, height: 100u16, count: 1u16 })
+    let ev_ex0 = x11_ev.X11Event.WindowExpose(x11_ev.ExposeEvent.{ window: wid, x: 0u16, y: 0u16, width: 100u16, height: 100u16, count: 0u16 })
+    translate_x11_event(move ev_ex1, inout st, inout win, inout q, inout inp, true)
+    assert(it.EventQueue.is_empty(in q))
+    translate_x11_event(move ev_ex0, inout st, inout win, inout q, inout inp, true)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowExposed) => true, _ => false })
+
+    // 3. Fullscreen state + ScaleChanged + FocusLost/Gained.
+    let ev_fs = x11_ev.X11Event.WindowStateChanged(x11_ev.StateEvent.{ window: wid, states: x11_ewmh.WM_STATE_FULLSCREEN })
+    translate_x11_event(move ev_fs, inout st, inout win, inout q, inout inp, true)
+    assert(win.fullscreen)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowFullscreenChanged(true)) => true, _ => false })
+
+    let ev_sc = x11_ev.X11Event.ScaleChanged(x11_ev.ScaleEvent.{ window: wid, scale_120: 240u32, dpi: 192.0 })
+    translate_x11_event(move ev_sc, inout st, inout win, inout q, inout inp, true)
+    assert(win.scale_120 == 240u32)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowScaleChanged(240u32)) => true, _ => false })
+
+    let ev_fl = x11_ev.X11Event.WindowFocus(x11_ev.FocusEvent.{ window: wid, focused: false })
+    let ev_fg = x11_ev.X11Event.WindowFocus(x11_ev.FocusEvent.{ window: wid, focused: true })
+    translate_x11_event(move ev_fl, inout st, inout win, inout q, inout inp, true)
+    assert(!win.focused)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowFocusLost) => true, _ => false })
+    translate_x11_event(move ev_fg, inout st, inout win, inout q, inout inp, true)
+    assert(win.focused)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowFocusGained) => true, _ => false })
+
+    // 4. Key press + repeat + release with TextInput and KeyMods.
+    let ev_kd = x11_ev.X11Event.Key(x11_ev.KeyEvent.{
+        window: wid,
+        keycode: 38u8,
+        evdev_key: it.KEY_A,
+        keysym: 0x41u32,
+        utf8: String.from_str("A"),
+        pressed: true,
+        repeated: false,
+        modifiers: x11_km.MOD_SHIFT,
+        time_ms: 100u32,
+    })
+    translate_x11_event(move ev_kd, inout st, inout win, inout q, inout inp, true)
+    assert(istate.InputState.is_key_down(in inp, it.KEY_A))
+    assert(istate.InputState.is_key_pressed(in inp, it.KEY_A))
+    assert(it.KeyMods.shift(istate.InputState.modifiers(in inp)))
+    assert(istate.InputState.text_eq(in inp, "A"))
+    assert(match it.EventQueue.poll(inout q) { .Some(.KeyDown(d)) => (d.key.raw == it.KEY_A) and (!d.repeat), _ => false })
+    assert(match it.EventQueue.poll(inout q) { .Some(.TextInput(tp)) => it.TextInputPayload.eq_str(tp, "A"), _ => false })
+
+    let ev_ku = x11_ev.X11Event.Key(x11_ev.KeyEvent.{
+        window: wid,
+        keycode: 38u8,
+        evdev_key: it.KEY_A,
+        keysym: 0x61u32,
+        utf8: String.new(),
+        pressed: false,
+        repeated: false,
+        modifiers: 0u16,
+        time_ms: 120u32,
+    })
+    translate_x11_event(move ev_ku, inout st, inout win, inout q, inout inp, true)
+    assert(!istate.InputState.is_key_down(in inp, it.KEY_A))
+    assert(istate.InputState.is_key_released(in inp, it.KEY_A))
+    let _ = it.EventQueue.poll(inout q)
+
+    // 5. Pointer enter, motion, raw motion (gated by allow_raw_motion), button, scroll, leave.
+    let ev_ent = x11_ev.X11Event.PointerEnter(x11_ev.PointerCrossEvent.{ window: wid, x: 50.0, y: 60.0, time_ms: 130u32 })
+    translate_x11_event(move ev_ent, inout st, inout win, inout q, inout inp, true)
+    assert(istate.InputState.mouse_inside(in inp))
+    let _ = it.EventQueue.poll(inout q)
+
+    let ev_pm = x11_ev.X11Event.PointerMotion(x11_ev.PointerMotionEvent.{
+        window: wid,
+        x: 75.0,
+        y: 80.0,
+        root_x: 75.0,
+        root_y: 80.0,
+        modifiers: 0u16,
+        time_ms: 131u32,
+    })
+    translate_x11_event(move ev_pm, inout st, inout win, inout q, inout inp, false)
+    assert((istate.InputState.mouse_x(in inp) == 75.0f32) and (istate.InputState.mouse_dx(in inp) == 25.0f32))
+    let _ = it.EventQueue.poll(inout q)
+
+    // Raw motion skipped when allow_raw_motion == false, emitted when true.
+    let raw_data = x11_ev.RawMotionEvent.{
+        device_id: 2u16,
+        dx: 4.0,
+        dy: -2.0,
+        dx_raw: 4.0,
+        dy_raw: -2.0,
+        time_ms: 132u32,
+    }
+    translate_x11_event(x11_ev.X11Event.RawPointerMotion(raw_data), inout st, inout win, inout q, inout inp, false)
+    assert(it.EventQueue.is_empty(in q))
+    translate_x11_event(x11_ev.X11Event.RawPointerMotion(raw_data), inout st, inout win, inout q, inout inp, true)
+    assert(match it.EventQueue.poll(inout q) { .Some(.MouseMoved(m)) => (m.dx == 4.0f32) and (m.dy == -2.0f32), _ => false })
+
+    let ev_btn = x11_ev.X11Event.PointerButton(x11_ev.PointerButtonEvent.{
+        window: wid,
+        button: 3u32,
+        pressed: true,
+        x: 75.0,
+        y: 80.0,
+        modifiers: 0u16,
+        time_ms: 133u32,
+    })
+    translate_x11_event(move ev_btn, inout st, inout win, inout q, inout inp, true)
+    assert(istate.InputState.is_mouse_pressed(in inp, it.MouseButton.Right))
+    let _ = it.EventQueue.poll(inout q)
+
+    let ev_scr = x11_ev.X11Event.PointerScroll(x11_ev.PointerScrollEvent.{
+        window: wid,
+        dx: 0.5,
+        dy: -1.5,
+        smooth: true,
+        time_ms: 134u32,
+    })
+    translate_x11_event(move ev_scr, inout st, inout win, inout q, inout inp, true)
+    assert((istate.InputState.wheel_x(in inp) == 0.5f32) and (istate.InputState.wheel_y(in inp) == -1.5f32))
+    let _ = it.EventQueue.poll(inout q)
+
+    // 6. Touch begin/update/end synthesizes primary pointer press/move/release.
+    let ev_tb = x11_ev.X11Event.Touch(x11_ev.TouchEvent.{ window: wid, phase: x11_ev.TOUCH_BEGIN, touch_id: 9u32, x: 100.0, y: 120.0, time_ms: 140u32 })
+    let ev_tu = x11_ev.X11Event.Touch(x11_ev.TouchEvent.{ window: wid, phase: x11_ev.TOUCH_UPDATE, touch_id: 9u32, x: 110.0, y: 125.0, time_ms: 141u32 })
+    let ev_te = x11_ev.X11Event.Touch(x11_ev.TouchEvent.{ window: wid, phase: x11_ev.TOUCH_END, touch_id: 9u32, x: 110.0, y: 125.0, time_ms: 142u32 })
+    translate_x11_event(move ev_tb, inout st, inout win, inout q, inout inp, true)
+    assert(istate.InputState.is_mouse_down(in inp, it.MouseButton.Left))
+    translate_x11_event(move ev_tu, inout st, inout win, inout q, inout inp, true)
+    assert((istate.InputState.mouse_x(in inp) == 110.0f32) and (istate.InputState.mouse_y(in inp) == 125.0f32))
+    translate_x11_event(move ev_te, inout st, inout win, inout q, inout inp, true)
+    assert(!istate.InputState.is_mouse_down(in inp, it.MouseButton.Left))
+    it.EventQueue.clear(inout q)
+
+    // 7. WindowClose sets close_requested.
+    let ev_cl = x11_ev.X11Event.WindowClose(wid)
+    translate_x11_event(move ev_cl, inout st, inout win, inout q, inout inp, true)
+    assert(win.close_requested)
+    assert(match it.EventQueue.poll(inout q) { .Some(.WindowCloseRequested) => true, _ => false })
+
+    // 8. Evdev gamepad translation including D-pad hat edges.
+    translate_gamepad_event(ev_mgr.GamepadEvent.Connected(1u32, String.from_str("Pad")), inout q, inout inp)
+    translate_gamepad_event(ev_mgr.GamepadEvent.Button(1u32, ec.PAD_SOUTH, true), inout q, inout inp)
+    translate_gamepad_event(ev_mgr.GamepadEvent.Axis(1u32, ec.ABS_HAT0X, 1.0f32), inout q, inout inp)
+    assert(istate.InputState.gamepad_connected(in inp, 0usize))
+    assert(istate.InputState.is_gamepad_down(in inp, 0usize, it.GamepadButton.South))
+    assert(istate.InputState.is_gamepad_down(in inp, 0usize, it.GamepadButton.DpadRight))
+}
+
+test "x11 visual channel mask validation and resize sync ack batch guard" {
+    let vis_bgra = x11_setup.VisualType.{
+        visual_id: 0x21u32,
+        class_id: x11_wt.VISUAL_TRUE_COLOR,
+        bits_per_rgb: 8u8,
+        colormap_entries: 256u16,
+        red_mask: 0x00FF_0000u32,
+        green_mask: 0x0000_FF00u32,
+        blue_mask: 0x0000_00FFu32,
+    }
+    assert(match visual_to_dri3_format(in vis_bgra) {
+        .Some((vk_fmt, .Bgra8Unorm)) => vk_fmt == raw_en.VK_FORMAT_B8G8R8A8_UNORM,
+        _ => false,
+    })
+
+    let vis_rgba = x11_setup.VisualType.{
+        visual_id: 0x22u32,
+        class_id: x11_wt.VISUAL_TRUE_COLOR,
+        bits_per_rgb: 8u8,
+        colormap_entries: 256u16,
+        red_mask: 0x0000_00FFu32,
+        green_mask: 0x0000_FF00u32,
+        blue_mask: 0x00FF_0000u32,
+    }
+    assert(match visual_to_dri3_format(in vis_rgba) {
+        .Some((vk_fmt, .Rgba8Unorm)) => vk_fmt == raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+        _ => false,
+    })
+
+    // Non-8-bit channel masks (e.g. 10-bit RGB10A2) and non-TrueColor classes reject DRI3 cleanly.
+    let vis_10bit = x11_setup.VisualType.{
+        visual_id: 0x23u32,
+        class_id: x11_wt.VISUAL_TRUE_COLOR,
+        bits_per_rgb: 10u8,
+        colormap_entries: 1024u16,
+        red_mask: 0x3FF0_0000u32,
+        green_mask: 0x000F_FC00u32,
+        blue_mask: 0x0000_03FFu32,
+    }
+    assert(match visual_to_dri3_format(in vis_10bit) {
+        .None => true,
+        .Some(_) => false,
+    })
+
+    let vis_direct = x11_setup.VisualType.{
+        visual_id: 0x24u32,
+        class_id: x11_wt.VISUAL_DIRECT_COLOR,
+        bits_per_rgb: 8u8,
+        colormap_entries: 256u16,
+        red_mask: 0x00FF_0000u32,
+        green_mask: 0x0000_FF00u32,
+        blue_mask: 0x0000_00FFu32,
+    }
+    assert(match visual_to_dri3_format(in vis_direct) {
+        .None => true,
+        .Some(_) => false,
+    })
+
+    // Resize ConfigureNotify followed by same-size synthetic ConfigureNotify in one batch
+    // must NOT trigger immediate _NET_WM_SYNC_REQUEST ack before the new-size frame renders.
+    let wid: x11_wt.Window = 0x300u32
+    let cfg = pwin.WindowConfig.x11("x11-sync-test", 800, 600)
+    var win = pwin.Window.new(in cfg, pwin.PlatformBackendKind.X11, pwin.PresentPath.X11Dri3Present)
+    var st = X11EventState.new(wid, true, false)
+    var q = it.EventQueue.with_capacity(16usize, it.OverflowPolicy.DropOldest)
+    var inp = istate.InputState.new()
+
+    // Batch 1: move-only ConfigureNotify (unchanged size) allows immediate sync ack.
+    let ev_move = x11_ev.X11Event.WindowConfigure(x11_ev.ConfigureEvent.{
+        window: wid,
+        x: 40i16,
+        y: 50i16,
+        width: 800u16,
+        height: 600u16,
+        border_width: 0u16,
+        override_redirect: false,
+    })
+    translate_x11_event(move ev_move, inout st, inout win, inout q, inout inp, true)
+    assert(X11EventState.should_ack_sync_immediately(in st))
+
+    // Batch 2: resize ConfigureNotify followed by synthetic ICCCM ConfigureNotify at the new size.
+    st.need_sync_ack_now = false
+    st.resized_in_batch = false
+    let ev_resize = x11_ev.X11Event.WindowConfigure(x11_ev.ConfigureEvent.{
+        window: wid,
+        x: 40i16,
+        y: 50i16,
+        width: 1024u16,
+        height: 768u16,
+        border_width: 0u16,
+        override_redirect: false,
+    })
+    let ev_synth = x11_ev.X11Event.WindowConfigure(x11_ev.ConfigureEvent.{
+        window: wid,
+        x: 40i16,
+        y: 50i16,
+        width: 1024u16,
+        height: 768u16,
+        border_width: 0u16,
+        override_redirect: false,
+    })
+    translate_x11_event(move ev_resize, inout st, inout win, inout q, inout inp, true)
+    translate_x11_event(move ev_synth, inout st, inout win, inout q, inout inp, true)
+    assert(st.resized_in_batch and st.need_sync_ack_now)
+    assert(!X11EventState.should_ack_sync_immediately(in st))
+}

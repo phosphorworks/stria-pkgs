@@ -1,0 +1,458 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Sealed MemFd-backed MIT-SHM v1.2 AttachFd multi-buffered pixel pool with
+// ShmCompletion busy tracking, resize, and core PutImage chunked fallback.
+
+module surface/shm
+
+import net/connection as conn_mod
+import net/transport as tr
+import protocol/core as core_proto
+import protocol/shm as shm_proto
+import std/core as core
+import std/sys/mmap as mmap
+import wire/setup as setup
+import wire/types as wt
+
+const MAX_SHM_BYTES: usize = 0x7FFF_FFFFusize
+const PUT_IMAGE_HEADER_BYTES: usize = 24usize
+
+pub enum ShmError {
+    Os(i32),
+    Conn(conn_mod.ConnError),
+    InvalidDimensions,
+    InvalidSlot,
+    OutOfBounds,
+}
+
+@flat
+pub struct ShmSlot {
+    offset: usize,
+    byte_len: usize,
+    busy: bool,
+}
+
+pub struct ShmPool {
+    shm_opcode: u8,
+    shmseg: shm_proto.ShmSeg,
+    memfd: mmap.MemFd,
+    mapping: mmap.Mapping,
+    capacity_bytes: usize,
+    width: u16,
+    height: u16,
+    stride: usize,
+    depth: u8,
+    slots: Vec[ShmSlot],
+}
+
+fn checked_mul_limit(a: usize, b: usize, limit: usize) -> usize fails ShmError {
+    if (a == 0usize) or (b == 0usize) {
+        return 0usize
+    }
+    if a > (limit / b) {
+        fail ShmError.InvalidDimensions
+    }
+    a * b
+}
+
+impl ShmPool {
+    // Creates a sealed MemFd backing store and attaches it to the X server via MIT-SHM v1.2 AttachFd.
+    pub fn create(
+        inout conn: conn_mod.Connection,
+        shm_opcode: u8,
+        width: u16,
+        height: u16,
+        depth: u8,
+        slot_count: usize,
+    ) -> ShmPool needs Alloc fails ShmError {
+        if (width == 0u16) or (height == 0u16) or (slot_count == 0usize) {
+            fail ShmError.InvalidDimensions
+        }
+        let stride = checked_mul_limit(usize.from(width), 4usize, MAX_SHM_BYTES)?
+        let frame_bytes = checked_mul_limit(stride, usize.from(height), MAX_SHM_BYTES)?
+        let total_bytes = checked_mul_limit(frame_bytes, slot_count, MAX_SHM_BYTES)?
+
+        var mfd = mmap.MemFd.create_with_flags(
+            "stria-x11-shm",
+            total_bytes,
+            mmap.MFD_CLOEXEC | mmap.MFD_ALLOW_SEALING,
+        ) catch |e| {
+            fail ShmError.Os(e)
+        }
+        mmap.MemFd.add_seals(in mfd, mmap.F_SEAL_SHRINK) catch |e| {
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Os(e)
+        }
+        let mapping = mmap.Mapping.map_file(
+            mfd.fd,
+            total_bytes,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            mmap.MAP_SHARED,
+            0i64,
+        ) catch |e| {
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Os(e)
+        }
+
+        let seg_id = conn_mod.Connection.alloc_xid(inout conn) catch |e| {
+            var m_drop = mapping
+            let _ = mmap.Mapping.unmap(inout m_drop)
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Conn(e)
+        }
+        let _ = shm_proto.attach_fd(inout conn, shm_opcode, seg_id, mfd.fd, true) catch |e| {
+            var m_drop = mapping
+            let _ = mmap.Mapping.unmap(inout m_drop)
+            let _ = mmap.MemFd.close(inout mfd)
+            fail ShmError.Conn(e)
+        }
+
+        var slots = Vec.[ShmSlot].with_capacity(slot_count)
+        for i in 0usize..slot_count {
+            Vec.push(inout slots, ShmSlot.{
+                offset: i * frame_bytes,
+                byte_len: frame_bytes,
+                busy: false,
+            })
+        }
+
+        ShmPool.{
+            shm_opcode: shm_opcode,
+            shmseg: seg_id,
+            memfd: mfd,
+            mapping: mapping,
+            capacity_bytes: total_bytes,
+            width: width,
+            height: height,
+            stride: stride,
+            depth: depth,
+            slots: move slots,
+        }
+    }
+
+    pub fn shmseg(in p: ShmPool) -> shm_proto.ShmSeg {
+        p.shmseg
+    }
+
+    pub fn width(in p: ShmPool) -> u16 {
+        p.width
+    }
+
+    pub fn height(in p: ShmPool) -> u16 {
+        p.height
+    }
+
+    pub fn stride(in p: ShmPool) -> usize {
+        p.stride
+    }
+
+    pub fn slot_count(in p: ShmPool) -> usize {
+        Vec.len(p.slots)
+    }
+
+    pub fn has_busy_slots(in p: ShmPool) -> bool {
+        for i in 0usize..Vec.len(p.slots) {
+            if p.slots[i].busy {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn acquire_slot(inout p: ShmPool) -> Option[usize] {
+        for i in 0usize..Vec.len(p.slots) {
+            if !p.slots[i].busy {
+                p.slots[i].busy = true
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn mark_completed(inout p: ShmPool, seg: shm_proto.ShmSeg, offset: u32) -> bool {
+        if seg != p.shmseg {
+            return false
+        }
+        let off = usize.from(offset)
+        for i in 0usize..Vec.len(p.slots) {
+            if p.slots[i].offset == off {
+                p.slots[i].busy = false
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn fill_u32(inout p: ShmPool, slot: usize, pixel: u32) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        let base = p.slots[slot].offset
+        let count = p.slots[slot].byte_len / 4usize
+        for i in 0usize..count {
+            mmap.Mapping.write_u32(inout p.mapping, base + (i * 4usize), pixel)
+        }
+    }
+
+    pub fn write_pixel_u32(
+        inout p: ShmPool,
+        slot: usize,
+        x: u16,
+        y: u16,
+        pixel: u32,
+    ) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        if (x >= p.width) or (y >= p.height) {
+            fail ShmError.OutOfBounds
+        }
+        let off = p.slots[slot].offset + (usize.from(y) * p.stride) + (usize.from(x) * 4usize)
+        mmap.Mapping.write_u32(inout p.mapping, off, pixel)
+    }
+
+    pub fn copy_frame(inout p: ShmPool, slot: usize, src: view [u8]) fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        if Slice.len(src) != p.slots[slot].byte_len {
+            fail ShmError.OutOfBounds
+        }
+        let off = p.slots[slot].offset
+        mmap.Mapping.copy_in(inout p.mapping, off, src)
+    }
+
+    // Submits a slot to the server via MIT-SHM PutImage requesting ShmCompletion.
+    pub fn present_slot(
+        in p: ShmPool,
+        inout conn: conn_mod.Connection,
+        drawable: wt.Drawable,
+        gc: wt.GContext,
+        slot: usize,
+        dst_x: i16,
+        dst_y: i16,
+    ) -> conn_mod.Cookie needs Alloc fails ShmError {
+        if slot >= Vec.len(p.slots) {
+            fail ShmError.InvalidSlot
+        }
+        shm_proto.put_image(
+            inout conn,
+            p.shm_opcode,
+            drawable,
+            gc,
+            p.width,
+            p.height,
+            0u16,
+            0u16,
+            p.width,
+            p.height,
+            dst_x,
+            dst_y,
+            p.depth,
+            core_proto.IMAGE_FORMAT_Z_PIXMAP,
+            true,
+            p.shmseg,
+            u32.trunc(p.slots[slot].offset),
+        ) catch |e| {
+            fail ShmError.Conn(e)
+        }
+    }
+
+    pub fn resize(
+        inout p: ShmPool,
+        inout conn: conn_mod.Connection,
+        new_width: u16,
+        new_height: u16,
+    ) needs Alloc fails ShmError {
+        if (new_width == 0u16) or (new_height == 0u16) {
+            fail ShmError.InvalidDimensions
+        }
+        let nslots = Vec.len(p.slots)
+        let new_stride = checked_mul_limit(usize.from(new_width), 4usize, MAX_SHM_BYTES)?
+        let frame_bytes = checked_mul_limit(new_stride, usize.from(new_height), MAX_SHM_BYTES)?
+        let needed = checked_mul_limit(frame_bytes, nslots, MAX_SHM_BYTES)?
+
+        if (!ShmPool.has_busy_slots(in p)) and (needed <= p.capacity_bytes) {
+            for i in 0usize..nslots {
+                p.slots[i] = ShmSlot.{
+                    offset: i * frame_bytes,
+                    byte_len: frame_bytes,
+                    busy: false,
+                }
+            }
+            p.width = new_width
+            p.height = new_height
+            p.stride = new_stride
+            return
+        }
+
+        var fresh = ShmPool.create(inout conn, p.shm_opcode, new_width, new_height, p.depth, nslots)?
+        if p.shmseg != wt.NONE {
+            let _ = shm_proto.detach(inout conn, p.shm_opcode, p.shmseg) catch |_| conn_mod.Cookie.none()
+        }
+        let _ = mmap.Mapping.unmap(inout p.mapping)
+        let _ = mmap.MemFd.close(inout p.memfd)
+
+        let fresh_slots = core.replace(inout fresh.slots, Vec.[ShmSlot].new())
+        p.shmseg = fresh.shmseg
+        p.memfd = fresh.memfd
+        p.mapping = fresh.mapping
+        p.capacity_bytes = fresh.capacity_bytes
+        p.width = fresh.width
+        p.height = fresh.height
+        p.stride = fresh.stride
+        p.slots = move fresh_slots
+    }
+
+    pub fn destroy(inout p: ShmPool, inout conn: conn_mod.Connection) needs Alloc {
+        if p.shmseg != wt.NONE {
+            let _ = shm_proto.detach(inout conn, p.shm_opcode, p.shmseg) catch |_| conn_mod.Cookie.none()
+            p.shmseg = wt.NONE
+        }
+        Vec.clear(inout p.slots)
+        let _ = mmap.Mapping.unmap(inout p.mapping)
+        let _ = mmap.MemFd.close(inout p.memfd)
+    }
+}
+
+// Core PutImage chunked fallback when MIT-SHM is unavailable (e.g. TCP transport).
+// Splits scanlines into chunks that strictly fit within `conn.max_request_bytes()`.
+pub fn put_image_chunked(
+    inout conn: conn_mod.Connection,
+    drawable: wt.Drawable,
+    gc: wt.GContext,
+    depth: u8,
+    width: u16,
+    height: u16,
+    dst_x: i16,
+    dst_y: i16,
+    pixels: view [u8],
+) -> usize needs Alloc fails ShmError {
+    if (width == 0u16) or (height == 0u16) {
+        fail ShmError.InvalidDimensions
+    }
+    let row_bytes = usize.from(width) * 4usize
+    let expected = row_bytes * usize.from(height)
+    if Slice.len(pixels) < expected {
+        fail ShmError.OutOfBounds
+    }
+    let max_bytes = conn_mod.Connection.max_request_bytes(in conn)
+    // Reserve 32 bytes for header + potential BIG-REQUESTS 4-byte word.
+    let budget = if max_bytes > (PUT_IMAGE_HEADER_BYTES + 32usize) {
+        max_bytes - (PUT_IMAGE_HEADER_BYTES + 32usize)
+    } else {
+        row_bytes
+    }
+    let rows_per_chunk = if budget >= row_bytes { budget / row_bytes } else { 1usize }
+    var y: usize = 0usize
+    let h = usize.from(height)
+    var chunks: usize = 0usize
+    loop {
+        if y >= h {
+            break
+        }
+        let rem = h - y
+        let take = if rem < rows_per_chunk { rem } else { rows_per_chunk }
+        let start = y * row_bytes
+        let end = (y + take) * row_bytes
+        let _ = core_proto.put_image(
+            inout conn,
+            core_proto.IMAGE_FORMAT_Z_PIXMAP,
+            drawable,
+            gc,
+            width,
+            u16.trunc(take),
+            dst_x,
+            dst_y + i16.trunc(y),
+            0u8,
+            depth,
+            Slice.sub(pixels, start, end),
+        ) catch |e| {
+            fail ShmError.Conn(e)
+        }
+        y = y + take
+        chunks = chunks + 1usize
+    }
+    chunks
+}
+
+test "surface shm pool lifecycle completion resize and chunked PutImage fallback" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var server = move s_tr
+    defer tr.Transport.close(inout server)
+
+    let sp = setup.encode_mock_setup_success(
+        wt.ByteOrder.LsbFirst,
+        "Mock",
+        0x0100_0000u32,
+        0x0000_FFFFu32,
+        0x50u32,
+        0x21u32,
+        0x42u32,
+        640u16,
+        480u16,
+    )
+    let resp = setup.decode_setup_response(Vec.as_slice(sp), wt.ByteOrder.LsbFirst) catch |_| {
+        assert(false)
+        return
+    }
+    let ok = match resp {
+        .Success(v) => move v,
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    var conn = conn_mod.Connection.from_setup(move c_tr, wt.ByteOrder.LsbFirst, move ok, 0usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer conn_mod.Connection.close(inout conn)
+
+    var pool = ShmPool.create(inout conn, 130u8, 8u16, 8u16, 32u8, 2usize) catch |_| {
+        assert(false)
+        return
+    }
+    let s0 = ShmPool.acquire_slot(inout pool)
+    let s1 = ShmPool.acquire_slot(inout pool)
+    let s2 = ShmPool.acquire_slot(inout pool)
+    assert(match s0 { .Some(i) => i == 0usize, .None => false })
+    assert(match s1 { .Some(i) => i == 1usize, .None => false })
+    assert(match s2 { .Some(_) => false, .None => true })
+
+    ShmPool.fill_u32(inout pool, 0usize, 0xFF11_2233u32) catch |_| { assert(false) }
+    let _ = ShmPool.present_slot(in pool, inout conn, 0x50u32, 0x51u32, 0usize, 0i16, 0i16) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ShmPool.mark_completed(inout pool, ShmPool.shmseg(in pool), 0u32))
+
+    // Resize while slot 1 is still busy replaces shmseg cleanly.
+    let old_seg = ShmPool.shmseg(in pool)
+    ShmPool.resize(inout pool, inout conn, 16u16, 16u16) catch |_| { assert(false) }
+    assert(ShmPool.shmseg(in pool) != old_seg)
+    assert((ShmPool.width(in pool) == 16u16) and (ShmPool.height(in pool) == 16u16))
+    ShmPool.destroy(inout pool, inout conn)
+
+    // Test chunked PutImage fallback.
+    var pix = Vec.[u8].with_capacity(4usize * 4usize * 4usize)
+    for _ in 0usize..64usize {
+        Vec.push(inout pix, 0x7Fu8)
+    }
+    let chunks = put_image_chunked(
+        inout conn,
+        0x50u32,
+        0x51u32,
+        32u8,
+        4u16,
+        4u16,
+        0i16,
+        0i16,
+        Vec.as_slice(pix),
+    ) catch |_| 0usize
+    assert(chunks == 1usize)
+}

@@ -88,7 +88,8 @@ impl ImdctPlan {
     }
 
     // Computes Vorbis I IMDCT: out[i] = sum_{k=0}^{N/2-1} spec[k] * cos(pi/(2N) * (2i + 1 + N/2) * (2k + 1)).
-    // Interleaved complex scratch buf must have length >= 2 * n4, and out must have length >= n.
+    // Split complex scratch buf (buf[0..n4] = real, buf[n4..2*n4] = imag) must have length >= 2 * n4,
+    // and out must have length >= n.
     pub fn inverse(
         in self: ImdctPlan,
         spec: view [f32],
@@ -98,24 +99,28 @@ impl ImdctPlan {
         let n = self.n
         let n2 = self.n2
         let n4 = self.n4
+        let n8 = n4 >> 1usize
         let n34 = n4 * 3usize
         let tc = Vec.as_slice(self.tw_cos)
         let ts = Vec.as_slice(self.tw_sin)
         let brev = Vec.as_slice(self.bit_rev)
 
-        // 1. Pre-twiddle directly into bit-reversed FFT order.
+        // 1. Pre-twiddle directly into split bit-reversed FFT order.
         for k in 0usize..n4 {
-            let re = spec[k * 2usize]
-            let im = spec[n2 - 1usize - (k * 2usize)]
+            let k2 = k << 1usize
+            let re = spec[k2]
+            let im = spec[(n2 - 1usize) - k2]
             let c = tc[k]
             let s = ts[k]
-            let dst = brev[k] * 2usize
-            // (re + j*im) * (c - j*s)
+            let dst = brev[k]
             buf[dst] = (re * c) + (im * s)
-            buf[dst + 1usize] = (im * c) - (re * s)
+            buf[n4 +% dst] = (im * c) - (re * s)
         }
 
-        // 2. In-place radix-2 Cooley-Tukey FFT of size N/4.
+        // 2. In-place radix-2 Cooley-Tukey FFT of size N/4 on split real/imag arrays.
+        let (buf_re_s, buf_im_s) = Slice.split_at_mut(inout buf, n4)
+        var buf_re = move buf_re_s
+        var buf_im = move buf_im_s
         let fc = Vec.as_slice(self.fft_cos)
         let fs = Vec.as_slice(self.fft_sin)
         var tw_base: usize = 0usize
@@ -125,60 +130,90 @@ impl ImdctPlan {
                 break
             }
             let half = length >> 1usize
-            var i: usize = 0usize
-            loop {
-                if i >= n4 {
-                    break
+            if half >= 4usize {
+                var i: usize = 0usize
+                loop {
+                    if i >= n4 {
+                        break
+                    }
+                    var j: usize = 0usize
+                    loop {
+                        if j >= half {
+                            break
+                        }
+                        let wr = f32x4.load(fc, tw_base +% j)
+                        let wi = f32x4.load(fs, tw_base +% j)
+                        let iu = i +% j
+                        let iv = iu +% half
+                        let vr = f32x4.load(buf_re, iv)
+                        let vi = f32x4.load(buf_im, iv)
+                        let tr = (vr * wr) - (vi * wi)
+                        let ti = (vr * wi) + (vi * wr)
+                        let ur = f32x4.load(buf_re, iu)
+                        let ui = f32x4.load(buf_im, iu)
+                        f32x4.store(inout buf_re, iu, ur + tr)
+                        f32x4.store(inout buf_im, iu, ui + ti)
+                        f32x4.store(inout buf_re, iv, ur - tr)
+                        f32x4.store(inout buf_im, iv, ui - ti)
+                        j = j +% 4usize
+                    }
+                    i = i +% length
                 }
-                for k in 0usize..half {
-                    let wr = fc[tw_base + k]
-                    let wi = fs[tw_base + k]
-                    let idx_u = (i + k) * 2usize
-                    let idx_v = (i + k + half) * 2usize
-                    let vr = buf[idx_v]
-                    let vi = buf[idx_v + 1usize]
-                    let tr = (vr * wr) - (vi * wi)
-                    let ti = (vr * wi) + (vi * wr)
-                    let ur = buf[idx_u]
-                    let ui = buf[idx_u + 1usize]
-                    buf[idx_u] = ur + tr
-                    buf[idx_u + 1usize] = ui + ti
-                    buf[idx_v] = ur - tr
-                    buf[idx_v + 1usize] = ui - ti
+            } else {
+                var i: usize = 0usize
+                loop {
+                    if i >= n4 {
+                        break
+                    }
+                    for j in 0usize..half {
+                        let wr = fc[tw_base +% j]
+                        let wi = fs[tw_base +% j]
+                        let iu = i +% j
+                        let iv = iu +% half
+                        let vr = buf_re[iv]
+                        let vi = buf_im[iv]
+                        let tr = (vr * wr) - (vi * wi)
+                        let ti = (vr * wi) + (vi * wr)
+                        let ur = buf_re[iu]
+                        let ui = buf_im[iu]
+                        buf_re[iu] = ur + tr
+                        buf_im[iu] = ui + ti
+                        buf_re[iv] = ur - tr
+                        buf_im[iv] = ui - ti
+                    }
+                    i = i +% length
                 }
-                i = i + length
             }
-            tw_base = tw_base + half
+            tw_base = tw_base +% half
             length = length << 1usize
         }
 
-        // 3. Post-twiddle and symmetric unfold to all N output samples.
-        for k in 0usize..n4 {
-            let c = tc[k]
-            let s = ts[k]
-            let b_idx = k * 2usize
-            let br = buf[b_idx]
-            let bi = buf[b_idx + 1usize]
+        // 3. Post-twiddle and branchless symmetric unfold to all N output samples.
+        for p in 0usize..n8 {
+            let c = tc[p]
+            let s = ts[p]
+            let br = buf_re[p]
+            let bi = buf_im[p]
             let yr = (br * c) + (bi * s)
             let yi = (bi * c) - (br * s)
-            let k2 = k * 2usize
-            if k2 >= n4 {
-                let idx = k2 - n4
-                out[idx] = yr
-                out[n2 - 1usize - idx] = -yr
-            } else {
-                out[n34 + k2] = -yr
-                out[n34 - 1usize - k2] = -yr
-            }
-            if (n4 - 1usize) >= k2 {
-                let idx = n4 - 1usize - k2
-                out[idx] = -yi
-                out[n2 - 1usize - idx] = yi
-            } else {
-                let idx = (n + n4) - 1usize - k2
-                out[idx] = yi
-                out[n2 + (n - 1usize - idx)] = yi
-            }
+            let k2 = p << 1usize
+            out[n34 +% k2] = -yr
+            out[(n34 - 1usize) - k2] = -yr
+            out[(n4 - 1usize) - k2] = -yi
+            out[n4 +% k2] = yi
+        }
+        for p in n8..n4 {
+            let c = tc[p]
+            let s = ts[p]
+            let br = buf_re[p]
+            let bi = buf_im[p]
+            let yr = (br * c) + (bi * s)
+            let yi = (bi * c) - (br * s)
+            let j2 = (p << 1usize) - n4
+            out[j2] = yr
+            out[(n2 - 1usize) - j2] = -yr
+            out[(n - 1usize) - j2] = yi
+            out[n2 +% j2] = yi
         }
     }
 }
@@ -217,4 +252,142 @@ test "vorbis fast O(N log N) imdct matches direct O(N^2) formula" {
         }
     }
     assert(max_err < 1.0e-4)
+}
+
+fn ref_imdct_scalar(in plan: ImdctPlan, spec: view [f32], inout buf: view mut [f32], inout out: view mut [f32]) {
+    let n = plan.n
+    let n2 = plan.n2
+    let n4 = plan.n4
+    let n34 = n4 * 3usize
+    let tc = Vec.as_slice(plan.tw_cos)
+    let ts = Vec.as_slice(plan.tw_sin)
+    let brev = Vec.as_slice(plan.bit_rev)
+
+    for k in 0usize..n4 {
+        let re = spec[k * 2usize]
+        let im = spec[(n2 - 1usize) - (k * 2usize)]
+        let c = tc[k]
+        let s = ts[k]
+        let dst = brev[k] * 2usize
+        buf[dst] = (re * c) + (im * s)
+        buf[dst + 1usize] = (im * c) - (re * s)
+    }
+
+    let fc = Vec.as_slice(plan.fft_cos)
+    let fs = Vec.as_slice(plan.fft_sin)
+    var tw_base: usize = 0usize
+    var length: usize = 2usize
+    loop {
+        if length > n4 {
+            break
+        }
+        let half = length >> 1usize
+        var i: usize = 0usize
+        loop {
+            if i >= n4 {
+                break
+            }
+            for k in 0usize..half {
+                let wr = fc[tw_base + k]
+                let wi = fs[tw_base + k]
+                let idx_u = (i + k) * 2usize
+                let idx_v = (i + k + half) * 2usize
+                let vr = buf[idx_v]
+                let vi = buf[idx_v + 1usize]
+                let tr = (vr * wr) - (vi * wi)
+                let ti = (vr * wi) + (vi * wr)
+                let ur = buf[idx_u]
+                let ui = buf[idx_u + 1usize]
+                buf[idx_u] = ur + tr
+                buf[idx_u + 1usize] = ui + ti
+                buf[idx_v] = ur - tr
+                buf[idx_v + 1usize] = ui - ti
+            }
+            i = i + length
+        }
+        tw_base = tw_base + half
+        length = length << 1usize
+    }
+
+    for k in 0usize..n4 {
+        let c = tc[k]
+        let s = ts[k]
+        let b_idx = k * 2usize
+        let br = buf[b_idx]
+        let bi = buf[b_idx + 1usize]
+        let yr = (br * c) + (bi * s)
+        let yi = (bi * c) - (br * s)
+        let k2 = k * 2usize
+        if k2 >= n4 {
+            let idx = k2 - n4
+            out[idx] = yr
+            out[(n2 - 1usize) - idx] = -yr
+        } else {
+            out[n34 + k2] = -yr
+            out[(n34 - 1usize) - k2] = -yr
+        }
+        if (n4 - 1usize) >= k2 {
+            let idx = (n4 - 1usize) - k2
+            out[idx] = -yi
+            out[(n2 - 1usize) - idx] = yi
+        } else {
+            let idx = ((n + n4) - 1usize) - k2
+            out[idx] = yi
+            out[n2 + ((n - 1usize) - idx)] = yi
+        }
+    }
+}
+
+test "vorbis simd imdct is bit-exact against scalar across sizes zeros and nan" {
+    let sizes: [usize; 4] = [64usize, 128usize, 512usize, 2048usize]
+    for si in 0usize..4usize {
+        let n = sizes[si]
+        let n2 = n >> 1usize
+        let n4 = n >> 2usize
+        let plan = ImdctPlan.new(n)
+
+        for pat in 0usize..4usize {
+            var spec = Vec.[f32].with_capacity(n2)
+            for k in 0usize..n2 {
+                if pat == 0usize {
+                    Vec.push(inout spec, 0.0f32)
+                } else if pat == 1usize {
+                    Vec.push(inout spec, -0.0f32)
+                } else if pat == 2usize {
+                    Vec.push(inout spec, f32.trunc(math.sin(f64.from(k) * 0.61) * 1.5))
+                } else {
+                    if k == 3usize {
+                        Vec.push(inout spec, 0.0f32 / 0.0f32)
+                    } else {
+                        Vec.push(inout spec, f32.from(i32.trunc(k & 7usize) - 4) * 0.25f32)
+                    }
+                }
+            }
+
+            var buf_a = Vec.[f32].new()
+            Vec.resize(inout buf_a, n4 * 2usize, 0.0f32)
+            var out_a = Vec.[f32].new()
+            Vec.resize(inout out_a, n, 0.0f32)
+            var ba_s = Vec.as_mut_slice(inout buf_a)
+            var oa_s = Vec.as_mut_slice(inout out_a)
+            ImdctPlan.inverse(in plan, Vec.as_slice(spec), inout ba_s, inout oa_s)
+
+            var buf_b = Vec.[f32].new()
+            Vec.resize(inout buf_b, n4 * 2usize, 0.0f32)
+            var out_b = Vec.[f32].new()
+            Vec.resize(inout out_b, n, 0.0f32)
+            var bb_s = Vec.as_mut_slice(inout buf_b)
+            var ob_s = Vec.as_mut_slice(inout out_b)
+            ref_imdct_scalar(in plan, Vec.as_slice(spec), inout bb_s, inout ob_s)
+
+            for i in 0usize..n {
+                if pat == 3usize {
+                    // NaN input propagates to NaN on both SIMD and scalar paths.
+                    assert((out_a[i] != out_a[i]) == (out_b[i] != out_b[i]))
+                } else {
+                    assert(bitcast.[u32](out_a[i]) == bitcast.[u32](out_b[i]))
+                }
+            }
+        }
+    }
 }

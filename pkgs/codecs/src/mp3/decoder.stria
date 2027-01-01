@@ -1,0 +1,1163 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// ISO/IEC 11172-3 & 13818-3 (MPEG-1 / MPEG-2 / MPEG-2.5 Layer III) streaming frame decoder
+// and full-stream MP3 decoder with bit reservoir, ID3v2/ID3v1/APEv2 skipping, and LAME gapless trimming.
+
+module mp3/decoder
+
+import core/bits as bits
+import core/error as cerr
+import core/media as media
+import mp3/frame as mf
+import mp3/huffman as huff
+import mp3/synth as synth
+import std/core as sc
+import std/encoding/base64 as b64
+import std/math as math
+
+// Layer III polyphase synthesis + IMDCT filterbank delay in PCM frames per channel.
+// Standard ISO/LAME/FFmpeg decoder delay is 529 samples (528 filterbank + 1 rounding alignment).
+const MP3_DECODER_DELAY: usize = 529usize
+const MAX_RESERVOIR_BYTES: usize = 1024usize
+
+// Streaming MPEG-1 / MPEG-2 / MPEG-2.5 Layer III decoder.
+pub struct Mp3Decoder {
+    limits: cerr.DecodeLimits,
+    huff: huff.HuffmanTables,
+    tables: synth.SynthTables,
+    ch0: synth.ChannelSynthState,
+    ch1: synth.ChannelSynthState,
+    reservoir: Vec[u8],
+    header: mf.Mp3Header,
+    has_header: bool,
+    total_frames_decoded: usize,
+    total_samples_emitted: usize,
+    // Reusable scratch buffers to keep per-frame decoding allocation-free after warm-up.
+    // is_all holds up to 4 granules x channels (2 granules x 2 channels x 576 = 2304 i32s)
+    // so all granules are decoded and validated atomically before synthesis mutates state.
+    main_buf: Vec[u8],
+    is_all: Vec[i32],
+    xr_l: Vec[f32],
+    xr_r: Vec[f32],
+    reord: Vec[f32],
+    sb_l: Vec[f32],
+    sb_r: Vec[f32],
+    sub_in: Vec[f32],
+    pcm_l: Vec[f32],
+    pcm_r: Vec[f32],
+}
+
+impl Mp3Decoder {
+    pub fn new() -> Mp3Decoder needs Alloc {
+        let lim = cerr.DecodeLimits.default_limits()
+        Mp3Decoder.with_limits(in lim)
+    }
+
+    pub fn with_limits(in limits: cerr.DecodeLimits) -> Mp3Decoder needs Alloc {
+        var is_all = Vec.[i32].new()
+        Vec.resize(inout is_all, 4usize * 576usize, 0)
+        var xr_l = Vec.[f32].new()
+        Vec.resize(inout xr_l, 576usize, 0.0f32)
+        var xr_r = Vec.[f32].new()
+        Vec.resize(inout xr_r, 576usize, 0.0f32)
+        var reord = Vec.[f32].new()
+        Vec.resize(inout reord, 576usize, 0.0f32)
+        var sb_l = Vec.[f32].new()
+        Vec.resize(inout sb_l, 576usize, 0.0f32)
+        var sb_r = Vec.[f32].new()
+        Vec.resize(inout sb_r, 576usize, 0.0f32)
+        var sub_in = Vec.[f32].new()
+        Vec.resize(inout sub_in, 32usize, 0.0f32)
+        var pcm_l = Vec.[f32].new()
+        Vec.resize(inout pcm_l, 32usize, 0.0f32)
+        var pcm_r = Vec.[f32].new()
+        Vec.resize(inout pcm_r, 32usize, 0.0f32)
+
+        Mp3Decoder.{
+            limits: limits,
+            huff: huff.HuffmanTables.new(),
+            tables: synth.SynthTables.new(),
+            ch0: synth.ChannelSynthState.new(),
+            ch1: synth.ChannelSynthState.new(),
+            reservoir: Vec.[u8].with_capacity(MAX_RESERVOIR_BYTES),
+            header: mf.Mp3Header.empty(),
+            has_header: false,
+            total_frames_decoded: 0usize,
+            total_samples_emitted: 0usize,
+            main_buf: Vec.[u8].with_capacity(2048usize),
+            is_all: move is_all,
+            xr_l: move xr_l,
+            xr_r: move xr_r,
+            reord: move reord,
+            sb_l: move sb_l,
+            sb_r: move sb_r,
+            sub_in: move sub_in,
+            pcm_l: move pcm_l,
+            pcm_r: move pcm_r,
+        }
+    }
+
+    // Resets synthesis filterbanks, overlap-add buffers, bit reservoir, and stream counters.
+    pub fn reset(inout self: Mp3Decoder) {
+        synth.ChannelSynthState.reset(inout self.ch0)
+        synth.ChannelSynthState.reset(inout self.ch1)
+        Vec.clear(inout self.reservoir)
+        Vec.clear(inout self.main_buf)
+        self.header = mf.Mp3Header.empty()
+        self.has_header = false
+        self.total_frames_decoded = 0usize
+        self.total_samples_emitted = 0usize
+    }
+
+    // Appends current frame's main_data to the rolling bit reservoir, keeping the trailing MAX_RESERVOIR_BYTES.
+    fn update_reservoir(inout self: Mp3Decoder, main_data: view [u8]) needs Alloc {
+        let old_len = Vec.len(self.reservoir)
+        let add_len = Slice.len(main_data)
+        let total = old_len + add_len
+        if total <= MAX_RESERVOIR_BYTES {
+            for i in 0usize..add_len {
+                Vec.push(inout self.reservoir, main_data[i])
+            }
+            return
+        }
+        let drop = total - MAX_RESERVOIR_BYTES
+        if drop >= old_len {
+            Vec.clear(inout self.reservoir)
+            let start = drop - old_len
+            for i in start..add_len {
+                Vec.push(inout self.reservoir, main_data[i])
+            }
+            return
+        }
+        // Shift surviving tail of old reservoir to index 0, then append main_data.
+        let keep_old = old_len - drop
+        var rs = Vec.as_mut_slice(inout self.reservoir)
+        for i in 0usize..keep_old {
+            rs[i] = rs[drop + i]
+        }
+        Vec.truncate(inout self.reservoir, keep_old)
+        for i in 0usize..add_len {
+            Vec.push(inout self.reservoir, main_data[i])
+        }
+    }
+
+    // Decodes a single complete Layer III frame starting at `frame_data[0..hdr.frame_size]`
+    // and appends interleaved normalized f32 PCM samples to `out_pcm`.
+    // Atomic on error: failed frames never mutate filterbank state, reservoir, counters, or `out_pcm`.
+    pub fn decode_frame(
+        inout self: Mp3Decoder,
+        frame_data: view [u8],
+        inout out_pcm: Vec[f32],
+    ) -> mf.Mp3Header needs Alloc fails cerr.CodecError {
+        let hdr = mf.parse_header(frame_data, 0usize)?
+        if Slice.len(frame_data) < hdr.frame_size {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        // Reject mid-stream MPEG version, sample rate, or channel count changes until reset().
+        if self.has_header and !mf.headers_compatible(in self.header, in hdr) {
+            fail cerr.CodecError.InvalidData
+        }
+        let nch = usize.from(hdr.channels)
+        let frame_samples = usize.from(hdr.samples_per_frame) * nch
+        let new_total_samples = u64.from(self.total_samples_emitted) + u64.from(frame_samples)
+        let _ = cerr.DecodeLimits.validate_bytes(in self.limits, new_total_samples * 4u64)?
+
+        let frame_slice = Slice.sub(frame_data, 0usize, hdr.frame_size)
+        let si = mf.parse_side_info(frame_slice, in hdr)?
+        let md_off = mf.Mp3Header.main_data_offset(in hdr)
+        let md_slice = Slice.sub(frame_slice, md_off, hdr.frame_size)
+        let res_len = Vec.len(self.reservoir)
+
+        // Guard against bit reservoir underflow (e.g. starting mid-stream or truncated predecessor):
+        // clear stale overlap-add/FIFO state, refill reservoir, and emit silence for this frame.
+        if si.main_data_begin > res_len {
+            synth.ChannelSynthState.reset(inout self.ch0)
+            synth.ChannelSynthState.reset(inout self.ch1)
+            Mp3Decoder.update_reservoir(inout self, md_slice)
+            for _ in 0usize..frame_samples {
+                Vec.push(inout out_pcm, 0.0f32)
+            }
+            self.header = hdr
+            self.has_header = true
+            self.total_frames_decoded = self.total_frames_decoded + 1usize
+            self.total_samples_emitted = self.total_samples_emitted + frame_samples
+            return hdr
+        }
+
+        // Assemble contiguous main-data slice without mutating self.reservoir yet (atomic rollback on error).
+        var main_buf = sc.replace(inout self.main_buf, Vec.[u8].new())
+        Vec.clear(inout main_buf)
+        let res_start = res_len - si.main_data_begin
+        for i in res_start..res_len {
+            Vec.push(inout main_buf, self.reservoir[i])
+        }
+        let md_len = Slice.len(md_slice)
+        for i in 0usize..md_len {
+            Vec.push(inout main_buf, md_slice[i])
+        }
+
+        // Phase 1 (fallible): decode and validate scale factors & Huffman lines for ALL granules
+        // before mutating reservoir, synthesis filterbanks, or out_pcm.
+        var is_all = sc.replace(inout self.is_all, Vec.[i32].new())
+        var sfs: [mf.ScaleFactors; 4] = [
+            mf.ScaleFactors.empty(),
+            mf.ScaleFactors.empty(),
+            mf.ScaleFactors.empty(),
+            mf.ScaleFactors.empty(),
+        ]
+        var rzeros: [usize; 4] = [0usize, 0usize, 0usize, 0usize]
+        decode_all_granules_huffman(
+            in self.huff,
+            in hdr,
+            in si,
+            Vec.as_slice(main_buf),
+            inout is_all,
+            inout sfs,
+            inout rzeros,
+        ) catch |e| {
+            self.main_buf = move main_buf
+            self.is_all = move is_all
+            fail e
+        }
+
+        // Phase 2 (infallible): commit bit reservoir and synthesize all granules into out_pcm.
+        Mp3Decoder.update_reservoir(inout self, md_slice)
+
+        var ch0 = sc.replace(inout self.ch0, synth.ChannelSynthState.empty())
+        var ch1 = sc.replace(inout self.ch1, synth.ChannelSynthState.empty())
+        var xr_l = sc.replace(inout self.xr_l, Vec.[f32].new())
+        var xr_r = sc.replace(inout self.xr_r, Vec.[f32].new())
+        var reord = sc.replace(inout self.reord, Vec.[f32].new())
+        var sb_l = sc.replace(inout self.sb_l, Vec.[f32].new())
+        var sb_r = sc.replace(inout self.sb_r, Vec.[f32].new())
+        var sub_in = sc.replace(inout self.sub_in, Vec.[f32].new())
+        var pcm_l = sc.replace(inout self.pcm_l, Vec.[f32].new())
+        var pcm_r = sc.replace(inout self.pcm_r, Vec.[f32].new())
+
+        synthesize_frame_granules(
+            in self.tables,
+            in hdr,
+            in si,
+            Vec.as_slice(is_all),
+            in sfs,
+            in rzeros,
+            inout ch0,
+            inout ch1,
+            inout xr_l,
+            inout xr_r,
+            inout reord,
+            inout sb_l,
+            inout sb_r,
+            inout sub_in,
+            inout pcm_l,
+            inout pcm_r,
+            inout out_pcm,
+        )
+
+        // Move reusable state and scratch buffers back into self.
+        self.main_buf = move main_buf
+        self.is_all = move is_all
+        self.ch0 = move ch0
+        self.ch1 = move ch1
+        self.xr_l = move xr_l
+        self.xr_r = move xr_r
+        self.reord = move reord
+        self.sb_l = move sb_l
+        self.sb_r = move sb_r
+        self.sub_in = move sub_in
+        self.pcm_l = move pcm_l
+        self.pcm_r = move pcm_r
+
+        self.header = hdr
+        self.has_header = true
+        self.total_frames_decoded = self.total_frames_decoded + 1usize
+        self.total_samples_emitted = self.total_samples_emitted + frame_samples
+        hdr
+    }
+}
+
+fn copy_mpeg1_scfsi(in si: mf.SideInfo, ch: usize, in prev_sf: mf.ScaleFactors, inout dst_sf: mf.ScaleFactors) {
+    let base = ch * 4usize
+    if si.scfsi[base] != 0u8 {
+        for b in 0usize..6usize {
+            dst_sf.long_sf[b] = prev_sf.long_sf[b]
+        }
+    }
+    if si.scfsi[base + 1usize] != 0u8 {
+        for b in 6usize..11usize {
+            dst_sf.long_sf[b] = prev_sf.long_sf[b]
+        }
+    }
+    if si.scfsi[base + 2usize] != 0u8 {
+        for b in 11usize..16usize {
+            dst_sf.long_sf[b] = prev_sf.long_sf[b]
+        }
+    }
+    if si.scfsi[base + 3usize] != 0u8 {
+        for b in 16usize..21usize {
+            dst_sf.long_sf[b] = prev_sf.long_sf[b]
+        }
+    }
+}
+
+fn decode_all_granules_huffman(
+    in huff_tbl: huff.HuffmanTables,
+    in hdr: mf.Mp3Header,
+    in si: mf.SideInfo,
+    main_data: view [u8],
+    inout is_all: Vec[i32],
+    inout sfs: [mf.ScaleFactors; 4],
+    inout rzeros: [usize; 4],
+) fails cerr.CodecError {
+    var br = huff.Mp3BitReader.new(main_data)
+    let nch = usize.from(hdr.channels)
+    let ngr = mf.Mp3Header.granules(in hdr)
+
+    for gr in 0usize..ngr {
+        for ch in 0usize..nch {
+            let slot = (gr * 2usize) + ch
+            let gi = si.granules[slot]
+            let prev_sf = if gr == 1usize { sfs[ch] } else { mf.ScaleFactors.empty() }
+            let start_bit = huff.Mp3BitReader.bit_pos(in br)
+            let end_bit = start_bit + usize.from(gi.part2_3_length)
+            var is_slice = Slice.sub(Vec.as_mut_slice(inout is_all), slot * 576usize, (slot + 1usize) * 576usize)
+
+            if gi.part2_3_length == 0u32 {
+                var sf = mf.ScaleFactors.empty()
+                let is_short = gi.window_switching and (gi.block_type == 2u8)
+                if mf.Mp3Header.is_mpeg1(in hdr) and (gr == 1usize) and !is_short {
+                    copy_mpeg1_scfsi(in si, ch, in prev_sf, inout sf)
+                }
+                sfs[slot] = sf
+                rzeros[slot] = 0usize
+                for i in 0usize..576usize {
+                    is_slice[i] = 0
+                }
+            } else {
+                sfs[slot] = mf.read_scale_factors(in hdr, in si, gr, ch, in prev_sf, inout br)
+                let (r1, r2) = mf.GranuleInfo.region_bounds(in gi, hdr.sr_table_idx)
+                if huff.Mp3BitReader.bit_pos(in br) > end_bit {
+                    for i in 0usize..576usize {
+                        is_slice[i] = 0
+                    }
+                    rzeros[slot] = 0usize
+                    huff.Mp3BitReader.seek_bit(inout br, end_bit)
+                } else {
+                    rzeros[slot] = huff.HuffmanTables.decode_granule(
+                        in huff_tbl,
+                        inout br,
+                        end_bit,
+                        gi.big_values,
+                        r1,
+                        r2,
+                        gi.table_select[0],
+                        gi.table_select[1],
+                        gi.table_select[2],
+                        gi.count1_table,
+                        inout is_slice,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+fn synthesize_frame_granules(
+    in tables: synth.SynthTables,
+    in hdr: mf.Mp3Header,
+    in si: mf.SideInfo,
+    is_all: view [i32],
+    in sfs: [mf.ScaleFactors; 4],
+    in rzeros: [usize; 4],
+    inout ch0: synth.ChannelSynthState,
+    inout ch1: synth.ChannelSynthState,
+    inout xr_l: Vec[f32],
+    inout xr_r: Vec[f32],
+    inout reord: Vec[f32],
+    inout sb_l: Vec[f32],
+    inout sb_r: Vec[f32],
+    inout sub_in: Vec[f32],
+    inout pcm_l: Vec[f32],
+    inout pcm_r: Vec[f32],
+    inout out_pcm: Vec[f32],
+) needs Alloc {
+    let nch = usize.from(hdr.channels)
+    let ngr = mf.Mp3Header.granules(in hdr)
+
+    for gr in 0usize..ngr {
+        let slot0 = gr * 2usize
+        let gi0 = si.granules[slot0]
+        let is0 = Slice.sub(is_all, slot0 * 576usize, (slot0 + 1usize) * 576usize)
+        var xr_l_m = Vec.as_mut_slice(inout xr_l)
+        synth.requantize_granule(in tables, in hdr, in gi0, in sfs[slot0], is0, rzeros[slot0], inout xr_l_m)
+
+        if nch == 2usize {
+            let slot1 = slot0 + 1usize
+            let gi1 = si.granules[slot1]
+            let is1 = Slice.sub(is_all, slot1 * 576usize, (slot1 + 1usize) * 576usize)
+            var xr_r_m = Vec.as_mut_slice(inout xr_r)
+            synth.requantize_granule(in tables, in hdr, in gi1, in sfs[slot1], is1, rzeros[slot1], inout xr_r_m)
+
+            // Joint Stereo MS and Intensity Stereo processing.
+            var xrl_s = Vec.as_mut_slice(inout xr_l)
+            var xrr_s = Vec.as_mut_slice(inout xr_r)
+            synth.process_stereo(in tables, in hdr, in gi0, in gi1, in sfs[slot1], inout xrl_s, inout xrr_s)
+
+            // Reorder short blocks, antialias, and run SIMD hybrid IMDCT for both channels.
+            var scr = Vec.as_mut_slice(inout reord)
+            var xrl2 = Vec.as_mut_slice(inout xr_l)
+            synth.reorder_short_blocks(in hdr, in gi0, inout xrl2, inout scr)
+            synth.antialias(in hdr, in gi0, inout xrl2)
+            var sbl_m = Vec.as_mut_slice(inout sb_l)
+            synth.hybrid_imdct_channel(in tables, in hdr, in gi0, Vec.as_slice(xr_l), inout ch0, inout sbl_m)
+
+            var scr2 = Vec.as_mut_slice(inout reord)
+            var xrr2 = Vec.as_mut_slice(inout xr_r)
+            synth.reorder_short_blocks(in hdr, in gi1, inout xrr2, inout scr2)
+            synth.antialias(in hdr, in gi1, inout xrr2)
+            var sbr_m = Vec.as_mut_slice(inout sb_r)
+            synth.hybrid_imdct_channel(in tables, in hdr, in gi1, Vec.as_slice(xr_r), inout ch1, inout sbr_m)
+
+            // 18 steps x 32-band SIMD polyphase synthesis -> 576 interleaved stereo PCM frames.
+            for t in 0usize..18usize {
+                var sub_m = Vec.as_mut_slice(inout sub_in)
+                let sbl_v = Vec.as_slice(sb_l)
+                for sb in 0usize..32usize {
+                    sub_m[sb] = sbl_v[(sb * 18usize) + t]
+                }
+                var pl_m = Vec.as_mut_slice(inout pcm_l)
+                synth.polyphase_synth_step_simd(in tables, Vec.as_slice(sub_in), inout ch0, inout pl_m)
+
+                var sub_m2 = Vec.as_mut_slice(inout sub_in)
+                let sbr_v = Vec.as_slice(sb_r)
+                for sb in 0usize..32usize {
+                    sub_m2[sb] = sbr_v[(sb * 18usize) + t]
+                }
+                var pr_m = Vec.as_mut_slice(inout pcm_r)
+                synth.polyphase_synth_step_simd(in tables, Vec.as_slice(sub_in), inout ch1, inout pr_m)
+
+                let pl_v = Vec.as_slice(pcm_l)
+                let pr_v = Vec.as_slice(pcm_r)
+                for s in 0usize..32usize {
+                    Vec.push(inout out_pcm, pl_v[s])
+                    Vec.push(inout out_pcm, pr_v[s])
+                }
+            }
+        } else {
+            // Mono path.
+            var scr = Vec.as_mut_slice(inout reord)
+            var xrl2 = Vec.as_mut_slice(inout xr_l)
+            synth.reorder_short_blocks(in hdr, in gi0, inout xrl2, inout scr)
+            synth.antialias(in hdr, in gi0, inout xrl2)
+            var sbl_m = Vec.as_mut_slice(inout sb_l)
+            synth.hybrid_imdct_channel(in tables, in hdr, in gi0, Vec.as_slice(xr_l), inout ch0, inout sbl_m)
+
+            for t in 0usize..18usize {
+                var sub_m = Vec.as_mut_slice(inout sub_in)
+                let sbl_v = Vec.as_slice(sb_l)
+                for sb in 0usize..32usize {
+                    sub_m[sb] = sbl_v[(sb * 18usize) + t]
+                }
+                var pl_m = Vec.as_mut_slice(inout pcm_l)
+                synth.polyphase_synth_step_simd(in tables, Vec.as_slice(sub_in), inout ch0, inout pl_m)
+
+                let pl_v = Vec.as_slice(pcm_l)
+                for s in 0usize..32usize {
+                    Vec.push(inout out_pcm, pl_v[s])
+                }
+            }
+        }
+    }
+}
+
+// Decodes a complete MP3 stream into interleaved f32 PCM using default safety limits.
+pub fn decode_mp3(data: view [u8]) -> media.AudioPcmF32 needs Alloc fails cerr.CodecError {
+    let lim = cerr.DecodeLimits.default_limits()
+    decode_mp3_with_limits(data, in lim)?
+}
+
+// Decodes a complete MP3 stream into interleaved f32 PCM with caller-supplied safety limits.
+pub fn decode_mp3_with_limits(
+    data: view [u8],
+    in limits: cerr.DecodeLimits,
+) -> media.AudioPcmF32 needs Alloc fails cerr.CodecError {
+    if Slice.len(data) < 4usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let start = mf.skip_id3v2(data)?
+    let end = mf.trim_trailing_tags(data, start)
+    if start >= end {
+        fail cerr.CodecError.UnexpectedEof
+    }
+
+    let empty_hdr = mf.Mp3Header.empty()
+    let first = mf.find_next_frame(data, start, end, false, in empty_hdr)
+    var pos: usize = 0usize
+    var first_hdr = mf.Mp3Header.empty()
+    match first {
+        .Some(pair) => {
+            pos = pair.0
+            first_hdr = pair.1
+        },
+        .None => {
+            fail cerr.CodecError.InvalidSignature
+        },
+    }
+
+    // Check first frame for Xing / Info / VBRI metadata header.
+    let first_frame = Slice.sub(data, pos, pos + first_hdr.frame_size)
+    let vbr = mf.parse_vbr_header(first_frame, in first_hdr)
+    if vbr.is_vbr_header {
+        pos = pos + first_hdr.frame_size
+    }
+
+    var dec = Mp3Decoder.with_limits(in limits)
+    var samples = Vec.[f32].new()
+    var sample_rate = first_hdr.sample_rate
+    var channels = first_hdr.channels
+    var decoded_audio_frames: usize = 0usize
+
+    loop {
+        if pos >= end {
+            break
+        }
+        let next = mf.find_next_frame(data, pos, end, true, in first_hdr)
+        match next {
+            .None => {
+                break
+            },
+            .Some(pair) => {
+                let fpos = pair.0
+                let fhdr = pair.1
+                if (fpos + fhdr.frame_size) > end {
+                    break
+                }
+                let fslice = Slice.sub(data, fpos, fpos + fhdr.frame_size)
+                let decoded_hdr = Mp3Decoder.decode_frame(inout dec, fslice, inout samples)?
+                sample_rate = decoded_hdr.sample_rate
+                channels = decoded_hdr.channels
+                decoded_audio_frames = decoded_audio_frames + 1usize
+                pos = fpos + fhdr.frame_size
+            },
+        }
+    }
+
+    if decoded_audio_frames == 0usize {
+        fail cerr.CodecError.InvalidData
+    }
+
+    // Apply LAME gapless encoder delay and trailing padding trimming when present.
+    if vbr.has_lame_delay {
+        let nch = usize.from(channels)
+        let total_pcm_frames = Vec.len(samples) / nch
+        let trim_start = usize.from(vbr.encoder_delay) + MP3_DECODER_DELAY
+        let trim_end: usize = if usize.from(vbr.encoder_padding) > MP3_DECODER_DELAY {
+            usize.from(vbr.encoder_padding) - MP3_DECODER_DELAY
+        } else {
+            0usize
+        }
+        if (trim_start + trim_end) < total_pcm_frames {
+            let keep_frames = total_pcm_frames - trim_start - trim_end
+            let start_sample = trim_start * nch
+            let keep_samples = keep_frames * nch
+            if start_sample > 0usize {
+                var ss = Vec.as_mut_slice(inout samples)
+                for i in 0usize..keep_samples {
+                    ss[i] = ss[start_sample + i]
+                }
+            }
+            Vec.truncate(inout samples, keep_samples)
+        }
+    }
+
+    media.AudioPcmF32.with_samples(sample_rate, channels, move samples)
+}
+
+fn push_b64_part(inout dst: String, part: Str) needs Alloc {
+    String.push_str(inout dst, part)
+}
+
+fn compute_rms(samples: view [f32]) -> f64 {
+    let n = Slice.len(samples)
+    if n == 0usize {
+        return 0.0
+    }
+    var acc: f64 = 0.0
+    for i in 0usize..n {
+        let v = f64.from(samples[i])
+        acc = acc + (v * v)
+    }
+    math.sqrt(acc / f64.from(n))
+}
+
+// Synthetic MPEG-1 44.1 kHz stereo VBR stream with ID3v2.4 tag, Xing/LAME delay+padding, and short-block transients.
+fn golden_m1_vbr_transient_id3_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(4968usize)
+    push_b64_part(inout s, "SUQzBAAAAAAAM1RJVDIAAAAGAAADVG9uZQBUU1NFAAAADwAAA0xhdmY2My4xNi4xMDAAAAAAAAAAAAAAAP/7UEQAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFhpbmcAAAAPAAAABAAADkUAV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXioqKioqK")
+    push_b64_part(inout s, "ioqKioqKioqKioqKioqKioqKitTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NT/////////////////////////////////AAAA")
+    push_b64_part(inout s, "AExhdmM2My4yNAAAAAAAAAAAAAAAACQC1AAAAAAAAA5F+r0j7AAAAAAAAAAAAAAAAAAAAAD/++BEAAAC9A3Z1RjACGxAG72g")
+    push_b64_part(inout s, "gAFQcKtX+c2CAwKrKn87UEAAKgA79rdwGAyabAgAACGve//xe8wEAAAACDwfB8/EAIBjE4P8EHXcv0hjgm/E4IagGfyYIcBn")
+    push_b64_part(inout s, "9IY5cHwfB8HwQBAEAQBMHwfB8HwQBAEAQAYPg+D4fBAEAQUAwfD+6oAlJQiS227jPDw98cPDw9I7AAM+OHh/gAAAAAeHh4ek")
+    push_b64_part(inout s, "AAAAAA8PDw8MAAAAAA8PDw9IAAAAAB4eHh4YAAAAAB4eHh4YAAAAIDw8PD0gAAAAAHh4eHhgAAAAAHh4eHpAAAABAeHh4ekA")
+    push_b64_part(inout s, "AAAcnAAAAV9AAAAGIXCAYCAgAABoKAKkSMMZ5CcMChwyAA+nWBA+IlBKEu+YQFIOPzdzDoEiaCIxVaLYmluLwlhTNAB2lLGH")
+    push_b64_part(inout s, "6ChyEhH+KBPq5Lky6VUdLz/+JP87UpjNXmWXf//+Ga0ajVWl////////jNamlVWlpf4NBUFREe/yoKiIKgqIiNgAESQZgACm")
+    push_b64_part(inout s, "JxJoOxWAQHBCwMoFggPE7zBAOjDIfAIDpgHKxq+GpgeNRElxhIDZg4DJiuDAsBI8M5ZMV4MjF5YKAsVEG6wXxAx4GFAmAgNG")
+    push_b64_part(inout s, "nkviywMCBgDAoEHJJ0gIGHykOUS5AQMViEDFoDD6A2fLxiWGLxiamRkbG6FNRmmXTBi8tbKU5URMicJA+ZuXTjJHf5cIgZug")
+    push_b64_part(inout s, "s3dE40xSmX/dk091MjMUnMkUTFJL///zJaJikkZIomKSRkCv//CQNJUARFUAAKW7fhhKaqcrYqA0NsyQFgqGrMnKZNAVFDdM")
+    push_b64_part(inout s, "5E3hT6f1eItyBpHOVvuRSII4gsyjgDyKdJHkPLI4E5jKTOQiWR4TTkUmc4gsjTyTkWkk8hZAjknMIpNye0j1Oey1nuzTP/QE")
+    push_b64_part(inout s, "YAABKTvXkmFG0eUrYwyJFY8dwCMup+pK1llt6JP9jqmps5TGbMSdmKvEDUABm1BrTXqOVQ9PXZTS4VqbmVoqC5CgpsFxNhNg")
+    push_b64_part(inout s, "uJsJ4NibCbCsTYTQVibC4NxNg8G4mxXDcTYvjenArAVGOBWBuR0VwTkcCsCsjovRWR0XxWT41AAzYAd/+iIMNxUC4RhYAwYE")
+    push_b64_part(inout s, "hh+NJvh35u2LJhADgFB8wJAEzED0wxAsxLAAweEMwsAAxHEgGiKYxA+YGBSDg4MNxAMAxPMmh7OdTLEm0MXRMMKnNSOMAdHj")
+    push_b64_part(inout s, "hixhjVpyEZi3BRXNItCpE6S8xsYe7GyfmMNG5PGAYj1A5l0ziw67YwkkHhTaxjMmTgKwq8A1k49jTPPKMQ0A9Y2KzMGOdgKu")
+    push_b64_part(inout s, "A8I0IwEoeMhBKdgJr2GqWc8BVfOQEz5AVGcDY4ob4BjQl+zMLHBAc0CDRYQyRh0MMVBBI0AYoiDYONC4yJZhCp6IaohK1l3V")
+    push_b64_part(inout s, "oIbJ6qcISm4I/KGrhROZWj7/+8BE8IADKw7Xf2sACoEDCu3s5AFrAY07rusy6YWbqn2wjuSsEx9IZrbivFCmsxhxnpgZ2Yw7")
+    push_b64_part(inout s, "0EwK7Ubd2OwK7Uvd2SQM+sYjNBLojYjVDLYlYjU3LZVbjMxPSq3GakulN6NV7VXlbOzW7V3Zrdq4WqvKuFrfK2dm4iDZQQol")
+    push_b64_part(inout s, "ymK5LCBNCmAKkvwD6JVtIVvdhYd/ExzgiMxgFZ1KXCf2XRWXUVinmKuWOVnueFKjcbmXKFya/hpGSaaQyOmmwDI2mkMjK02A")
+    push_b64_part(inout s, "yPaQwGR02Ay7GEC0eVlHFoFhYTGA8oWMmuYfpjAAQDgAA/gAABdymLhI2mARQam/hqETFvUUmUv8ylgs9idVLuwJxQMh54RW")
+    push_b64_part(inout s, "jzHKe3ev7dgOJg2afm3QAAAiQACeMAAxXxOjF4EzMJkIgwfgkzANAaAQAJgFgUmC0KIau9ORlVg+GDqAgYIwEZgWgaGAcB6Q")
+    push_b64_part(inout s, "gfGJWUyZBhEhlajpmfWCmaMA1pojmNGeIiaYFYMxgAA7mAgD4YJIPJg9A+GFEB0YdIAxiYBRmN6K4chjMBi3EwmAMLgYQ4dp")
+    push_b64_part(inout s, "hVBQGFABsHVI0gLTOJKMkFcxCWhAUzBRCMSjc1aczawaNoiQ1wZTSaKMvJ0xCnjA6RMgIAykUDlJrOaAE5KeDfTBNeuwzU/Q")
+    push_b64_part(inout s, "a9DJ7nM6qk2AZjaoRNqC887Y6FE2N4w2EwFwy0Y4K05woPTHOMnBYGqgmPjFiODUpljBow41QBU40Q8y5owyEQoiA4YcqZIM")
+    push_b64_part(inout s, "GNxpyZsAZIaYcoKAyACX0QDoUIxoGl8i7qE5GZMtLxK9OBOJHFIpL1NFVBStUisajCfSdKplKlHV4LnYIxdfq1lirlX0wtlD")
+    push_b64_part(inout s, "E2aNSZKy5hzIWjNzaw09zG+aazlpTdW6OG7jzua8zXnBdJ8XQf9+Hve2HYaiMej8ojcgk8WjMNR2SSuMS+QSGXRmVTMxK5ZP")
+    push_b64_part(inout s, "z0tl0pmqGYp5ZRT2OVW5dAxzAAHQAH+ZAAMOkP/74ET8ADHOD9H7jNsZs+1pX3uatX91tSe17wAhDooo+rmwBRIxABGDA+AB")
+    push_b64_part(inout s, "MGMIkwiRvTlXyuOA5B4yBBJjEADAMBEMYw6gjjAUAaMrRHYw0jtzLjKsMRoBAxJw4zC8FCCggBhVBmmKSByYhgDZl5pdm8uO")
+    push_b64_part(inout s, "WYpxhhj5A7mJ2DqYYYWJgqBnGCsDiYMYHxhXAOGEKDKYIAPgABrMEkCQSDPMqAc4xrSZzAEJKMWoZEyCwQDIEEgMXMb8wYBs")
+    push_b64_part(inout s, "DEbFaMXoHsxmwpzFEFIMIcXMwfxMDEcCPMU0FkxHBBDByEwMCAMswnQcjDOAGML0IUwcguCALMwbwdDCmAAMKYFwwcwlzAIC")
+    push_b64_part(inout s, "cMEoHEwRQAjBMAWMDcD0wCARjAMAtMDwA0wQQBTAyAsMBEDsCgZGBMAmGA3mBgA8YCoGIiARMAMAImAdAQD5gBAGDoBoJACG")
+    push_b64_part(inout s, "gEQMAuYAIA4iAKCwAYcAUJAIGAGACFgBhQAMv0PAHgYAQKgCkIAReEoAHBwAgNABQ6IBkSQ4AMs4OgAo3I0oHlyEOCWqVyQC")
+    push_b64_part(inout s, "ANCYnaoMnAgohmn4oCq5HBE9NxcqkU+0hE91glqqTSIUrWBXUuBOtORRtdy4U61M1sMBX8rAqdYBkLNlnrEWmzJlrF1iK3tG")
+    push_b64_part(inout s, "cp8nHaw2N2nlddrD0Pq/TyOW6Dwv08jXHDep/XzcRw3of17XXch432gV53Ifd9X6nJfKJmmk0P0+phBAANgB+wYBEAhfUtWA")
+    push_b64_part(inout s, "QG1JAwg5phQTAoYFwF+dlcD6xq0lPe/fc6SngiGDEjoxbNEg8HAc1L7eNvP/xpd/0w1VSdMAAADzMAAgDjITCYSgoAAClFQP")
+    push_b64_part(inout s, "MBAxMX4vMUCnMzjlKA92EU6CgQMzCXMAgLBwqXgcKk6YTAmnzdFBUtkawEhUeNLXkr/4dyBx1Yc1VCBACnZe3/rPAQm4zTDD")
+    push_b64_part(inout s, "QBG4BASlf//+0NTBkigjqGJkxEPmFDbBgAG////5sEj8Dyt/yYJBgODgkdBC/q+P////n3HtWJ+UTig0BKBNbVue5gP/////")
+    push_b64_part(inout s, "+GH2N9/PuUzZmZbQUuFN/z6dEGw6dJCX//ipZSlzKgQXR7amoZpB4fDYfj8bKUGIkoFCQsuNdApgDBQOOTCIxOkwsaSpMhFl")
+    push_b64_part(inout s, "NTW0sz8TJgUGgHcToyTZi2Wg0J9szaKkds4iufaUsY24P/8HgAVvNE8NUCbdwp92f//+HLGcsrz6PLNEqVq////uu1tr9Guu")
+    push_b64_part(inout s, "VKHNZbswZ0ljf////LLUMTjuTmbd1zQOuW+ymBP/////3UicXht/7bj00sVtYKvprL4MSgJdzp///////9HDE47kszfibl8r")
+    push_b64_part(inout s, "jbAoWwG00l8mktNbs7Mc//////////vw/lYvyixGLHyy7b3Tu9NOVK32kT600RkMRfmDIZpP/9P/88eImRFV4P/7sETdgAYD")
+    push_b64_part(inout s, "P9l+d2Eg9ezK/83oAAaILT38wwAo5Iao+54wBEEVYAACsAMAYRhmCKIJgAiyHQAQBhGPvyzAxLfhHQhsUV//iLim//QV0I6F")
+    push_b64_part(inout s, "/hXAqaplZlUwG3UFMToly7IKlUULcQpUn8TpCp3uoSuEhgICbUBO8FVgr+DSj0seER75UNiU78se4i/xKkxBTUU0LjCqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+// Synthetic MPEG-1 44.1 kHz joint-stereo MS stream with CRC-16 enabled and Info/LAME delay+padding.
+fn golden_m1_jstereo_crc_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(2940usize)
+    push_b64_part(inout s, "//qAZCAZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAFAAAIkQAzMzMzMzMzMzMzMzMzMzMzMzMz")
+    push_b64_part(inout s, "ZmZmZmZmZmZmZmZmZmZmZmZmZmaZmZmZmZmZmZmZmZmZmZmZmZmZmczMzMzMzMzMzMzMzMzMzMzMzMzM////////////////")
+    push_b64_part(inout s, "//////////8AAAA4TEFNRTQuMCAAAZwAAAAALlcAABRwJAZ4TgAAcAAACJGoCkWdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAD/+oBE2xkAAAJDDVadMSAAQoHa0qSYAAosfVIZugABU4yplzhwAAr9t/xDBuDcR1ZwIAEBEEcSyefv3uvXigUAgCAI")
+    push_b64_part(inout s, "BgkYBMuD5/EAY1g+fygYlPf0e/o9/QUwQB8/Lg4CGGAfP1gQMaAfflHd/QAA0AmCYJhtsoCAIBgn1RAgxcjFYAAAQQIECCEJ")
+    push_b64_part(inout s, "2D4Pg+DgIAgCAIA+D4Pg+DgIAgCAYB8/o//v/4Pg+D4EBAEHX9AhBDFzZugJQ3eMAGTrW0KBRy7EFwQ+oUEIitZCSuiH4Fau")
+    push_b64_part(inout s, "AvGAOygY0iCmUAnWAwFC0EcoXMSeZYyxMkVIr/mReLxiXf/LqQNCX8JA0JTv6gaAGkkkgCoKMRk5bBgMzsSMGCs3iqyAaG10")
+    push_b64_part(inout s, "gYBDR0oTCEUmMVOheZCWzjGZU20EBoRI+Nzwe/kEGz/6jVkHvjwULftCRZv9Vqv/CRZoS/+WaEiwlCQNKouBAATAGAnBQNJg")
+    push_b64_part(inout s, "fg0GF6Pgah4rJv/6gkT4twqIgowPSwd7wAhVgXk672ABCXgzKU9vxuFBheNFv+xg+wQWYrAtZhxhVGEqJAIgeDAxAGTOBAAZ")
+    push_b64_part(inout s, "gDAtmAsCKYIQBJgVBJmHMGaaoxORh2hdBATzkgQANbjXoZmJ4AADABAwA37MAYAswFAPzBSADMF8JoxDSrjbtHpOsAtMx4B/")
+    push_b64_part(inout s, "TE7DyMOMYwwggSTDiGTNx42o0Kx9DDhB8FgkjAgApOakPS2qPtf//+7//s///////+sArRAE2i4QUAHBoChgAAZmAqDsYKgw")
+    push_b64_part(inout s, "pkw+6mmAPmZ2yAZFOLoDHDIFJKBzLTC3iYmX9SGNsMuseAagWevGmb06v9f///+vX//9//+sQjFyAxI1MVVjJpkwFUE0MDkD")
+    push_b64_part(inout s, "ozFlY50ywoSlMClBDjAcADkwU0HCIABkwXYJ6Mr5TTjFPgeQ/uhNuUjPzcx0dMSCgMDoOWv//1////////fVAAALbAAARqgh")
+    push_b64_part(inout s, "ABMAABIwFQMTA4BwMJUWU//6gkQQywyL8nkMylPb8bhNQXigb/wYCrA/KhXvACFehiJCv6AANc3hNqEdk8ScNaYji/UxxJAR")
+    push_b64_part(inout s, "wle1wwZ5isifpE02rDMhoBWBp20Zbu6vYT//////////qpr3FQaMbSTTIQ43pMEEBwjCOxQEy6K9PNazGkTCxgnAwUwHOMH3")
+    push_b64_part(inout s, "D4TAUgD4wVYSZMgfjBTD2A301HJjEiDBAyDhgGFIMGokEpB///////1kQCABADMA8CkwIwEDBwCqMRwng1jDjDkvI/MVUK8w")
+    push_b64_part(inout s, "KwnTCtFbAoSpgogNgIBNFwEguDAGRgrAhGDuFWYV4AJq5k2mFcBcYF4HpgOgFgoBNSiE0EUp+mBEAABgLYDiYFSCLmB8gVxh")
+    push_b64_part(inout s, "KgacYqEWbGxdH7x0Z5R6YwqGPmDXhtZhuou6YT4DDGG+DahsZBp8Z9WKRmDBgcJgRoDAYF4AwG41GYJmPEmbPyvpr////pWW")
+    push_b64_part(inout s, "Fl3SGDOLgAWO5FCwEGmICg5zxmFwuv/6gkRC6AuAAoIlVYZugABRh2qgzZwACs1BXrk1AAlYKCuDMNABWRNNlkGMUAIVgozA")
+    push_b64_part(inout s, "wRwFHQC04QGJzLWSBEDP/Nyug3/s6CC//0zcgA/8yFnf5Qm+j/4RNsd//6XmIoAQFuQwbv2ABo8MWJAw1JGQlnVGoyDmlkje")
+    push_b64_part(inout s, "GhIrbmSrjBPAoL/xoJA7/iWE44Q/8sfMN//Jk0MIH//7uznoZ//+QJgSa/+EQOQM//+kLGGvoA0mkkkGRAFcpLAHEAKQxRw3")
+    push_b64_part(inout s, "8QBbhRAXeBKIELP4XwXQrjTp4iRkK5MLP/jIoOkoqkH/5OPiEgYfEP/+VLExEeSGkRH//+5Kcc7EKHnG///+UyBRJUBKqWmP")
+    push_b64_part(inout s, "GXf8TUWulNX/MEyaF6t/gTEQJJ8SctGBRX47h3FMo9XjhJg9y8SP/lSBSLpiaf/m5eOmCJeO//6zxsZJmiJkZ///uamSnYxU")
+    push_b64_part(inout s, "mkj///5zIFElQEqqTEFNRTQuMKqqqqqqqqqqqv/6gGSWWAgP8AAAaQcAAAgAAA0g4AABAAABpAAAACAAADSAAAAEqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+// Synthetic MPEG-1 48 kHz mono chirp stream with ID3v2.4 and Info/LAME delay+padding.
+fn golden_m1_mono_48k_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(2316usize)
+    push_b64_part(inout s, "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYzLjE2LjEwMAAAAAAAAAAAAAAA//tkxAAAAAAAAAAAAAAAAAAAAAAASW5mbwAA")
+    push_b64_part(inout s, "AA8AAAAGAAAGkABJSUlJSUlJSUlJSUlJSUlJbW1tbW1tbW1tbW1tbW1tbW2SkpKSkpKSkpKSkpKSkpKStra2tra2tra2tra2")
+    push_b64_part(inout s, "tra2trbb29vb29vb29vb29vb29vb2/////////////////////8AAAAATGF2YzYzLjI0AAAAAAAAAAAAAAAAJAYAAAAAAAAA")
+    push_b64_part(inout s, "BpDi262SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//tk")
+    push_b64_part(inout s, "xAAAB/ghVPTxgCIMH+dnPSAAACXfbJcEjEPLmxDcAuAEAGAfirhsavZ378HwQBAEAQwfD+CAIawfP5QMSnv6Pf0e/o9/8MA+")
+    push_b64_part(inout s, "frAgY0A/yju/oAASQAAQQQQgQMFEPIxzUGDBGBtMdNBcsBCmJArWZagUZgIgYGSEBnETGhC5jhglgbGBeBkyTx4AWwAJoHkq")
+    push_b64_part(inout s, "4ABh+wYq/DAQs0Sj+GIRjhQQhYcn/xcorUhw5wyxM//kVICUiLEWMS7//kyZF4vGJdLqX//l4vGJdLqReCp3/lREeDRZMAvB")
+    push_b64_part(inout s, "BjBywYIwAcEFMJmGgTMzFMM2gL2Y//tkxAwDyJQlEh3wgADdhCKBv/BIMfhK3jIPw04CAEwQAQGCtBGZg2wE6Bg50wC4AZTh")
+    push_b64_part(inout s, "pZVfJfd///////////9pjhKZCcGcMpw+sYPUHFmQw+55i7YSOYDABcGKSWYpBpj4AGRSSeRCSeEjsA5+////////////7DO5")
+    push_b64_part(inout s, "2NKJE263DxmxMPfF1DcwOkYx8kUaMJgBWzYYoMGGs0CkjWSfOMHcFCJgsWsj2ej///////////6DJACDTMwzhZnj8nWTIuid")
+    push_b64_part(inout s, "Q/v+woPiQJFjIpw80/iuA3wlo2Tj81i/YzQUow3C0AAInOyhy43OW3Htf2f7//tkxDuDx1AjFA5/gkEpBWFB3/RIP/////9P")
+    push_b64_part(inout s, "+n/T/p+z/6EzIcTOaWNOO84L0DCMBZsxg3hFNHQGkTC9QaQ2QUTEpqNOLE3DSjBZEAQtU2d2XEhZhIXgkrA1MmKpgYF+GfmP")
+    push_b64_part(inout s, "vfQpqD43WYI+DJGLzprYacoTnv34vIjQyzaKzwxtv//2////////////6AAtqtJgQAGwYHYAlGBRgepg04fSY1OOVmGe25pp")
+    push_b64_part(inout s, "RpXwYo0CFGBKgGpgC4COYDECeGC3ASJgkgB4YDEApGAVABCzEe2TgIoAIOBuaAYG5oiE4AAJu7mgGBuBAQcCDly5/hjr//tk")
+    push_b64_part(inout s, "xGaDxhQjFg5/gmjphGKBz+xI//69f/d/X/rAAA4CQiEYkDYjDYkBQMWiUwXezB4mMAh3HRhwbGMQyZSOKArfmT0eZfDqAJCV")
+    push_b64_part(inout s, "/gBgFQK6Lj+C0AH4KsQk/kO/46wkAuBBk6of+cA9ZO0LLgSlTK45mH//oYyIer3NWPWGFGYq///oYyIer3NQKyr21oVa///+")
+    push_b64_part(inout s, "Izv47x5EfwbWhVrBt///+/jsjyI/fx3jy0KtYNrQgV+Aw+CADD4IAFgVEooFQV/Lvcn//Yuxdi1MQU1FNC4wVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVV//tkxJ6ADUhhFtXxgAK2Iql3OPAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//tkxIADwAABpBwAACAAADSAAAAEVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    push_b64_part(inout s, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+// Synthetic MPEG-2 22.05 kHz joint-stereo stream (1 granule/frame).
+fn golden_m2_22k_jstereo_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(1992usize)
+    push_b64_part(inout s, "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYzLjE2LjEwMAAAAAAAAAAAAAAA//NwZAAAAAAAAAAAAAAAAAAAAAAASW5mbwAA")
+    push_b64_part(inout s, "AA8AAAAIAAAFnAA8PDw8PDw8PDw8PDxYWFhYWFhYWFhYWFh0dHR0dHR0dHR0dHR0kJCQkJCQkJCQkJCQrKysrKysrKysrKys")
+    push_b64_part(inout s, "rMjIyMjIyMjIyMjIyOTk5OTk5OTk5OTk5OT///////////////8AAAAATGF2YzYzLjI0AAAAAAAAAAAAAAAAAvOxAAAAAAAA")
+    push_b64_part(inout s, "BZyfGks1AAAAAAD/82BkAAhsAW5roIwBBwBGzAFJGAEJDeSDgHwfB9+D58HwQBAEAQOYnB8EHAgCBmD/gh8PggCAIAgkHwfD")
+    push_b64_part(inout s, "///Lg+D4fBAEAQBABg+D4PvGAgCDpcH3///yc5znPagwjFYJgmCYrR6Bh4f84AZ0PDADoeHgAApaSRXtl+UmJiQIi4YMkEFC")
+    push_b64_part(inout s, "DDKwHUSAYewm8AR9GSGk6c/IaLhA2Rz/82JEJwnIh1YAzdAAE1DysAGaoADA25HA2hICoUUCLlJoLEOFifIsRYxLpd/8yLxe")
+    push_b64_part(inout s, "RBVn5YKgqIgr/wV+r//8pbF7R/co0tMOWmI4g5mZxQUYywLmFzW8houUVr+M8FngNGdD0Dgd8BKAWJMTYBsh4eyQYiyKJiWv")
+    push_b64_part(inout s, "N9Ra3+q1X/tVar//aq1U6WpH7xxoFhhCFhgCDgKD4wRE4x9G//NiRBMIUFM+EO7wAZFIznQB3eABY8/SMyCF8oDB3khoHh2m")
+    push_b64_part(inout s, "r2f/8cebqvq8rhGARAY9HB3eBmNh6YZAhhEGIJlrWovP///KVUdmZVmMCQMMIRUMdxPP5QiEhuMAwWBQPICVIx3HDv/////+")
+    push_b64_part(inout s, "6uNV2YFlQVCBiMTGP8EclSIODichg8AhweVM63RV/96oWjGAqBPZfVTIFAARgFgA+f/zYkQTCJxZHAB8XlIREMpkAPC6xby8")
+    push_b64_part(inout s, "TWAYERFgB5ULfSa2HT5i0tNGX+XaBQAjAoBtPSqlIwdgBREAkYwwpYOAJa9Gaazl///6qw05KpUVjAAADMBcCQwbBHTXgM4M")
+    push_b64_part(inout s, "KwDMBAdK0tiXKpkjAJ//W8qaWxZ+VdGAgAmLa+H4ollAnioAgUNwcET+0wMq/9buNhMBTCJkblhS4pgEYA7/82BEEQhAVR4A")
+    push_b64_part(inout s, "fD5SkDjOZAD0uqkbTuTHgYDqGgBFfzyyewA/hFTUsahllQUADMBsGg6saATBZAIIQBzF7EGDACnFl1KM///+Woq7y5kZR0A4")
+    push_b64_part(inout s, "cBBBo0RhspUgEFghATQmCPBA4gUGWW2/+t67ORd1FYwcCBjKaJ/+FBhiAYJAkGB2XIidzdMYYYZ7QAD//DCVx2hf8wsKgEXD")
+    push_b64_part(inout s, "3xv/82JkFQiwZVssrmwAEYjKjMFc2AASLLrmMREYeDAkEKf8Ocw////zqUjsEAOcNQNSWOXpg6G0qyzZhMGdGWOzQI+r8pMB")
+    push_b64_part(inout s, "V/+tYSskAa2y15g4RAIoHxD8Bg8Y2KhwhjmEwiEBe5x/5+T9///87cxDCwhADnEUDUljlxbN9NAtIYRCHSFrtUKPy/6e2tNt")
+    push_b64_part(inout s, "ttkC+kTRAsqgC4K2HJwt//NiRBEILG1sZck0ABAY0sgBlHgAYNCQN8l05kXkumcAbcvG3EwLiCdzEy96abmwVVlIIAMSnVs8")
+    push_b64_part(inout s, "eiWPSp36f57b//6taCC0djpDRjsBZKRcaQs3OhWRMWg/9nj7hPld/9mGAwGm2miqf//e8SgBWCvg+8Gjym+CGBTqxEe//Wdz")
+    push_b64_part(inout s, "3//r1a5MQU1FNC4wqqqqqqqqqqqqqqqqqqqqqv/zYmQXAAABpADgAAAAAANIAcAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+    push_b64_part(inout s, "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+// Synthetic MPEG-2 22.05 kHz Intensity Stereo + MS stream (positions 0..6).
+fn golden_m2_is_ms_bytes() -> Vec[u8] needs Alloc {
+    var s = String.with_capacity(1128usize)
+    push_b64_part(inout s, "//OAcAAGQKFoAAQhRgH4AtIEAACMCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIF")
+    push_b64_part(inout s, "OXApy4FOXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/zgHAABkCh")
+    push_b64_part(inout s, "aAAEIUYB+ALSBAAAjBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgKcuBTlwKcuAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/84BwAAZAoWgABCFGAfgC")
+    push_b64_part(inout s, "0gQAAIwIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIgiCIIk5cCnLgU5cCAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//OAcAAGQKFoAAQhRgH4AtIEAACMGAYB")
+    push_b64_part(inout s, "gGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGAYBgGBy4FOXApy4FAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    push_b64_part(inout s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")
+    b64.decode(String.as_str(s)) catch |_| Vec.[u8].new()
+}
+
+test "mp3 golden conformance mpeg1 vbr id3v2 transients jstereo crc mono and mpeg2 is" {
+    // 1. MPEG-1 44.1 kHz stereo VBR + ID3v2.4 + Xing/LAME delay/padding + short-block transients.
+    let v1 = golden_m1_vbr_transient_id3_bytes()
+    assert(Vec.len(v1) == 3714usize)
+    let p1 = decode_mp3(Vec.as_slice(v1)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((p1.sample_rate == 44100u32) and (p1.channels == 2u16))
+    assert(Vec.len(p1.samples) == 6616usize)
+    assert(math.approx_eq(compute_rms(Vec.as_slice(p1.samples)), 0.3530010, 1.0e-4))
+    assert(math.approx_eq_f32(p1.samples[793usize], 0.3311488f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p1.samples[1654usize], 0.3737758f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p1.samples[2712usize], 0.2231997f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p1.samples[3704usize], -0.0374251f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p1.samples[4763usize], -0.3751369f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p1.samples[5755usize], 0.3240488f32, 1.0e-4f32))
+
+    // 2. MPEG-1 44.1 kHz joint-stereo MS with CRC-16 enabled and Info/LAME delay/padding.
+    let v2 = golden_m1_jstereo_crc_bytes()
+    assert(Vec.len(v2) == 2193usize)
+    let p2 = decode_mp3(Vec.as_slice(v2)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((p2.sample_rate == 44100u32) and (p2.channels == 2u16))
+    assert(Vec.len(p2.samples) == 7056usize)
+    assert(math.approx_eq(compute_rms(Vec.as_slice(p2.samples)), 0.3540366, 1.0e-4))
+    assert(math.approx_eq_f32(p2.samples[846usize], 0.1092262f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p2.samples[1764usize], 0.2480738f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p2.samples[2892usize], 0.4448810f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p2.samples[3951usize], 0.3335915f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p2.samples[5080usize], 0.4706967f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p2.samples[6138usize], 0.4629173f32, 1.0e-4f32))
+
+    // 3. MPEG-1 48 kHz mono chirp.
+    let v3 = golden_m1_mono_48k_bytes()
+    assert(Vec.len(v3) == 1725usize)
+    let p3 = decode_mp3(Vec.as_slice(v3)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((p3.sample_rate == 48000u32) and (p3.channels == 1u16))
+    assert(Vec.len(p3.samples) == 4800usize)
+    assert(math.approx_eq(compute_rms(Vec.as_slice(p3.samples)), 0.4030032, 1.0e-4))
+    assert(math.approx_eq_f32(p3.samples[576usize], 0.4983557f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p3.samples[1200usize], 0.5599717f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p3.samples[1967usize], -0.3953058f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p3.samples[2688usize], -0.5696311f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p3.samples[3456usize], -0.0170773f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p3.samples[4176usize], -0.1953663f32, 1.0e-4f32))
+
+    // 4. MPEG-2 22.05 kHz joint stereo (1 granule per frame).
+    let v4 = golden_m2_22k_jstereo_bytes()
+    assert(Vec.len(v4) == 1481usize)
+    let p4 = decode_mp3(Vec.as_slice(v4)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((p4.sample_rate == 22050u32) and (p4.channels == 2u16))
+    assert(Vec.len(p4.samples) == 7232usize)
+    assert(math.approx_eq(compute_rms(Vec.as_slice(p4.samples)), 0.3071257, 1.0e-4))
+    assert(math.approx_eq_f32(p4.samples[867usize], 0.0098647f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p4.samples[1808usize], 0.1126510f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p4.samples[2965usize], 0.2257449f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p4.samples[4049usize], -0.2334847f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p4.samples[5207usize], 0.1377338f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p4.samples[6291usize], -0.1902722f32, 1.0e-4f32))
+
+    // 5. MPEG-2 22.05 kHz Intensity Stereo + MS (positions 0..6).
+    let v5 = golden_m2_is_ms_bytes()
+    assert(Vec.len(v5) == 832usize)
+    let p5 = decode_mp3(Vec.as_slice(v5)) catch |_| {
+        assert(false)
+        return
+    }
+    assert((p5.sample_rate == 22050u32) and (p5.channels == 2u16))
+    assert(Vec.len(p5.samples) == 4608usize)
+    assert(math.approx_eq(compute_rms(Vec.as_slice(p5.samples)), 0.0380615, 1.0e-4))
+    assert(math.approx_eq_f32(p5.samples[552usize], -0.0017021f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p5.samples[1152usize], -0.0022915f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p5.samples[1889usize], -0.0061525f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p5.samples[2580usize], 0.0066803f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p5.samples[3317usize], 0.0074377f32, 1.0e-4f32))
+    assert(math.approx_eq_f32(p5.samples[4008usize], 0.0738786f32, 1.0e-4f32))
+}
+
+test "mp3 streaming decoder reset reproducibility and bit reservoir underflow guard" {
+    let raw = golden_m2_is_ms_bytes()
+    let raw_s = Vec.as_slice(raw)
+    var dec = Mp3Decoder.new()
+    var out1 = Vec.[f32].new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= Slice.len(raw_s) {
+            break
+        }
+        let hdr = Mp3Decoder.decode_frame(inout dec, Slice.sub(raw_s, pos, Slice.len(raw_s)), inout out1) catch |_| {
+            assert(false)
+            return
+        }
+        pos = pos + hdr.frame_size
+    }
+    assert(Vec.len(out1) == 4608usize)
+
+    // Resetting the decoder must produce bit-identical output on a second pass.
+    Mp3Decoder.reset(inout dec)
+    var out2 = Vec.[f32].new()
+    pos = 0usize
+    loop {
+        if pos >= Slice.len(raw_s) {
+            break
+        }
+        let hdr = Mp3Decoder.decode_frame(inout dec, Slice.sub(raw_s, pos, Slice.len(raw_s)), inout out2) catch |_| {
+            assert(false)
+            return
+        }
+        pos = pos + hdr.frame_size
+    }
+    assert(Vec.len(out2) == Vec.len(out1))
+    for i in 0usize..Vec.len(out1) {
+        assert(bitcast.[u32](out1[i]) == bitcast.[u32](out2[i]))
+    }
+
+    // Frame with main_data_begin > reservoir_len must emit silence safely without panicking.
+    Mp3Decoder.reset(inout dec)
+    var underflow_frame = Vec.[u8].new()
+    Vec.resize(inout underflow_frame, 417usize, 0u8)
+    var uf = Vec.as_mut_slice(inout underflow_frame)
+    uf[0usize] = 0xFFu8
+    uf[1usize] = 0xFBu8
+    uf[2usize] = 0x90u8
+    uf[3usize] = 0x64u8
+    uf[4usize] = 0x40u8 // main_data_begin = 128 (> 0 bytes in empty reservoir)
+    var out_uf = Vec.[f32].new()
+    let uh = Mp3Decoder.decode_frame(inout dec, Vec.as_slice(underflow_frame), inout out_uf) catch |_| {
+        assert(false)
+        return
+    }
+    assert(uh.samples_per_frame == 1152u16)
+    assert(Vec.len(out_uf) == 2304usize)
+    for i in 0usize..Vec.len(out_uf) {
+        assert(out_uf[i] == 0.0f32)
+    }
+}
+
+test "mp3 decoder rejects empty malformed truncated free-format and limit-exceeded inputs" {
+    // 1. Empty / short input -> UnexpectedEof.
+    var got_eof = false
+    let _ = decode_mp3("") catch |e| {
+        got_eof = cerr.CodecError.eq(in e, in cerr.CodecError.UnexpectedEof)
+        media.AudioPcmF32.new(0u32, 0u16)
+    }
+    assert(got_eof)
+
+    // 2. Non-MP3 garbage -> InvalidSignature.
+    var got_sig = false
+    let _ = decode_mp3("not an mp3 stream at all 1234567890") catch |e| {
+        got_sig = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidSignature)
+        media.AudioPcmF32.new(0u32, 0u16)
+    }
+    assert(got_sig)
+
+    // 3. Truncated single frame -> InvalidSignature (no complete frame).
+    var trunc = Vec.[u8].with_capacity(8usize)
+    Vec.push(inout trunc, 0xFFu8)
+    Vec.push(inout trunc, 0xFBu8)
+    Vec.push(inout trunc, 0x90u8)
+    Vec.push(inout trunc, 0x64u8)
+    for _ in 0usize..4usize {
+        Vec.push(inout trunc, 0u8)
+    }
+    var got_trunc = false
+    let _ = decode_mp3(Vec.as_slice(trunc)) catch |_| {
+        got_trunc = true
+        media.AudioPcmF32.new(0u32, 0u16)
+    }
+    assert(got_trunc)
+
+    // 4. Streaming decode_frame enforces DecodeLimits cleanly.
+    var tight_dec = Mp3Decoder.with_limits(in cerr.DecodeLimits.with_caps(1u32, 1u32, 1u64, 1024usize))
+    var valid_silent_frame = Vec.[u8].new()
+    Vec.resize(inout valid_silent_frame, 417usize, 0u8)
+    var vf = Vec.as_mut_slice(inout valid_silent_frame)
+    vf[0usize] = 0xFFu8
+    vf[1usize] = 0xFBu8
+    vf[2usize] = 0x90u8
+    vf[3usize] = 0x64u8
+    var out = Vec.[f32].new()
+    var hit_limit = false
+    let _ = Mp3Decoder.decode_frame(inout tight_dec, Vec.as_slice(valid_silent_frame), inout out) catch |e| {
+        hit_limit = cerr.CodecError.eq(in e, in cerr.CodecError.LimitExceeded)
+        mf.Mp3Header.empty()
+    }
+    assert(hit_limit)
+    assert(Vec.len(out) == 0usize)
+
+    // 5. decode_mp3_with_limits enforces tight max_bytes cap on real multi-frame streams.
+    let v1 = golden_m1_vbr_transient_id3_bytes()
+    let tight = cerr.DecodeLimits.with_caps(1u32, 1u32, 1u64, 4096usize)
+    var hit_whole_limit = false
+    let _ = decode_mp3_with_limits(Vec.as_slice(v1), in tight) catch |e| {
+        hit_whole_limit = cerr.CodecError.eq(in e, in cerr.CodecError.LimitExceeded)
+        media.AudioPcmF32.new(0u32, 0u16)
+    }
+    assert(hit_whole_limit)
+}
+
+fn build_mpeg1_mono_test_frame(gr1_table0: u32, main_data_begin: u32) -> Vec[u8] needs Alloc {
+    var bw = bits.BitWriterMsb.new()
+    // Side info: 17 bytes = 136 bits (MPEG-1 mono).
+    bits.BitWriterMsb.write_bits(inout bw, main_data_begin, 9u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 5u32) // private_bits
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 4u32) // scfsi
+    // Granule 0 (valid: table 1, 2 pairs = 10 bits).
+    bits.BitWriterMsb.write_bits(inout bw, 10u32, 12u32) // part2_3_length
+    bits.BitWriterMsb.write_bits(inout bw, 2u32, 9u32) // big_values
+    bits.BitWriterMsb.write_bits(inout bw, 180u32, 8u32) // global_gain
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 4u32) // scalefac_compress
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 1u32) // window_switching
+    bits.BitWriterMsb.write_bits(inout bw, 1u32, 5u32) // table_select[0] = 1
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 5u32) // table_select[1]
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 5u32) // table_select[2]
+    bits.BitWriterMsb.write_bits(inout bw, 4u32, 4u32) // region0_count
+    bits.BitWriterMsb.write_bits(inout bw, 3u32, 3u32) // region1_count
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 3u32) // preflag, sf_scale, count1_table
+    // Granule 1 (caller selects table_select[0], e.g. 1=valid or 4=forbidden).
+    bits.BitWriterMsb.write_bits(inout bw, 10u32, 12u32)
+    bits.BitWriterMsb.write_bits(inout bw, 2u32, 9u32)
+    bits.BitWriterMsb.write_bits(inout bw, 180u32, 8u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 4u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 1u32)
+    bits.BitWriterMsb.write_bits(inout bw, gr1_table0, 5u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 5u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 5u32)
+    bits.BitWriterMsb.write_bits(inout bw, 4u32, 4u32)
+    bits.BitWriterMsb.write_bits(inout bw, 3u32, 3u32)
+    bits.BitWriterMsb.write_bits(inout bw, 0u32, 3u32)
+    let si_bytes = bits.BitWriterMsb.finish(move bw)
+    assert(Vec.len(si_bytes) == 17usize)
+
+    // 417-byte MPEG-1 44.1 kHz 128 kbps mono frame (0xFF 0xFB 0x90 0xC4).
+    var frame = Vec.[u8].new()
+    Vec.resize(inout frame, 417usize, 0u8)
+    var fs = Vec.as_mut_slice(inout frame)
+    fs[0usize] = 0xFFu8
+    fs[1usize] = 0xFBu8
+    fs[2usize] = 0x90u8
+    fs[3usize] = 0xC4u8
+    for i in 0usize..17usize {
+        fs[4usize + i] = si_bytes[i]
+    }
+    frame
+}
+
+test "mp3 regression linear sync on repeating headers and trailing junk preserves final frame" {
+    // 1. Crafted 40 KiB repeating-25-byte valid-header buffer (417 % 25 != 0, so no consecutive frames align).
+    // Must complete in O(N) time without hanging or quadratic rescanning.
+    let rep_len: usize = 40000usize
+    var rep = Vec.[u8].new()
+    Vec.resize(inout rep, rep_len, 0u8)
+    var rs = Vec.as_mut_slice(inout rep)
+    var off: usize = 0usize
+    loop {
+        if (off + 4usize) > rep_len {
+            break
+        }
+        rs[off] = 0xFFu8
+        rs[off + 1usize] = 0xFBu8
+        rs[off + 2usize] = 0x90u8
+        rs[off + 3usize] = 0xC4u8
+        off = off + 25usize
+    }
+    let rep_pcm = decode_mp3(Vec.as_slice(rep)) catch |_| {
+        assert(false)
+        return
+    }
+    // Initial fallback decodes 1 frame, then resync finds no consecutive compatible frames and exits in O(N).
+    assert(Vec.len(rep_pcm.samples) == 1152usize)
+
+    // 2. Valid multi-frame MP3 with 100 bytes of unstripped trailing junk after the final frame
+    // must still decode the final frame bit-for-bit identically to the clean stream.
+    let clean_bytes = golden_m2_is_ms_bytes()
+    let clean_pcm = decode_mp3(Vec.as_slice(clean_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var with_junk = Vec.[u8].with_capacity(Vec.len(clean_bytes) + 100usize)
+    let cs = Vec.as_slice(clean_bytes)
+    for i in 0usize..Vec.len(clean_bytes) {
+        Vec.push(inout with_junk, cs[i])
+    }
+    for j in 0usize..100usize {
+        Vec.push(inout with_junk, u8.trunc((j * 17usize + 3usize) & 0x7Fusize))
+    }
+    let junk_pcm = decode_mp3(Vec.as_slice(with_junk)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(junk_pcm.samples) == Vec.len(clean_pcm.samples))
+    for i in 0usize..Vec.len(clean_pcm.samples) {
+        assert(bitcast.[u32](junk_pcm.samples[i]) == bitcast.[u32](clean_pcm.samples[i]))
+    }
+}
+
+test "mp3 regression atomic decode_frame rollback format change guard and underflow state reset" {
+    let valid_f = build_mpeg1_mono_test_frame(1u32, 0u32)
+    let corrupt_gr1_f = build_mpeg1_mono_test_frame(4u32, 0u32) // forbidden table 4 in granule 1
+
+    // 1. Atomic error rollback: corrupt granule 1 must fail InvalidData, leave out_pcm unchanged,
+    // and leave filterbank/reservoir state identical to a reference decoder that never saw the bad frame.
+    var dec_ref = Mp3Decoder.new()
+    var out_ref = Vec.[f32].new()
+    let _ = Mp3Decoder.decode_frame(inout dec_ref, Vec.as_slice(valid_f), inout out_ref) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = Mp3Decoder.decode_frame(inout dec_ref, Vec.as_slice(valid_f), inout out_ref) catch |_| {
+        assert(false)
+        return
+    }
+
+    var dec_test = Mp3Decoder.new()
+    var out_test = Vec.[f32].new()
+    let _ = Mp3Decoder.decode_frame(inout dec_test, Vec.as_slice(valid_f), inout out_test) catch |_| {
+        assert(false)
+        return
+    }
+    let len_before = Vec.len(out_test)
+    var got_bad_gr1 = false
+    let _ = Mp3Decoder.decode_frame(inout dec_test, Vec.as_slice(corrupt_gr1_f), inout out_test) catch |e| {
+        got_bad_gr1 = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidData)
+        mf.Mp3Header.empty()
+    }
+    assert(got_bad_gr1)
+    assert(Vec.len(out_test) == len_before)
+
+    // Subsequent valid frame must produce bit-identical PCM to dec_ref!
+    let _ = Mp3Decoder.decode_frame(inout dec_test, Vec.as_slice(valid_f), inout out_test) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(out_test) == Vec.len(out_ref))
+    for i in 0usize..Vec.len(out_ref) {
+        assert(bitcast.[u32](out_test[i]) == bitcast.[u32](out_ref[i]))
+    }
+
+    // 2. Mid-stream format change (MPEG-1 mono -> MPEG-2 stereo) must fail InvalidData until reset().
+    let m2_raw = golden_m2_is_ms_bytes()
+    var got_fmt_err = false
+    let _ = Mp3Decoder.decode_frame(inout dec_test, Vec.as_slice(m2_raw), inout out_test) catch |e| {
+        got_fmt_err = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidData)
+        mf.Mp3Header.empty()
+    }
+    assert(got_fmt_err)
+    assert(Vec.len(out_test) == Vec.len(out_ref))
+
+    Mp3Decoder.reset(inout dec_test)
+    var out_after_reset = Vec.[f32].new()
+    let m2_hdr = Mp3Decoder.decode_frame(inout dec_test, Vec.as_slice(m2_raw), inout out_after_reset) catch |_| {
+        assert(false)
+        return
+    }
+    assert((m2_hdr.sample_rate == 22050u32) and (m2_hdr.channels == 2u16))
+
+    // 3. Bit reservoir underflow must reset filterbank overlap/FIFO so stale pre-underflow energy does not leak.
+    var dec_uf = Mp3Decoder.new()
+    var out_uf = Vec.[f32].new()
+    let _ = Mp3Decoder.decode_frame(inout dec_uf, Vec.as_slice(valid_f), inout out_uf) catch |_| {
+        assert(false)
+        return
+    }
+    // Verify valid_f actually produced non-zero PCM energy in the filterbank.
+    assert(compute_rms(Vec.as_slice(out_uf)) > 0.001)
+
+    // Frame with main_data_begin = 511 exceeds the 396-byte reservoir -> triggers underflow + filterbank reset.
+    let uf_frame = build_mpeg1_mono_test_frame(1u32, 511u32)
+    let _ = Mp3Decoder.decode_frame(inout dec_uf, Vec.as_slice(uf_frame), inout out_uf) catch |_| {
+        assert(false)
+        return
+    }
+    // Follow with a completely silent MPEG-1 mono frame (part2_3_length = 0 for both granules).
+    var silent_f = Vec.[u8].new()
+    Vec.resize(inout silent_f, 417usize, 0u8)
+    var sfs = Vec.as_mut_slice(inout silent_f)
+    sfs[0usize] = 0xFFu8
+    sfs[1usize] = 0xFBu8
+    sfs[2usize] = 0x90u8
+    sfs[3usize] = 0xC4u8
+    let before_silent = Vec.len(out_uf)
+    let _ = Mp3Decoder.decode_frame(inout dec_uf, Vec.as_slice(silent_f), inout out_uf) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(out_uf) == (before_silent + 1152usize))
+    // Because underflow reset ch0/ch1 overlap and FIFO, the silent frame after underflow must be pure zero!
+    for i in before_silent..Vec.len(out_uf) {
+        assert(out_uf[i] == 0.0f32)
+    }
+}

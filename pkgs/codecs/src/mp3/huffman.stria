@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// ISO/IEC 11172-3 Table B.7 Layer III Huffman tables (big_values 0..31 and count1 A/B) and MSB bit reader.
+
+module mp3/huffman
+
+import core/error as cerr
+import mp3/tables as mt
+
+// Fast MSB-first bit reader with exact bit positioning and zero-padded lookahead for Layer III main data.
+pub view struct Mp3BitReader {
+    data: view [u8],
+    total_bits: usize,
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_count: u32,
+    eof_overrun: bool,
+}
+
+impl Mp3BitReader {
+    pub fn new(data: view [u8]) -> Mp3BitReader {
+        Mp3BitReader.{
+            data: data,
+            total_bits: Slice.len(data) * 8usize,
+            byte_pos: 0usize,
+            bit_buf: 0u64,
+            bit_count: 0u32,
+            eof_overrun: false,
+        }
+    }
+
+    pub fn bit_pos(in self: Mp3BitReader) -> usize {
+        (self.byte_pos * 8usize) - usize.from(self.bit_count)
+    }
+
+    pub fn bits_remaining(in self: Mp3BitReader) -> usize {
+        let pos = Mp3BitReader.bit_pos(in self)
+        if pos >= self.total_bits {
+            return 0usize
+        }
+        self.total_bits - pos
+    }
+
+    pub fn refill(inout self: Mp3BitReader) {
+        let n = Slice.len(self.data)
+        loop {
+            if (self.bit_count > 56u32) or (self.byte_pos >= n) {
+                break
+            }
+            let b = u64.from(self.data[self.byte_pos])
+            self.bit_buf = (self.bit_buf << 8u64) | b
+            self.bit_count = self.bit_count + 8u32
+            self.byte_pos = self.byte_pos + 1usize
+        }
+    }
+
+    // Seeks to an exact bit offset in the buffer (clamped to total_bits).
+    pub fn seek_bit(inout self: Mp3BitReader, target_bit: usize) {
+        let clamped: usize = if target_bit > self.total_bits { self.total_bits } else { target_bit }
+        let byte_idx = clamped >> 3usize
+        let rem_bits = u32.trunc(clamped & 7usize)
+        self.byte_pos = byte_idx
+        self.bit_buf = 0u64
+        self.bit_count = 0u32
+        self.eof_overrun = false
+        if rem_bits > 0u32 {
+            Mp3BitReader.refill(inout self)
+            if self.bit_count >= rem_bits {
+                self.bit_count = self.bit_count - rem_bits
+                if self.bit_count == 0u32 {
+                    self.bit_buf = 0u64
+                } else {
+                    self.bit_buf = self.bit_buf & ((1u64 << u64.from(self.bit_count)) - 1u64)
+                }
+            }
+        }
+    }
+
+    // Peeks count bits (1..=24) in MSB-first order, zero-padded past EOF.
+    pub fn peek_bits(inout self: Mp3BitReader, count: u32) -> u32 {
+        if count == 0u32 {
+            return 0u32
+        }
+        if self.bit_count < count {
+            Mp3BitReader.refill(inout self)
+        }
+        let mask = (1u64 << u64.from(count)) - 1u64
+        if self.bit_count >= count {
+            let shift = self.bit_count - count
+            return u32.trunc((self.bit_buf >> u64.from(shift)) & mask)
+        }
+        let pad = count - self.bit_count
+        u32.trunc((self.bit_buf << u64.from(pad)) & mask)
+    }
+
+    // Consumes count bits (0..=32), clamping safely at EOF.
+    pub fn consume_bits(inout self: Mp3BitReader, count: u32) {
+        if count == 0u32 {
+            return
+        }
+        if self.bit_count < count {
+            Mp3BitReader.refill(inout self)
+        }
+        if self.bit_count >= count {
+            self.bit_count = self.bit_count - count
+            if self.bit_count == 0u32 {
+                self.bit_buf = 0u64
+            } else {
+                self.bit_buf = self.bit_buf & ((1u64 << u64.from(self.bit_count)) - 1u64)
+            }
+        } else {
+            self.byte_pos = Slice.len(self.data)
+            self.bit_buf = 0u64
+            self.bit_count = 0u32
+            self.eof_overrun = true
+        }
+    }
+
+    // Reads count bits (0..=24) in MSB-first order, returning 0 past EOF.
+    pub fn read_bits_padded(inout self: Mp3BitReader, count: u32) -> u32 {
+        if count == 0u32 {
+            return 0u32
+        }
+        let v = Mp3BitReader.peek_bits(inout self, count)
+        Mp3BitReader.consume_bits(inout self, count)
+        v
+    }
+
+    // Reads count bits strictly, failing with UnexpectedEof if short.
+    pub fn read_bits(inout self: Mp3BitReader, count: u32) -> u32 fails cerr.CodecError {
+        if count == 0u32 {
+            return 0u32
+        }
+        if count > 24u32 {
+            fail cerr.CodecError.InvalidData
+        }
+        if self.bit_count < count {
+            Mp3BitReader.refill(inout self)
+        }
+        if self.bit_count < count {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let shift = self.bit_count - count
+        let mask = (1u64 << u64.from(count)) - 1u64
+        let out = u32.trunc((self.bit_buf >> u64.from(shift)) & mask)
+        self.bit_count = shift
+        if shift == 0u32 {
+            self.bit_buf = 0u64
+        } else {
+            self.bit_buf = self.bit_buf & ((1u64 << u64.from(shift)) - 1u64)
+        }
+        out
+    }
+}
+
+// Mapping from Layer III 5-bit table_select (0..31) to unique canonical table index (0 = none/invalid, 1..15 = valid).
+pub const HUFF_TABLE_MAP: [u8; 32] = [
+    0u8, 1u8, 2u8, 3u8, 0u8, 4u8, 5u8, 6u8,
+    7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0u8, 13u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+]
+
+// Number of escape linbits for each Layer III table_select (0..31).
+pub const HUFF_LINBITS: [u8; 32] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 2u8, 3u8, 4u8, 6u8, 8u8, 10u8, 13u8,
+    4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 11u8, 13u8,
+]
+
+const HUFF_SIZES: [usize; 15] = [
+    4usize, 9usize, 9usize, 16usize, 16usize, 36usize, 36usize, 36usize,
+    64usize, 64usize, 64usize, 256usize, 256usize, 256usize, 256usize,
+]
+
+// Normative ISO/IEC 11172-3 Table B.7 codeword bit lengths in canonical prefix order (1378 entries across 15 tables).
+const HUFF_LENS: [u8; 1378] = [
+    3u8, 3u8, 2u8, 1u8, 6u8, 6u8, 5u8, 5u8, 5u8, 3u8, 3u8, 3u8, 1u8, 6u8, 6u8, 5u8,
+    5u8, 5u8, 3u8, 2u8, 2u8, 2u8, 8u8, 8u8, 7u8, 6u8, 7u8, 7u8, 7u8, 7u8, 6u8, 6u8,
+    6u8, 6u8, 3u8, 3u8, 3u8, 1u8, 7u8, 7u8, 6u8, 6u8, 6u8, 5u8, 5u8, 5u8, 5u8, 4u8,
+    4u8, 4u8, 3u8, 2u8, 3u8, 3u8, 10u8, 10u8, 10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 8u8, 8u8,
+    9u8, 9u8, 8u8, 9u8, 9u8, 8u8, 8u8, 7u8, 7u8, 7u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8,
+    7u8, 7u8, 6u8, 5u8, 6u8, 6u8, 4u8, 3u8, 3u8, 1u8, 11u8, 11u8, 10u8, 9u8, 10u8, 10u8,
+    9u8, 9u8, 9u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 8u8, 8u8, 8u8, 7u8, 8u8, 8u8, 8u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 6u8, 6u8, 6u8, 4u8, 4u8, 2u8, 3u8, 3u8, 2u8, 9u8, 9u8,
+    8u8, 8u8, 9u8, 9u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8,
+    7u8, 6u8, 6u8, 6u8, 6u8, 5u8, 5u8, 6u8, 6u8, 5u8, 5u8, 4u8, 4u8, 4u8, 3u8, 3u8,
+    3u8, 3u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8,
+    11u8, 10u8, 9u8, 9u8, 10u8, 10u8, 9u8, 9u8, 10u8, 10u8, 9u8, 10u8, 10u8, 8u8, 8u8, 9u8,
+    9u8, 10u8, 10u8, 9u8, 9u8, 10u8, 10u8, 8u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 6u8, 6u8, 6u8, 6u8, 4u8, 3u8,
+    3u8, 1u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 9u8, 9u8, 9u8,
+    10u8, 10u8, 10u8, 10u8, 8u8, 8u8, 9u8, 9u8, 7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8,
+    9u8, 9u8, 8u8, 7u8, 8u8, 8u8, 7u8, 7u8, 8u8, 8u8, 8u8, 9u8, 9u8, 8u8, 8u8, 8u8,
+    8u8, 8u8, 8u8, 7u8, 7u8, 6u8, 6u8, 7u8, 7u8, 6u8, 5u8, 4u8, 5u8, 5u8, 3u8, 3u8,
+    3u8, 2u8, 10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 8u8, 9u8, 9u8, 8u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 7u8, 7u8,
+    7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8,
+    6u8, 6u8, 6u8, 6u8, 7u8, 7u8, 6u8, 5u8, 5u8, 5u8, 4u8, 4u8, 5u8, 5u8, 4u8, 3u8,
+    3u8, 3u8, 19u8, 19u8, 18u8, 17u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    17u8, 17u8, 15u8, 15u8, 16u8, 16u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    16u8, 16u8, 15u8, 16u8, 16u8, 14u8, 14u8, 15u8, 15u8, 15u8, 15u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 15u8, 15u8, 14u8, 13u8, 14u8, 14u8, 13u8, 13u8, 14u8, 14u8,
+    13u8, 14u8, 14u8, 13u8, 14u8, 14u8, 13u8, 14u8, 14u8, 13u8, 13u8, 14u8, 14u8, 12u8, 12u8, 12u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 12u8, 13u8, 13u8, 12u8, 12u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 12u8, 12u8, 13u8, 13u8, 12u8, 12u8, 12u8, 12u8, 13u8,
+    13u8, 13u8, 13u8, 12u8, 13u8, 13u8, 12u8, 11u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    11u8, 11u8, 11u8, 11u8, 12u8, 12u8, 11u8, 11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 12u8, 12u8, 11u8,
+    11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 10u8, 10u8, 10u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 11u8, 11u8,
+    10u8, 11u8, 11u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 9u8, 9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 9u8, 9u8, 9u8, 10u8, 10u8, 9u8,
+    9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 8u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 10u8, 10u8, 9u8, 9u8, 9u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8,
+    7u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8, 6u8, 6u8, 6u8, 4u8, 4u8,
+    3u8, 1u8, 13u8, 13u8, 13u8, 13u8, 12u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 12u8, 13u8, 13u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 13u8, 13u8, 11u8, 11u8, 12u8, 12u8, 12u8, 12u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 12u8, 12u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 12u8,
+    12u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 12u8, 12u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 11u8, 10u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8,
+    10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 11u8, 11u8, 9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    9u8, 10u8, 10u8, 10u8, 10u8, 9u8, 10u8, 10u8, 9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8,
+    8u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 7u8, 6u8,
+    7u8, 7u8, 6u8, 6u8, 7u8, 7u8, 6u8, 6u8, 6u8, 5u8, 5u8, 5u8, 5u8, 5u8, 3u8, 4u8,
+    4u8, 3u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 10u8, 11u8, 11u8, 11u8, 11u8, 10u8,
+    10u8, 10u8, 10u8, 10u8, 8u8, 10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 10u8, 16u8, 17u8, 17u8, 15u8,
+    15u8, 16u8, 16u8, 14u8, 15u8, 15u8, 14u8, 14u8, 15u8, 15u8, 14u8, 14u8, 15u8, 15u8, 15u8, 15u8,
+    14u8, 15u8, 15u8, 14u8, 13u8, 8u8, 9u8, 9u8, 8u8, 8u8, 13u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 13u8, 13u8, 14u8, 14u8, 14u8, 14u8, 13u8, 14u8, 14u8, 13u8, 13u8,
+    13u8, 14u8, 14u8, 14u8, 14u8, 13u8, 13u8, 14u8, 14u8, 13u8, 14u8, 14u8, 12u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 12u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 12u8, 13u8, 13u8, 12u8, 12u8, 13u8, 13u8, 11u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 13u8, 13u8, 11u8, 12u8, 12u8, 12u8, 12u8, 11u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 11u8, 12u8, 12u8, 11u8, 11u8, 11u8, 11u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 11u8, 12u8, 12u8, 11u8, 10u8, 10u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 11u8, 11u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 11u8, 11u8, 10u8,
+    10u8, 11u8, 11u8, 10u8, 9u8, 9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 9u8, 9u8, 9u8, 10u8,
+    10u8, 9u8, 10u8, 10u8, 9u8, 9u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8,
+    8u8, 9u8, 9u8, 8u8, 8u8, 7u8, 7u8, 8u8, 8u8, 7u8, 6u8, 6u8, 6u8, 6u8, 4u8, 4u8,
+    3u8, 1u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 7u8, 8u8, 8u8, 7u8, 7u8, 8u8,
+    8u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 9u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 4u8, 11u8, 11u8, 11u8,
+    11u8, 12u8, 12u8, 11u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8,
+    10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 11u8, 11u8, 10u8, 9u8,
+    10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 10u8, 9u8, 9u8, 10u8, 10u8, 9u8, 10u8, 10u8, 10u8, 10u8,
+    9u8, 9u8, 10u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 10u8, 10u8, 9u8, 9u8, 9u8, 10u8, 10u8, 8u8,
+    9u8, 9u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8,
+    9u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 7u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 8u8, 8u8, 7u8, 7u8, 6u8, 6u8, 7u8, 7u8, 6u8, 5u8, 5u8, 6u8, 6u8, 4u8, 4u8,
+    4u8, 4u8,
+]
+
+// Packed (x << 4) | y symbols matching HUFF_LENS.
+const HUFF_SYMS: [u8; 1378] = [
+    0x11u8, 0x01u8, 0x10u8, 0x00u8, 0x22u8, 0x02u8, 0x12u8, 0x21u8, 0x20u8, 0x11u8, 0x01u8, 0x10u8, 0x00u8, 0x22u8, 0x02u8, 0x12u8,
+    0x21u8, 0x20u8, 0x10u8, 0x11u8, 0x01u8, 0x00u8, 0x33u8, 0x23u8, 0x32u8, 0x31u8, 0x13u8, 0x03u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8,
+    0x02u8, 0x20u8, 0x11u8, 0x01u8, 0x10u8, 0x00u8, 0x33u8, 0x03u8, 0x23u8, 0x32u8, 0x30u8, 0x13u8, 0x31u8, 0x22u8, 0x02u8, 0x12u8,
+    0x21u8, 0x20u8, 0x01u8, 0x11u8, 0x10u8, 0x00u8, 0x55u8, 0x45u8, 0x54u8, 0x53u8, 0x35u8, 0x44u8, 0x25u8, 0x52u8, 0x15u8, 0x51u8,
+    0x05u8, 0x34u8, 0x50u8, 0x43u8, 0x33u8, 0x24u8, 0x42u8, 0x14u8, 0x41u8, 0x40u8, 0x04u8, 0x23u8, 0x32u8, 0x03u8, 0x13u8, 0x31u8,
+    0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8, 0x10u8, 0x00u8, 0x55u8, 0x54u8, 0x45u8, 0x53u8, 0x35u8, 0x44u8,
+    0x25u8, 0x52u8, 0x05u8, 0x15u8, 0x51u8, 0x34u8, 0x43u8, 0x50u8, 0x33u8, 0x24u8, 0x42u8, 0x14u8, 0x41u8, 0x04u8, 0x40u8, 0x23u8,
+    0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x02u8, 0x20u8, 0x12u8, 0x21u8, 0x11u8, 0x01u8, 0x10u8, 0x00u8, 0x55u8, 0x45u8,
+    0x35u8, 0x53u8, 0x54u8, 0x05u8, 0x44u8, 0x25u8, 0x52u8, 0x15u8, 0x51u8, 0x34u8, 0x43u8, 0x50u8, 0x04u8, 0x24u8, 0x42u8, 0x33u8,
+    0x40u8, 0x14u8, 0x41u8, 0x23u8, 0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x02u8, 0x12u8, 0x21u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0x77u8, 0x67u8, 0x76u8, 0x57u8, 0x75u8, 0x66u8, 0x47u8, 0x74u8, 0x56u8, 0x65u8, 0x37u8, 0x73u8, 0x46u8, 0x55u8,
+    0x54u8, 0x63u8, 0x27u8, 0x72u8, 0x64u8, 0x07u8, 0x70u8, 0x62u8, 0x45u8, 0x35u8, 0x06u8, 0x53u8, 0x44u8, 0x17u8, 0x71u8, 0x36u8,
+    0x26u8, 0x25u8, 0x52u8, 0x15u8, 0x51u8, 0x34u8, 0x43u8, 0x16u8, 0x61u8, 0x60u8, 0x05u8, 0x50u8, 0x24u8, 0x42u8, 0x33u8, 0x04u8,
+    0x14u8, 0x41u8, 0x40u8, 0x23u8, 0x32u8, 0x03u8, 0x13u8, 0x31u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0x77u8, 0x67u8, 0x76u8, 0x75u8, 0x66u8, 0x47u8, 0x74u8, 0x57u8, 0x55u8, 0x56u8, 0x65u8, 0x37u8, 0x73u8, 0x46u8,
+    0x45u8, 0x54u8, 0x35u8, 0x53u8, 0x27u8, 0x72u8, 0x64u8, 0x07u8, 0x71u8, 0x17u8, 0x70u8, 0x36u8, 0x63u8, 0x60u8, 0x44u8, 0x25u8,
+    0x52u8, 0x05u8, 0x15u8, 0x62u8, 0x26u8, 0x06u8, 0x16u8, 0x61u8, 0x51u8, 0x34u8, 0x50u8, 0x43u8, 0x33u8, 0x24u8, 0x42u8, 0x14u8,
+    0x41u8, 0x04u8, 0x40u8, 0x23u8, 0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x21u8, 0x12u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0x77u8, 0x67u8, 0x76u8, 0x57u8, 0x75u8, 0x66u8, 0x47u8, 0x74u8, 0x65u8, 0x56u8, 0x37u8, 0x73u8, 0x55u8, 0x27u8,
+    0x72u8, 0x46u8, 0x64u8, 0x17u8, 0x71u8, 0x07u8, 0x70u8, 0x36u8, 0x63u8, 0x45u8, 0x54u8, 0x44u8, 0x06u8, 0x05u8, 0x26u8, 0x62u8,
+    0x61u8, 0x16u8, 0x60u8, 0x35u8, 0x53u8, 0x25u8, 0x52u8, 0x15u8, 0x51u8, 0x34u8, 0x43u8, 0x50u8, 0x04u8, 0x24u8, 0x42u8, 0x14u8,
+    0x33u8, 0x41u8, 0x23u8, 0x32u8, 0x40u8, 0x03u8, 0x30u8, 0x13u8, 0x31u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x00u8, 0x11u8,
+    0x01u8, 0x10u8, 0xFEu8, 0xFCu8, 0xFDu8, 0xEDu8, 0xFFu8, 0xEFu8, 0xDFu8, 0xEEu8, 0xCFu8, 0xDEu8, 0xBFu8, 0xFBu8, 0xCEu8, 0xDCu8,
+    0xAFu8, 0xE9u8, 0xECu8, 0xDDu8, 0xFAu8, 0xCDu8, 0xBEu8, 0xEBu8, 0x9Fu8, 0xF9u8, 0xEAu8, 0xBDu8, 0xDBu8, 0x8Fu8, 0xF8u8, 0xCCu8,
+    0xAEu8, 0x9Eu8, 0x8Eu8, 0x7Fu8, 0x7Eu8, 0xF7u8, 0xDAu8, 0xADu8, 0xBCu8, 0xCBu8, 0xF6u8, 0x6Fu8, 0xE8u8, 0x5Fu8, 0x9Du8, 0xD9u8,
+    0xF5u8, 0xE7u8, 0xACu8, 0xBBu8, 0x4Fu8, 0xF4u8, 0xCAu8, 0xE6u8, 0xF3u8, 0x3Fu8, 0x8Du8, 0xD8u8, 0x2Fu8, 0xF2u8, 0x6Eu8, 0x9Cu8,
+    0x0Fu8, 0xC9u8, 0x5Eu8, 0xABu8, 0x7Du8, 0xD7u8, 0x4Eu8, 0xC8u8, 0xD6u8, 0x3Eu8, 0xB9u8, 0x9Bu8, 0xAAu8, 0x1Fu8, 0xF1u8, 0xF0u8,
+    0xBAu8, 0xE5u8, 0xE4u8, 0x8Cu8, 0x6Du8, 0xE3u8, 0xE2u8, 0x2Eu8, 0x0Eu8, 0x1Eu8, 0xE1u8, 0xE0u8, 0x5Du8, 0xD5u8, 0x7Cu8, 0xC7u8,
+    0x4Du8, 0x8Bu8, 0xB8u8, 0xD4u8, 0x9Au8, 0xA9u8, 0x6Cu8, 0xC6u8, 0x3Du8, 0xD3u8, 0x7Bu8, 0x2Du8, 0xD2u8, 0x1Du8, 0xB7u8, 0x5Cu8,
+    0xC5u8, 0x99u8, 0x7Au8, 0xC3u8, 0xA7u8, 0x97u8, 0x4Bu8, 0xD1u8, 0x0Du8, 0xD0u8, 0x8Au8, 0xA8u8, 0x4Cu8, 0xC4u8, 0x6Bu8, 0xB6u8,
+    0x3Cu8, 0x2Cu8, 0xC2u8, 0x5Bu8, 0xB5u8, 0x89u8, 0x1Cu8, 0xC1u8, 0x98u8, 0x0Cu8, 0xC0u8, 0xB4u8, 0x6Au8, 0xA6u8, 0x79u8, 0x3Bu8,
+    0xB3u8, 0x88u8, 0x5Au8, 0x2Bu8, 0xA5u8, 0x69u8, 0xA4u8, 0x78u8, 0x87u8, 0x94u8, 0x77u8, 0x76u8, 0xB2u8, 0x1Bu8, 0xB1u8, 0x0Bu8,
+    0xB0u8, 0x96u8, 0x4Au8, 0x3Au8, 0xA3u8, 0x59u8, 0x95u8, 0x2Au8, 0xA2u8, 0x1Au8, 0xA1u8, 0x0Au8, 0x68u8, 0xA0u8, 0x86u8, 0x49u8,
+    0x93u8, 0x39u8, 0x58u8, 0x85u8, 0x67u8, 0x29u8, 0x92u8, 0x57u8, 0x75u8, 0x38u8, 0x83u8, 0x66u8, 0x47u8, 0x74u8, 0x56u8, 0x65u8,
+    0x73u8, 0x19u8, 0x91u8, 0x09u8, 0x90u8, 0x48u8, 0x84u8, 0x72u8, 0x46u8, 0x64u8, 0x28u8, 0x82u8, 0x18u8, 0x37u8, 0x27u8, 0x17u8,
+    0x71u8, 0x55u8, 0x07u8, 0x70u8, 0x36u8, 0x63u8, 0x45u8, 0x54u8, 0x26u8, 0x62u8, 0x35u8, 0x81u8, 0x08u8, 0x80u8, 0x16u8, 0x61u8,
+    0x06u8, 0x60u8, 0x53u8, 0x44u8, 0x25u8, 0x52u8, 0x05u8, 0x15u8, 0x51u8, 0x34u8, 0x43u8, 0x50u8, 0x24u8, 0x42u8, 0x33u8, 0x14u8,
+    0x41u8, 0x04u8, 0x40u8, 0x23u8, 0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0xFFu8, 0xEFu8, 0xFEu8, 0xDFu8, 0xEEu8, 0xFDu8, 0xCFu8, 0xFCu8, 0xDEu8, 0xEDu8, 0xBFu8, 0xFBu8, 0xCEu8, 0xECu8,
+    0xDDu8, 0xAFu8, 0xFAu8, 0xBEu8, 0xEBu8, 0xCDu8, 0xDCu8, 0x9Fu8, 0xF9u8, 0xEAu8, 0xBDu8, 0xDBu8, 0x8Fu8, 0xF8u8, 0xCCu8, 0x9Eu8,
+    0xE9u8, 0x7Fu8, 0xF7u8, 0xADu8, 0xDAu8, 0xBCu8, 0x6Fu8, 0xAEu8, 0x0Fu8, 0xCBu8, 0xF6u8, 0x8Eu8, 0xE8u8, 0x5Fu8, 0x9Du8, 0xF5u8,
+    0x7Eu8, 0xE7u8, 0xACu8, 0xCAu8, 0xBBu8, 0xD9u8, 0x8Du8, 0x4Fu8, 0xF4u8, 0x3Fu8, 0xF3u8, 0xD8u8, 0xE6u8, 0x2Fu8, 0xF2u8, 0x6Eu8,
+    0xF0u8, 0x1Fu8, 0xF1u8, 0x9Cu8, 0xC9u8, 0x5Eu8, 0xABu8, 0xBAu8, 0xE5u8, 0x7Du8, 0xD7u8, 0x4Eu8, 0xE4u8, 0x8Cu8, 0xC8u8, 0x3Eu8,
+    0x6Du8, 0xD6u8, 0xE3u8, 0x9Bu8, 0xB9u8, 0x2Eu8, 0xAAu8, 0xE2u8, 0x1Eu8, 0xE1u8, 0x0Eu8, 0xE0u8, 0x5Du8, 0xD5u8, 0x7Cu8, 0xC7u8,
+    0x4Du8, 0x8Bu8, 0xD4u8, 0xB8u8, 0x9Au8, 0xA9u8, 0x6Cu8, 0xC6u8, 0x3Du8, 0xD3u8, 0xD2u8, 0x2Du8, 0x0Du8, 0x1Du8, 0x7Bu8, 0xB7u8,
+    0xD1u8, 0x5Cu8, 0xD0u8, 0xC5u8, 0x8Au8, 0xA8u8, 0x4Cu8, 0xC4u8, 0x6Bu8, 0xB6u8, 0x99u8, 0x0Cu8, 0x3Cu8, 0xC3u8, 0x7Au8, 0xA7u8,
+    0xA6u8, 0xC0u8, 0x0Bu8, 0xC2u8, 0x2Cu8, 0x5Bu8, 0xB5u8, 0x1Cu8, 0x89u8, 0x98u8, 0xC1u8, 0x4Bu8, 0xB4u8, 0x6Au8, 0x3Bu8, 0x79u8,
+    0xB3u8, 0x97u8, 0x88u8, 0x2Bu8, 0x5Au8, 0xB2u8, 0xA5u8, 0x1Bu8, 0xB1u8, 0xB0u8, 0x69u8, 0x96u8, 0x4Au8, 0xA4u8, 0x78u8, 0x87u8,
+    0x3Au8, 0xA3u8, 0x59u8, 0x95u8, 0x2Au8, 0xA2u8, 0x1Au8, 0xA1u8, 0x0Au8, 0xA0u8, 0x68u8, 0x86u8, 0x49u8, 0x94u8, 0x39u8, 0x93u8,
+    0x77u8, 0x09u8, 0x58u8, 0x85u8, 0x29u8, 0x67u8, 0x76u8, 0x92u8, 0x91u8, 0x19u8, 0x90u8, 0x48u8, 0x84u8, 0x57u8, 0x75u8, 0x38u8,
+    0x83u8, 0x66u8, 0x47u8, 0x28u8, 0x82u8, 0x18u8, 0x81u8, 0x74u8, 0x08u8, 0x80u8, 0x56u8, 0x65u8, 0x37u8, 0x73u8, 0x46u8, 0x27u8,
+    0x72u8, 0x64u8, 0x17u8, 0x55u8, 0x71u8, 0x07u8, 0x70u8, 0x36u8, 0x63u8, 0x45u8, 0x54u8, 0x26u8, 0x62u8, 0x16u8, 0x06u8, 0x60u8,
+    0x35u8, 0x61u8, 0x53u8, 0x44u8, 0x25u8, 0x52u8, 0x15u8, 0x51u8, 0x05u8, 0x50u8, 0x34u8, 0x43u8, 0x24u8, 0x42u8, 0x33u8, 0x41u8,
+    0x14u8, 0x04u8, 0x23u8, 0x32u8, 0x40u8, 0x03u8, 0x13u8, 0x31u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0xEFu8, 0xFEu8, 0xDFu8, 0xFDu8, 0xCFu8, 0xFCu8, 0xBFu8, 0xFBu8, 0xAFu8, 0xFAu8, 0x9Fu8, 0xF9u8, 0xF8u8, 0x8Fu8,
+    0x7Fu8, 0xF7u8, 0x6Fu8, 0xF6u8, 0xFFu8, 0x5Fu8, 0xF5u8, 0x4Fu8, 0xF4u8, 0xF3u8, 0xF0u8, 0x3Fu8, 0xCEu8, 0xECu8, 0xDDu8, 0xDEu8,
+    0xE9u8, 0xEAu8, 0xD9u8, 0xEEu8, 0xEDu8, 0xEBu8, 0xBEu8, 0xCDu8, 0xDCu8, 0xDBu8, 0xAEu8, 0xCCu8, 0xADu8, 0xDAu8, 0x7Eu8, 0xACu8,
+    0xCAu8, 0xC9u8, 0x7Du8, 0x5Eu8, 0xBDu8, 0xF2u8, 0x2Fu8, 0x0Fu8, 0x1Fu8, 0xF1u8, 0x9Eu8, 0xBCu8, 0xCBu8, 0x8Eu8, 0xE8u8, 0x9Du8,
+    0xE7u8, 0xBBu8, 0x8Du8, 0xD8u8, 0x6Eu8, 0xE6u8, 0x9Cu8, 0xABu8, 0xBAu8, 0xE5u8, 0xD7u8, 0x4Eu8, 0xE4u8, 0x8Cu8, 0xC8u8, 0x3Eu8,
+    0x6Du8, 0xD6u8, 0x9Bu8, 0xB9u8, 0xAAu8, 0xE1u8, 0xD4u8, 0xB8u8, 0xA9u8, 0x7Bu8, 0xB7u8, 0xD0u8, 0xE3u8, 0x0Eu8, 0xE0u8, 0x5Du8,
+    0xD5u8, 0x7Cu8, 0xC7u8, 0x4Du8, 0x8Bu8, 0x9Au8, 0x6Cu8, 0xC6u8, 0x3Du8, 0x5Cu8, 0xC5u8, 0x0Du8, 0x8Au8, 0xA8u8, 0x99u8, 0x4Cu8,
+    0xB6u8, 0x7Au8, 0x3Cu8, 0x5Bu8, 0x89u8, 0x1Cu8, 0xC0u8, 0x98u8, 0x79u8, 0xE2u8, 0x2Eu8, 0x1Eu8, 0xD3u8, 0x2Du8, 0xD2u8, 0xD1u8,
+    0x3Bu8, 0x97u8, 0x88u8, 0x1Du8, 0xC4u8, 0x6Bu8, 0xC3u8, 0xA7u8, 0x2Cu8, 0xC2u8, 0xB5u8, 0xC1u8, 0x0Cu8, 0x4Bu8, 0xB4u8, 0x6Au8,
+    0xA6u8, 0xB3u8, 0x5Au8, 0xA5u8, 0x2Bu8, 0xB2u8, 0x1Bu8, 0xB1u8, 0x0Bu8, 0xB0u8, 0x69u8, 0x96u8, 0x4Au8, 0xA4u8, 0x78u8, 0x87u8,
+    0xA3u8, 0x3Au8, 0x59u8, 0x2Au8, 0x95u8, 0x68u8, 0xA1u8, 0x86u8, 0x77u8, 0x94u8, 0x49u8, 0x57u8, 0x67u8, 0xA2u8, 0x1Au8, 0x0Au8,
+    0xA0u8, 0x39u8, 0x93u8, 0x58u8, 0x85u8, 0x29u8, 0x92u8, 0x76u8, 0x09u8, 0x19u8, 0x91u8, 0x90u8, 0x48u8, 0x84u8, 0x75u8, 0x38u8,
+    0x83u8, 0x66u8, 0x28u8, 0x82u8, 0x47u8, 0x74u8, 0x18u8, 0x81u8, 0x80u8, 0x08u8, 0x56u8, 0x37u8, 0x73u8, 0x65u8, 0x46u8, 0x27u8,
+    0x72u8, 0x64u8, 0x55u8, 0x07u8, 0x17u8, 0x71u8, 0x70u8, 0x36u8, 0x63u8, 0x45u8, 0x54u8, 0x26u8, 0x62u8, 0x16u8, 0x61u8, 0x06u8,
+    0x60u8, 0x53u8, 0x35u8, 0x44u8, 0x25u8, 0x52u8, 0x51u8, 0x15u8, 0x05u8, 0x34u8, 0x43u8, 0x50u8, 0x24u8, 0x42u8, 0x33u8, 0x14u8,
+    0x41u8, 0x04u8, 0x40u8, 0x23u8, 0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8, 0xEFu8, 0xFEu8, 0xDFu8, 0xFDu8, 0xCFu8, 0xFCu8, 0xBFu8, 0xFBu8, 0xFAu8, 0xAFu8, 0x9Fu8, 0xF9u8, 0xF8u8, 0x8Fu8,
+    0x7Fu8, 0xF7u8, 0x6Fu8, 0xF6u8, 0x5Fu8, 0xF5u8, 0x4Fu8, 0xF4u8, 0x3Fu8, 0xF3u8, 0x2Fu8, 0xF2u8, 0xF1u8, 0x1Fu8, 0xF0u8, 0x0Fu8,
+    0xEEu8, 0xDEu8, 0xEDu8, 0xCEu8, 0xECu8, 0xDDu8, 0xBEu8, 0xEBu8, 0xCDu8, 0xDCu8, 0xAEu8, 0xEAu8, 0xBDu8, 0xDBu8, 0xCCu8, 0x9Eu8,
+    0xE9u8, 0xADu8, 0xDAu8, 0xBCu8, 0xCBu8, 0x8Eu8, 0xE8u8, 0x9Du8, 0xD9u8, 0x7Eu8, 0xE7u8, 0xACu8, 0xFFu8, 0xCAu8, 0xBBu8, 0x8Du8,
+    0xD8u8, 0x0Eu8, 0xE0u8, 0x0Du8, 0xE6u8, 0x6Eu8, 0x9Cu8, 0xC9u8, 0x5Eu8, 0xBAu8, 0xE5u8, 0xABu8, 0x7Du8, 0xD7u8, 0xE4u8, 0x8Cu8,
+    0xC8u8, 0x4Eu8, 0x2Eu8, 0x3Eu8, 0x6Du8, 0xD6u8, 0xE3u8, 0x9Bu8, 0xB9u8, 0xAAu8, 0xE2u8, 0x1Eu8, 0xE1u8, 0x5Du8, 0xD5u8, 0x7Cu8,
+    0xC7u8, 0x4Du8, 0x8Bu8, 0xB8u8, 0xD4u8, 0x9Au8, 0xA9u8, 0x6Cu8, 0xC6u8, 0x3Du8, 0xD3u8, 0x2Du8, 0xD2u8, 0x1Du8, 0x7Bu8, 0xB7u8,
+    0xD1u8, 0x5Cu8, 0xC5u8, 0x8Au8, 0xA8u8, 0x99u8, 0x4Cu8, 0xC4u8, 0x6Bu8, 0xB6u8, 0xD0u8, 0x0Cu8, 0x3Cu8, 0xC3u8, 0x7Au8, 0xA7u8,
+    0x2Cu8, 0xC2u8, 0x5Bu8, 0xB5u8, 0x1Cu8, 0x89u8, 0x98u8, 0xC1u8, 0x4Bu8, 0xC0u8, 0x0Bu8, 0x3Bu8, 0xB0u8, 0x0Au8, 0x1Au8, 0xB4u8,
+    0x6Au8, 0xA6u8, 0x79u8, 0x97u8, 0xA0u8, 0x09u8, 0x90u8, 0xB3u8, 0x88u8, 0x2Bu8, 0x5Au8, 0xB2u8, 0xA5u8, 0x1Bu8, 0xB1u8, 0x69u8,
+    0x96u8, 0xA4u8, 0x4Au8, 0x78u8, 0x87u8, 0x3Au8, 0xA3u8, 0x59u8, 0x95u8, 0x2Au8, 0xA2u8, 0xA1u8, 0x68u8, 0x86u8, 0x77u8, 0x49u8,
+    0x94u8, 0x39u8, 0x93u8, 0x58u8, 0x85u8, 0x29u8, 0x67u8, 0x76u8, 0x92u8, 0x19u8, 0x91u8, 0x48u8, 0x84u8, 0x57u8, 0x75u8, 0x38u8,
+    0x83u8, 0x66u8, 0x28u8, 0x82u8, 0x18u8, 0x47u8, 0x74u8, 0x81u8, 0x08u8, 0x80u8, 0x56u8, 0x65u8, 0x17u8, 0x07u8, 0x70u8, 0x73u8,
+    0x37u8, 0x27u8, 0x72u8, 0x46u8, 0x64u8, 0x55u8, 0x71u8, 0x36u8, 0x63u8, 0x45u8, 0x54u8, 0x26u8, 0x62u8, 0x16u8, 0x61u8, 0x06u8,
+    0x60u8, 0x35u8, 0x53u8, 0x44u8, 0x25u8, 0x52u8, 0x15u8, 0x05u8, 0x50u8, 0x51u8, 0x34u8, 0x43u8, 0x24u8, 0x42u8, 0x33u8, 0x14u8,
+    0x41u8, 0x04u8, 0x40u8, 0x23u8, 0x32u8, 0x13u8, 0x31u8, 0x03u8, 0x30u8, 0x22u8, 0x12u8, 0x21u8, 0x02u8, 0x20u8, 0x11u8, 0x01u8,
+    0x10u8, 0x00u8,
+]
+
+// Count1 Table A codes and bit lengths (16 quadruples, indexed by (v<<3)|(w<<2)|(x<<1)|y).
+const QUAD_A_CODES: [u8; 16] = [
+    1u8, 5u8, 4u8, 5u8, 6u8, 5u8, 4u8, 4u8,
+    7u8, 3u8, 6u8, 0u8, 7u8, 2u8, 3u8, 1u8,
+]
+
+const QUAD_A_BITS: [u8; 16] = [
+    1u8, 4u8, 4u8, 5u8, 4u8, 6u8, 5u8, 6u8,
+    4u8, 5u8, 5u8, 6u8, 5u8, 6u8, 6u8, 6u8,
+]
+
+// Binary tree node for Huffman codes longer than 8 bits.
+// child[0] and child[1]: if >= 0, index into nodes; if < 0, leaf value = -(child + 1) (packed (x<<4)|y).
+@flat
+struct HuffNode {
+    left: i32,
+    right: i32,
+}
+
+// Fast Layer III Huffman decoder combining 8-bit direct lookup tables with compact overflow binary trees.
+pub struct HuffmanTables {
+    // 15 tables * 256 entries.
+    // Bit 15 == 0: direct hit -> len = (entry >> 8) & 0x0F, sym = entry & 0xFF.
+    // Bit 15 == 1: tree root -> node_idx = entry & 0x7FFF (after consuming 8 prefix bits).
+    fast_lut: Vec[u16],
+    nodes: Vec[HuffNode],
+    // 64-entry direct lookup for count1 Table A: (len << 8) | quad_sym.
+    quad_a_lut: Vec[u16],
+}
+
+impl HuffmanTables {
+    pub fn new() -> HuffmanTables needs Alloc {
+        var fast_lut = Vec.[u16].new()
+        Vec.resize(inout fast_lut, 15usize * 256usize, 0u16)
+        var nodes = Vec.[HuffNode].with_capacity(2048usize)
+
+        var src_off: usize = 0usize
+        for t in 0usize..15usize {
+            let sz = HUFF_SIZES[t]
+            let lut_base = t * 256usize
+            var cur: u32 = 0u32
+            for j in 0usize..sz {
+                let len = u32.from(HUFF_LENS[src_off + j])
+                let sym = HUFF_SYMS[src_off + j]
+                let code = cur >> (32u32 - len)
+                cur = cur +% (1u32 << (32u32 - len))
+
+                if len <= 8u32 {
+                    let shift = 8u32 - len
+                    let start = usize.from(code << shift)
+                    let count = 1usize << usize.from(shift)
+                    let entry = (u16.from(len) << 8u16) | u16.from(sym)
+                    var fl = Vec.as_mut_slice(inout fast_lut)
+                    for k in 0usize..count {
+                        fl[lut_base + start + k] = entry
+                    }
+                } else {
+                    let prefix = usize.from(code >> (len - 8u32))
+                    let rem_len = len - 8u32
+                    let rem_code = code & ((1u32 << rem_len) - 1u32)
+
+                    let root_entry = fast_lut[lut_base + prefix]
+                    var node_idx: usize = 0usize
+                    if (root_entry & 0x8000u16) == 0u16 {
+                        node_idx = Vec.len(nodes)
+                        Vec.push(inout nodes, HuffNode.{ left: -1, right: -1 })
+                        var fl = Vec.as_mut_slice(inout fast_lut)
+                        fl[lut_base + prefix] = 0x8000u16 | u16.trunc(node_idx)
+                    } else {
+                        node_idx = usize.from(root_entry & 0x7FFFu16)
+                    }
+
+                    // Walk remaining bits and insert leaf.
+                    var bit_idx = rem_len
+                    loop {
+                        if bit_idx <= 1u32 {
+                            break
+                        }
+                        bit_idx = bit_idx - 1u32
+                        let bit = (rem_code >> bit_idx) & 1u32
+                        let child = if bit == 0u32 { nodes[node_idx].left } else { nodes[node_idx].right }
+                        if child < 0 {
+                            let next_idx = Vec.len(nodes)
+                            Vec.push(inout nodes, HuffNode.{ left: -1, right: -1 })
+                            var ns = Vec.as_mut_slice(inout nodes)
+                            if bit == 0u32 {
+                                ns[node_idx].left = i32.trunc(next_idx)
+                            } else {
+                                ns[node_idx].right = i32.trunc(next_idx)
+                            }
+                            node_idx = next_idx
+                        } else {
+                            node_idx = usize.trunc(child)
+                        }
+                    }
+                    let last_bit = rem_code & 1u32
+                    let leaf_val = -(i32.from(sym) + 1)
+                    var ns = Vec.as_mut_slice(inout nodes)
+                    if last_bit == 0u32 {
+                        ns[node_idx].left = leaf_val
+                    } else {
+                        ns[node_idx].right = leaf_val
+                    }
+                }
+            }
+            src_off = src_off + sz
+        }
+
+        // Build 64-entry direct lookup for count1 Table A.
+        var quad_a_lut = Vec.[u16].new()
+        Vec.resize(inout quad_a_lut, 64usize, 0u16)
+        var qa = Vec.as_mut_slice(inout quad_a_lut)
+        for q in 0usize..16usize {
+            let bits = u32.from(QUAD_A_BITS[q])
+            let code = u32.from(QUAD_A_CODES[q])
+            let shift = 6u32 - bits
+            let start = usize.from(code << shift)
+            let count = 1usize << usize.from(shift)
+            let entry = (u16.from(bits) << 8u16) | u16.trunc(q)
+            for k in 0usize..count {
+                qa[start + k] = entry
+            }
+        }
+
+        HuffmanTables.{
+            fast_lut: move fast_lut,
+            nodes: move nodes,
+            quad_a_lut: move quad_a_lut,
+        }
+    }
+
+    // Decodes one (x, y) symbol from unique table index `uniq_tbl` (1..=15).
+    pub fn decode_pair_sym(in self: HuffmanTables, uniq_tbl: usize, inout br: Mp3BitReader) -> u8 {
+        let lut_base = (uniq_tbl - 1usize) * 256usize
+        let peek8 = usize.from(Mp3BitReader.peek_bits(inout br, 8u32))
+        let entry = self.fast_lut[lut_base + peek8]
+        if (entry & 0x8000u16) == 0u16 {
+            let len = u32.from(entry >> 8u16)
+            Mp3BitReader.consume_bits(inout br, len)
+            return u8.trunc(entry & 0xFFu16)
+        }
+        Mp3BitReader.consume_bits(inout br, 8u32)
+        var node_idx = usize.from(entry & 0x7FFFu16)
+        let ns = Vec.as_slice(self.nodes)
+        // Walk up to 12 remaining bits (max codeword length in Table B.7 is 19).
+        for _ in 0usize..12usize {
+            let bit = Mp3BitReader.read_bits_padded(inout br, 1u32)
+            let child = if bit == 0u32 { ns[node_idx].left } else { ns[node_idx].right }
+            if child < 0 {
+                return u8.trunc(-(child + 1))
+            }
+            node_idx = usize.trunc(child)
+        }
+        0u8
+    }
+
+    // Decodes big_values and count1 spectral lines for one granule/channel into `out_is[0..576]`.
+    // Enforces strict `part2_3_end` boundary, zero-fills remaining lines, seeks to `part2_3_end`, and returns `rzero`.
+    pub fn decode_granule(
+        in self: HuffmanTables,
+        inout br: Mp3BitReader,
+        part2_3_end: usize,
+        big_values: u32,
+        region1_start: usize,
+        region2_start: usize,
+        table0: u8,
+        table1: u8,
+        table2: u8,
+        count1_table: u8,
+        inout out_is: view mut [i32],
+    ) -> usize fails cerr.CodecError {
+        for i in 0usize..576usize {
+            out_is[i] = 0
+        }
+        let bv_end_raw = usize.from(big_values) * 2usize
+        if bv_end_raw > 576usize {
+            fail cerr.CodecError.InvalidData
+        }
+        // Clamp effective bit boundary to total_bits so zero-padded EOF bits never fabricate spectral lines.
+        let eff_end: usize = if part2_3_end > br.total_bits { br.total_bits } else { part2_3_end }
+        let r1: usize = if region1_start > bv_end_raw { bv_end_raw } else { region1_start }
+        let r2: usize = if region2_start > bv_end_raw { bv_end_raw } else { region2_start }
+        let tables: [u8; 3] = [table0, table1, table2]
+        let reg_ends: [usize; 3] = [r1, r2, bv_end_raw]
+
+        var idx: usize = 0usize
+        for reg in 0usize..3usize {
+            let end_idx = reg_ends[reg]
+            let tsel = usize.from(tables[reg])
+            let uniq = usize.from(HUFF_TABLE_MAP[tsel])
+            let linbits = u32.from(HUFF_LINBITS[tsel])
+
+            if uniq == 0usize {
+                if (tsel == 4usize) or (tsel == 14usize) {
+                    // Unused Huffman table indices 4 and 14 are forbidden by ISO/IEC 11172-3.
+                    if idx < end_idx {
+                        fail cerr.CodecError.InvalidData
+                    }
+                }
+                if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
+                    break
+                }
+                idx = end_idx
+            } else {
+                loop {
+                    if idx >= end_idx {
+                        break
+                    }
+                    if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
+                        break
+                    }
+                    let sym = HuffmanTables.decode_pair_sym(in self, uniq, inout br)
+                    var x = i32.from(sym >> 4u8)
+                    var y = i32.from(sym & 0x0Fu8)
+                    if (x == 15) and (linbits > 0u32) {
+                        x = x + i32.trunc(Mp3BitReader.read_bits_padded(inout br, linbits))
+                    }
+                    if x != 0 {
+                        if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                            x = -x
+                        }
+                    }
+                    if (y == 15) and (linbits > 0u32) {
+                        y = y + i32.trunc(Mp3BitReader.read_bits_padded(inout br, linbits))
+                    }
+                    if y != 0 {
+                        if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                            y = -y
+                        }
+                    }
+                    if br.eof_overrun or (Mp3BitReader.bit_pos(in br) > eff_end) {
+                        break
+                    }
+                    out_is[idx] = x
+                    out_is[idx + 1usize] = y
+                    idx = idx + 2usize
+                }
+            }
+        }
+
+        // Decode count1 quadruples while bits remain before eff_end.
+        let qa = Vec.as_slice(self.quad_a_lut)
+        loop {
+            if (idx + 4usize) > 576usize {
+                break
+            }
+            if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
+                break
+            }
+            var qsym: u32 = 0u32
+            if count1_table == 0u8 {
+                let p6 = usize.from(Mp3BitReader.peek_bits(inout br, 6u32))
+                let ent = qa[p6]
+                let blen = u32.from(ent >> 8u16)
+                if (Mp3BitReader.bit_pos(in br) + usize.from(blen)) > eff_end {
+                    break
+                }
+                Mp3BitReader.consume_bits(inout br, blen)
+                qsym = u32.from(ent & 0x0Fu16)
+            } else {
+                if (Mp3BitReader.bit_pos(in br) + 4usize) > eff_end {
+                    break
+                }
+                qsym = 15u32 - Mp3BitReader.read_bits_padded(inout br, 4u32)
+            }
+
+            var v: i32 = if (qsym & 8u32) != 0u32 { 1 } else { 0 }
+            var w: i32 = if (qsym & 4u32) != 0u32 { 1 } else { 0 }
+            var x: i32 = if (qsym & 2u32) != 0u32 { 1 } else { 0 }
+            var y: i32 = if (qsym & 1u32) != 0u32 { 1 } else { 0 }
+
+            let need_signs = usize.trunc(v + w + x + y)
+            if (Mp3BitReader.bit_pos(in br) + need_signs) > eff_end {
+                break
+            }
+            if v != 0 {
+                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                    v = -1
+                }
+            }
+            if w != 0 {
+                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                    w = -1
+                }
+            }
+            if x != 0 {
+                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                    x = -1
+                }
+            }
+            if y != 0 {
+                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
+                    y = -1
+                }
+            }
+            out_is[idx] = v
+            out_is[idx + 1usize] = w
+            out_is[idx + 2usize] = x
+            out_is[idx + 3usize] = y
+            idx = idx + 4usize
+        }
+
+        Mp3BitReader.seek_bit(inout br, eff_end)
+        idx
+    }
+}
+
+test "mp3 huffman tables round trip all 1378 big_values codewords and count1 tables" {
+    let ht = HuffmanTables.new()
+    // Verify every single codeword across all 15 unique Layer III tables decodes back to its exact symbol and length.
+    var src_off: usize = 0usize
+    for t in 0usize..15usize {
+        let sz = HUFF_SIZES[t]
+        var cur: u32 = 0u32
+        for j in 0usize..sz {
+            let len = u32.from(HUFF_LENS[src_off + j])
+            let expected_sym = HUFF_SYMS[src_off + j]
+            let code = cur >> (32u32 - len)
+            cur = cur +% (1u32 << (32u32 - len))
+
+            // Pack codeword into 4 MSB-first bytes.
+            let shifted = code << (32u32 - len)
+            var buf = Vec.[u8].with_capacity(4usize)
+            Vec.push(inout buf, u8.trunc((shifted >> 24u32) & 0xFFu32))
+            Vec.push(inout buf, u8.trunc((shifted >> 16u32) & 0xFFu32))
+            Vec.push(inout buf, u8.trunc((shifted >> 8u32) & 0xFFu32))
+            Vec.push(inout buf, u8.trunc(shifted & 0xFFu32))
+            var br = Mp3BitReader.new(Vec.as_slice(buf))
+            let got = HuffmanTables.decode_pair_sym(in ht, t + 1usize, inout br)
+            assert(got == expected_sym)
+            assert(Mp3BitReader.bit_pos(in br) == usize.from(len))
+        }
+        src_off = src_off + sz
+    }
+
+    // Verify count1 Table A lookup entries.
+    for q in 0usize..16usize {
+        let bits = u32.from(QUAD_A_BITS[q])
+        let code = u32.from(QUAD_A_CODES[q])
+        let p6 = usize.from(code << (6u32 - bits))
+        let ent = ht.quad_a_lut[p6]
+        assert(u32.from(ent >> 8u16) == bits)
+        assert(usize.from(ent & 0x0Fu16) == q)
+    }
+
+    // Verify table 16 linbits escape + sign bits and count1 Table B boundary clamping.
+    // Encode pair (x=-20, y=+15+2=+17) with table 18 (uniq=14, linbits=3), followed by count1 Table B quad (0,1,0,-1) = 0101 -> ~5=10=1010, signs 0, 1.
+    // For table 16 (uniq=14), symbol 0xFF has index 18 (len=8): let's check via table 24 (uniq=15, linbits=4), 0xFF is index 58 (len=4).
+    // Instead test granule with table 1 (0x10 = code 01, sign 1 => x=-1, y=0) + count1 Table B (code 0101 => qsym=10 => (1,0,1,0), signs 0,1 => (1,0,-1,0)).
+    // Bits: 01 1 | 0101 0 1 | padding 11 = 0110_1010_111_00000 = 0x6A, 0xE0, part2_3_end = 9 bits (exact end after count1).
+    var stream = Vec.[u8].with_capacity(2usize)
+    Vec.push(inout stream, 0x6Au8)
+    Vec.push(inout stream, 0xE0u8)
+    var br2 = Mp3BitReader.new(Vec.as_slice(stream))
+    var out_is = Vec.[i32].new()
+    Vec.resize(inout out_is, 576usize, 0)
+    var out_s = Vec.as_mut_slice(inout out_is)
+    let rzero = HuffmanTables.decode_granule(in ht, inout br2, 9usize, 1u32, 2usize, 2usize, 1u8, 0u8, 0u8, 1u8, inout out_s) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(rzero == 6usize)
+    assert(out_is[0usize] == -1)
+    assert(out_is[1usize] == 0)
+    assert(out_is[2usize] == 1)
+    assert(out_is[3usize] == 0)
+    assert(out_is[4usize] == -1)
+    assert(out_is[5usize] == 0)
+    assert(Mp3BitReader.bit_pos(in br2) == 9usize)
+
+    // Verify corrupt part2_3_end > total_bits never fabricates nonzero spectral lines past EOF.
+    var short_buf = Vec.[u8].with_capacity(1usize)
+    Vec.push(inout short_buf, 0x00u8) // 8 zero bits; in table 1, 000 + sign 0 -> (+1, +1) (4 bits)
+    var br3 = Mp3BitReader.new(Vec.as_slice(short_buf))
+    var out3 = Vec.[i32].new()
+    Vec.resize(inout out3, 576usize, 0)
+    var out3_s = Vec.as_mut_slice(inout out3)
+    // Declare part2_3_end = 500 bits on an 8-bit buffer with big_values = 50 (table 1).
+    // Only 8 real bits exist -> can decode at most 1 pair (000 + sign 0 + sign 0 = 5 bits) before bit 8;
+    // the second pair needs 5 bits (only 3 left) and MUST NOT hallucinate from EOF zeros!
+    let rzero3 = HuffmanTables.decode_granule(in ht, inout br3, 500usize, 50u32, 100usize, 100usize, 1u8, 0u8, 0u8, 1u8, inout out3_s) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(rzero3 == 2usize)
+    assert((out3[0usize] == 1) and (out3[1usize] == 1))
+    for i in 2usize..576usize {
+        assert(out3[i] == 0)
+    }
+    assert(Mp3BitReader.bit_pos(in br3) == 8usize)
+}

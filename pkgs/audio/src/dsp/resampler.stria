@@ -216,6 +216,12 @@ pub fn linear_interp_f32x4(y0: f32x4, y1: f32x4, t: f32x4) -> f32x4 {
     y0 + ((y1 - y0) * t)
 }
 
+// Performs 8-lane f32x8 linear interpolation matching linear_interp bit-for-bit.
+@no_drop_alloc
+pub fn linear_interp_f32x8(y0: f32x8, y1: f32x8, t: f32x8) -> f32x8 {
+    y0 + ((y1 - y0) * t)
+}
+
 // Performs 4-point Catmull-Rom / cubic Hermite interpolation across (ym1, y0, y1, y2) at t in [0, 1).
 @no_drop_alloc
 pub fn hermite_interp(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
@@ -233,6 +239,20 @@ pub fn hermite_interp_f32x4(ym1: f32x4, y0: f32x4, y1: f32x4, y2: f32x4, t: f32x
     let c15 = f32x4.splat(1.5f32)
     let c20 = f32x4.splat(2.0f32)
     let c25 = f32x4.splat(2.5f32)
+    let c0 = y0
+    let c1 = c05 * (y1 - ym1)
+    let c2 = ((ym1 - (c25 * y0)) + (c20 * y1)) - (c05 * y2)
+    let c3 = (c05 * (y2 - ym1)) + (c15 * (y0 - y1))
+    (((((c3 * t) + c2) * t) + c1) * t) + c0
+}
+
+// Performs 8-lane f32x8 Catmull-Rom / cubic Hermite interpolation matching hermite_interp bit-for-bit.
+@no_drop_alloc
+pub fn hermite_interp_f32x8(ym1: f32x8, y0: f32x8, y1: f32x8, y2: f32x8, t: f32x8) -> f32x8 {
+    let c05 = f32x8.splat(0.5f32)
+    let c15 = f32x8.splat(1.5f32)
+    let c20 = f32x8.splat(2.0f32)
+    let c25 = f32x8.splat(2.5f32)
     let c0 = y0
     let c1 = c05 * (y1 - ym1)
     let c2 = ((ym1 - (c25 * y0)) + (c20 * y1)) - (c05 * y2)
@@ -422,11 +442,1040 @@ pub fn sample_bank_stereo_x4(
     }
 }
 
-// Accumulates a steady-state voice block directly from the atomic sample slab into planar stereo buses
-// stored in a single buffer at offsets l_off and r_off.
-// Returns (frames_rendered, finished) and preserves bit-exact per-sample interpolation and cursor state.
+// Reusable 256-frame SoA scratch buffer for zero-allocation, zero-reinit block resampling.
+// Fixed 256-element arrays let BCE prove `for j in 0usize..256usize` stores in bounds with zero checks.
+@flat
+pub struct ResampleScratch {
+    m1: [u32; 256],
+    y0: [u32; 256],
+    y1: [u32; 256],
+    y2: [u32; 256],
+    tf: [f32; 256],
+}
+
+impl ResampleScratch {
+    @no_drop_alloc
+    pub fn new() -> ResampleScratch {
+        ResampleScratch.{ ..zeroed }
+    }
+}
+
+// Pure-AVX2 f32x8 kernel: accumulates 8-aligned unity-pitch samples from src_u into planar stereo buses.
+// Contains zero scalar/SSE float conversions to avoid x86 AVX-SSE transition stalls.
 @no_drop_alloc
-pub fn mix_bank_steady_stereo(
+fn mix_unity_u32_to_stereo_avx2(
+    src_u: view [u32],
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    n8: usize,
+) {
+    let vgl8 = f32x8.splat(gl)
+    let vgr8 = f32x8.splat(gr)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let s8 = bitcast.[f32x8](u32x8.load(src_u, k))
+        let dl = l_base +% k
+        let dr = r_base +% k
+        f32x8.store(inout bus, dl, f32x8.load(bus, dl) + (s8 * vgl8))
+        f32x8.store(inout bus, dr, f32x8.load(bus, dr) + (s8 * vgr8))
+        k = k +% 8usize
+    }
+}
+
+// Pure-AVX2 f32x8 kernel: accumulates 8-aligned unity-pitch samples from src_u into a mono planar bus.
+@no_drop_alloc
+fn mix_unity_u32_to_mono_avx2(
+    src_u: view [u32],
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    n8: usize,
+) {
+    let vg8 = f32x8.splat(gain)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let s8 = bitcast.[f32x8](u32x8.load(src_u, k))
+        let d0 = dst_base +% k
+        f32x8.store(inout dst, d0, f32x8.load(dst, d0) + (s8 * vg8))
+        k = k +% 8usize
+    }
+}
+
+// Pure-AVX2 f32x8 Catmull-Rom cubic kernel from SoA tap arrays into planar stereo buses.
+// Single inout pointer eliminates slice-header GP spills. Exclusively 256-bit YMM ops avoid AVX-SSE stalls.
+@no_drop_alloc
+fn mix_hermite_soa_to_stereo_avx2(
+    inout chunk: ResampleScratch,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    n8: usize,
+) {
+    let c05 = f32x8.splat(0.5f32)
+    let c15 = f32x8.splat(1.5f32)
+    let c20 = f32x8.splat(2.0f32)
+    let c25 = f32x8.splat(2.5f32)
+    let v_inv = f32x8.splat(Q32_INV_F32)
+    let vgl8 = f32x8.splat(gl)
+    let vgr8 = f32x8.splat(gr)
+    let m1_s = Slice.as_view(chunk.m1)
+    let y0_s = Slice.as_view(chunk.y0)
+    let y1_s = Slice.as_view(chunk.y1)
+    let y2_s = Slice.as_view(chunk.y2)
+    let tf_s = Slice.as_view(chunk.tf)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let ym1 = bitcast.[f32x8](u32x8.load(m1_s, k))
+        let y0 = bitcast.[f32x8](u32x8.load(y0_s, k))
+        let y1 = bitcast.[f32x8](u32x8.load(y1_s, k))
+        let y2 = bitcast.[f32x8](u32x8.load(y2_s, k))
+        let tv = f32x8.load(tf_s, k) * v_inv
+        let c1 = c05 * (y1 - ym1)
+        let c2 = ((ym1 - (c25 * y0)) + (c20 * y1)) - (c05 * y2)
+        let c3 = (c05 * (y2 - ym1)) + (c15 * (y0 - y1))
+        let s = (((((c3 * tv) + c2) * tv) + c1) * tv) + y0
+        let dl = l_base +% k
+        let dr = r_base +% k
+        f32x8.store(inout bus, dl, f32x8.load(bus, dl) + (s * vgl8))
+        f32x8.store(inout bus, dr, f32x8.load(bus, dr) + (s * vgr8))
+        k = k +% 8usize
+    }
+}
+
+// Pure-AVX2 f32x8 Catmull-Rom cubic kernel from SoA tap arrays into a single planar bus.
+@no_drop_alloc
+fn mix_hermite_soa_to_mono_avx2(
+    inout chunk: ResampleScratch,
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    n8: usize,
+) {
+    let c05 = f32x8.splat(0.5f32)
+    let c15 = f32x8.splat(1.5f32)
+    let c20 = f32x8.splat(2.0f32)
+    let c25 = f32x8.splat(2.5f32)
+    let v_inv = f32x8.splat(Q32_INV_F32)
+    let vg8 = f32x8.splat(gain)
+    let m1_s = Slice.as_view(chunk.m1)
+    let y0_s = Slice.as_view(chunk.y0)
+    let y1_s = Slice.as_view(chunk.y1)
+    let y2_s = Slice.as_view(chunk.y2)
+    let tf_s = Slice.as_view(chunk.tf)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let ym1 = bitcast.[f32x8](u32x8.load(m1_s, k))
+        let y0 = bitcast.[f32x8](u32x8.load(y0_s, k))
+        let y1 = bitcast.[f32x8](u32x8.load(y1_s, k))
+        let y2 = bitcast.[f32x8](u32x8.load(y2_s, k))
+        let tv = f32x8.load(tf_s, k) * v_inv
+        let c1 = c05 * (y1 - ym1)
+        let c2 = ((ym1 - (c25 * y0)) + (c20 * y1)) - (c05 * y2)
+        let c3 = (c05 * (y2 - ym1)) + (c15 * (y0 - y1))
+        let s = (((((c3 * tv) + c2) * tv) + c1) * tv) + y0
+        let d0 = dst_base +% k
+        f32x8.store(inout dst, d0, f32x8.load(dst, d0) + (s * vg8))
+        k = k +% 8usize
+    }
+}
+
+// Pure-AVX2 f32x8 linear interpolation kernel from SoA scratch (y0, y1, tf) into planar stereo buses.
+@no_drop_alloc
+fn mix_linear_soa_to_stereo_avx2(
+    inout chunk: ResampleScratch,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    n8: usize,
+) {
+    let v_inv = f32x8.splat(Q32_INV_F32)
+    let vgl8 = f32x8.splat(gl)
+    let vgr8 = f32x8.splat(gr)
+    let y0_s = Slice.as_view(chunk.y0)
+    let y1_s = Slice.as_view(chunk.y1)
+    let tf_s = Slice.as_view(chunk.tf)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let y0 = bitcast.[f32x8](u32x8.load(y0_s, k))
+        let y1 = bitcast.[f32x8](u32x8.load(y1_s, k))
+        let tv = f32x8.load(tf_s, k) * v_inv
+        let s = y0 + ((y1 - y0) * tv)
+        let dl = l_base +% k
+        let dr = r_base +% k
+        f32x8.store(inout bus, dl, f32x8.load(bus, dl) + (s * vgl8))
+        f32x8.store(inout bus, dr, f32x8.load(bus, dr) + (s * vgr8))
+        k = k +% 8usize
+    }
+}
+
+// Pure-AVX2 f32x8 linear interpolation kernel from SoA scratch (y0, y1, tf) into a single planar bus.
+@no_drop_alloc
+fn mix_linear_soa_to_mono_avx2(
+    inout chunk: ResampleScratch,
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    n8: usize,
+) {
+    let v_inv = f32x8.splat(Q32_INV_F32)
+    let vg8 = f32x8.splat(gain)
+    let y0_s = Slice.as_view(chunk.y0)
+    let y1_s = Slice.as_view(chunk.y1)
+    let tf_s = Slice.as_view(chunk.tf)
+    var k: usize = 0usize
+    loop {
+        if k >= n8 {
+            break
+        }
+        let y0 = bitcast.[f32x8](u32x8.load(y0_s, k))
+        let y1 = bitcast.[f32x8](u32x8.load(y1_s, k))
+        let tv = f32x8.load(tf_s, k) * v_inv
+        let s = y0 + ((y1 - y0) * tv)
+        let d0 = dst_base +% k
+        f32x8.store(inout dst, d0, f32x8.load(dst, d0) + (s * vg8))
+        k = k +% 8usize
+    }
+}
+
+// Gather 256 mono Hermite frames for pitch < 1.0 (delta in {0, 1}): BCE-proven zero-check stores.
+@no_drop_alloc
+fn gather_hermite_mono_slow_256(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var cur_o = usize.from(p >> 32u64)
+    var s0 = Atomic.load(clip_s[cur_o -% 1usize], .relaxed)
+    var s1 = Atomic.load(clip_s[cur_o], .relaxed)
+    var s2 = Atomic.load(clip_s[cur_o +% 1usize], .relaxed)
+    var s3 = Atomic.load(clip_s[cur_o +% 2usize], .relaxed)
+    for j in 0usize..256usize {
+        let io = usize.from(p >> 32u64)
+        if io != cur_o {
+            cur_o = io
+            s0 = s1
+            s1 = s2
+            s2 = s3
+            s3 = Atomic.load(clip_s[io +% 2usize], .relaxed)
+        }
+        chunk.m1[j] = s0
+        chunk.y0[j] = s1
+        chunk.y1[j] = s2
+        chunk.y2[j] = s3
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather 256 mono Hermite frames for 1.0 <= pitch < 2.0 (delta in {1, 2}): single-sided branch, zero-check stores.
+@no_drop_alloc
+fn gather_hermite_mono_med_256(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var cur_o = usize.from(p >> 32u64)
+    var s0 = Atomic.load(clip_s[cur_o -% 1usize], .relaxed)
+    var s1 = Atomic.load(clip_s[cur_o], .relaxed)
+    var s2 = Atomic.load(clip_s[cur_o +% 1usize], .relaxed)
+    var s3 = Atomic.load(clip_s[cur_o +% 2usize], .relaxed)
+    chunk.m1[0] = s0
+    chunk.y0[0] = s1
+    chunk.y1[0] = s2
+    chunk.y2[0] = s3
+    chunk.tf[0] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+    p = p +% step_q32
+    for j in 1usize..256usize {
+        let io = usize.from(p >> 32u64)
+        let prev_o = cur_o
+        cur_o = io
+        s0 = s1
+        s1 = s2
+        s2 = s3
+        if io != (prev_o +% 1usize) {
+            s0 = s1
+            s1 = s2
+            s2 = Atomic.load(clip_s[io +% 1usize], .relaxed)
+        }
+        s3 = Atomic.load(clip_s[io +% 2usize], .relaxed)
+        chunk.m1[j] = s0
+        chunk.y0[j] = s1
+        chunk.y1[j] = s2
+        chunk.y2[j] = s3
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 mono Hermite frames for pitch < 1.0 (delta in {0, 1}): sliding window, zero-check stores.
+@no_drop_alloc
+fn gather_hermite_mono_slow_n(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    var p = p_start
+    var cur_o = usize.from(p >> 32u64)
+    var s0 = Atomic.load(clip_s[cur_o -% 1usize], .relaxed)
+    var s1 = Atomic.load(clip_s[cur_o], .relaxed)
+    var s2 = Atomic.load(clip_s[cur_o +% 1usize], .relaxed)
+    var s3 = Atomic.load(clip_s[cur_o +% 2usize], .relaxed)
+    for j in 0usize..256usize {
+        if j >= n {
+            break
+        }
+        let io = usize.from(p >> 32u64)
+        if io != cur_o {
+            cur_o = io
+            s0 = s1
+            s1 = s2
+            s2 = s3
+            s3 = Atomic.load(clip_s[io +% 2usize], .relaxed)
+        }
+        chunk.m1[j] = s0
+        chunk.y0[j] = s1
+        chunk.y1[j] = s2
+        chunk.y2[j] = s3
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 mono Hermite frames for 1.0 <= pitch < 2.0 (delta in {1, 2}): single-sided branch, zero-check stores.
+@no_drop_alloc
+fn gather_hermite_mono_med_n(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    if n == 0usize {
+        return p_start
+    }
+    var p = p_start
+    var cur_o = usize.from(p >> 32u64)
+    var s0 = Atomic.load(clip_s[cur_o -% 1usize], .relaxed)
+    var s1 = Atomic.load(clip_s[cur_o], .relaxed)
+    var s2 = Atomic.load(clip_s[cur_o +% 1usize], .relaxed)
+    var s3 = Atomic.load(clip_s[cur_o +% 2usize], .relaxed)
+    chunk.m1[0] = s0
+    chunk.y0[0] = s1
+    chunk.y1[0] = s2
+    chunk.y2[0] = s3
+    chunk.tf[0] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+    p = p +% step_q32
+    for j in 1usize..256usize {
+        if j >= n {
+            break
+        }
+        let io = usize.from(p >> 32u64)
+        let prev_o = cur_o
+        cur_o = io
+        s0 = s1
+        s1 = s2
+        s2 = s3
+        if io != (prev_o +% 1usize) {
+            s0 = s1
+            s1 = s2
+            s2 = Atomic.load(clip_s[io +% 1usize], .relaxed)
+        }
+        s3 = Atomic.load(clip_s[io +% 2usize], .relaxed)
+        chunk.m1[j] = s0
+        chunk.y0[j] = s1
+        chunk.y1[j] = s2
+        chunk.y2[j] = s3
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 mono Hermite frames for arbitrary pitch (>= 2.0).
+@no_drop_alloc
+fn gather_hermite_mono_gen(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    var p = p_start
+    for j in 0usize..256usize {
+        if j >= n {
+            break
+        }
+        let io = usize.from(p >> 32u64)
+        chunk.m1[j] = Atomic.load(clip_s[io -% 1usize], .relaxed)
+        chunk.y0[j] = Atomic.load(clip_s[io], .relaxed)
+        chunk.y1[j] = Atomic.load(clip_s[io +% 1usize], .relaxed)
+        chunk.y2[j] = Atomic.load(clip_s[io +% 2usize], .relaxed)
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 stereo Hermite frames for one interleaved channel (ch_off = 0 for L, 1 for R).
+@no_drop_alloc
+fn gather_hermite_stereo_ch(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    ch_off: usize,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    var p = p_start
+    for j in 0usize..256usize {
+        if j >= n {
+            break
+        }
+        let o = (usize.from(p >> 32u64) << 1usize) +% ch_off
+        chunk.m1[j] = Atomic.load(clip_s[o -% 2usize], .relaxed)
+        chunk.y0[j] = Atomic.load(clip_s[o], .relaxed)
+        chunk.y1[j] = Atomic.load(clip_s[o +% 2usize], .relaxed)
+        chunk.y2[j] = Atomic.load(clip_s[o +% 4usize], .relaxed)
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 mono Linear frames into scratch.y0, scratch.y1, scratch.tf.
+@no_drop_alloc
+fn gather_linear_mono(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    var p = p_start
+    for j in 0usize..256usize {
+        if j >= n {
+            break
+        }
+        let o = usize.from(p >> 32u64)
+        chunk.y0[j] = Atomic.load(clip_s[o], .relaxed)
+        chunk.y1[j] = Atomic.load(clip_s[o +% 1usize], .relaxed)
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Gather n <= 256 stereo Linear frames for one interleaved channel (ch_off = 0 for L, 1 for R).
+@no_drop_alloc
+fn gather_linear_stereo_ch(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    ch_off: usize,
+    inout chunk: ResampleScratch,
+    n: usize,
+) -> u64 {
+    var p = p_start
+    for j in 0usize..256usize {
+        if j >= n {
+            break
+        }
+        let o = (usize.from(p >> 32u64) << 1usize) +% ch_off
+        chunk.y0[j] = Atomic.load(clip_s[o], .relaxed)
+        chunk.y1[j] = Atomic.load(clip_s[o +% 2usize], .relaxed)
+        chunk.tf[j] = f32.from(bitcast.[i64](p & Q32_FRAC_MASK))
+        p = p +% step_q32
+    }
+    p
+}
+
+// Accumulates a contiguous unity-pitch mono run into planar stereo buses using BCE-free GP gather + pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_unity_mono_to_stereo_run(
+    samples: view [Atomic[u32]],
+    src_base: usize,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) {
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        let sb = src_base +% off
+        let src_s = Slice.sub(samples, sb, sb +% n)
+        let sn = Slice.len(src_s)
+        var dst_s = Slice.sub(Slice.as_mut(inout scratch.m1), 0usize, sn)
+        for j in 0usize..sn {
+            dst_s[j] = Atomic.load(src_s[j], .relaxed)
+        }
+        mix_unity_u32_to_stereo_avx2(
+            Slice.as_view(scratch.m1),
+            gl,
+            gr,
+            inout bus,
+            l_base +% off,
+            r_base +% off,
+            n,
+        )
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let s = bitcast.[f32](Atomic.load(samples[src_base +% off], .relaxed))
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (s * gl)
+        bus[dr] = bus[dr] + (s * gr)
+        off = off +% 1usize
+    }
+}
+
+// Accumulates a contiguous unity-pitch stereo run into planar stereo buses using chunked GP gather + pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_unity_stereo_to_stereo_run(
+    samples: view [Atomic[u32]],
+    src_base: usize,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) {
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        let sb = src_base +% (off << 1usize)
+        let src_s = Slice.sub(samples, sb, sb +% (n << 1usize))
+        for j in 0usize..256usize {
+            if j >= n {
+                break
+            }
+            let so = j << 1usize
+            scratch.m1[j] = Atomic.load(src_s[so], .relaxed)
+            scratch.y0[j] = Atomic.load(src_s[so +% 1usize], .relaxed)
+        }
+        mix_unity_u32_to_mono_avx2(Slice.as_view(scratch.m1), gl, inout bus, l_base +% off, n)
+        mix_unity_u32_to_mono_avx2(Slice.as_view(scratch.y0), gr, inout bus, r_base +% off, n)
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let so = src_base +% (off << 1usize)
+        let sl = bitcast.[f32](Atomic.load(samples[so], .relaxed))
+        let sr = bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed))
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (sl * gl)
+        bus[dr] = bus[dr] + (sr * gr)
+        off = off +% 1usize
+    }
+}
+
+// Accumulates a guaranteed-in-bounds mono Hermite run into planar stereo buses.
+// Uses BCE-proven 256-frame sliding-window gather + pure-AVX2 f32x8 cubic evaluation.
+@no_drop_alloc
+fn mix_hermite_mono_to_stereo_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    let q32_two = Q32_ONE << 1u64
+    if step_q32 < Q32_ONE {
+        loop {
+            if (run -% off) < 256usize {
+                break
+            }
+            p = gather_hermite_mono_slow_256(clip_s, p, step_q32, inout scratch)
+            mix_hermite_soa_to_stereo_avx2(
+                inout scratch,
+                gl,
+                gr,
+                inout bus,
+                l_base +% off,
+                r_base +% off,
+                256usize,
+            )
+            off = off +% 256usize
+        }
+        let rem = run -% off
+        if rem >= 8usize {
+            let n = rem & (~7usize)
+            p = gather_hermite_mono_slow_n(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_stereo_avx2(
+                inout scratch,
+                gl,
+                gr,
+                inout bus,
+                l_base +% off,
+                r_base +% off,
+                n,
+            )
+            off = off +% n
+        }
+    } else if step_q32 < q32_two {
+        loop {
+            if (run -% off) < 256usize {
+                break
+            }
+            p = gather_hermite_mono_med_256(clip_s, p, step_q32, inout scratch)
+            mix_hermite_soa_to_stereo_avx2(
+                inout scratch,
+                gl,
+                gr,
+                inout bus,
+                l_base +% off,
+                r_base +% off,
+                256usize,
+            )
+            off = off +% 256usize
+        }
+        let rem = run -% off
+        if rem >= 8usize {
+            let n = rem & (~7usize)
+            p = gather_hermite_mono_med_n(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_stereo_avx2(
+                inout scratch,
+                gl,
+                gr,
+                inout bus,
+                l_base +% off,
+                r_base +% off,
+                n,
+            )
+            off = off +% n
+        }
+    } else {
+        loop {
+            let rem = run -% off
+            if rem < 8usize {
+                break
+            }
+            let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+            p = gather_hermite_mono_gen(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_stereo_avx2(
+                inout scratch,
+                gl,
+                gr,
+                inout bus,
+                l_base +% off,
+                r_base +% off,
+                n,
+            )
+            off = off +% n
+        }
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64)
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let s = hermite_interp(
+            bitcast.[f32](Atomic.load(clip_s[o -% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 2usize], .relaxed)),
+            tf,
+        )
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (s * gl)
+        bus[dr] = bus[dr] + (s * gr)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a guaranteed-in-bounds stereo Hermite run into planar stereo buses using two-phase pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_hermite_stereo_to_stereo_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        let _ = gather_hermite_stereo_ch(clip_s, p, step_q32, 0usize, inout scratch, n)
+        mix_hermite_soa_to_mono_avx2(inout scratch, gl, inout bus, l_base +% off, n)
+        p = gather_hermite_stereo_ch(clip_s, p, step_q32, 1usize, inout scratch, n)
+        mix_hermite_soa_to_mono_avx2(inout scratch, gr, inout bus, r_base +% off, n)
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64) << 1usize
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let sl = hermite_interp(
+            bitcast.[f32](Atomic.load(clip_s[o -% 2usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 2usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 4usize], .relaxed)),
+            tf,
+        )
+        let sr = hermite_interp(
+            bitcast.[f32](Atomic.load(clip_s[o -% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 3usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 5usize], .relaxed)),
+            tf,
+        )
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (sl * gl)
+        bus[dr] = bus[dr] + (sr * gr)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a guaranteed-in-bounds mono Linear run into planar stereo buses using two-phase pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_linear_mono_to_stereo_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        p = gather_linear_mono(clip_s, p, step_q32, inout scratch, n)
+        mix_linear_soa_to_stereo_avx2(inout scratch, gl, gr, inout bus, l_base +% off, r_base +% off, n)
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64)
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let s = linear_interp(
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            tf,
+        )
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (s * gl)
+        bus[dr] = bus[dr] + (s * gr)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a guaranteed-in-bounds stereo Linear run into planar stereo buses using two-phase pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_linear_stereo_to_stereo_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_base: usize,
+    r_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        let _ = gather_linear_stereo_ch(clip_s, p, step_q32, 0usize, inout scratch, n)
+        mix_linear_soa_to_mono_avx2(inout scratch, gl, inout bus, l_base +% off, n)
+        p = gather_linear_stereo_ch(clip_s, p, step_q32, 1usize, inout scratch, n)
+        mix_linear_soa_to_mono_avx2(inout scratch, gr, inout bus, r_base +% off, n)
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64) << 1usize
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let sl = linear_interp(
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 2usize], .relaxed)),
+            tf,
+        )
+        let sr = linear_interp(
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 3usize], .relaxed)),
+            tf,
+        )
+        let dl = l_base +% off
+        let dr = r_base +% off
+        bus[dl] = bus[dl] + (sl * gl)
+        bus[dr] = bus[dr] + (sr * gr)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a contiguous unity-pitch mono run into a single planar buffer using BCE-free GP gather + pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_unity_mono_to_mono_run(
+    samples: view [Atomic[u32]],
+    src_base: usize,
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) {
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        let sb = src_base +% off
+        let src_s = Slice.sub(samples, sb, sb +% n)
+        let sn = Slice.len(src_s)
+        var dst_s = Slice.sub(Slice.as_mut(inout scratch.m1), 0usize, sn)
+        for j in 0usize..sn {
+            dst_s[j] = Atomic.load(src_s[j], .relaxed)
+        }
+        mix_unity_u32_to_mono_avx2(
+            Slice.as_view(scratch.m1),
+            gain,
+            inout dst,
+            dst_base +% off,
+            n,
+        )
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let s = bitcast.[f32](Atomic.load(samples[src_base +% off], .relaxed))
+        let d0 = dst_base +% off
+        dst[d0] = dst[d0] + (s * gain)
+        off = off +% 1usize
+    }
+}
+
+// Accumulates a guaranteed-in-bounds mono Hermite run into a single planar buffer using BCE-proven SoA gather + pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_hermite_mono_to_mono_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    let q32_two = Q32_ONE << 1u64
+    if step_q32 < Q32_ONE {
+        loop {
+            if (run -% off) < 256usize {
+                break
+            }
+            p = gather_hermite_mono_slow_256(clip_s, p, step_q32, inout scratch)
+            mix_hermite_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, 256usize)
+            off = off +% 256usize
+        }
+        let rem = run -% off
+        if rem >= 8usize {
+            let n = rem & (~7usize)
+            p = gather_hermite_mono_slow_n(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, n)
+            off = off +% n
+        }
+    } else if step_q32 < q32_two {
+        loop {
+            if (run -% off) < 256usize {
+                break
+            }
+            p = gather_hermite_mono_med_256(clip_s, p, step_q32, inout scratch)
+            mix_hermite_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, 256usize)
+            off = off +% 256usize
+        }
+        let rem = run -% off
+        if rem >= 8usize {
+            let n = rem & (~7usize)
+            p = gather_hermite_mono_med_n(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, n)
+            off = off +% n
+        }
+    } else {
+        loop {
+            let rem = run -% off
+            if rem < 8usize {
+                break
+            }
+            let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+            p = gather_hermite_mono_gen(clip_s, p, step_q32, inout scratch, n)
+            mix_hermite_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, n)
+            off = off +% n
+        }
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64)
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let s = hermite_interp(
+            bitcast.[f32](Atomic.load(clip_s[o -% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 2usize], .relaxed)),
+            tf,
+        )
+        let d0 = dst_base +% off
+        dst[d0] = dst[d0] + (s * gain)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a guaranteed-in-bounds mono Linear run into a single planar buffer using two-phase pure-AVX2 f32x8.
+@no_drop_alloc
+fn mix_linear_mono_to_mono_run(
+    clip_s: view [Atomic[u32]],
+    p_start: u64,
+    step_q32: u64,
+    gain: f32,
+    inout dst: view mut [f32],
+    dst_base: usize,
+    run: usize,
+    inout scratch: ResampleScratch,
+) -> u64 {
+    var p = p_start
+    var off: usize = 0usize
+    loop {
+        let rem = run -% off
+        if rem < 8usize {
+            break
+        }
+        let n = if rem >= 256usize { 256usize } else { rem & (~7usize) }
+        p = gather_linear_mono(clip_s, p, step_q32, inout scratch, n)
+        mix_linear_soa_to_mono_avx2(inout scratch, gain, inout dst, dst_base +% off, n)
+        off = off +% n
+    }
+    loop {
+        if off >= run {
+            break
+        }
+        let o = usize.from(p >> 32u64)
+        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+        let s = linear_interp(
+            bitcast.[f32](Atomic.load(clip_s[o], .relaxed)),
+            bitcast.[f32](Atomic.load(clip_s[o +% 1usize], .relaxed)),
+            tf,
+        )
+        let d0 = dst_base +% off
+        dst[d0] = dst[d0] + (s * gain)
+        p = p +% step_q32
+        off = off +% 1usize
+    }
+    p
+}
+
+// Accumulates a steady-state voice block directly from the atomic sample slab into planar stereo buses
+// using a caller-owned ResampleScratch to avoid per-voice stack zeroing.
+@no_drop_alloc
+pub fn mix_bank_steady_stereo_scratch(
     samples: view [Atomic[u32]],
     meta: clip_mod.ClipMeta,
     inout c: ResampleCursor,
@@ -439,6 +1488,7 @@ pub fn mix_bank_steady_stereo(
     l_off: usize,
     r_off: usize,
     chunk_frames: usize,
+    inout scratch: ResampleScratch,
 ) -> (usize, bool) {
     if chunk_frames == 0usize {
         return (0usize, false)
@@ -452,10 +1502,8 @@ pub fn mix_bank_steady_stereo(
     let le = meta.loop_end
     let has_loop = looping and (le > ls) and (le <= fc)
     let end_bound: u32 = if has_loop { le } else { fc }
-    let vgl = f32x4.splat(gl)
-    let vgr = f32x4.splat(gr)
 
-    // Fast path 1: exact 1:1 unity pitch with zero fractional phase.
+    // Fast path 1: exact 1:1 unity pitch with zero fractional phase (f32x8 AVX2 SIMD + scalar tail).
     if (step_q32 == Q32_ONE) and ((c.phase_q32 & Q32_FRAC_MASK) == 0u64) {
         var idx = u32.trunc(c.phase_q32 >> 32u64)
         if idx < end_bound {
@@ -468,62 +1516,17 @@ pub fn mix_bank_steady_stereo(
                     let avail = usize.from(end_bound - idx)
                     let rem = chunk_frames - f
                     let run = if avail < rem { avail } else { rem }
-                    let run8 = run & (~7usize)
-                    let run4 = run & (~3usize)
-                    let src_base = base +% usize.from(idx)
-                    var k: usize = 0usize
-                    loop {
-                        if k >= run8 {
-                            break
-                        }
-                        let so = src_base +% k
-                        let s0 = f32x4.new(
-                            bitcast.[f32](Atomic.load(samples[so], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 2usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 3usize], .relaxed)),
-                        )
-                        let s1 = f32x4.new(
-                            bitcast.[f32](Atomic.load(samples[so +% 4usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 5usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 6usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 7usize], .relaxed)),
-                        )
-                        let dl0 = l_off +% f +% k
-                        let dr0 = r_off +% f +% k
-                        let dl1 = dl0 +% 4usize
-                        let dr1 = dr0 +% 4usize
-                        f32x4.store(inout bus, dl0, f32x4.load(bus, dl0) + (s0 * vgl))
-                        f32x4.store(inout bus, dr0, f32x4.load(bus, dr0) + (s0 * vgr))
-                        f32x4.store(inout bus, dl1, f32x4.load(bus, dl1) + (s1 * vgl))
-                        f32x4.store(inout bus, dr1, f32x4.load(bus, dr1) + (s1 * vgr))
-                        k = k +% 8usize
-                    }
-                    if k < run4 {
-                        let so = src_base +% k
-                        let s = f32x4.new(
-                            bitcast.[f32](Atomic.load(samples[so], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 2usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 3usize], .relaxed)),
-                        )
-                        let dl = l_off +% f +% k
-                        let dr = r_off +% f +% k
-                        f32x4.store(inout bus, dl, f32x4.load(bus, dl) + (s * vgl))
-                        f32x4.store(inout bus, dr, f32x4.load(bus, dr) + (s * vgr))
-                        k = k +% 4usize
-                    }
-                    loop {
-                        if k >= run {
-                            break
-                        }
-                        let s = bitcast.[f32](Atomic.load(samples[src_base +% k], .relaxed))
-                        let dl = l_off +% f +% k
-                        let dr = r_off +% f +% k
-                        bus[dl] = bus[dl] + (s * gl)
-                        bus[dr] = bus[dr] + (s * gr)
-                        k = k +% 1usize
-                    }
+                    mix_unity_mono_to_stereo_run(
+                        samples,
+                        base +% usize.from(idx),
+                        gl,
+                        gr,
+                        inout bus,
+                        l_off +% f,
+                        r_off +% f,
+                        run,
+                        inout scratch,
+                    )
                     f = f +% run
                     idx = idx +% u32.trunc(run)
                     if idx >= end_bound {
@@ -543,45 +1546,17 @@ pub fn mix_bank_steady_stereo(
                     let avail = usize.from(end_bound - idx)
                     let rem = chunk_frames - f
                     let run = if avail < rem { avail } else { rem }
-                    let run4 = run & (~3usize)
-                    let src_base = base +% (usize.from(idx) << 1usize)
-                    var k: usize = 0usize
-                    loop {
-                        if k >= run4 {
-                            break
-                        }
-                        let so = src_base +% (k << 1usize)
-                        let lv = f32x4.new(
-                            bitcast.[f32](Atomic.load(samples[so], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 2usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 4usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 6usize], .relaxed)),
-                        )
-                        let rv = f32x4.new(
-                            bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 3usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 5usize], .relaxed)),
-                            bitcast.[f32](Atomic.load(samples[so +% 7usize], .relaxed)),
-                        )
-                        let dl = l_off +% f +% k
-                        let dr = r_off +% f +% k
-                        f32x4.store(inout bus, dl, f32x4.load(bus, dl) + (lv * vgl))
-                        f32x4.store(inout bus, dr, f32x4.load(bus, dr) + (rv * vgr))
-                        k = k +% 4usize
-                    }
-                    loop {
-                        if k >= run {
-                            break
-                        }
-                        let so = src_base +% (k << 1usize)
-                        let sl = bitcast.[f32](Atomic.load(samples[so], .relaxed))
-                        let sr = bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed))
-                        let dl = l_off +% f +% k
-                        let dr = r_off +% f +% k
-                        bus[dl] = bus[dl] + (sl * gl)
-                        bus[dr] = bus[dr] + (sr * gr)
-                        k = k +% 1usize
-                    }
+                    mix_unity_stereo_to_stereo_run(
+                        samples,
+                        base +% (usize.from(idx) << 1usize),
+                        gl,
+                        gr,
+                        inout bus,
+                        l_off +% f,
+                        r_off +% f,
+                        run,
+                        inout scratch,
+                    )
                     f = f +% run
                     idx = idx +% u32.trunc(run)
                     if idx >= end_bound {
@@ -599,7 +1574,7 @@ pub fn mix_bank_steady_stereo(
         }
     }
 
-    // Fast path 2: fractional resampling with sliding-window tap reuse and zero-division interior loops.
+    // Fast path 2: fractional resampling with dedicated pure-AVX2 f32x8 interior helpers.
     let end_q = u64.from(end_bound) << 32u64
     let lim_b = if end_q > step_q32 { end_q - step_q32 } else { 0u64 }
     var p = c.phase_q32
@@ -612,7 +1587,7 @@ pub fn mix_bank_steady_stereo(
             let fast_end_q = if max_herm_q < lim_b { max_herm_q } else { lim_b }
 
             if meta.channels == 1u16 {
-                let q32_two = Q32_ONE << 1u64
+                let clip_s = Slice.sub(samples, base, base +% usize.from(fc))
                 loop {
                     if f >= chunk_frames {
                         break
@@ -622,96 +1597,19 @@ pub fn mix_bank_steady_stereo(
                         let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
                         let rem_f = chunk_frames - f
                         let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
-                        let run_end = f +% run
-                        var cur_o = base +% usize.from(p >> 32u64)
-                        var tm1 = bitcast.[f32](Atomic.load(samples[cur_o -% 1usize], .relaxed))
-                        var t0 = bitcast.[f32](Atomic.load(samples[cur_o], .relaxed))
-                        var t1 = bitcast.[f32](Atomic.load(samples[cur_o +% 1usize], .relaxed))
-                        var t2 = bitcast.[f32](Atomic.load(samples[cur_o +% 2usize], .relaxed))
-                        var c1 = 0.5f32 * (t1 - tm1)
-                        var c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                        var c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                        var dl = l_off +% f
-                        var dr = r_off +% f
-                        if step_q32 < Q32_ONE {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let s = (((((c3 * tf) + c2) * tf) + c1) * tf) + t0
-                                bus[dl] = bus[dl] + (s * gl)
-                                bus[dr] = bus[dr] + (s * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let o = base +% usize.from(p >> 32u64)
-                                if o != cur_o {
-                                    tm1 = t0
-                                    t0 = t1
-                                    t1 = t2
-                                    t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                    cur_o = o
-                                    c1 = 0.5f32 * (t1 - tm1)
-                                    c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                                    c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                                }
-                            }
-                        } else if step_q32 < q32_two {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let s = (((((c3 * tf) + c2) * tf) + c1) * tf) + t0
-                                bus[dl] = bus[dl] + (s * gl)
-                                bus[dr] = bus[dr] + (s * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let o = base +% usize.from(p >> 32u64)
-                                if o == (cur_o +% 1usize) {
-                                    tm1 = t0
-                                    t0 = t1
-                                    t1 = t2
-                                    t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                } else {
-                                    tm1 = t1
-                                    t0 = t2
-                                    t1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                    t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                }
-                                cur_o = o
-                                c1 = 0.5f32 * (t1 - tm1)
-                                c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                                c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                            }
-                        } else {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let s = (((((c3 * tf) + c2) * tf) + c1) * tf) + t0
-                                bus[dl] = bus[dl] + (s * gl)
-                                bus[dr] = bus[dr] + (s * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let o = base +% usize.from(p >> 32u64)
-                                tm1 = bitcast.[f32](Atomic.load(samples[o -% 1usize], .relaxed))
-                                t0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                t1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                cur_o = o
-                                c1 = 0.5f32 * (t1 - tm1)
-                                c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                                c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                            }
-                        }
+                        p = mix_hermite_mono_to_stereo_run(
+                            clip_s,
+                            p,
+                            step_q32,
+                            gl,
+                            gr,
+                            inout bus,
+                            l_off +% f,
+                            r_off +% f,
+                            run,
+                            inout scratch,
+                        )
+                        f = f +% run
                     }
                     if f >= chunk_frames {
                         break
@@ -719,10 +1617,10 @@ pub fn mix_bank_steady_stereo(
                     let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
                     let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
                     let s = hermite_interp(
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_m1)], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_0)], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_1)], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_2)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_m1)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_0)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_1)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_2)], .relaxed)),
                         t,
                     )
                     let dl = l_off +% f
@@ -737,7 +1635,7 @@ pub fn mix_bank_steady_stereo(
                     p = c.phase_q32
                 }
             } else {
-                let q32_two = Q32_ONE << 1u64
+                let clip_s = Slice.sub(samples, base, base +% (usize.from(fc) << 1usize))
                 loop {
                     if f >= chunk_frames {
                         break
@@ -747,157 +1645,41 @@ pub fn mix_bank_steady_stereo(
                         let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
                         let rem_f = chunk_frames - f
                         let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
-                        let run_end = f +% run
-                        var cur_idx = usize.from(p >> 32u64)
-                        let o_init = base +% (cur_idx << 1usize)
-                        var lm1 = bitcast.[f32](Atomic.load(samples[o_init -% 2usize], .relaxed))
-                        var l0 = bitcast.[f32](Atomic.load(samples[o_init], .relaxed))
-                        var l1 = bitcast.[f32](Atomic.load(samples[o_init +% 2usize], .relaxed))
-                        var l2 = bitcast.[f32](Atomic.load(samples[o_init +% 4usize], .relaxed))
-                        var rm1 = bitcast.[f32](Atomic.load(samples[o_init -% 1usize], .relaxed))
-                        var r0 = bitcast.[f32](Atomic.load(samples[o_init +% 1usize], .relaxed))
-                        var r1 = bitcast.[f32](Atomic.load(samples[o_init +% 3usize], .relaxed))
-                        var r2 = bitcast.[f32](Atomic.load(samples[o_init +% 5usize], .relaxed))
-                        var lc1 = 0.5f32 * (l1 - lm1)
-                        var lc2 = ((lm1 - (2.5f32 * l0)) + (2.0f32 * l1)) - (0.5f32 * l2)
-                        var lc3 = (0.5f32 * (l2 - lm1)) + (1.5f32 * (l0 - l1))
-                        var rc1 = 0.5f32 * (r1 - rm1)
-                        var rc2 = ((rm1 - (2.5f32 * r0)) + (2.0f32 * r1)) - (0.5f32 * r2)
-                        var rc3 = (0.5f32 * (r2 - rm1)) + (1.5f32 * (r0 - r1))
-                        var dl = l_off +% f
-                        var dr = r_off +% f
-                        if step_q32 < Q32_ONE {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let sl = (((((lc3 * tf) + lc2) * tf) + lc1) * tf) + l0
-                                let sr = (((((rc3 * tf) + rc2) * tf) + rc1) * tf) + r0
-                                bus[dl] = bus[dl] + (sl * gl)
-                                bus[dr] = bus[dr] + (sr * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let idx = usize.from(p >> 32u64)
-                                if idx != cur_idx {
-                                    let o = base +% (idx << 1usize)
-                                    lm1 = l0
-                                    l0 = l1
-                                    l1 = l2
-                                    l2 = bitcast.[f32](Atomic.load(samples[o +% 4usize], .relaxed))
-                                    rm1 = r0
-                                    r0 = r1
-                                    r1 = r2
-                                    r2 = bitcast.[f32](Atomic.load(samples[o +% 5usize], .relaxed))
-                                    cur_idx = idx
-                                    lc1 = 0.5f32 * (l1 - lm1)
-                                    lc2 = ((lm1 - (2.5f32 * l0)) + (2.0f32 * l1)) - (0.5f32 * l2)
-                                    lc3 = (0.5f32 * (l2 - lm1)) + (1.5f32 * (l0 - l1))
-                                    rc1 = 0.5f32 * (r1 - rm1)
-                                    rc2 = ((rm1 - (2.5f32 * r0)) + (2.0f32 * r1)) - (0.5f32 * r2)
-                                    rc3 = (0.5f32 * (r2 - rm1)) + (1.5f32 * (r0 - r1))
-                                }
-                            }
-                        } else if step_q32 < q32_two {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let sl = (((((lc3 * tf) + lc2) * tf) + lc1) * tf) + l0
-                                let sr = (((((rc3 * tf) + rc2) * tf) + rc1) * tf) + r0
-                                bus[dl] = bus[dl] + (sl * gl)
-                                bus[dr] = bus[dr] + (sr * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let idx = usize.from(p >> 32u64)
-                                let o = base +% (idx << 1usize)
-                                if idx == (cur_idx +% 1usize) {
-                                    lm1 = l0
-                                    l0 = l1
-                                    l1 = l2
-                                    l2 = bitcast.[f32](Atomic.load(samples[o +% 4usize], .relaxed))
-                                    rm1 = r0
-                                    r0 = r1
-                                    r1 = r2
-                                    r2 = bitcast.[f32](Atomic.load(samples[o +% 5usize], .relaxed))
-                                } else {
-                                    lm1 = l1
-                                    l0 = l2
-                                    l1 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                    l2 = bitcast.[f32](Atomic.load(samples[o +% 4usize], .relaxed))
-                                    rm1 = r1
-                                    r0 = r2
-                                    r1 = bitcast.[f32](Atomic.load(samples[o +% 3usize], .relaxed))
-                                    r2 = bitcast.[f32](Atomic.load(samples[o +% 5usize], .relaxed))
-                                }
-                                cur_idx = idx
-                                lc1 = 0.5f32 * (l1 - lm1)
-                                lc2 = ((lm1 - (2.5f32 * l0)) + (2.0f32 * l1)) - (0.5f32 * l2)
-                                lc3 = (0.5f32 * (l2 - lm1)) + (1.5f32 * (l0 - l1))
-                                rc1 = 0.5f32 * (r1 - rm1)
-                                rc2 = ((rm1 - (2.5f32 * r0)) + (2.0f32 * r1)) - (0.5f32 * r2)
-                                rc3 = (0.5f32 * (r2 - rm1)) + (1.5f32 * (r0 - r1))
-                            }
-                        } else {
-                            loop {
-                                let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                                let sl = (((((lc3 * tf) + lc2) * tf) + lc1) * tf) + l0
-                                let sr = (((((rc3 * tf) + rc2) * tf) + rc1) * tf) + r0
-                                bus[dl] = bus[dl] + (sl * gl)
-                                bus[dr] = bus[dr] + (sr * gr)
-                                p = p +% step_q32
-                                f = f +% 1usize
-                                dl = dl +% 1usize
-                                dr = dr +% 1usize
-                                if f >= run_end {
-                                    break
-                                }
-                                let idx = usize.from(p >> 32u64)
-                                let o = base +% (idx << 1usize)
-                                lm1 = bitcast.[f32](Atomic.load(samples[o -% 2usize], .relaxed))
-                                l0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                l1 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                l2 = bitcast.[f32](Atomic.load(samples[o +% 4usize], .relaxed))
-                                rm1 = bitcast.[f32](Atomic.load(samples[o -% 1usize], .relaxed))
-                                r0 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                r1 = bitcast.[f32](Atomic.load(samples[o +% 3usize], .relaxed))
-                                r2 = bitcast.[f32](Atomic.load(samples[o +% 5usize], .relaxed))
-                                cur_idx = idx
-                                lc1 = 0.5f32 * (l1 - lm1)
-                                lc2 = ((lm1 - (2.5f32 * l0)) + (2.0f32 * l1)) - (0.5f32 * l2)
-                                lc3 = (0.5f32 * (l2 - lm1)) + (1.5f32 * (l0 - l1))
-                                rc1 = 0.5f32 * (r1 - rm1)
-                                rc2 = ((rm1 - (2.5f32 * r0)) + (2.0f32 * r1)) - (0.5f32 * r2)
-                                rc3 = (0.5f32 * (r2 - rm1)) + (1.5f32 * (r0 - r1))
-                            }
-                        }
+                        p = mix_hermite_stereo_to_stereo_run(
+                            clip_s,
+                            p,
+                            step_q32,
+                            gl,
+                            gr,
+                            inout bus,
+                            l_off +% f,
+                            r_off +% f,
+                            run,
+                            inout scratch,
+                        )
+                        f = f +% run
                     }
                     if f >= chunk_frames {
                         break
                     }
                     let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
                     let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                    let om1 = base +% (usize.from(taps.i_m1) << 1usize)
-                    let o0 = base +% (usize.from(taps.i_0) << 1usize)
-                    let o1 = base +% (usize.from(taps.i_1) << 1usize)
-                    let o2 = base +% (usize.from(taps.i_2) << 1usize)
+                    let om1 = usize.from(taps.i_m1) << 1usize
+                    let o0 = usize.from(taps.i_0) << 1usize
+                    let o1 = usize.from(taps.i_1) << 1usize
+                    let o2 = usize.from(taps.i_2) << 1usize
                     let sl = hermite_interp(
-                        bitcast.[f32](Atomic.load(samples[om1], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o0], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o1], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o2], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[om1], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o0], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o1], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o2], .relaxed)),
                         t,
                     )
                     let sr = hermite_interp(
-                        bitcast.[f32](Atomic.load(samples[om1 +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o0 +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o1 +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o2 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[om1 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o0 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o1 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o2 +% 1usize], .relaxed)),
                         t,
                     )
                     let dl = l_off +% f
@@ -918,40 +1700,29 @@ pub fn mix_bank_steady_stereo(
             let fast_end_q = if max_lin_q < lim_b { max_lin_q } else { lim_b }
 
             if meta.channels == 1u16 {
+                let clip_s = Slice.sub(samples, base, base +% usize.from(fc))
                 loop {
                     if f >= chunk_frames {
                         break
                     }
-                    if p < fast_end_q {
-                        var cur_o = base +% usize.from(p >> 32u64)
-                        var y0 = bitcast.[f32](Atomic.load(samples[cur_o], .relaxed))
-                        var y1 = bitcast.[f32](Atomic.load(samples[cur_o +% 1usize], .relaxed))
-                        var diff = y1 - y0
-                        loop {
-                            let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                            let s = y0 + (diff * tf)
-                            let dl = l_off +% f
-                            let dr = r_off +% f
-                            bus[dl] = bus[dl] + (s * gl)
-                            bus[dr] = bus[dr] + (s * gr)
-                            p = p +% step_q32
-                            f = f +% 1usize
-                            if (f >= chunk_frames) or (p >= fast_end_q) {
-                                break
-                            }
-                            let o = base +% usize.from(p >> 32u64)
-                            if o != cur_o {
-                                if (o -% cur_o) == 1usize {
-                                    y0 = y1
-                                    y1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                } else {
-                                    y0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                    y1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                }
-                                cur_o = o
-                                diff = y1 - y0
-                            }
-                        }
+                    if (step_q32 > 0u64) and (p < fast_end_q) {
+                        let rem_q = fast_end_q - p
+                        let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
+                        let rem_f = chunk_frames - f
+                        let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
+                        p = mix_linear_mono_to_stereo_run(
+                            clip_s,
+                            p,
+                            step_q32,
+                            gl,
+                            gr,
+                            inout bus,
+                            l_off +% f,
+                            r_off +% f,
+                            run,
+                            inout scratch,
+                        )
+                        f = f +% run
                     }
                     if f >= chunk_frames {
                         break
@@ -959,8 +1730,8 @@ pub fn mix_bank_steady_stereo(
                     let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
                     let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
                     let s = linear_interp(
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_0)], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_1)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_0)], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_1)], .relaxed)),
                         t,
                     )
                     let dl = l_off +% f
@@ -975,67 +1746,45 @@ pub fn mix_bank_steady_stereo(
                     p = c.phase_q32
                 }
             } else {
+                let clip_s = Slice.sub(samples, base, base +% (usize.from(fc) << 1usize))
                 loop {
                     if f >= chunk_frames {
                         break
                     }
-                    if p < fast_end_q {
-                        var cur_idx = usize.from(p >> 32u64)
-                        let o_init = base +% (cur_idx << 1usize)
-                        var l0 = bitcast.[f32](Atomic.load(samples[o_init], .relaxed))
-                        var l1 = bitcast.[f32](Atomic.load(samples[o_init +% 2usize], .relaxed))
-                        var r0 = bitcast.[f32](Atomic.load(samples[o_init +% 1usize], .relaxed))
-                        var r1 = bitcast.[f32](Atomic.load(samples[o_init +% 3usize], .relaxed))
-                        var dl_y = l1 - l0
-                        var dr_y = r1 - r0
-                        loop {
-                            let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                            let sl = l0 + (dl_y * tf)
-                            let sr = r0 + (dr_y * tf)
-                            let dl = l_off +% f
-                            let dr = r_off +% f
-                            bus[dl] = bus[dl] + (sl * gl)
-                            bus[dr] = bus[dr] + (sr * gr)
-                            p = p +% step_q32
-                            f = f +% 1usize
-                            if (f >= chunk_frames) or (p >= fast_end_q) {
-                                break
-                            }
-                            let idx = usize.from(p >> 32u64)
-                            if idx != cur_idx {
-                                let o = base +% (idx << 1usize)
-                                if (idx -% cur_idx) == 1usize {
-                                    l0 = l1
-                                    l1 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                    r0 = r1
-                                    r1 = bitcast.[f32](Atomic.load(samples[o +% 3usize], .relaxed))
-                                } else {
-                                    l0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                    l1 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                                    r0 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                    r1 = bitcast.[f32](Atomic.load(samples[o +% 3usize], .relaxed))
-                                }
-                                cur_idx = idx
-                                dl_y = l1 - l0
-                                dr_y = r1 - r0
-                            }
-                        }
+                    if (step_q32 > 0u64) and (p < fast_end_q) {
+                        let rem_q = fast_end_q - p
+                        let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
+                        let rem_f = chunk_frames - f
+                        let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
+                        p = mix_linear_stereo_to_stereo_run(
+                            clip_s,
+                            p,
+                            step_q32,
+                            gl,
+                            gr,
+                            inout bus,
+                            l_off +% f,
+                            r_off +% f,
+                            run,
+                            inout scratch,
+                        )
+                        f = f +% run
                     }
                     if f >= chunk_frames {
                         break
                     }
                     let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
                     let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                    let o0 = base +% (usize.from(taps.i_0) << 1usize)
-                    let o1 = base +% (usize.from(taps.i_1) << 1usize)
+                    let o0 = usize.from(taps.i_0) << 1usize
+                    let o1 = usize.from(taps.i_1) << 1usize
                     let sl = linear_interp(
-                        bitcast.[f32](Atomic.load(samples[o0], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o1], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o0], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o1], .relaxed)),
                         t,
                     )
                     let sr = linear_interp(
-                        bitcast.[f32](Atomic.load(samples[o0 +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[o1 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o0 +% 1usize], .relaxed)),
+                        bitcast.[f32](Atomic.load(clip_s[o1 +% 1usize], .relaxed)),
                         t,
                     )
                     let dl = l_off +% f
@@ -1049,6 +1798,211 @@ pub fn mix_bank_steady_stereo(
                     }
                     p = c.phase_q32
                 }
+            }
+        }
+    }
+
+    c.phase_q32 = p
+    (f, false)
+}
+
+// Accumulates a steady-state voice block directly from the atomic sample slab into planar stereo buses
+// stored in a single buffer at offsets l_off and r_off.
+// Returns (frames_rendered, finished) and preserves bit-exact per-sample interpolation and cursor state.
+@no_drop_alloc
+pub fn mix_bank_steady_stereo(
+    samples: view [Atomic[u32]],
+    meta: clip_mod.ClipMeta,
+    inout c: ResampleCursor,
+    step_q32: u64,
+    looping: bool,
+    quality: ResampleQuality,
+    gl: f32,
+    gr: f32,
+    inout bus: view mut [f32],
+    l_off: usize,
+    r_off: usize,
+    chunk_frames: usize,
+) -> (usize, bool) {
+    var scratch = ResampleScratch.{ ..zeroed }
+    mix_bank_steady_stereo_scratch(
+        samples,
+        meta,
+        inout c,
+        step_q32,
+        looping,
+        quality,
+        gl,
+        gr,
+        inout bus,
+        l_off,
+        r_off,
+        chunk_frames,
+        inout scratch,
+    )
+}
+
+// Accumulates one mono steady-state stem layer directly into a single planar scratch buffer
+// using a caller-owned ResampleScratch to avoid per-layer stack zeroing.
+@no_drop_alloc
+pub fn mix_bank_steady_mono_scratch(
+    samples: view [Atomic[u32]],
+    meta: clip_mod.ClipMeta,
+    inout c: ResampleCursor,
+    step_q32: u64,
+    looping: bool,
+    quality: ResampleQuality,
+    gain: f32,
+    inout dst: view mut [f32],
+    chunk_frames: usize,
+    inout scratch: ResampleScratch,
+) -> (usize, bool) {
+    if chunk_frames == 0usize {
+        return (0usize, false)
+    }
+    let fc = meta.frame_count
+    if fc == 0u32 {
+        return (1usize, true)
+    }
+    let base = usize.from(meta.offset)
+    let ls = meta.loop_start
+    let le = meta.loop_end
+    let has_loop = looping and (le > ls) and (le <= fc)
+    let end_bound: u32 = if has_loop { le } else { fc }
+
+    // Fast path 1: exact 1:1 unity pitch with zero fractional phase (f32x8 AVX2 SIMD + scalar tail).
+    if (step_q32 == Q32_ONE) and ((c.phase_q32 & Q32_FRAC_MASK) == 0u64) {
+        var idx = u32.trunc(c.phase_q32 >> 32u64)
+        if idx < end_bound {
+            var f: usize = 0usize
+            loop {
+                if f >= chunk_frames {
+                    break
+                }
+                let avail = usize.from(end_bound - idx)
+                let rem = chunk_frames - f
+                let run = if avail < rem { avail } else { rem }
+                mix_unity_mono_to_mono_run(
+                    samples,
+                    base +% usize.from(idx),
+                    gain,
+                    inout dst,
+                    f,
+                    run,
+                    inout scratch,
+                )
+                f = f +% run
+                idx = idx +% u32.trunc(run)
+                if idx >= end_bound {
+                    if has_loop {
+                        idx = ls
+                    } else {
+                        c.phase_q32 = u64.from(fc) << 32u64
+                        return (f, true)
+                    }
+                }
+            }
+            c.phase_q32 = u64.from(idx) << 32u64
+            return (f, false)
+        }
+    }
+
+    let end_q = u64.from(end_bound) << 32u64
+    let lim_b = if end_q > step_q32 { end_q - step_q32 } else { 0u64 }
+    let clip_s = Slice.sub(samples, base, base +% usize.from(fc))
+    var p = c.phase_q32
+    var f: usize = 0usize
+
+    match quality {
+        .Hermite => {
+            let min_p_q = if has_loop { u64.from(ls +% 1u32) << 32u64 } else { Q32_ONE }
+            let max_herm_q = if end_bound >= 3u32 { u64.from(end_bound - 2u32) << 32u64 } else { 0u64 }
+            let fast_end_q = if max_herm_q < lim_b { max_herm_q } else { lim_b }
+
+            loop {
+                if f >= chunk_frames {
+                    break
+                }
+                if (step_q32 > 0u64) and (p >= min_p_q) and (p < fast_end_q) {
+                    let rem_q = fast_end_q - p
+                    let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
+                    let rem_f = chunk_frames - f
+                    let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
+                    p = mix_hermite_mono_to_mono_run(
+                        clip_s,
+                        p,
+                        step_q32,
+                        gain,
+                        inout dst,
+                        f,
+                        run,
+                        inout scratch,
+                    )
+                    f = f +% run
+                }
+                if f >= chunk_frames {
+                    break
+                }
+                let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
+                let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+                let s = hermite_interp(
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_m1)], .relaxed)),
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_0)], .relaxed)),
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_1)], .relaxed)),
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_2)], .relaxed)),
+                    t,
+                )
+                dst[f] = dst[f] + (s * gain)
+                f = f +% 1usize
+                c.phase_q32 = p
+                if ResampleCursor.advance(inout c, step_q32, fc, looping, ls, le) {
+                    return (f, true)
+                }
+                p = c.phase_q32
+            }
+        }
+        .Linear => {
+            let max_lin_q = if end_bound >= 2u32 { u64.from(end_bound - 1u32) << 32u64 } else { 0u64 }
+            let fast_end_q = if max_lin_q < lim_b { max_lin_q } else { lim_b }
+
+            loop {
+                if f >= chunk_frames {
+                    break
+                }
+                if (step_q32 > 0u64) and (p < fast_end_q) {
+                    let rem_q = fast_end_q - p
+                    let fit_u64 = ((rem_q - 1u64) / step_q32) + 1u64
+                    let rem_f = chunk_frames - f
+                    let run = if fit_u64 < u64.from(rem_f) { usize.from(fit_u64) } else { rem_f }
+                    p = mix_linear_mono_to_mono_run(
+                        clip_s,
+                        p,
+                        step_q32,
+                        gain,
+                        inout dst,
+                        f,
+                        run,
+                        inout scratch,
+                    )
+                    f = f +% run
+                }
+                if f >= chunk_frames {
+                    break
+                }
+                let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
+                let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
+                let s = linear_interp(
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_0)], .relaxed)),
+                    bitcast.[f32](Atomic.load(clip_s[usize.from(taps.i_1)], .relaxed)),
+                    t,
+                )
+                dst[f] = dst[f] + (s * gain)
+                f = f +% 1usize
+                c.phase_q32 = p
+                if ResampleCursor.advance(inout c, step_q32, fc, looping, ls, le) {
+                    return (f, true)
+                }
+                p = c.phase_q32
             }
         }
     }
@@ -1071,234 +2025,19 @@ pub fn mix_bank_steady_mono(
     inout dst: view mut [f32],
     chunk_frames: usize,
 ) -> (usize, bool) {
-    if chunk_frames == 0usize {
-        return (0usize, false)
-    }
-    let fc = meta.frame_count
-    if fc == 0u32 {
-        return (1usize, true)
-    }
-    let base = usize.from(meta.offset)
-    let ls = meta.loop_start
-    let le = meta.loop_end
-    let has_loop = looping and (le > ls) and (le <= fc)
-    let end_bound: u32 = if has_loop { le } else { fc }
-    let vg = f32x4.splat(gain)
-
-    // Fast path 1: exact 1:1 unity pitch with zero fractional phase (2x unrolled 8-wide SIMD).
-    if (step_q32 == Q32_ONE) and ((c.phase_q32 & Q32_FRAC_MASK) == 0u64) {
-        var idx = u32.trunc(c.phase_q32 >> 32u64)
-        if idx < end_bound {
-            var f: usize = 0usize
-            loop {
-                if f >= chunk_frames {
-                    break
-                }
-                let avail = usize.from(end_bound - idx)
-                let rem = chunk_frames - f
-                let run = if avail < rem { avail } else { rem }
-                let run8 = run & (~7usize)
-                let run4 = run & (~3usize)
-                let src_base = base +% usize.from(idx)
-                var k: usize = 0usize
-                loop {
-                    if k >= run8 {
-                        break
-                    }
-                    let so = src_base +% k
-                    let s0 = f32x4.new(
-                        bitcast.[f32](Atomic.load(samples[so], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 2usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 3usize], .relaxed)),
-                    )
-                    let s1 = f32x4.new(
-                        bitcast.[f32](Atomic.load(samples[so +% 4usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 5usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 6usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 7usize], .relaxed)),
-                    )
-                    let d0 = f +% k
-                    let d1 = d0 +% 4usize
-                    f32x4.store(inout dst, d0, f32x4.load(dst, d0) + (s0 * vg))
-                    f32x4.store(inout dst, d1, f32x4.load(dst, d1) + (s1 * vg))
-                    k = k +% 8usize
-                }
-                if k < run4 {
-                    let so = src_base +% k
-                    let s = f32x4.new(
-                        bitcast.[f32](Atomic.load(samples[so], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 1usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 2usize], .relaxed)),
-                        bitcast.[f32](Atomic.load(samples[so +% 3usize], .relaxed)),
-                    )
-                    let d0 = f +% k
-                    f32x4.store(inout dst, d0, f32x4.load(dst, d0) + (s * vg))
-                    k = k +% 4usize
-                }
-                loop {
-                    if k >= run {
-                        break
-                    }
-                    let s = bitcast.[f32](Atomic.load(samples[src_base +% k], .relaxed))
-                    dst[f +% k] = dst[f +% k] + (s * gain)
-                    k = k +% 1usize
-                }
-                f = f +% run
-                idx = idx +% u32.trunc(run)
-                if idx >= end_bound {
-                    if has_loop {
-                        idx = ls
-                    } else {
-                        c.phase_q32 = u64.from(fc) << 32u64
-                        return (f, true)
-                    }
-                }
-            }
-            c.phase_q32 = u64.from(idx) << 32u64
-            return (f, false)
-        }
-    }
-
-    let end_q = u64.from(end_bound) << 32u64
-    let lim_b = if end_q > step_q32 { end_q - step_q32 } else { 0u64 }
-    var p = c.phase_q32
-    var f: usize = 0usize
-
-    match quality {
-        .Hermite => {
-            let min_p_q = if has_loop { u64.from(ls +% 1u32) << 32u64 } else { Q32_ONE }
-            let max_herm_q = if end_bound >= 3u32 { u64.from(end_bound - 2u32) << 32u64 } else { 0u64 }
-            let fast_end_q = if max_herm_q < lim_b { max_herm_q } else { lim_b }
-
-            loop {
-                if f >= chunk_frames {
-                    break
-                }
-                if (p >= min_p_q) and (p < fast_end_q) {
-                    var cur_o = base +% usize.from(p >> 32u64)
-                    var tm1 = bitcast.[f32](Atomic.load(samples[cur_o -% 1usize], .relaxed))
-                    var t0 = bitcast.[f32](Atomic.load(samples[cur_o], .relaxed))
-                    var t1 = bitcast.[f32](Atomic.load(samples[cur_o +% 1usize], .relaxed))
-                    var t2 = bitcast.[f32](Atomic.load(samples[cur_o +% 2usize], .relaxed))
-                    var c1 = 0.5f32 * (t1 - tm1)
-                    var c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                    var c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                    loop {
-                        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                        let s = (((((c3 * tf) + c2) * tf) + c1) * tf) + t0
-                        dst[f] = dst[f] + (s * gain)
-                        p = p +% step_q32
-                        f = f +% 1usize
-                        if (f >= chunk_frames) or (p >= fast_end_q) {
-                            break
-                        }
-                        let o = base +% usize.from(p >> 32u64)
-                        if o != cur_o {
-                            let d = o -% cur_o
-                            if d == 1usize {
-                                tm1 = t0
-                                t0 = t1
-                                t1 = t2
-                                t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                            } else if d == 2usize {
-                                tm1 = t1
-                                t0 = t2
-                                t1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                            } else {
-                                tm1 = bitcast.[f32](Atomic.load(samples[o -% 1usize], .relaxed))
-                                t0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                t1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                                t2 = bitcast.[f32](Atomic.load(samples[o +% 2usize], .relaxed))
-                            }
-                            cur_o = o
-                            c1 = 0.5f32 * (t1 - tm1)
-                            c2 = ((tm1 - (2.5f32 * t0)) + (2.0f32 * t1)) - (0.5f32 * t2)
-                            c3 = (0.5f32 * (t2 - tm1)) + (1.5f32 * (t0 - t1))
-                        }
-                    }
-                }
-                if f >= chunk_frames {
-                    break
-                }
-                let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
-                let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                let s = hermite_interp(
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_m1)], .relaxed)),
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_0)], .relaxed)),
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_1)], .relaxed)),
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_2)], .relaxed)),
-                    t,
-                )
-                dst[f] = dst[f] + (s * gain)
-                f = f +% 1usize
-                c.phase_q32 = p
-                if ResampleCursor.advance(inout c, step_q32, fc, looping, ls, le) {
-                    return (f, true)
-                }
-                p = c.phase_q32
-            }
-        }
-        .Linear => {
-            let max_lin_q = if end_bound >= 2u32 { u64.from(end_bound - 1u32) << 32u64 } else { 0u64 }
-            let fast_end_q = if max_lin_q < lim_b { max_lin_q } else { lim_b }
-
-            loop {
-                if f >= chunk_frames {
-                    break
-                }
-                if p < fast_end_q {
-                    var cur_o = base +% usize.from(p >> 32u64)
-                    var y0 = bitcast.[f32](Atomic.load(samples[cur_o], .relaxed))
-                    var y1 = bitcast.[f32](Atomic.load(samples[cur_o +% 1usize], .relaxed))
-                    var diff = y1 - y0
-                    loop {
-                        let tf = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                        let s = y0 + (diff * tf)
-                        dst[f] = dst[f] + (s * gain)
-                        p = p +% step_q32
-                        f = f +% 1usize
-                        if (f >= chunk_frames) or (p >= fast_end_q) {
-                            break
-                        }
-                        let o = base +% usize.from(p >> 32u64)
-                        if o != cur_o {
-                            if (o -% cur_o) == 1usize {
-                                y0 = y1
-                                y1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                            } else {
-                                y0 = bitcast.[f32](Atomic.load(samples[o], .relaxed))
-                                y1 = bitcast.[f32](Atomic.load(samples[o +% 1usize], .relaxed))
-                            }
-                            cur_o = o
-                            diff = y1 - y0
-                        }
-                    }
-                }
-                if f >= chunk_frames {
-                    break
-                }
-                let taps = compute_taps(u32.trunc(p >> 32u64), fc, looping, ls, le)
-                let t = f32.from(bitcast.[i64](p & Q32_FRAC_MASK)) * Q32_INV_F32
-                let s = linear_interp(
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_0)], .relaxed)),
-                    bitcast.[f32](Atomic.load(samples[base +% usize.from(taps.i_1)], .relaxed)),
-                    t,
-                )
-                dst[f] = dst[f] + (s * gain)
-                f = f +% 1usize
-                c.phase_q32 = p
-                if ResampleCursor.advance(inout c, step_q32, fc, looping, ls, le) {
-                    return (f, true)
-                }
-                p = c.phase_q32
-            }
-        }
-    }
-
-    c.phase_q32 = p
-    (f, false)
+    var scratch = ResampleScratch.{ ..zeroed }
+    mix_bank_steady_mono_scratch(
+        samples,
+        meta,
+        inout c,
+        step_q32,
+        looping,
+        quality,
+        gain,
+        inout dst,
+        chunk_frames,
+        inout scratch,
+    )
 }
 
 // Samples a mono f32 slice at cursor c using the chosen interpolation quality.
@@ -1677,18 +2416,20 @@ test "resampler block steady stereo and mono match scalar bit-for-bit across pit
             .None => { return false }
         }
         // Test unity (1.0), slow (<1.0), medium (1.0..2.0), and fast (>=2.0) pitch ratios.
-        let steps: [u64; 4] = [
+        let steps: [u64; 6] = [
             Q32_ONE,
             ResampleCursor.ratio_to_step_q32(0.53),
+            ResampleCursor.ratio_to_step_q32(0.85),
+            ResampleCursor.ratio_to_step_q32(1.01),
             ResampleCursor.ratio_to_step_q32(1.37),
             ResampleCursor.ratio_to_step_q32(2.73),
         ]
         let quals: [ResampleQuality; 2] = [ResampleQuality.Hermite, ResampleQuality.Linear]
-        let chunks: [usize; 4] = [1usize, 7usize, 37usize, 128usize]
+        let chunks: [usize; 8] = [0usize, 1usize, 7usize, 8usize, 15usize, 17usize, 65usize, 263usize]
         let gl: f32 = 0.45f32
         let gr: f32 = 0.72f32
 
-        for si in 0usize..4usize {
+        for si in 0usize..6usize {
             let step = steps[si]
             for qi in 0usize..2usize {
                 let qual = quals[qi]
@@ -1696,15 +2437,15 @@ test "resampler block steady stereo and mono match scalar bit-for-bit across pit
                     let looping = li == 0usize
                     for mi in 0usize..2usize {
                         let meta = if mi == 0usize { meta_m } else { meta_s }
-                        for ci in 0usize..4usize {
+                        for ci in 0usize..8usize {
                             let n = chunks[ci]
                             var got = Vec.[f32].new()
-                            Vec.resize(inout got, 300usize, 0.0f32)
+                            Vec.resize(inout got, 600usize, 0.0f32)
                             var exp = Vec.[f32].new()
-                            Vec.resize(inout exp, 300usize, 0.0f32)
+                            Vec.resize(inout exp, 600usize, 0.0f32)
                             let l_off: usize = 5usize
-                            let r_off: usize = 155usize
-                            for k in 0usize..300usize {
+                            let r_off: usize = 305usize
+                            for k in 0usize..600usize {
                                 let init = f32.from(k % 11usize) * 0.01f32
                                 got[k] = init
                                 exp[k] = init
@@ -1742,7 +2483,7 @@ test "resampler block steady stereo and mono match scalar bit-for-bit across pit
                             if (rn_fast != rn_ref) or (fin_fast != fin_ref) or (c_fast.phase_q32 != c_ref.phase_q32) {
                                 return false
                             }
-                            for k in 0usize..300usize {
+                            for k in 0usize..600usize {
                                 if bitcast.[u32](got[k]) != bitcast.[u32](exp[k]) {
                                     return false
                                 }
@@ -1751,10 +2492,10 @@ test "resampler block steady stereo and mono match scalar bit-for-bit across pit
                             // Verify mix_bank_steady_mono bit-for-bit on mono clip too.
                             if mi == 0usize {
                                 var mgot = Vec.[f32].new()
-                                Vec.resize(inout mgot, 140usize, 0.0f32)
+                                Vec.resize(inout mgot, 280usize, 0.0f32)
                                 var mexp = Vec.[f32].new()
-                                Vec.resize(inout mexp, 140usize, 0.0f32)
-                                for k in 0usize..140usize {
+                                Vec.resize(inout mexp, 280usize, 0.0f32)
+                                for k in 0usize..280usize {
                                     let init = f32.from(k % 7usize) * -0.02f32
                                     mgot[k] = init
                                     mexp[k] = init
@@ -1787,13 +2528,198 @@ test "resampler block steady stereo and mono match scalar bit-for-bit across pit
                                 if (mrn != mrn_ref) or (mfin != mfin_ref) or (cm_fast.phase_q32 != cm_ref.phase_q32) {
                                     return false
                                 }
-                                for k in 0usize..140usize {
+                                for k in 0usize..280usize {
                                     if bitcast.[u32](mgot[k]) != bitcast.[u32](mexp[k]) {
                                         return false
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        true
+    })
+    assert(ok)
+}
+
+test "resampler simd x8 matches scalar bit-for-bit across all edge lengths 0..17 and large 256+ runs" {
+    // Verify linear_interp_f32x8 and hermite_interp_f32x8 exact bit parity across all 8 lanes.
+    let a_m1: [f32; 8] = [-0.75f32, 0.1f32, 0.5f32, -0.25f32, 0.9f32, -0.6f32, 0.33f32, -0.125f32]
+    let a_0: [f32; 8] = [0.25f32, -0.5f32, 0.75f32, 0.0f32, -0.4f32, 0.85f32, -0.2f32, 0.625f32]
+    let a_1: [f32; 8] = [0.8f32, -0.1f32, -0.4f32, 0.9f32, 0.15f32, -0.7f32, 0.45f32, -0.375f32]
+    let a_2: [f32; 8] = [-0.3f32, 0.6f32, -0.9f32, 0.2f32, -0.55f32, 0.35f32, -0.85f32, 0.5f32]
+    let a_t: [f32; 8] = [0.0f32, 0.125f32, 0.25f32, 0.375f32, 0.5f32, 0.625f32, 0.75f32, 0.9375f32]
+    let ym1 = f32x8.load(Slice.as_view(a_m1), 0usize)
+    let y0 = f32x8.load(Slice.as_view(a_0), 0usize)
+    let y1 = f32x8.load(Slice.as_view(a_1), 0usize)
+    let y2 = f32x8.load(Slice.as_view(a_2), 0usize)
+    let tv = f32x8.load(Slice.as_view(a_t), 0usize)
+    var lv_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var hv_arr: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var lv_s = Slice.as_mut(inout lv_arr)
+    var hv_s = Slice.as_mut(inout hv_arr)
+    f32x8.store(inout lv_s, 0usize, linear_interp_f32x8(y0, y1, tv))
+    f32x8.store(inout hv_s, 0usize, hermite_interp_f32x8(ym1, y0, y1, y2, tv))
+    for i in 0usize..8usize {
+        assert(bitcast.[u32](lv_arr[i]) == bitcast.[u32](linear_interp(a_0[i], a_1[i], a_t[i])))
+        assert(bitcast.[u32](hv_arr[i]) == bitcast.[u32](hermite_interp(a_m1[i], a_0[i], a_1[i], a_2[i], a_t[i])))
+    }
+
+    // Build a 1024-frame clip so 256+ interior runs exercise gather_hermite_mono_slow_256 and med_256 directly.
+    let bank_arc = clip_mod.ClipBank.new(8192usize)
+    var ctrl = clip_mod.ClipTableControl.new(8192usize)
+    var mono_s = Vec.[f32].with_capacity(1024usize)
+    var stereo_s = Vec.[f32].with_capacity(2048usize)
+    for i in 0usize..1024usize {
+        let s = f32.trunc(math.sin((math.TAU * 7.0 * f64.from(i)) / 1024.0)) * 0.75f32
+        let c = f32.trunc(math.cos((math.TAU * 11.0 * f64.from(i)) / 1024.0)) * 0.65f32
+        Vec.push(inout mono_s, s)
+        Vec.push(inout stereo_s, s)
+        Vec.push(inout stereo_s, c)
+    }
+    let cm = clip_mod.AudioClip.with_loop(move mono_s, 48000u32, 1u16, 16u32, 1000u32) catch |_| {
+        assert(false)
+        return
+    }
+    let cs = clip_mod.AudioClip.with_loop(move stereo_s, 48000u32, 2u16, 16u32, 1000u32) catch |_| {
+        assert(false)
+        return
+    }
+    let id_m = clip_mod.ClipTableControl.register(inout ctrl, in bank_arc, in cm) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let id_s = clip_mod.ClipTableControl.register(inout ctrl, in bank_arc, in cs) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    let ok = ArcBox.with_ref(in bank_arc, |in bank| -> bool {
+        let samples = clip_mod.ClipBank.samples_view(in bank)
+        let meta_m = match clip_mod.ClipBank.read_meta(in bank, id_m) {
+            .Some(m) => m,
+            .None => { return false }
+        }
+        let meta_s = match clip_mod.ClipBank.read_meta(in bank, id_s) {
+            .Some(m) => m,
+            .None => { return false }
+        }
+        var scratch = ResampleScratch.new()
+        let steps: [u64; 4] = [
+            Q32_ONE,
+            ResampleCursor.ratio_to_step_q32(0.85),
+            ResampleCursor.ratio_to_step_q32(1.16),
+            ResampleCursor.ratio_to_step_q32(2.35),
+        ]
+        // Check every edge length 0..=17 plus 176, 255, 256, 257, 300 on both mono and stereo clips.
+        let lengths: [usize; 23] = [
+            0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize,
+            10usize, 11usize, 12usize, 13usize, 14usize, 15usize, 16usize, 17usize,
+            176usize, 255usize, 256usize, 257usize, 300usize,
+        ]
+        let gl: f32 = 0.63f32
+        let gr: f32 = 0.37f32
+        var got = Vec.[f32].new()
+        Vec.resize(inout got, 640usize, 0.0f32)
+        var exp = Vec.[f32].new()
+        Vec.resize(inout exp, 640usize, 0.0f32)
+        var mgot = Vec.[f32].new()
+        Vec.resize(inout mgot, 320usize, 0.0f32)
+        var mexp = Vec.[f32].new()
+        Vec.resize(inout mexp, 320usize, 0.0f32)
+
+        for si in 0usize..4usize {
+            let step = steps[si]
+            for li in 0usize..23usize {
+                let n = lengths[li]
+                for mi in 0usize..2usize {
+                    let meta = if mi == 0usize { meta_m } else { meta_s }
+                    for k in 0usize..640usize {
+                        let init = f32.from(k % 13usize) * 0.005f32
+                        got[k] = init
+                        exp[k] = init
+                    }
+                    // Start inside the interior at frame 20 so n=256+ hits the full 256-frame sliding window.
+                    var c_fast = ResampleCursor.from_frame(20u32)
+                    var c_ref = ResampleCursor.from_frame(20u32)
+                    var got_s = Vec.as_mut_slice(inout got)
+                    let (rn_fast, fin_fast) = mix_bank_steady_stereo_scratch(
+                        samples,
+                        meta,
+                        inout c_fast,
+                        step,
+                        true,
+                        ResampleQuality.Hermite,
+                        gl,
+                        gr,
+                        inout got_s,
+                        4usize,
+                        324usize,
+                        n,
+                        inout scratch,
+                    )
+                    var rn_ref: usize = 0usize
+                    var fin_ref = false
+                    for f in 0usize..n {
+                        let (sl, sr) = sample_bank_stereo(in bank, meta, c_ref, true, ResampleQuality.Hermite)
+                        exp[4usize + f] = exp[4usize + f] + (sl * gl)
+                        exp[324usize + f] = exp[324usize + f] + (sr * gr)
+                        rn_ref = rn_ref + 1usize
+                        if ResampleCursor.advance(inout c_ref, step, meta.frame_count, true, meta.loop_start, meta.loop_end) {
+                            fin_ref = true
+                            break
+                        }
+                    }
+                    if (rn_fast != rn_ref) or (fin_fast != fin_ref) or (c_fast.phase_q32 != c_ref.phase_q32) {
+                        return false
+                    }
+                    for k in 0usize..640usize {
+                        if bitcast.[u32](got[k]) != bitcast.[u32](exp[k]) {
+                            return false
+                        }
+                    }
+                }
+
+                // Also test mix_bank_steady_mono_scratch across all 23 edge lengths.
+                for k in 0usize..320usize {
+                    let init = f32.from(k % 9usize) * -0.01f32
+                    mgot[k] = init
+                    mexp[k] = init
+                }
+                var cm_fast = ResampleCursor.from_frame(20u32)
+                var cm_ref = ResampleCursor.from_frame(20u32)
+                var mgot_s = Vec.as_mut_slice(inout mgot)
+                let (mrn, mfin) = mix_bank_steady_mono_scratch(
+                    samples,
+                    meta_m,
+                    inout cm_fast,
+                    step,
+                    true,
+                    ResampleQuality.Hermite,
+                    gl,
+                    inout mgot_s,
+                    n,
+                    inout scratch,
+                )
+                var mrn_ref: usize = 0usize
+                var mfin_ref = false
+                for f in 0usize..n {
+                    let (sl, _) = sample_bank_stereo(in bank, meta_m, cm_ref, true, ResampleQuality.Hermite)
+                    mexp[f] = mexp[f] + (sl * gl)
+                    mrn_ref = mrn_ref + 1usize
+                    if ResampleCursor.advance(inout cm_ref, step, meta_m.frame_count, true, meta_m.loop_start, meta_m.loop_end) {
+                        mfin_ref = true
+                        break
+                    }
+                }
+                if (mrn != mrn_ref) or (mfin != mfin_ref) or (cm_fast.phase_q32 != cm_ref.phase_q32) {
+                    return false
+                }
+                for k in 0usize..320usize {
+                    if bitcast.[u32](mgot[k]) != bitcast.[u32](mexp[k]) {
+                        return false
                     }
                 }
             }

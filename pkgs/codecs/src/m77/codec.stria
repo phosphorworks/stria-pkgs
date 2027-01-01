@@ -133,7 +133,7 @@ fn push_u64_le(inout buf: Vec[u8], v: u64) needs Alloc {
     push_u32_le(inout buf, u32.trunc((v >> 32u64) & 0xFFFF_FFFFu64))
 }
 
-// Fast PackBits-style byte RLE encoder:
+// Fast PackBits-style byte RLE encoder with u8x16 run-length scanning:
 // - Control byte 0x80..=0xFF: repeat next byte (ctrl - 0x80) + 3 times (3..=130).
 // - Control byte 0x00..=0x7F: copy next (ctrl + 1) literal bytes (1..=128).
 fn rle_encode_bytes(src: view [u8], inout out: Vec[u8]) needs Alloc {
@@ -143,19 +143,54 @@ fn rle_encode_bytes(src: view [u8], inout out: Vec[u8]) needs Alloc {
         if i >= n {
             break
         }
-        // Check for a run of at least 3 identical bytes.
         let b = src[i]
-        var run: usize = 1usize
-        loop {
-            if ((i + run) >= n) or (run >= 130usize) or (src[i + run] != b) {
-                break
+        let rem = n - i
+        let max_run = if rem < 130usize { rem } else { 130usize }
+        if (max_run >= 3usize) and (src[i +% 1usize] == b) and (src[i +% 2usize] == b) {
+            var run: usize = 3usize
+            if max_run >= 16usize {
+                let vb = u8x16.splat(b)
+                run = 0usize
+                loop {
+                    if (run +% 16usize) > max_run {
+                        break
+                    }
+                    let chunk = u8x16.load(src, i +% run)
+                    if chunk != vb {
+                        let diff = bitcast.[u32x4](chunk ^ vb)
+                        if diff.x != 0u32 {
+                            run = run +% usize.from(u32.ctz(diff.x) >> 3u32)
+                        } else if diff.y != 0u32 {
+                            run = run +% 4usize +% usize.from(u32.ctz(diff.y) >> 3u32)
+                        } else if diff.z != 0u32 {
+                            run = run +% 8usize +% usize.from(u32.ctz(diff.z) >> 3u32)
+                        } else {
+                            run = run +% 12usize +% usize.from(u32.ctz(diff.w) >> 3u32)
+                        }
+                        if run > max_run {
+                            run = max_run
+                        }
+                        Vec.push(inout out, u8.trunc(0x80usize +% (run - 3usize)))
+                        Vec.push(inout out, b)
+                        i = i +% run
+                        run = 0usize
+                        break
+                    }
+                    run = run +% 16usize
+                }
+                if run == 0usize {
+                    continue
+                }
             }
-            run = run + 1usize
-        }
-        if run >= 3usize {
-            Vec.push(inout out, u8.trunc(0x80usize + (run - 3usize)))
+            loop {
+                if (run >= max_run) or (src[i +% run] != b) {
+                    break
+                }
+                run = run +% 1usize
+            }
+            Vec.push(inout out, u8.trunc(0x80usize +% (run - 3usize)))
             Vec.push(inout out, b)
-            i = i + run
+            i = i +% run
         } else {
             let lit_start = i
             var lit_len: usize = 0usize
@@ -163,14 +198,14 @@ fn rle_encode_bytes(src: view [u8], inout out: Vec[u8]) needs Alloc {
                 if (i >= n) or (lit_len >= 128usize) {
                     break
                 }
-                if ((i + 2usize) < n) and (src[i] == src[i + 1usize]) and (src[i] == src[i + 2usize]) {
+                if ((i +% 2usize) < n) and (src[i] == src[i +% 1usize]) and (src[i] == src[i +% 2usize]) {
                     break
                 }
-                i = i + 1usize
-                lit_len = lit_len + 1usize
+                i = i +% 1usize
+                lit_len = lit_len +% 1usize
             }
             Vec.push(inout out, u8.trunc(lit_len - 1usize))
-            Vec.extend_from_slice(inout out, Slice.sub(src, lit_start, lit_start + lit_len))
+            Vec.extend_from_slice(inout out, Slice.sub(src, lit_start, lit_start +% lit_len))
         }
     }
 }
@@ -279,22 +314,64 @@ pub fn encode_m77_screen(in screen: M77Screen, compression: M77Compression) -> V
             rle_encode_bytes(raw_planes, inout payload)
         }
         .DeltaRle => {
-            // Row-XOR delta per plane followed by RLE.
+            // Row-XOR delta per plane followed by RLE with u8x16 SIMD.
             var delta = Vec.[u8].new()
             Vec.resize(inout delta, expected_planes, 0u8)
             var d = Vec.as_mut_slice(inout delta)
             let w = usize.from(screen.width)
             let h = usize.from(screen.height)
+            let w32 = w & (~31usize)
+            let w16 = w & (~15usize)
             for layer in 0usize..usize.from(screen.layer_count) {
                 let p_off = layer * plane_bytes
-                for x in 0usize..w {
-                    d[p_off + x] = raw_planes[p_off + x]
+                var x0: usize = 0usize
+                loop {
+                    if x0 >= w32 {
+                        break
+                    }
+                    u8x16.store(inout d, p_off +% x0, u8x16.load(raw_planes, p_off +% x0))
+                    u8x16.store(inout d, p_off +% x0 +% 16usize, u8x16.load(raw_planes, p_off +% x0 +% 16usize))
+                    x0 = x0 +% 32usize
+                }
+                if x0 < w16 {
+                    u8x16.store(inout d, p_off +% x0, u8x16.load(raw_planes, p_off +% x0))
+                    x0 = x0 +% 16usize
+                }
+                loop {
+                    if x0 >= w {
+                        break
+                    }
+                    d[p_off +% x0] = raw_planes[p_off +% x0]
+                    x0 = x0 +% 1usize
                 }
                 for y in 1usize..h {
-                    let row = p_off + (y * w)
-                    let prev = p_off + ((y - 1usize) * w)
-                    for x in 0usize..w {
-                        d[row + x] = raw_planes[row + x] ^ raw_planes[prev + x]
+                    let row = p_off +% (y * w)
+                    let prev = row - w
+                    var x: usize = 0usize
+                    loop {
+                        if x >= w32 {
+                            break
+                        }
+                        let a0 = u8x16.load(raw_planes, row +% x)
+                        let b0 = u8x16.load(raw_planes, prev +% x)
+                        let a1 = u8x16.load(raw_planes, row +% x +% 16usize)
+                        let b1 = u8x16.load(raw_planes, prev +% x +% 16usize)
+                        u8x16.store(inout d, row +% x, a0 ^ b0)
+                        u8x16.store(inout d, row +% x +% 16usize, a1 ^ b1)
+                        x = x +% 32usize
+                    }
+                    if x < w16 {
+                        let a = u8x16.load(raw_planes, row +% x)
+                        let b = u8x16.load(raw_planes, prev +% x)
+                        u8x16.store(inout d, row +% x, a ^ b)
+                        x = x +% 16usize
+                    }
+                    loop {
+                        if x >= w {
+                            break
+                        }
+                        d[row +% x] = raw_planes[row +% x] ^ raw_planes[prev +% x]
+                        x = x +% 1usize
                     }
                 }
             }
@@ -1068,6 +1145,111 @@ test "m77 simd decode and composite match scalar across odd dimensions and trans
         assert(Vec.len(got_img.pixels) == Vec.len(exp_px))
         for i in 0usize..Vec.len(exp_px) {
             assert(got_img.pixels[i] == exp_px[i])
+        }
+    }
+}
+
+fn ref_rle_encode_scalar(src: view [u8], inout out: Vec[u8]) needs Alloc {
+    let n = Slice.len(src)
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        let val = src[i]
+        var run: usize = 1usize
+        loop {
+            if ((i + run) >= n) or (run >= 130usize) or (src[i + run] != val) {
+                break
+            }
+            run = run + 1usize
+        }
+        if run >= 3usize {
+            Vec.push(inout out, u8.trunc(0x80usize | (run - 3usize)))
+            Vec.push(inout out, val)
+            i = i + run
+        } else {
+            let lit_start = i
+            var lit_len: usize = 0usize
+            loop {
+                if (i >= n) or (lit_len >= 128usize) {
+                    break
+                }
+                if ((i + 2usize) < n) and (src[i] == src[i + 1usize]) and (src[i] == src[i + 2usize]) {
+                    break
+                }
+                i = i + 1usize
+                lit_len = lit_len + 1usize
+            }
+            Vec.push(inout out, u8.trunc(lit_len - 1usize))
+            for k in 0usize..lit_len {
+                Vec.push(inout out, src[lit_start + k])
+            }
+        }
+    }
+}
+
+test "m77 simd rle and delta-rle encode match scalar byte-for-byte" {
+    // Test boundary run lengths: 1, 2, 3, 15, 16, 17, 31, 32, 33, 129, 130, 131, 265 + alternating literals.
+    let run_lens: [usize; 13] = [1usize, 2usize, 3usize, 15usize, 16usize, 17usize, 31usize, 32usize, 33usize, 129usize, 130usize, 131usize, 265usize]
+    var data = Vec.[u8].new()
+    for ri in 0usize..13usize {
+        let rl = run_lens[ri]
+        let v = u8.trunc((ri * 29usize) + 1usize)
+        for _ in 0usize..rl {
+            Vec.push(inout data, v)
+        }
+        // Insert alternating non-repeating literals between runs.
+        for k in 0usize..7usize {
+            Vec.push(inout data, u8.trunc((ri * 11usize) + (k * 37usize) + 2usize))
+        }
+    }
+    var got_rle = Vec.[u8].new()
+    var exp_rle = Vec.[u8].new()
+    rle_encode_bytes(Vec.as_slice(data), inout got_rle)
+    ref_rle_encode_scalar(Vec.as_slice(data), inout exp_rle)
+    assert(Vec.len(got_rle) == Vec.len(exp_rle))
+    for i in 0usize..Vec.len(exp_rle) {
+        assert(got_rle[i] == exp_rle[i])
+    }
+
+    // Verify DeltaRle XOR encoding bit-for-bit on odd widths (1, 15, 16, 17, 33, 65).
+    let widths: [u32; 6] = [1u32, 15u32, 16u32, 17u32, 33u32, 65u32]
+    for wi in 0usize..6usize {
+        let w = widths[wi]
+        let h: u32 = 5u32
+        var scr = M77Screen.new(w, h, 2u8) catch |_| {
+            assert(false)
+            return
+        }
+        let psz = usize.from(w) * usize.from(h)
+        var ps = Vec.as_mut_slice(inout scr.planes)
+        for i in 0usize..Vec.len(scr.planes) {
+            ps[i] = u8.trunc(((i * 47usize) ^ (i >> 2usize)) & 0xFFusize)
+        }
+        let enc_got = encode_m77_screen(in scr, M77Compression.DeltaRle) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        // Build scalar DeltaRle payload for comparison against the stream payload (after header).
+        let row_bytes = usize.from(w)
+        var delta_ref = Vec.[u8].with_capacity(Vec.len(scr.planes))
+        for l in 0usize..2usize {
+            let pbase = l * psz
+            for y in 0usize..usize.from(h) {
+                let row_off = pbase + (y * row_bytes)
+                if y == 0usize {
+                    for x in 0usize..row_bytes { Vec.push(inout delta_ref, scr.planes[row_off + x]) }
+                } else {
+                    let prev_off = row_off - row_bytes
+                    for x in 0usize..row_bytes { Vec.push(inout delta_ref, scr.planes[row_off + x] ^ scr.planes[prev_off + x]) }
+                }
+            }
+        }
+        var exp_payload = Vec.[u8].new()
+        ref_rle_encode_scalar(Vec.as_slice(delta_ref), inout exp_payload)
+        let hdr_sz = M77S_HEADER_SIZE
+        assert(Vec.len(enc_got) == (hdr_sz + Vec.len(exp_payload)))
+        for i in 0usize..Vec.len(exp_payload) {
+            assert(enc_got[hdr_sz + i] == exp_payload[i])
         }
     }
 }

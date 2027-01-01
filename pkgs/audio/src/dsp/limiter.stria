@@ -73,6 +73,32 @@ pub fn sanitize_sample(x: f32, ceiling: f32) -> f32 {
     x
 }
 
+const F32_SOFTCLIP_LIMIT: u32 = 0x4040_0000u32
+const F32_SOFTCLIP_SPAN: u32 = F32_SOFTCLIP_LIMIT -% F32_MIN_NORMAL
+
+// Bit-exact f32x4 soft-clipper with sanitize + subnormal flush.
+@no_drop_alloc
+fn soft_clip_f32x4(v: f32x4, ceiling: f32, vceil: f32x4, c27: f32x4, c9: f32x4, abs_m: u32x4) -> f32x4 {
+    let ab = bitcast.[u32x4](v) & abs_m
+    let span = ab -% u32x4.splat(F32_MIN_NORMAL)
+    if vec.reduce_max(span) < F32_SOFTCLIP_SPAN {
+        let x2 = v * v
+        let res = ((v * (c27 + x2)) / (c27 + (c9 * x2))) * vceil
+        let rab = bitcast.[u32x4](res) & abs_m
+        if vec.reduce_min(rab) >= F32_MIN_NORMAL {
+            return res
+        }
+    } else if vec.reduce_max(ab) == 0u32 {
+        return f32x4.splat(0.0f32)
+    }
+    f32x4.new(
+        flush_subnormal(fmt.soft_clip_sample(sanitize_sample(v.x, ceiling)) * ceiling),
+        flush_subnormal(fmt.soft_clip_sample(sanitize_sample(v.y, ceiling)) * ceiling),
+        flush_subnormal(fmt.soft_clip_sample(sanitize_sample(v.z, ceiling)) * ceiling),
+        flush_subnormal(fmt.soft_clip_sample(sanitize_sample(v.w, ceiling)) * ceiling),
+    )
+}
+
 impl MasterLimiter {
     // Creates a MasterLimiter configured for sample_rate with 50 ms fast release and 0.99 ceiling.
     @no_drop_alloc
@@ -130,10 +156,141 @@ impl MasterLimiter {
         }
     }
 
-    // Processes an interleaved mono or stereo buffer in place.
+    // Processes planar left/right mix buffers through the limiter, updates stereo peaks,
+    // and writes interleaved stereo (or downmixed mono) output with f32x4 SIMD.
+    @no_drop_alloc
+    pub fn process_planar_stereo_block(
+        inout lim: MasterLimiter,
+        left: view [f32],
+        right: view [f32],
+        count: usize,
+        inout out_interleaved: view mut [f32],
+        frame_offset: usize,
+        channels: u16,
+        inout peak_l: f32,
+        inout peak_r: f32,
+    ) {
+        match lim.mode {
+            .SoftClip => {
+                let ceil = lim.ceiling
+                let vceil = f32x4.splat(ceil)
+                let c27 = f32x4.splat(27.0f32)
+                let c9 = f32x4.splat(9.0f32)
+                let abs_m = u32x4.splat(F32_ABS_MASK)
+                let half = f32x4.splat(0.5f32)
+                var vpeak_l = f32x4.splat(peak_l)
+                var vpeak_r = f32x4.splat(peak_r)
+                let lim4 = count & (~3usize)
+                var f: usize = 0usize
+                if channels == 1u16 {
+                    loop {
+                        if f >= lim4 {
+                            break
+                        }
+                        let ol = soft_clip_f32x4(f32x4.load(left, f), ceil, vceil, c27, c9, abs_m)
+                        let or_v = soft_clip_f32x4(f32x4.load(right, f), ceil, vceil, c27, c9, abs_m)
+                        vpeak_l = vec.max(vpeak_l, vec.abs(ol))
+                        vpeak_r = vec.max(vpeak_r, vec.abs(or_v))
+                        f32x4.store(inout out_interleaved, frame_offset +% f, half * (ol + or_v))
+                        f = f +% 4usize
+                    }
+                } else {
+                    loop {
+                        if f >= lim4 {
+                            break
+                        }
+                        let ol = soft_clip_f32x4(f32x4.load(left, f), ceil, vceil, c27, c9, abs_m)
+                        let or_v = soft_clip_f32x4(f32x4.load(right, f), ceil, vceil, c27, c9, abs_m)
+                        vpeak_l = vec.max(vpeak_l, vec.abs(ol))
+                        vpeak_r = vec.max(vpeak_r, vec.abs(or_v))
+                        let dst_idx = (frame_offset +% f) << 1usize
+                        f32x4.store(inout out_interleaved, dst_idx, f32x4.new(ol.x, or_v.x, ol.y, or_v.y))
+                        f32x4.store(inout out_interleaved, dst_idx +% 4usize, f32x4.new(ol.z, or_v.z, ol.w, or_v.w))
+                        f = f +% 4usize
+                    }
+                }
+                peak_l = vec.reduce_max(vpeak_l)
+                peak_r = vec.reduce_max(vpeak_r)
+                loop {
+                    if f >= count {
+                        break
+                    }
+                    let (ol, or_v) = MasterLimiter.process_stereo(inout lim, left[f], right[f])
+                    let al = abs_f32(ol)
+                    let ar = abs_f32(or_v)
+                    if al > peak_l {
+                        peak_l = al
+                    }
+                    if ar > peak_r {
+                        peak_r = ar
+                    }
+                    if channels == 1u16 {
+                        out_interleaved[frame_offset +% f] = 0.5f32 * (ol + or_v)
+                    } else {
+                        let dst_idx = (frame_offset +% f) << 1usize
+                        out_interleaved[dst_idx] = ol
+                        out_interleaved[dst_idx +% 1usize] = or_v
+                    }
+                    f = f +% 1usize
+                }
+            }
+            .PeakLimiter => {
+                for f in 0usize..count {
+                    let (ol, or_v) = MasterLimiter.process_stereo(inout lim, left[f], right[f])
+                    let al = abs_f32(ol)
+                    let ar = abs_f32(or_v)
+                    if al > peak_l {
+                        peak_l = al
+                    }
+                    if ar > peak_r {
+                        peak_r = ar
+                    }
+                    if channels == 1u16 {
+                        out_interleaved[frame_offset +% f] = 0.5f32 * (ol + or_v)
+                    } else {
+                        let dst_idx = (frame_offset +% f) << 1usize
+                        out_interleaved[dst_idx] = ol
+                        out_interleaved[dst_idx +% 1usize] = or_v
+                    }
+                }
+            }
+        }
+    }
+
+    // Processes an interleaved mono or stereo buffer in place with f32x4 SIMD in SoftClip mode.
     @no_drop_alloc
     pub fn process_buffer(inout lim: MasterLimiter, inout buf: view mut [f32], channels: u16) {
         let n = Slice.len(buf)
+        match lim.mode {
+            .SoftClip => {
+                let eff_n = if channels == 1u16 { n } else { n & (~1usize) }
+                let ceil = lim.ceiling
+                let vceil = f32x4.splat(ceil)
+                let c27 = f32x4.splat(27.0f32)
+                let c9 = f32x4.splat(9.0f32)
+                let abs_m = u32x4.splat(F32_ABS_MASK)
+                let lim4 = eff_n & (~3usize)
+                var i: usize = 0usize
+                loop {
+                    if i >= lim4 {
+                        break
+                    }
+                    let out_v = soft_clip_f32x4(f32x4.load(buf, i), ceil, vceil, c27, c9, abs_m)
+                    f32x4.store(inout buf, i, out_v)
+                    i = i +% 4usize
+                }
+                loop {
+                    if i >= eff_n {
+                        break
+                    }
+                    let s = flush_subnormal(fmt.soft_clip_sample(sanitize_sample(buf[i], ceil)) * ceil)
+                    buf[i] = s
+                    i = i +% 1usize
+                }
+                return
+            }
+            .PeakLimiter => {}
+        }
         if channels == 1u16 {
             for i in 0usize..n {
                 let (s, _) = MasterLimiter.process_stereo(inout lim, buf[i], 0.0f32)
@@ -179,4 +336,118 @@ test "master limiter bounds hot signals and sanitizes nan inf and subnormals" {
         let _ = MasterLimiter.process_stereo(inout peak, 0.0f32, 0.0f32)
     }
     assert(peak.envelope < 0.05f32)
+}
+
+test "limiter simd process_buffer and planar stereo block match scalar across odd lengths and edge values" {
+    let nan = bitcast.[f32](0x7FC0_0000u32)
+    let pos_inf = bitcast.[f32](0x7F80_0000u32)
+    let neg_inf = bitcast.[f32](0xFF80_0000u32)
+    let subnorm = bitcast.[f32](0x0000_0001u32)
+
+    let counts: [usize; 10] = [0usize, 1usize, 3usize, 4usize, 5usize, 7usize, 8usize, 15usize, 17usize, 33usize]
+    for pat in 0usize..2usize {
+        for ci in 0usize..10usize {
+            let n = counts[ci]
+            var left = Vec.[f32].with_capacity(n)
+            var right = Vec.[f32].with_capacity(n)
+            var inter = Vec.[f32].with_capacity(n * 2usize)
+            for i in 0usize..n {
+                let lv: f32 = if pat == 0usize {
+                    (f32.from(i % 15usize) - 7.0f32) * 0.35f32
+                } else {
+                    let m = i % 7usize
+                    if m == 0usize { nan }
+                    else if m == 1usize { pos_inf }
+                    else if m == 2usize { neg_inf }
+                    else if m == 3usize { subnorm }
+                    else if m == 4usize { 6.0f32 }
+                    else if m == 5usize { -6.0f32 }
+                    else { 0.0f32 }
+                }
+                let rv: f32 = if pat == 0usize {
+                    (f32.from((i * 3usize) % 13usize) - 6.0f32) * 0.4f32
+                } else {
+                    let m = (i + 2usize) % 7usize
+                    if m == 0usize { nan }
+                    else if m == 1usize { neg_inf }
+                    else if m == 2usize { pos_inf }
+                    else if m == 3usize { subnorm }
+                    else if m == 4usize { -5.0f32 }
+                    else if m == 5usize { 5.0f32 }
+                    else { 0.25f32 }
+                }
+                Vec.push(inout left, lv)
+                Vec.push(inout right, rv)
+                Vec.push(inout inter, lv)
+                Vec.push(inout inter, rv)
+            }
+
+            // 1. process_buffer SoftClip parity vs scalar process_stereo.
+            var lim_simd = MasterLimiter.new(LimiterMode.SoftClip, 48000u32)
+            var lim_ref = MasterLimiter.new(LimiterMode.SoftClip, 48000u32)
+            var got_buf = Vec.[f32].new()
+            Vec.extend_from_slice(inout got_buf, Vec.as_slice(inter))
+            var got_buf_m = Vec.as_mut_slice(inout got_buf)
+            MasterLimiter.process_buffer(inout lim_simd, inout got_buf_m, 2u16)
+            for i in 0usize..n {
+                let (el, er) = MasterLimiter.process_stereo(inout lim_ref, left[i], right[i])
+                assert(bitcast.[u32](got_buf[i * 2usize]) == bitcast.[u32](el))
+                assert(bitcast.[u32](got_buf[(i * 2usize) + 1usize]) == bitcast.[u32](er))
+            }
+
+            // 2. process_planar_stereo_block stereo & mono parity (output + peaks).
+            var lim_b = MasterLimiter.new(LimiterMode.SoftClip, 48000u32)
+            var out_st = Vec.[f32].new()
+            Vec.resize(inout out_st, n * 2usize, 0.0f32)
+            var out_st_m = Vec.as_mut_slice(inout out_st)
+            var pl_got: f32 = 0.0f32
+            var pr_got: f32 = 0.0f32
+            MasterLimiter.process_planar_stereo_block(
+                inout lim_b,
+                Vec.as_slice(left),
+                Vec.as_slice(right),
+                n,
+                inout out_st_m,
+                0usize,
+                2u16,
+                inout pl_got,
+                inout pr_got,
+            )
+            var pl_exp: f32 = 0.0f32
+            var pr_exp: f32 = 0.0f32
+            for i in 0usize..n {
+                let (el, er) = MasterLimiter.process_stereo(inout lim_ref, left[i], right[i])
+                assert(bitcast.[u32](out_st[i * 2usize]) == bitcast.[u32](el))
+                assert(bitcast.[u32](out_st[(i * 2usize) + 1usize]) == bitcast.[u32](er))
+                let al = abs_f32(el)
+                let ar = abs_f32(er)
+                if al > pl_exp { pl_exp = al }
+                if ar > pr_exp { pr_exp = ar }
+            }
+            assert(bitcast.[u32](pl_got) == bitcast.[u32](pl_exp))
+            assert(bitcast.[u32](pr_got) == bitcast.[u32](pr_exp))
+
+            // Mono downmix parity.
+            var out_mo = Vec.[f32].new()
+            Vec.resize(inout out_mo, n, 0.0f32)
+            var out_mo_m = Vec.as_mut_slice(inout out_mo)
+            var pl_m: f32 = 0.0f32
+            var pr_m: f32 = 0.0f32
+            MasterLimiter.process_planar_stereo_block(
+                inout lim_b,
+                Vec.as_slice(left),
+                Vec.as_slice(right),
+                n,
+                inout out_mo_m,
+                0usize,
+                1u16,
+                inout pl_m,
+                inout pr_m,
+            )
+            for i in 0usize..n {
+                let (el, er) = MasterLimiter.process_stereo(inout lim_ref, left[i], right[i])
+                assert(bitcast.[u32](out_mo[i]) == bitcast.[u32](0.5f32 * (el + er)))
+            }
+        }
+    }
 }

@@ -20,6 +20,7 @@ import std/sync/spsc as spsc
 
 pub const RENDER_CHUNK_FRAMES: usize = 256usize
 pub const DEFAULT_CMD_QUEUE_CAP: usize = 1024usize
+const BUS_PLANE_STRIDE: usize = voice_mod.MAX_BUSES * RENDER_CHUNK_FRAMES
 
 // Configuration for constructing a (MixerControl, MixerEngine) pair.
 @flat
@@ -101,6 +102,11 @@ struct MixBuf {
 }
 
 @flat
+struct StereoMixBuf {
+    data: [f32; 512],
+}
+
+@flat
 struct ControlVoiceSlot {
     active: bool,
     generation: u32,
@@ -136,8 +142,7 @@ pub struct MixerEngine {
     voices: Vec[voice_mod.Voice],
     buses: Vec[voice_mod.BusState],
     stems: Vec[stem_mod.StemGroup],
-    bus_l: Vec[f32],
-    bus_r: Vec[f32],
+    bus_buf: Vec[f32],
     listener: spatial.Listener,
     master_gain: smooth.ParamSmoother,
     limiter: lim_mod.MasterLimiter,
@@ -195,12 +200,10 @@ pub fn create_mixer(cfg: MixerConfig) -> (MixerControl, MixerEngine) needs Alloc
         Vec.push(inout stems, stem_mod.StemGroup.empty(spec.sample_rate, smooth_ms))
     }
 
-    let scratch_len = voice_mod.MAX_BUSES * RENDER_CHUNK_FRAMES
-    var bus_l = Vec.[f32].with_capacity(scratch_len)
-    var bus_r = Vec.[f32].with_capacity(scratch_len)
+    let scratch_len = BUS_PLANE_STRIDE * 2usize
+    var bus_buf = Vec.[f32].with_capacity(scratch_len)
     for _ in 0usize..scratch_len {
-        Vec.push(inout bus_l, 0.0f32)
-        Vec.push(inout bus_r, 0.0f32)
+        Vec.push(inout bus_buf, 0.0f32)
     }
 
     let ctrl = MixerControl.{
@@ -227,8 +230,7 @@ pub fn create_mixer(cfg: MixerConfig) -> (MixerControl, MixerEngine) needs Alloc
         voices: move rt_voices,
         buses: move buses,
         stems: move stems,
-        bus_l: move bus_l,
-        bus_r: move bus_r,
+        bus_buf: move bus_buf,
         listener: spatial.Listener.default(),
         master_gain: smooth.ParamSmoother.new_exp(1.0f32, smooth_ms, spec.sample_rate),
         limiter: lim_mod.MasterLimiter.new(cfg.limiter_mode, spec.sample_rate),
@@ -997,6 +999,7 @@ impl MixerEngine {
 
         // Mix active voices and phase-locked stem groups inside one ClipBank borrow.
         let _ = ArcBox.with_ref(in engine.clip_bank, |in bank| -> u32 {
+            let samples = clip_mod.ClipBank.samples_view(in bank)
             // 1. Render all active voices.
             for vi in 0usize..max_v {
                 if !engine.voices[vi].active {
@@ -1024,12 +1027,12 @@ impl MixerEngine {
 
                 let bus_idx = usize.from(engine.voices[vi].bus)
                 let bus_off = bus_idx * RENDER_CHUNK_FRAMES
+                let bus_r_off = BUS_PLANE_STRIDE +% bus_off
                 if !bus_used[bus_idx] {
                     bus_used[bus_idx] = true
-                    var bl_z = Vec.as_mut_slice(inout engine.bus_l)
-                    spatial.zero_fill_f32(inout bl_z, bus_off, chunk_frames)
-                    var br_z = Vec.as_mut_slice(inout engine.bus_r)
-                    spatial.zero_fill_f32(inout br_z, bus_off, chunk_frames)
+                    var b_z = Vec.as_mut_slice(inout engine.bus_buf)
+                    spatial.zero_fill_f32(inout b_z, bus_off, chunk_frames)
+                    spatial.zero_fill_f32(inout b_z, bus_r_off, chunk_frames)
                 }
 
                 var v = engine.voices[vi]
@@ -1050,17 +1053,11 @@ impl MixerEngine {
 
                 if steady {
                     let g = smooth.ParamSmoother.value(in v.gain_smooth)
-                    let gl_raw: f32 = if v.spatial {
-                        g * spatial_gain_l
+                    let (gl_raw, gr_raw) = if v.spatial {
+                        (g * spatial_gain_l, g * spatial_gain_r)
                     } else {
                         let sg = spatial.equal_power_pan(smooth.ParamSmoother.value(in v.pan_smooth))
-                        g * sg.left
-                    }
-                    let gr_raw: f32 = if v.spatial {
-                        g * spatial_gain_r
-                    } else {
-                        let sg = spatial.equal_power_pan(smooth.ParamSmoother.value(in v.pan_smooth))
-                        g * sg.right
+                        (g * sg.left, g * sg.right)
                     }
                     let gl = finite_gain(gl_raw)
                     let gr = finite_gain(gr_raw)
@@ -1069,59 +1066,30 @@ impl MixerEngine {
                     )
                     let v_looping = v.looping
                     let v_quality = v.quality
-                    let vgl = f32x4.splat(gl)
-                    let vgr = f32x4.splat(gr)
-                    let limit_q = u64.from(meta.frame_count) << 32u64
-                    let step4_safe = (meta.frame_count > 0u32) and (step <= (limit_q / 4u64))
-                    let step4_q = if step4_safe { step * 4u64 } else { 0u64 }
-                    var f: usize = 0usize
-                    loop {
-                        if (f +% 4usize) > chunk_frames {
-                            break
-                        }
-                        let can_batch = if v_looping {
-                            meta.frame_count > 0u32
-                        } else {
-                            step4_safe and (v.cursor.phase_q32 < (limit_q - step4_q))
-                        }
-                        if !can_batch {
-                            break
-                        }
-                        let (sl4, sr4) = resamp.sample_bank_stereo_x4(in bank, meta, inout v.cursor, step, v_looping, v_quality)
-                        let off = bus_off +% f
-                        var bl_s = Vec.as_mut_slice(inout engine.bus_l)
-                        f32x4.store(inout bl_s, off, f32x4.load(bl_s, off) + (sl4 * vgl))
-                        var br_s = Vec.as_mut_slice(inout engine.bus_r)
-                        f32x4.store(inout br_s, off, f32x4.load(br_s, off) + (sr4 * vgr))
-                        v.age_frames = v.age_frames +% 4u64
-                        f = f +% 4usize
-                    }
-                    loop {
-                        if f >= chunk_frames {
-                            break
-                        }
-                        let (sl, sr_samp) = resamp.sample_bank_stereo(in bank, meta, v.cursor, v_looping, v_quality)
-                        engine.bus_l[bus_off +% f] = engine.bus_l[bus_off +% f] + (sl * gl)
-                        engine.bus_r[bus_off +% f] = engine.bus_r[bus_off +% f] + (sr_samp * gr)
-                        v.age_frames = v.age_frames +% 1u64
-                        let finished = resamp.ResampleCursor.advance(
-                            inout v.cursor,
-                            step,
-                            meta.frame_count,
-                            v_looping,
-                            meta.loop_start,
-                            meta.loop_end,
+                    var bus_s = Vec.as_mut_slice(inout engine.bus_buf)
+                    let (rendered, finished) = resamp.mix_bank_steady_stereo(
+                        samples,
+                        meta,
+                        inout v.cursor,
+                        step,
+                        v_looping,
+                        v_quality,
+                        gl,
+                        gr,
+                        inout bus_s,
+                        bus_off,
+                        bus_r_off,
+                        chunk_frames,
+                    )
+                    v.age_frames = v.age_frames +% u64.from(rendered)
+                    if finished {
+                        v.active = false
+                        MixerEngine.publish_voice_done(in engine.telemetry, vi, v.generation)
+                        let end_f = if rendered > 0usize { rendered - 1usize } else { 0usize }
+                        let _ = spsc.SpscProducer.try_push(
+                            inout engine.event_prod,
+                            cmd_mod.AudioEvent.voice_finished(u32.trunc(vi), v.generation, engine.total_frames + u64.from(end_f)),
                         )
-                        if finished {
-                            v.active = false
-                            MixerEngine.publish_voice_done(in engine.telemetry, vi, v.generation)
-                            let _ = spsc.SpscProducer.try_push(
-                                inout engine.event_prod,
-                                cmd_mod.AudioEvent.voice_finished(u32.trunc(vi), v.generation, engine.total_frames + u64.from(f)),
-                            )
-                            break
-                        }
-                        f = f +% 1usize
                     }
                 } else {
                     let v_looping = v.looping
@@ -1129,24 +1097,18 @@ impl MixerEngine {
                         let g = smooth.ParamSmoother.next(inout v.gain_smooth)
                         let pan = smooth.ParamSmoother.next(inout v.pan_smooth)
                         let pitch = smooth.ParamSmoother.next(inout v.pitch_smooth)
-                        let gl_raw: f32 = if v.spatial {
-                            g * spatial_gain_l
+                        let (gl_raw, gr_raw) = if v.spatial {
+                            (g * spatial_gain_l, g * spatial_gain_r)
                         } else {
                             let sg = spatial.equal_power_pan(pan)
-                            g * sg.left
-                        }
-                        let gr_raw: f32 = if v.spatial {
-                            g * spatial_gain_r
-                        } else {
-                            let sg = spatial.equal_power_pan(pan)
-                            g * sg.right
+                            (g * sg.left, g * sg.right)
                         }
                         let gl = finite_gain(gl_raw)
                         let gr = finite_gain(gr_raw)
                         let step = resamp.ResampleCursor.ratio_to_step_q32(rate_ratio * f64.from(pitch) * doppler)
                         let (sl, sr_samp) = resamp.sample_bank_stereo(in bank, meta, v.cursor, v_looping, v.quality)
-                        engine.bus_l[bus_off + f] = engine.bus_l[bus_off + f] + (sl * gl)
-                        engine.bus_r[bus_off + f] = engine.bus_r[bus_off + f] + (sr_samp * gr)
+                        engine.bus_buf[bus_off +% f] = engine.bus_buf[bus_off +% f] + (sl * gl)
+                        engine.bus_buf[bus_r_off +% f] = engine.bus_buf[bus_r_off +% f] + (sr_samp * gr)
                         v.age_frames = v.age_frames + 1u64
                         let finished = resamp.ResampleCursor.advance(
                             inout v.cursor,
@@ -1230,12 +1192,12 @@ impl MixerEngine {
 
                 let bus_idx = usize.from(grp.bus)
                 let bus_off = bus_idx * RENDER_CHUNK_FRAMES
+                let bus_r_off = BUS_PLANE_STRIDE +% bus_off
                 if !bus_used[bus_idx] {
                     bus_used[bus_idx] = true
-                    var bl_z = Vec.as_mut_slice(inout engine.bus_l)
-                    spatial.zero_fill_f32(inout bl_z, bus_off, chunk_frames)
-                    var br_z = Vec.as_mut_slice(inout engine.bus_r)
-                    spatial.zero_fill_f32(inout br_z, bus_off, chunk_frames)
+                    var b_z = Vec.as_mut_slice(inout engine.bus_buf)
+                    spatial.zero_fill_f32(inout b_z, bus_off, chunk_frames)
+                    spatial.zero_fill_f32(inout b_z, bus_r_off, chunk_frames)
                 }
 
                 let rate_ratio = f64.from(ref_rate) / dst_rate_f64
@@ -1270,63 +1232,199 @@ impl MixerEngine {
                 var f: usize = 0usize
                 if stems_steady {
                     let mg = smooth.ParamSmoother.value(in grp.master_gain_smooth)
-                    let vmg = f32x4.splat(mg)
-                    let limit_q = u64.from(ref_frames) << 32u64
-                    let step4_safe = (ref_frames > 0u32) and (fixed_step <= (limit_q / 4u64))
-                    let step4_q = if step4_safe { fixed_step * 4u64 } else { 0u64 }
-                    loop {
-                        if (f +% 4usize) > chunk_frames {
-                            break
+                    var all_mono = true
+                    var any_audible = false
+                    for li in 0usize..n_layers {
+                        if valid_mask[li] and (layer_gains[li] > 0.0f32) {
+                            any_audible = true
+                            if metas[li].channels != 1u16 {
+                                all_mono = false
+                            }
                         }
-                        let can_batch = if grp_looping {
-                            ref_frames > 0u32
-                        } else {
-                            step4_safe and (grp.cursor.phase_q32 < (limit_q - step4_q))
+                    }
+
+                    if !any_audible {
+                        for af in 0usize..chunk_frames {
+                            if resamp.ResampleCursor.advance(
+                                inout grp.cursor,
+                                fixed_step,
+                                ref_frames,
+                                grp_looping,
+                                ref_loop_start,
+                                ref_loop_end,
+                            ) {
+                                grp.active = false
+                                let _ = spsc.SpscProducer.try_push(
+                                    inout engine.event_prod,
+                                    cmd_mod.AudioEvent.stem_group_finished(u32.trunc(gi), engine.total_frames + u64.from(af)),
+                                )
+                                break
+                            }
                         }
-                        if !can_batch {
-                            break
-                        }
-                        var sum_l = f32x4.splat(0.0f32)
-                        var sum_r = f32x4.splat(0.0f32)
+                        f = chunk_frames
+                    } else if all_mono {
+                        var stem_l = MixBuf.{ ..zeroed }
+                        var stem_l_s = Slice.as_mut(inout stem_l.data)
                         var next_cursor = grp.cursor
-                        var advanced = false
+                        var rendered_n: usize = chunk_frames
+                        var grp_finished = false
+                        var first_active = true
                         for li in 0usize..n_layers {
                             if valid_mask[li] and (layer_gains[li] > 0.0f32) {
                                 var lc = grp.cursor
-                                let (sl4, sr4) = resamp.sample_bank_stereo_x4(
-                                    in bank,
+                                let (rn, fin) = resamp.mix_bank_steady_mono(
+                                    samples,
                                     metas[li],
                                     inout lc,
                                     fixed_step,
                                     grp_looping,
                                     grp_quality,
+                                    layer_gains[li],
+                                    inout stem_l_s,
+                                    rendered_n,
                                 )
-                                let vlg = f32x4.splat(layer_gains[li])
-                                sum_l = sum_l + (sl4 * vlg)
-                                sum_r = sum_r + (sr4 * vlg)
-                                next_cursor = lc
-                                advanced = true
-                            }
-                        }
-                        if !advanced {
-                            for _ in 0usize..4usize {
-                                let _ = resamp.ResampleCursor.advance(
-                                    inout next_cursor,
-                                    fixed_step,
-                                    ref_frames,
-                                    grp_looping,
-                                    ref_loop_start,
-                                    ref_loop_end,
-                                )
+                                if first_active {
+                                    next_cursor = lc
+                                    rendered_n = rn
+                                    grp_finished = fin
+                                    first_active = false
+                                }
                             }
                         }
                         grp.cursor = next_cursor
-                        let off = bus_off +% f
-                        var bl_s = Vec.as_mut_slice(inout engine.bus_l)
-                        f32x4.store(inout bl_s, off, f32x4.load(bl_s, off) + (sum_l * vmg))
-                        var br_s = Vec.as_mut_slice(inout engine.bus_r)
-                        f32x4.store(inout br_s, off, f32x4.load(br_s, off) + (sum_r * vmg))
-                        f = f +% 4usize
+                        var bus_s = Vec.as_mut_slice(inout engine.bus_buf)
+                        let vmg = f32x4.splat(mg)
+                        let lim8 = rendered_n & (~7usize)
+                        let lim4 = rendered_n & (~3usize)
+                        var sf: usize = 0usize
+                        loop {
+                            if sf >= lim8 {
+                                break
+                            }
+                            let sf4 = sf +% 4usize
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            let lo1 = bus_off +% sf4
+                            let ro1 = bus_r_off +% sf4
+                            let sv0 = f32x4.load(stem_l_s, sf) * vmg
+                            let sv1 = f32x4.load(stem_l_s, sf4) * vmg
+                            f32x4.store(inout bus_s, lo0, f32x4.load(bus_s, lo0) + sv0)
+                            f32x4.store(inout bus_s, ro0, f32x4.load(bus_s, ro0) + sv0)
+                            f32x4.store(inout bus_s, lo1, f32x4.load(bus_s, lo1) + sv1)
+                            f32x4.store(inout bus_s, ro1, f32x4.load(bus_s, ro1) + sv1)
+                            sf = sf +% 8usize
+                        }
+                        if sf < lim4 {
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            let sv0 = f32x4.load(stem_l_s, sf) * vmg
+                            f32x4.store(inout bus_s, lo0, f32x4.load(bus_s, lo0) + sv0)
+                            f32x4.store(inout bus_s, ro0, f32x4.load(bus_s, ro0) + sv0)
+                            sf = sf +% 4usize
+                        }
+                        loop {
+                            if sf >= rendered_n {
+                                break
+                            }
+                            let sv = stem_l_s[sf] * mg
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            bus_s[lo0] = bus_s[lo0] + sv
+                            bus_s[ro0] = bus_s[ro0] + sv
+                            sf = sf +% 1usize
+                        }
+                        if grp_finished {
+                            grp.active = false
+                            let end_f = if rendered_n > 0usize { rendered_n - 1usize } else { 0usize }
+                            let _ = spsc.SpscProducer.try_push(
+                                inout engine.event_prod,
+                                cmd_mod.AudioEvent.stem_group_finished(u32.trunc(gi), engine.total_frames + u64.from(end_f)),
+                            )
+                        }
+                        f = chunk_frames
+                    } else {
+                        var stem_buf = StereoMixBuf.{ ..zeroed }
+                        var stem_s = Slice.as_mut(inout stem_buf.data)
+                        var next_cursor = grp.cursor
+                        var rendered_n: usize = chunk_frames
+                        var grp_finished = false
+                        var first_active = true
+                        for li in 0usize..n_layers {
+                            if valid_mask[li] and (layer_gains[li] > 0.0f32) {
+                                var lc = grp.cursor
+                                let lg = layer_gains[li]
+                                let (rn, fin) = resamp.mix_bank_steady_stereo(
+                                    samples,
+                                    metas[li],
+                                    inout lc,
+                                    fixed_step,
+                                    grp_looping,
+                                    grp_quality,
+                                    lg,
+                                    lg,
+                                    inout stem_s,
+                                    0usize,
+                                    RENDER_CHUNK_FRAMES,
+                                    rendered_n,
+                                )
+                                if first_active {
+                                    next_cursor = lc
+                                    rendered_n = rn
+                                    grp_finished = fin
+                                    first_active = false
+                                }
+                            }
+                        }
+                        grp.cursor = next_cursor
+                        var bus_s = Vec.as_mut_slice(inout engine.bus_buf)
+                        let vmg = f32x4.splat(mg)
+                        let lim8 = rendered_n & (~7usize)
+                        let lim4 = rendered_n & (~3usize)
+                        var sf: usize = 0usize
+                        loop {
+                            if sf >= lim8 {
+                                break
+                            }
+                            let sf4 = sf +% 4usize
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            let lo1 = bus_off +% sf4
+                            let ro1 = bus_r_off +% sf4
+                            let sr0 = RENDER_CHUNK_FRAMES +% sf
+                            let sr1 = RENDER_CHUNK_FRAMES +% sf4
+                            f32x4.store(inout bus_s, lo0, f32x4.load(bus_s, lo0) + (f32x4.load(stem_s, sf) * vmg))
+                            f32x4.store(inout bus_s, ro0, f32x4.load(bus_s, ro0) + (f32x4.load(stem_s, sr0) * vmg))
+                            f32x4.store(inout bus_s, lo1, f32x4.load(bus_s, lo1) + (f32x4.load(stem_s, sf4) * vmg))
+                            f32x4.store(inout bus_s, ro1, f32x4.load(bus_s, ro1) + (f32x4.load(stem_s, sr1) * vmg))
+                            sf = sf +% 8usize
+                        }
+                        if sf < lim4 {
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            let sr0 = RENDER_CHUNK_FRAMES +% sf
+                            f32x4.store(inout bus_s, lo0, f32x4.load(bus_s, lo0) + (f32x4.load(stem_s, sf) * vmg))
+                            f32x4.store(inout bus_s, ro0, f32x4.load(bus_s, ro0) + (f32x4.load(stem_s, sr0) * vmg))
+                            sf = sf +% 4usize
+                        }
+                        loop {
+                            if sf >= rendered_n {
+                                break
+                            }
+                            let lo0 = bus_off +% sf
+                            let ro0 = bus_r_off +% sf
+                            bus_s[lo0] = bus_s[lo0] + (stem_s[sf] * mg)
+                            bus_s[ro0] = bus_s[ro0] + (stem_s[RENDER_CHUNK_FRAMES +% sf] * mg)
+                            sf = sf +% 1usize
+                        }
+                        if grp_finished {
+                            grp.active = false
+                            let end_f = if rendered_n > 0usize { rendered_n - 1usize } else { 0usize }
+                            let _ = spsc.SpscProducer.try_push(
+                                inout engine.event_prod,
+                                cmd_mod.AudioEvent.stem_group_finished(u32.trunc(gi), engine.total_frames + u64.from(end_f)),
+                            )
+                        }
+                        f = chunk_frames
                     }
                 }
 
@@ -1355,8 +1453,8 @@ impl MixerEngine {
                             }
                         }
                     }
-                    engine.bus_l[bus_off + f] = engine.bus_l[bus_off + f] + (sum_l * mg)
-                    engine.bus_r[bus_off + f] = engine.bus_r[bus_off + f] + (sum_r * mg)
+                    engine.bus_buf[bus_off +% f] = engine.bus_buf[bus_off +% f] + (sum_l * mg)
+                    engine.bus_buf[bus_r_off +% f] = engine.bus_buf[bus_r_off +% f] + (sum_r * mg)
 
                     let finished = resamp.ResampleCursor.advance(
                         inout grp.cursor,
@@ -1393,9 +1491,10 @@ impl MixerEngine {
             if smooth.ParamSmoother.is_settled(in engine.buses[b].gain_smooth) {
                 if active_bus {
                     let bg = smooth.ParamSmoother.value(in engine.buses[b].gain_smooth)
+                    let (bl_v, br_v) = Slice.split_at(Vec.as_slice(engine.bus_buf), BUS_PLANE_STRIDE)
                     spatial.mix_accumulate_stereo_const(
-                        Vec.as_slice(engine.bus_l),
-                        Vec.as_slice(engine.bus_r),
+                        bl_v,
+                        br_v,
                         b * RENDER_CHUNK_FRAMES,
                         bg,
                         bg,
@@ -1406,19 +1505,34 @@ impl MixerEngine {
                 }
             } else if active_bus {
                 let boff = b * RENDER_CHUNK_FRAMES
+                var bs = engine.buses[b].gain_smooth
+                let (bl_v, br_v) = Slice.split_at(Vec.as_slice(engine.bus_buf), BUS_PLANE_STRIDE)
                 let lim4 = chunk_frames & (~3usize)
                 var f: usize = 0usize
                 loop {
                     if f >= lim4 {
                         break
                     }
-                    let g0 = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
-                    let g1 = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
-                    let g2 = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
-                    let g3 = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
+                    if smooth.ParamSmoother.is_settled(in bs) {
+                        let bg = smooth.ParamSmoother.value(in bs)
+                        let vbg = f32x4.splat(bg)
+                        loop {
+                            if f >= lim4 {
+                                break
+                            }
+                            f32x4.store(inout mix_l_s, f, f32x4.load(mix_l_s, f) + (f32x4.load(bl_v, boff +% f) * vbg))
+                            f32x4.store(inout mix_r_s, f, f32x4.load(mix_r_s, f) + (f32x4.load(br_v, boff +% f) * vbg))
+                            f = f +% 4usize
+                        }
+                        break
+                    }
+                    let g0 = smooth.ParamSmoother.next(inout bs)
+                    let g1 = smooth.ParamSmoother.next(inout bs)
+                    let g2 = smooth.ParamSmoother.next(inout bs)
+                    let g3 = smooth.ParamSmoother.next(inout bs)
                     let vg = f32x4.new(g0, g1, g2, g3)
-                    let bl4 = f32x4.load(Vec.as_slice(engine.bus_l), boff +% f)
-                    let br4 = f32x4.load(Vec.as_slice(engine.bus_r), boff +% f)
+                    let bl4 = f32x4.load(bl_v, boff +% f)
+                    let br4 = f32x4.load(br_v, boff +% f)
                     f32x4.store(inout mix_l_s, f, f32x4.load(mix_l_s, f) + (bl4 * vg))
                     f32x4.store(inout mix_r_s, f, f32x4.load(mix_r_s, f) + (br4 * vg))
                     f = f +% 4usize
@@ -1427,11 +1541,12 @@ impl MixerEngine {
                     if f >= chunk_frames {
                         break
                     }
-                    let bg = smooth.ParamSmoother.next(inout engine.buses[b].gain_smooth)
-                    mix_l_s[f] = mix_l_s[f] + (engine.bus_l[boff +% f] * bg)
-                    mix_r_s[f] = mix_r_s[f] + (engine.bus_r[boff +% f] * bg)
+                    let bg = smooth.ParamSmoother.next(inout bs)
+                    mix_l_s[f] = mix_l_s[f] + (bl_v[boff +% f] * bg)
+                    mix_r_s[f] = mix_r_s[f] + (br_v[boff +% f] * bg)
                     f = f +% 1usize
                 }
+                engine.buses[b].gain_smooth = bs
             } else {
                 let _ = smooth.ParamSmoother.skip(inout engine.buses[b].gain_smooth, u32.trunc(chunk_frames))
             }
@@ -1447,6 +1562,23 @@ impl MixerEngine {
             var f: usize = 0usize
             loop {
                 if f >= lim4 {
+                    break
+                }
+                if smooth.ParamSmoother.is_settled(in engine.master_gain) {
+                    let mg = smooth.ParamSmoother.value(in engine.master_gain)
+                    if mg != 1.0f32 {
+                        let vmg = f32x4.splat(mg)
+                        loop {
+                            if f >= lim4 {
+                                break
+                            }
+                            f32x4.store(inout mix_l_s, f, f32x4.load(mix_l_s, f) * vmg)
+                            f32x4.store(inout mix_r_s, f, f32x4.load(mix_r_s, f) * vmg)
+                            f = f +% 4usize
+                        }
+                    } else {
+                        f = lim4
+                    }
                     break
                 }
                 let g0 = smooth.ParamSmoother.next(inout engine.master_gain)
@@ -1879,4 +2011,144 @@ test "mixer simd steady-state voices and stems match expected output across odd 
         let (f13_l, _) = lim_mod.MasterLimiter.process_stereo(inout lim_ref, 0.13f32, 0.13f32)
         assert(bitcast.[u32](nbuf[0usize]) == bitcast.[u32](f13_l))
     }
+}
+
+test "mixer mid-block smoother settling and stereo non-looping stem groups match reference bit-for-bit" {
+    // 1. Mid-block bus and master smoother settling matches freshly settled mixer once converged.
+    var cfg_ramp = MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg_ramp.clip_pool_samples = 16384usize
+    cfg_ramp.smooth_ms = 0.5f32
+    let (cr_raw, er_raw) = create_mixer(cfg_ramp) catch |_| {
+        assert(false)
+        return
+    }
+    var ctrl_ramp = move cr_raw
+    var eng_ramp = move er_raw
+
+    var cfg_steady = MixerConfig.with_spec(fmt.AudioSpec.default_stereo(), 4usize)
+    cfg_steady.clip_pool_samples = 16384usize
+    cfg_steady.smooth_ms = 0.0f32
+    let (cs_raw, es_raw) = create_mixer(cfg_steady) catch |_| {
+        assert(false)
+        return
+    }
+    var ctrl_steady = move cs_raw
+    var eng_steady = move es_raw
+
+    var dc = Vec.[f32].with_capacity(512usize)
+    for _ in 0usize..512usize { Vec.push(inout dc, 0.4f32) }
+    let dc_clip = clip_mod.AudioClip.new(move dc, 48000u32, 1u16) catch |_| {
+        assert(false)
+        return
+    }
+    let cid_r = MixerControl.register_clip(inout ctrl_ramp, in dc_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let cid_s = MixerControl.register_clip(inout ctrl_steady, in dc_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+
+    var pp_r = voice_mod.PlayParams.for_clip(cid_r)
+    pp_r.looping = true
+    pp_r.gain = 0.5f32
+    pp_r.pan = 0.0f32
+    let _ = (MixerControl.play(inout ctrl_ramp, pp_r) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+    let _ = (MixerControl.set_bus_gain(inout ctrl_ramp, voice_mod.BUS_SFX, 0.5f32) catch |_| assert(false))
+    let _ = (MixerControl.set_master_gain(inout ctrl_ramp, 0.75f32) catch |_| assert(false))
+
+    var pp_s = voice_mod.PlayParams.for_clip(cid_s)
+    pp_s.looping = true
+    pp_s.gain = 0.5f32
+    pp_s.pan = 0.0f32
+    let _ = (MixerControl.play(inout ctrl_steady, pp_s) catch |_| {
+        assert(false)
+        voice_mod.VoiceId.invalid()
+    })
+    let _ = (MixerControl.set_bus_gain(inout ctrl_steady, voice_mod.BUS_SFX, 0.5f32) catch |_| assert(false))
+    let _ = (MixerControl.set_master_gain(inout ctrl_steady, 0.75f32) catch |_| assert(false))
+
+    // Render 4 blocks of 256 frames (1024 frames > 40 time constants of 0.5ms = 24 samples -> settles mid-block 1).
+    var buf_r = Vec.[f32].new()
+    Vec.resize(inout buf_r, 512usize, 0.0f32)
+    var buf_s = Vec.[f32].new()
+    Vec.resize(inout buf_s, 512usize, 0.0f32)
+    for b in 0usize..4usize {
+        var brm = Vec.as_mut_slice(inout buf_r)
+        var bsm = Vec.as_mut_slice(inout buf_s)
+        MixerEngine.render_block(inout eng_ramp, inout brm)
+        MixerEngine.render_block(inout eng_steady, inout bsm)
+        if b == 0usize {
+            // Ramping monotonically decreases from initial 1.0*1.0 toward target 0.5*0.75.
+            assert(buf_r[0usize] > buf_r[510usize])
+        }
+    }
+    // After settling, every single sample is bit-identical to the steady-state mixer.
+    for i in 0usize..512usize {
+        assert(bitcast.[u32](buf_r[i]) == bitcast.[u32](buf_s[i]))
+    }
+
+    // 2. Stereo non-looping phase-locked stem group finishes cleanly at exact frame and matches exact analytic output.
+    var st_data = Vec.[f32].with_capacity(200usize)
+    for i in 0usize..100usize {
+        Vec.push(inout st_data, 0.2f32)
+        Vec.push(inout st_data, -0.3f32)
+    }
+    let st_clip = clip_mod.AudioClip.new(move st_data, 48000u32, 2u16) catch |_| {
+        assert(false)
+        return
+    }
+    let st_cid = MixerControl.register_clip(inout ctrl_steady, in st_clip) catch |_| {
+        assert(false)
+        clip_mod.ClipId.invalid()
+    }
+    let _ = (MixerControl.stop_all(inout ctrl_steady) catch |_| assert(false))
+    let _ = (MixerControl.set_master_gain(inout ctrl_steady, 1.0f32) catch |_| assert(false))
+    let st_clips: [clip_mod.ClipId; 3] = [st_cid, st_cid, st_cid]
+    let st_gains: [f32; 3] = [0.5f32, 0.0f32, 0.25f32]
+    let _ = (MixerControl.start_stem_group(
+        inout ctrl_steady,
+        0u8,
+        voice_mod.BUS_MUSIC,
+        Slice.as_view(st_clips),
+        Slice.as_view(st_gains),
+        1.0f32,
+        0.8f32,
+        false,
+        resamp.ResampleQuality.Hermite,
+        ) catch |_| assert(false))
+
+    var sb = Vec.[f32].new()
+    Vec.resize(inout sb, 512usize, 0.0f32)
+    var sbm = Vec.as_mut_slice(inout sb)
+    MixerEngine.render_block(inout eng_steady, inout sbm)
+
+    var lim_ref = lim_mod.MasterLimiter.new(lim_mod.LimiterMode.SoftClip, 48000u32)
+    let sum_l = ((0.2f32 * 0.5f32) + (0.2f32 * 0.25f32)) * 0.8f32
+    let sum_r = ((-0.3f32 * 0.5f32) + (-0.3f32 * 0.25f32)) * 0.8f32
+    let (exp_l, exp_r) = lim_mod.MasterLimiter.process_stereo(inout lim_ref, sum_l, sum_r)
+    for f in 0usize..100usize {
+        assert(bitcast.[u32](sb[f * 2usize]) == bitcast.[u32](exp_l))
+        assert(bitcast.[u32](sb[(f * 2usize) + 1usize]) == bitcast.[u32](exp_r))
+    }
+    // Frames 100..256 must be exact silence after non-looping stem group finishes at frame 99.
+    for f in 100usize..256usize {
+        assert((sb[f * 2usize] == 0.0f32) and (sb[(f * 2usize) + 1usize] == 0.0f32))
+    }
+    var saw_stem_fin = false
+    loop {
+        match MixerControl.poll_event(inout ctrl_steady) {
+            .Some(ev) => {
+                if (ev.kind == cmd_mod.EVT_STEM_GROUP_FINISHED) and (ev.index == 0u32) {
+                    saw_stem_fin = true
+                }
+            }
+            .None => { break }
+        }
+    }
+    assert(saw_stem_fin)
 }

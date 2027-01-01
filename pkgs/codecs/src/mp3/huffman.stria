@@ -6,9 +6,9 @@
 module mp3/huffman
 
 import core/error as cerr
-import mp3/tables as mt
 
-// Fast MSB-first bit reader with exact bit positioning and zero-padded lookahead for Layer III main data.
+// Fast MSB-first left-aligned 64-bit bit reader with exact bit positioning and zero-padded lookahead.
+// Invariant: the next unread bit is at bit 63 (MSB) of `bit_buf`, and the low (64 - bit_count) bits are 0.
 pub view struct Mp3BitReader {
     data: view [u8],
     total_bits: usize,
@@ -44,12 +44,23 @@ impl Mp3BitReader {
 
     pub fn refill(inout self: Mp3BitReader) {
         let n = Slice.len(self.data)
+        if (self.bit_count <= 32u32) and ((self.byte_pos + 4usize) <= n) {
+            let p = self.byte_pos
+            let w = (u64.from(self.data[p]) << 24u64) |
+            (u64.from(self.data[p + 1usize]) << 16u64) |
+            (u64.from(self.data[p + 2usize]) << 8u64) |
+            u64.from(self.data[p + 3usize])
+            self.bit_buf = self.bit_buf | (w << u64.from(32u32 - self.bit_count))
+            self.bit_count = self.bit_count + 32u32
+            self.byte_pos = p + 4usize
+            return
+        }
         loop {
             if (self.bit_count > 56u32) or (self.byte_pos >= n) {
                 break
             }
             let b = u64.from(self.data[self.byte_pos])
-            self.bit_buf = (self.bit_buf << 8u64) | b
+            self.bit_buf = self.bit_buf | (b << u64.from(56u32 - self.bit_count))
             self.bit_count = self.bit_count + 8u32
             self.byte_pos = self.byte_pos + 1usize
         }
@@ -67,12 +78,8 @@ impl Mp3BitReader {
         if rem_bits > 0u32 {
             Mp3BitReader.refill(inout self)
             if self.bit_count >= rem_bits {
+                self.bit_buf = self.bit_buf << u64.from(rem_bits)
                 self.bit_count = self.bit_count - rem_bits
-                if self.bit_count == 0u32 {
-                    self.bit_buf = 0u64
-                } else {
-                    self.bit_buf = self.bit_buf & ((1u64 << u64.from(self.bit_count)) - 1u64)
-                }
             }
         }
     }
@@ -85,13 +92,7 @@ impl Mp3BitReader {
         if self.bit_count < count {
             Mp3BitReader.refill(inout self)
         }
-        let mask = (1u64 << u64.from(count)) - 1u64
-        if self.bit_count >= count {
-            let shift = self.bit_count - count
-            return u32.trunc((self.bit_buf >> u64.from(shift)) & mask)
-        }
-        let pad = count - self.bit_count
-        u32.trunc((self.bit_buf << u64.from(pad)) & mask)
+        u32.trunc(self.bit_buf >> u64.from(64u32 - count))
     }
 
     // Consumes count bits (0..=32), clamping safely at EOF.
@@ -103,12 +104,8 @@ impl Mp3BitReader {
             Mp3BitReader.refill(inout self)
         }
         if self.bit_count >= count {
+            self.bit_buf = self.bit_buf << u64.from(count)
             self.bit_count = self.bit_count - count
-            if self.bit_count == 0u32 {
-                self.bit_buf = 0u64
-            } else {
-                self.bit_buf = self.bit_buf & ((1u64 << u64.from(self.bit_count)) - 1u64)
-            }
         } else {
             self.byte_pos = Slice.len(self.data)
             self.bit_buf = 0u64
@@ -122,8 +119,19 @@ impl Mp3BitReader {
         if count == 0u32 {
             return 0u32
         }
-        let v = Mp3BitReader.peek_bits(inout self, count)
-        Mp3BitReader.consume_bits(inout self, count)
+        if self.bit_count < count {
+            Mp3BitReader.refill(inout self)
+        }
+        let v = u32.trunc(self.bit_buf >> u64.from(64u32 - count))
+        if self.bit_count >= count {
+            self.bit_buf = self.bit_buf << u64.from(count)
+            self.bit_count = self.bit_count - count
+        } else {
+            self.byte_pos = Slice.len(self.data)
+            self.bit_buf = 0u64
+            self.bit_count = 0u32
+            self.eof_overrun = true
+        }
         v
     }
 
@@ -141,15 +149,9 @@ impl Mp3BitReader {
         if self.bit_count < count {
             fail cerr.CodecError.UnexpectedEof
         }
-        let shift = self.bit_count - count
-        let mask = (1u64 << u64.from(count)) - 1u64
-        let out = u32.trunc((self.bit_buf >> u64.from(shift)) & mask)
-        self.bit_count = shift
-        if shift == 0u32 {
-            self.bit_buf = 0u64
-        } else {
-            self.bit_buf = self.bit_buf & ((1u64 << u64.from(shift)) - 1u64)
-        }
+        let out = u32.trunc(self.bit_buf >> u64.from(64u32 - count))
+        self.bit_buf = self.bit_buf << u64.from(count)
+        self.bit_count = self.bit_count - count
         out
     }
 }
@@ -368,7 +370,7 @@ const QUAD_A_BITS: [u8; 16] = [
     4u8, 5u8, 5u8, 6u8, 5u8, 6u8, 6u8, 6u8,
 ]
 
-// Binary tree node for Huffman codes longer than 8 bits.
+// Binary tree node for Huffman codes longer than 10 bits.
 // child[0] and child[1]: if >= 0, index into nodes; if < 0, leaf value = -(child + 1) (packed (x<<4)|y).
 @flat
 struct HuffNode {
@@ -376,27 +378,51 @@ struct HuffNode {
     right: i32,
 }
 
-// Fast Layer III Huffman decoder combining 8-bit direct lookup tables with compact overflow binary trees.
+const HUFF_LUT_BITS: u32 = 10u32
+const HUFF_LUT_SIZE: usize = 1024usize
+
+// Fast Layer III Huffman decoder combining 10-bit sign-inclusive direct lookup tables
+// with compact overflow binary trees and fused sign-inclusive count1 lookup tables.
 pub struct HuffmanTables {
-    // 15 tables * 256 entries.
-    // Bit 15 == 0: direct hit -> len = (entry >> 8) & 0x0F, sym = entry & 0xFF.
-    // Bit 15 == 1: tree root -> node_idx = entry & 0x7FFF (after consuming 8 prefix bits).
+    // 15 tables * 1024 u16 entries (30 KiB — fits entirely in L1d cache!).
+    // Bit 15 == 0: fused complete hit (codeword + both sign bits, no escape linbits):
+    //   tot_bits = ent & 0x0F, sx = ((ent >> 4) & 0x1F) - 15, sy = ((ent >> 9) & 0x1F) - 15.
+    // Bit 15 == 1, Bit 14 == 0: codeword hit (len <= 10), signs or escape linbits follow:
+    //   cw_len = (ent >> 8) & 0x0F, sym = ent & 0xFF.
+    // Bit 15 == 1, Bit 14 == 1: tree root -> node_idx = ent & 0x3FFF (after 10 prefix bits).
     fast_lut: Vec[u16],
     nodes: Vec[HuffNode],
-    // 64-entry direct lookup for count1 Table A: (len << 8) | quad_sym.
+    // 64-entry direct lookup for count1 Table A: (len << 8) | quad_sym (kept for unit test & fallback).
     quad_a_lut: Vec[u16],
+    // Fused 1024-entry u16 lookup for count1 Table A (codeword + all sign bits in 1 lookup, 2 KiB):
+    // bits[0..3]=tot_bits, bits[4..5]=v+1, bits[6..7]=w+1, bits[8..9]=x+1, bits[10..11]=y+1.
+    quad_a_full: Vec[u16],
+    // Fused 256-entry u16 lookup for count1 Table B (4-bit codeword + all sign bits in 1 lookup, 512 B).
+    quad_b_full: Vec[u16],
+}
+
+// Mutable local cursor passed between lean, register-resident region decoders.
+@flat
+struct DecodeCursor {
+    bit_buf: u64,
+    bit_count: u32,
+    byte_pos: usize,
+    bits_rem: i64,
+    idx: usize,
+    stopped: bool,
 }
 
 impl HuffmanTables {
     pub fn new() -> HuffmanTables needs Alloc {
         var fast_lut = Vec.[u16].new()
-        Vec.resize(inout fast_lut, 15usize * 256usize, 0u16)
-        var nodes = Vec.[HuffNode].with_capacity(2048usize)
+        Vec.resize(inout fast_lut, 15usize * HUFF_LUT_SIZE, 0u16)
+        var nodes = Vec.[HuffNode].with_capacity(1024usize)
 
         var src_off: usize = 0usize
         for t in 0usize..15usize {
             let sz = HUFF_SIZES[t]
-            let lut_base = t * 256usize
+            let lut_base = t * HUFF_LUT_SIZE
+            let is_escape = (t == 13usize) or (t == 14usize)
             var cur: u32 = 0u32
             for j in 0usize..sz {
                 let len = u32.from(HUFF_LENS[src_off + j])
@@ -404,29 +430,58 @@ impl HuffmanTables {
                 let code = cur >> (32u32 - len)
                 cur = cur +% (1u32 << (32u32 - len))
 
-                if len <= 8u32 {
-                    let shift = 8u32 - len
+                if len <= HUFF_LUT_BITS {
+                    let shift = HUFF_LUT_BITS - len
                     let start = usize.from(code << shift)
                     let count = 1usize << usize.from(shift)
-                    let entry = (u16.from(len) << 8u16) | u16.from(sym)
+                    let x = i32.from(sym >> 4u8)
+                    let y = i32.from(sym & 0x0Fu8)
+                    let sbits = (if x != 0 { 1u32 } else { 0u32 }) + (if y != 0 { 1u32 } else { 0u32 })
+                    let tot = len + sbits
+                    let can_fuse = (tot <= HUFF_LUT_BITS) and (!is_escape or ((x < 15) and (y < 15)))
                     var fl = Vec.as_mut_slice(inout fast_lut)
-                    for k in 0usize..count {
-                        fl[lut_base + start + k] = entry
+                    if can_fuse {
+                        for k in 0usize..count {
+                            let p10 = u32.trunc(start + k)
+                            var rem = (p10 << len) & 0x3FFu32
+                            var sx = x
+                            var sy = y
+                            if x != 0 {
+                                if (rem & 0x200u32) != 0u32 {
+                                    sx = -x
+                                }
+                                rem = (rem << 1u32) & 0x3FFu32
+                            }
+                            if y != 0 {
+                                if (rem & 0x200u32) != 0u32 {
+                                    sy = -y
+                                }
+                            }
+                            let entry = u16.trunc(tot |
+                                (u32.trunc(sx + 15) << 4u32) |
+                                (u32.trunc(sy + 15) << 9u32))
+                            fl[lut_base + start + k] = entry
+                        }
+                    } else {
+                        let entry = u16.trunc(0x8000u32 | (len << 8u32) | u32.from(sym))
+                        for k in 0usize..count {
+                            fl[lut_base + start + k] = entry
+                        }
                     }
                 } else {
-                    let prefix = usize.from(code >> (len - 8u32))
-                    let rem_len = len - 8u32
+                    let prefix = usize.from(code >> (len - HUFF_LUT_BITS))
+                    let rem_len = len - HUFF_LUT_BITS
                     let rem_code = code & ((1u32 << rem_len) - 1u32)
 
-                    let root_entry = fast_lut[lut_base + prefix]
+                    let root_entry = u32.from(fast_lut[lut_base + prefix])
                     var node_idx: usize = 0usize
-                    if (root_entry & 0x8000u16) == 0u16 {
+                    if (root_entry & 0xC000u32) != 0xC000u32 {
                         node_idx = Vec.len(nodes)
                         Vec.push(inout nodes, HuffNode.{ left: -1, right: -1 })
                         var fl = Vec.as_mut_slice(inout fast_lut)
-                        fl[lut_base + prefix] = 0x8000u16 | u16.trunc(node_idx)
+                        fl[lut_base + prefix] = u16.trunc(0xC000u32 | u32.trunc(node_idx))
                     } else {
-                        node_idx = usize.from(root_entry & 0x7FFFu16)
+                        node_idx = usize.from(root_entry & 0x3FFFu32)
                     }
 
                     // Walk remaining bits and insert leaf.
@@ -481,28 +536,110 @@ impl HuffmanTables {
             }
         }
 
+        // Build fused 1024-entry u16 Table A and 256-entry u16 Table B count1 LUTs (codeword + signs in 1 lookup).
+        var quad_a_full = Vec.[u16].new()
+        Vec.resize(inout quad_a_full, 1024usize, 0u16)
+        var qaf = Vec.as_mut_slice(inout quad_a_full)
+        for p10 in 0usize..1024usize {
+            let p6 = p10 >> 4usize
+            let ent = quad_a_lut[p6]
+            let blen = u32.from(ent >> 8u16)
+            let qsym = u32.from(ent & 0x0Fu16)
+            var rem = (u32.trunc(p10) << blen) & 0x3FFu32
+            var v: u32 = 1u32
+            var w: u32 = 1u32
+            var x: u32 = 1u32
+            var y: u32 = 1u32
+            var tot = blen
+            if (qsym & 8u32) != 0u32 {
+                v = if (rem & 0x200u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0x3FFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 4u32) != 0u32 {
+                w = if (rem & 0x200u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0x3FFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 2u32) != 0u32 {
+                x = if (rem & 0x200u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0x3FFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 1u32) != 0u32 {
+                y = if (rem & 0x200u32) != 0u32 { 0u32 } else { 2u32 }
+                tot = tot + 1u32
+            }
+            qaf[p10] = u16.trunc(tot | (v << 4u32) | (w << 6u32) | (x << 8u32) | (y << 10u32))
+        }
+
+        var quad_b_full = Vec.[u16].new()
+        Vec.resize(inout quad_b_full, 256usize, 0u16)
+        var qbf = Vec.as_mut_slice(inout quad_b_full)
+        for p8 in 0usize..256usize {
+            let qsym = 15u32 - u32.trunc(p8 >> 4usize)
+            var rem = (u32.trunc(p8) << 4u32) & 0xFFu32
+            var v: u32 = 1u32
+            var w: u32 = 1u32
+            var x: u32 = 1u32
+            var y: u32 = 1u32
+            var tot: u32 = 4u32
+            if (qsym & 8u32) != 0u32 {
+                v = if (rem & 0x80u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0xFFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 4u32) != 0u32 {
+                w = if (rem & 0x80u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0xFFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 2u32) != 0u32 {
+                x = if (rem & 0x80u32) != 0u32 { 0u32 } else { 2u32 }
+                rem = (rem << 1u32) & 0xFFu32
+                tot = tot + 1u32
+            }
+            if (qsym & 1u32) != 0u32 {
+                y = if (rem & 0x80u32) != 0u32 { 0u32 } else { 2u32 }
+                tot = tot + 1u32
+            }
+            qbf[p8] = u16.trunc(tot | (v << 4u32) | (w << 6u32) | (x << 8u32) | (y << 10u32))
+        }
+
         HuffmanTables.{
             fast_lut: move fast_lut,
             nodes: move nodes,
             quad_a_lut: move quad_a_lut,
+            quad_a_full: move quad_a_full,
+            quad_b_full: move quad_b_full,
         }
     }
 
     // Decodes one (x, y) symbol from unique table index `uniq_tbl` (1..=15).
     pub fn decode_pair_sym(in self: HuffmanTables, uniq_tbl: usize, inout br: Mp3BitReader) -> u8 {
-        let lut_base = (uniq_tbl - 1usize) * 256usize
-        let peek8 = usize.from(Mp3BitReader.peek_bits(inout br, 8u32))
-        let entry = self.fast_lut[lut_base + peek8]
-        if (entry & 0x8000u16) == 0u16 {
-            let len = u32.from(entry >> 8u16)
-            Mp3BitReader.consume_bits(inout br, len)
-            return u8.trunc(entry & 0xFFu16)
+        let lut_base = (uniq_tbl - 1usize) * HUFF_LUT_SIZE
+        let peek10 = usize.from(Mp3BitReader.peek_bits(inout br, HUFF_LUT_BITS))
+        let entry = u32.from(self.fast_lut[lut_base + peek10])
+        if entry < 0x8000u32 {
+            let tot = entry & 0x0Fu32
+            let sx = i32.trunc((entry >> 4u32) & 0x1Fu32) -% 15
+            let sy = i32.trunc((entry >> 9u32) & 0x1Fu32) -% 15
+            let sbits = (if sx != 0 { 1u32 } else { 0u32 }) +% (if sy != 0 { 1u32 } else { 0u32 })
+            Mp3BitReader.consume_bits(inout br, tot -% sbits)
+            let ax: u8 = if sx < 0 { u8.trunc(-sx) } else { u8.trunc(sx) }
+            let ay: u8 = if sy < 0 { u8.trunc(-sy) } else { u8.trunc(sy) }
+            return (ax << 4u8) | ay
         }
-        Mp3BitReader.consume_bits(inout br, 8u32)
-        var node_idx = usize.from(entry & 0x7FFFu16)
+        if (entry & 0x4000u32) == 0u32 {
+            let len = (entry >> 8u32) & 0x0Fu32
+            Mp3BitReader.consume_bits(inout br, len)
+            return u8.trunc(entry & 0xFFu32)
+        }
+        Mp3BitReader.consume_bits(inout br, HUFF_LUT_BITS)
+        var node_idx = usize.from(entry & 0x3FFFu32)
         let ns = Vec.as_slice(self.nodes)
-        // Walk up to 12 remaining bits (max codeword length in Table B.7 is 19).
-        for _ in 0usize..12usize {
+        // Walk up to 9 remaining bits (max codeword length in Table B.7 is 19).
+        for _ in 0usize..9usize {
             let bit = Mp3BitReader.read_bits_padded(inout br, 1u32)
             let child = if bit == 0u32 { ns[node_idx].left } else { ns[node_idx].right }
             if child < 0 {
@@ -528,140 +665,514 @@ impl HuffmanTables {
         count1_table: u8,
         inout out_is: view mut [i32],
     ) -> usize fails cerr.CodecError {
-        for i in 0usize..576usize {
-            out_is[i] = 0
-        }
-        let bv_end_raw = usize.from(big_values) * 2usize
+        let bv_end_raw = usize.from(big_values) *% 2usize
         if bv_end_raw > 576usize {
             fail cerr.CodecError.InvalidData
         }
         // Clamp effective bit boundary to total_bits so zero-padded EOF bits never fabricate spectral lines.
         let eff_end: usize = if part2_3_end > br.total_bits { br.total_bits } else { part2_3_end }
-        let r1: usize = if region1_start > bv_end_raw { bv_end_raw } else { region1_start }
-        let r2: usize = if region2_start > bv_end_raw { bv_end_raw } else { region2_start }
+        let start_bit = Mp3BitReader.bit_pos(in br)
+        // Sanitize region1_start and region2_start to even, monotonic bounds within [0..bv_end_raw].
+        let r1_even = region1_start & (~1usize)
+        let r1: usize = if r1_even > bv_end_raw { bv_end_raw } else { r1_even }
+        let r2_even = region2_start & (~1usize)
+        let r2_clamped: usize = if r2_even > bv_end_raw { bv_end_raw } else { r2_even }
+        let r2: usize = if r2_clamped < r1 { r1 } else { r2_clamped }
         let tables: [u8; 3] = [table0, table1, table2]
         let reg_ends: [usize; 3] = [r1, r2, bv_end_raw]
 
-        var idx: usize = 0usize
+        let data = br.data
+        let fast_lut = Vec.as_slice(self.fast_lut)
+        let ns = Vec.as_slice(self.nodes)
+
+        var cur = DecodeCursor.{
+            bit_buf: br.bit_buf,
+            bit_count: br.bit_count,
+            byte_pos: br.byte_pos,
+            bits_rem: if br.eof_overrun or (start_bit >= eff_end) {
+                0i64
+            } else {
+                i64.from(eff_end -% start_bit)
+            },
+            idx: 0usize,
+            stopped: false,
+        }
+
         for reg in 0usize..3usize {
+            if cur.stopped {
+                break
+            }
+            let reg_start: usize = if reg == 0usize { 0usize } else { reg_ends[reg -% 1usize] }
             let end_idx = reg_ends[reg]
             let tsel = usize.from(tables[reg])
+            if tsel >= 32usize {
+                fail cerr.CodecError.InvalidData
+            }
             let uniq = usize.from(HUFF_TABLE_MAP[tsel])
             let linbits = u32.from(HUFF_LINBITS[tsel])
 
             if uniq == 0usize {
                 if (tsel == 4usize) or (tsel == 14usize) {
-                    // Unused Huffman table indices 4 and 14 are forbidden by ISO/IEC 11172-3.
-                    if idx < end_idx {
+                    if (reg_start < end_idx) and (cur.idx < end_idx) and (cur.bits_rem > 0i64) {
                         fail cerr.CodecError.InvalidData
                     }
                 }
-                if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
+                if cur.bits_rem <= 0i64 {
                     break
                 }
-                idx = end_idx
+                for z in cur.idx..end_idx {
+                    out_is[z] = 0
+                }
+                cur.idx = end_idx
             } else {
-                loop {
-                    if idx >= end_idx {
-                        break
-                    }
-                    if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
-                        break
-                    }
-                    let sym = HuffmanTables.decode_pair_sym(in self, uniq, inout br)
-                    var x = i32.from(sym >> 4u8)
-                    var y = i32.from(sym & 0x0Fu8)
-                    if (x == 15) and (linbits > 0u32) {
-                        x = x + i32.trunc(Mp3BitReader.read_bits_padded(inout br, linbits))
-                    }
-                    if x != 0 {
-                        if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                            x = -x
-                        }
-                    }
-                    if (y == 15) and (linbits > 0u32) {
-                        y = y + i32.trunc(Mp3BitReader.read_bits_padded(inout br, linbits))
-                    }
-                    if y != 0 {
-                        if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                            y = -y
-                        }
-                    }
-                    if br.eof_overrun or (Mp3BitReader.bit_pos(in br) > eff_end) {
-                        break
-                    }
-                    out_is[idx] = x
-                    out_is[idx + 1usize] = y
-                    idx = idx + 2usize
+                let lut_base = (uniq -% 1usize) *% HUFF_LUT_SIZE
+                let lut = Slice.sub(fast_lut, lut_base, lut_base +% HUFF_LUT_SIZE)
+                if linbits == 0u32 {
+                    decode_region_plain(data, lut, ns, end_idx, inout cur, inout out_is)
+                } else {
+                    decode_region_escape(data, lut, ns, linbits, end_idx, inout cur, inout out_is)
                 }
             }
         }
 
-        // Decode count1 quadruples while bits remain before eff_end.
-        let qa = Vec.as_slice(self.quad_a_lut)
-        loop {
-            if (idx + 4usize) > 576usize {
-                break
-            }
-            if br.eof_overrun or (Mp3BitReader.bit_pos(in br) >= eff_end) {
-                break
-            }
-            var qsym: u32 = 0u32
+        if !cur.stopped and (cur.bits_rem > 0i64) {
             if count1_table == 0u8 {
-                let p6 = usize.from(Mp3BitReader.peek_bits(inout br, 6u32))
-                let ent = qa[p6]
-                let blen = u32.from(ent >> 8u16)
-                if (Mp3BitReader.bit_pos(in br) + usize.from(blen)) > eff_end {
-                    break
-                }
-                Mp3BitReader.consume_bits(inout br, blen)
-                qsym = u32.from(ent & 0x0Fu16)
+                decode_count1_lut(data, Vec.as_slice(self.quad_a_full), 54u64, inout cur, inout out_is)
             } else {
-                if (Mp3BitReader.bit_pos(in br) + 4usize) > eff_end {
-                    break
-                }
-                qsym = 15u32 - Mp3BitReader.read_bits_padded(inout br, 4u32)
+                decode_count1_lut(data, Vec.as_slice(self.quad_b_full), 56u64, inout cur, inout out_is)
             }
-
-            var v: i32 = if (qsym & 8u32) != 0u32 { 1 } else { 0 }
-            var w: i32 = if (qsym & 4u32) != 0u32 { 1 } else { 0 }
-            var x: i32 = if (qsym & 2u32) != 0u32 { 1 } else { 0 }
-            var y: i32 = if (qsym & 1u32) != 0u32 { 1 } else { 0 }
-
-            let need_signs = usize.trunc(v + w + x + y)
-            if (Mp3BitReader.bit_pos(in br) + need_signs) > eff_end {
-                break
-            }
-            if v != 0 {
-                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                    v = -1
-                }
-            }
-            if w != 0 {
-                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                    w = -1
-                }
-            }
-            if x != 0 {
-                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                    x = -1
-                }
-            }
-            if y != 0 {
-                if Mp3BitReader.read_bits_padded(inout br, 1u32) != 0u32 {
-                    y = -1
-                }
-            }
-            out_is[idx] = v
-            out_is[idx + 1usize] = w
-            out_is[idx + 2usize] = x
-            out_is[idx + 3usize] = y
-            idx = idx + 4usize
         }
 
-        Mp3BitReader.seek_bit(inout br, eff_end)
-        idx
+        // Zero only the unwritten tail [cur.idx..576).
+        for z in cur.idx..576usize {
+            out_is[z] = 0
+        }
+
+        if (cur.bits_rem == 0i64) and (start_bit <= eff_end) and !br.eof_overrun {
+            br.bit_buf = cur.bit_buf
+            br.bit_count = cur.bit_count
+            br.byte_pos = cur.byte_pos
+            br.eof_overrun = false
+        } else {
+            Mp3BitReader.seek_bit(inout br, eff_end)
+        }
+        cur.idx
     }
+}
+
+// Cold helper for EOF tail refills (< 4 bytes remaining in main_data).
+fn refill_tail_bytes(data: view [u8], inout cur: DecodeCursor) {
+    let data_len = Slice.len(data)
+    loop {
+        if (cur.bit_count > 56u32) or (cur.byte_pos >= data_len) {
+            break
+        }
+        cur.bit_buf = cur.bit_buf | (u64.from(data[cur.byte_pos]) << u64.from(56u32 -% cur.bit_count))
+        cur.bit_count = cur.bit_count +% 8u32
+        cur.byte_pos = cur.byte_pos +% 1usize
+    }
+}
+
+// Cold fallback for rare (> 10-bit or sign-overflow) pairs in linbits == 0 tables.
+fn slow_decode_plain_pair(
+    ns: view [HuffNode],
+    ent: u32,
+    inout cur: DecodeCursor,
+    inout out_is: view mut [i32],
+) {
+    var bit_buf = cur.bit_buf
+    var sym: u8 = 0u8
+    var cw_len: u32 = 0u32
+    if (ent & 0x4000u32) == 0u32 {
+        cw_len = (ent >> 8u32) & 0x0Fu32
+        sym = u8.trunc(ent & 0xFFu32)
+    } else {
+        var node_idx = usize.from(ent & 0x3FFFu32)
+        var walk_buf = bit_buf << 10u64
+        cw_len = 10u32
+        for _ in 0usize..9usize {
+            let bit = walk_buf >> 63u64
+            walk_buf = walk_buf << 1u64
+            cw_len = cw_len +% 1u32
+            let child = if bit == 0u64 { ns[node_idx].left } else { ns[node_idx].right }
+            if child < 0 {
+                sym = u8.trunc(-(child + 1))
+                break
+            }
+            node_idx = usize.trunc(child)
+        }
+    }
+    var x = i32.from(sym >> 4u8)
+    var y = i32.from(sym & 0x0Fu8)
+    let x_nz: u32 = if x != 0 { 1u32 } else { 0u32 }
+    let y_nz: u32 = if y != 0 { 1u32 } else { 0u32 }
+    let tot_bits = cw_len +% x_nz +% y_nz
+    if i64.from(tot_bits) > cur.bits_rem {
+        cur.stopped = true
+        return
+    }
+    bit_buf = bit_buf << u64.from(cw_len)
+    let x_sm = 0 -% (i32.trunc(bit_buf >> 63u64) & i32.trunc(x_nz))
+    x = (x ^ x_sm) -% x_sm
+    bit_buf = bit_buf << u64.from(x_nz)
+    let y_sm = 0 -% (i32.trunc(bit_buf >> 63u64) & i32.trunc(y_nz))
+    y = (y ^ y_sm) -% y_sm
+    bit_buf = bit_buf << u64.from(y_nz)
+    cur.bit_buf = bit_buf
+    cur.bit_count = cur.bit_count -% tot_bits
+    cur.bits_rem = cur.bits_rem -% i64.from(tot_bits)
+    out_is[cur.idx] = x
+    out_is[cur.idx +% 1usize] = y
+    cur.idx = cur.idx +% 2usize
+}
+
+// Cold fallback for rare (> 10-bit or escape x==15 / y==15) pairs in escape tables (16..31).
+fn slow_decode_escape_pair(
+    data: view [u8],
+    ns: view [HuffNode],
+    ent: u32,
+    linbits: u32,
+    inout cur: DecodeCursor,
+    inout out_is: view mut [i32],
+) {
+    let data_len = Slice.len(data)
+    let lin_shift = u64.from(64u32 -% linbits)
+    var bit_buf = cur.bit_buf
+    var bit_count = cur.bit_count
+    var byte_pos = cur.byte_pos
+    var bits_rem = cur.bits_rem
+
+    var sym: u8 = 0u8
+    var cw_len: u32 = 0u32
+    if (ent & 0x4000u32) == 0u32 {
+        cw_len = (ent >> 8u32) & 0x0Fu32
+        sym = u8.trunc(ent & 0xFFu32)
+    } else {
+        var node_idx = usize.from(ent & 0x3FFFu32)
+        var walk_buf = bit_buf << 10u64
+        cw_len = 10u32
+        for _ in 0usize..9usize {
+            let bit = walk_buf >> 63u64
+            walk_buf = walk_buf << 1u64
+            cw_len = cw_len +% 1u32
+            let child = if bit == 0u64 { ns[node_idx].left } else { ns[node_idx].right }
+            if child < 0 {
+                sym = u8.trunc(-(child + 1))
+                break
+            }
+            node_idx = usize.trunc(child)
+        }
+    }
+    if i64.from(cw_len) > bits_rem {
+        cur.stopped = true
+        return
+    }
+    bit_buf = bit_buf << u64.from(cw_len)
+    bit_count = bit_count -% cw_len
+    bits_rem = bits_rem -% i64.from(cw_len)
+
+    if bit_count <= 32u32 {
+        if (byte_pos +% 4usize) <= data_len {
+            let w = (u64.from(data[byte_pos]) << 24u64) |
+            (u64.from(data[byte_pos +% 1usize]) << 16u64) |
+            (u64.from(data[byte_pos +% 2usize]) << 8u64) |
+            u64.from(data[byte_pos +% 3usize])
+            bit_buf = bit_buf | (w << u64.from(32u32 -% bit_count))
+            bit_count = bit_count +% 32u32
+            byte_pos = byte_pos +% 4usize
+        } else {
+            cur.bit_buf = bit_buf
+            cur.bit_count = bit_count
+            cur.byte_pos = byte_pos
+            refill_tail_bytes(data, inout cur)
+            bit_buf = cur.bit_buf
+            bit_count = cur.bit_count
+            byte_pos = cur.byte_pos
+        }
+    }
+
+    var x = i32.from(sym >> 4u8)
+    var y = i32.from(sym & 0x0Fu8)
+    var extra_bits: u32 = 0u32
+    if x == 15 {
+        extra_bits = extra_bits +% linbits
+    }
+    if x != 0 {
+        extra_bits = extra_bits +% 1u32
+    }
+    if y == 15 {
+        extra_bits = extra_bits +% linbits
+    }
+    if y != 0 {
+        extra_bits = extra_bits +% 1u32
+    }
+    if i64.from(extra_bits) > bits_rem {
+        cur.bit_buf = bit_buf
+        cur.bit_count = bit_count
+        cur.byte_pos = byte_pos
+        cur.bits_rem = bits_rem
+        cur.stopped = true
+        return
+    }
+    if x == 15 {
+        x = x +% i32.trunc(bit_buf >> lin_shift)
+        bit_buf = bit_buf << u64.from(linbits)
+    }
+    let x_nz: u32 = if x != 0 { 1u32 } else { 0u32 }
+    let x_sm = 0 -% (i32.trunc(bit_buf >> 63u64) & i32.trunc(x_nz))
+    x = (x ^ x_sm) -% x_sm
+    bit_buf = bit_buf << u64.from(x_nz)
+
+    if y == 15 {
+        y = y +% i32.trunc(bit_buf >> lin_shift)
+        bit_buf = bit_buf << u64.from(linbits)
+    }
+    let y_nz: u32 = if y != 0 { 1u32 } else { 0u32 }
+    let y_sm = 0 -% (i32.trunc(bit_buf >> 63u64) & i32.trunc(y_nz))
+    y = (y ^ y_sm) -% y_sm
+    bit_buf = bit_buf << u64.from(y_nz)
+
+    cur.bit_buf = bit_buf
+    cur.bit_count = bit_count -% extra_bits
+    cur.byte_pos = byte_pos
+    cur.bits_rem = bits_rem -% i64.from(extra_bits)
+    out_is[cur.idx] = x
+    out_is[cur.idx +% 1usize] = y
+    cur.idx = cur.idx +% 2usize
+}
+
+// Lean, register-resident big_values decoder for linbits == 0 (tables 1..15).
+// Cold fallback and EOF refill live in separate functions so the hot loop stays spill-free on native.
+fn decode_region_plain(
+    data: view [u8],
+    lut: view [u16],
+    ns: view [HuffNode],
+    end_idx: usize,
+    inout cur: DecodeCursor,
+    inout out_is: view mut [i32],
+) {
+    let data_len = Slice.len(data)
+    let safe_end: usize = if data_len >= 4usize { data_len - 3usize } else { 0usize }
+    var out_s = Slice.sub(inout out_is, 0usize, end_idx)
+    var bit_buf = cur.bit_buf
+    var bit_count = cur.bit_count
+    var byte_pos = cur.byte_pos
+    var bits_rem = cur.bits_rem
+    var idx = cur.idx
+    var stopped = false
+
+    loop {
+        if (idx >= end_idx) or (bits_rem <= 0i64) {
+            break
+        }
+        if bit_count <= 32u32 {
+            if byte_pos < safe_end {
+                let w = (u64.from(data[byte_pos]) << 24u64) |
+                (u64.from(data[byte_pos + 1usize]) << 16u64) |
+                (u64.from(data[byte_pos + 2usize]) << 8u64) |
+                u64.from(data[byte_pos + 3usize])
+                bit_buf = bit_buf | (w << u64.from(32u32 -% bit_count))
+                bit_count = bit_count +% 32u32
+                byte_pos = byte_pos +% 4usize
+            } else {
+                cur.bit_buf = bit_buf
+                cur.bit_count = bit_count
+                cur.byte_pos = byte_pos
+                refill_tail_bytes(data, inout cur)
+                bit_buf = cur.bit_buf
+                bit_count = cur.bit_count
+                byte_pos = cur.byte_pos
+            }
+        }
+
+        let ent = u32.from(lut[usize.from(bit_buf >> 54u64)])
+        if ent < 0x8000u32 {
+            let tot = ent & 0x0Fu32
+            if i64.from(tot) > bits_rem {
+                stopped = true
+                break
+            }
+            bit_buf = bit_buf << u64.from(tot)
+            bit_count = bit_count -% tot
+            bits_rem = bits_rem -% i64.from(tot)
+            out_s[idx] = i32.trunc((ent >> 4u32) & 0x1Fu32) -% 15
+            out_s[idx +% 1usize] = i32.trunc((ent >> 9u32) & 0x1Fu32) -% 15
+            idx = idx +% 2usize
+            continue
+        }
+
+        cur.bit_buf = bit_buf
+        cur.bit_count = bit_count
+        cur.byte_pos = byte_pos
+        cur.bits_rem = bits_rem
+        cur.idx = idx
+        cur.stopped = false
+        slow_decode_plain_pair(ns, ent, inout cur, inout out_s)
+        bit_buf = cur.bit_buf
+        bit_count = cur.bit_count
+        bits_rem = cur.bits_rem
+        idx = cur.idx
+        if cur.stopped {
+            stopped = true
+            break
+        }
+    }
+
+    cur.bit_buf = bit_buf
+    cur.bit_count = bit_count
+    cur.byte_pos = byte_pos
+    cur.bits_rem = bits_rem
+    cur.idx = idx
+    cur.stopped = stopped
+}
+
+// Lean, register-resident big_values decoder for escape-enabled tables (16..31).
+// Non-escape pairs (x < 15, y < 15, tot <= 10) hit the 1-lookup fused fast path with minimal register pressure.
+fn decode_region_escape(
+    data: view [u8],
+    lut: view [u16],
+    ns: view [HuffNode],
+    linbits: u32,
+    end_idx: usize,
+    inout cur: DecodeCursor,
+    inout out_is: view mut [i32],
+) {
+    let data_len = Slice.len(data)
+    let safe_end: usize = if data_len >= 4usize { data_len - 3usize } else { 0usize }
+    var out_s = Slice.sub(inout out_is, 0usize, end_idx)
+    var bit_buf = cur.bit_buf
+    var bit_count = cur.bit_count
+    var byte_pos = cur.byte_pos
+    var bits_rem = cur.bits_rem
+    var idx = cur.idx
+    var stopped = false
+
+    loop {
+        if (idx >= end_idx) or (bits_rem <= 0i64) {
+            break
+        }
+        if bit_count <= 32u32 {
+            if byte_pos < safe_end {
+                let w = (u64.from(data[byte_pos]) << 24u64) |
+                (u64.from(data[byte_pos + 1usize]) << 16u64) |
+                (u64.from(data[byte_pos + 2usize]) << 8u64) |
+                u64.from(data[byte_pos + 3usize])
+                bit_buf = bit_buf | (w << u64.from(32u32 -% bit_count))
+                bit_count = bit_count +% 32u32
+                byte_pos = byte_pos +% 4usize
+            } else {
+                cur.bit_buf = bit_buf
+                cur.bit_count = bit_count
+                cur.byte_pos = byte_pos
+                refill_tail_bytes(data, inout cur)
+                bit_buf = cur.bit_buf
+                bit_count = cur.bit_count
+                byte_pos = cur.byte_pos
+            }
+        }
+
+        let ent = u32.from(lut[usize.from(bit_buf >> 54u64)])
+        if ent < 0x8000u32 {
+            let tot = ent & 0x0Fu32
+            if i64.from(tot) > bits_rem {
+                stopped = true
+                break
+            }
+            bit_buf = bit_buf << u64.from(tot)
+            bit_count = bit_count -% tot
+            bits_rem = bits_rem -% i64.from(tot)
+            out_s[idx] = i32.trunc((ent >> 4u32) & 0x1Fu32) -% 15
+            out_s[idx +% 1usize] = i32.trunc((ent >> 9u32) & 0x1Fu32) -% 15
+            idx = idx +% 2usize
+            continue
+        }
+
+        cur.bit_buf = bit_buf
+        cur.bit_count = bit_count
+        cur.byte_pos = byte_pos
+        cur.bits_rem = bits_rem
+        cur.idx = idx
+        cur.stopped = false
+        slow_decode_escape_pair(data, ns, ent, linbits, inout cur, inout out_s)
+        bit_buf = cur.bit_buf
+        bit_count = cur.bit_count
+        byte_pos = cur.byte_pos
+        bits_rem = cur.bits_rem
+        idx = cur.idx
+        if cur.stopped {
+            stopped = true
+            break
+        }
+    }
+
+    cur.bit_buf = bit_buf
+    cur.bit_count = bit_count
+    cur.byte_pos = byte_pos
+    cur.bits_rem = bits_rem
+    cur.idx = idx
+    cur.stopped = stopped
+}
+
+// Lean, register-resident count1 quadruple decoder using fused sign-inclusive u16 Table A (shift=54) or B (shift=56).
+fn decode_count1_lut(
+    data: view [u8],
+    qlut: view [u16],
+    shift: u64,
+    inout cur: DecodeCursor,
+    inout out_is: view mut [i32],
+) {
+    let data_len = Slice.len(data)
+    let safe_end: usize = if data_len >= 4usize { data_len - 3usize } else { 0usize }
+    var out_s = Slice.sub(inout out_is, 0usize, 576usize)
+    var bit_buf = cur.bit_buf
+    var bit_count = cur.bit_count
+    var byte_pos = cur.byte_pos
+    var bits_rem = cur.bits_rem
+    var idx = cur.idx
+
+    loop {
+        if ((idx +% 4usize) > 576usize) or (bits_rem <= 0i64) {
+            break
+        }
+        if bit_count <= 32u32 {
+            if byte_pos < safe_end {
+                let w = (u64.from(data[byte_pos]) << 24u64) |
+                (u64.from(data[byte_pos + 1usize]) << 16u64) |
+                (u64.from(data[byte_pos + 2usize]) << 8u64) |
+                u64.from(data[byte_pos + 3usize])
+                bit_buf = bit_buf | (w << u64.from(32u32 -% bit_count))
+                bit_count = bit_count +% 32u32
+                byte_pos = byte_pos +% 4usize
+            } else {
+                cur.bit_buf = bit_buf
+                cur.bit_count = bit_count
+                cur.byte_pos = byte_pos
+                refill_tail_bytes(data, inout cur)
+                bit_buf = cur.bit_buf
+                bit_count = cur.bit_count
+                byte_pos = cur.byte_pos
+            }
+        }
+        let packed = u32.from(qlut[usize.from(bit_buf >> shift)])
+        let tot_q = packed & 0x0Fu32
+        if i64.from(tot_q) > bits_rem {
+            break
+        }
+        bit_buf = bit_buf << u64.from(tot_q)
+        bit_count = bit_count -% tot_q
+        bits_rem = bits_rem -% i64.from(tot_q)
+        out_s[idx] = i32.trunc((packed >> 4u32) & 3u32) -% 1
+        out_s[idx +% 1usize] = i32.trunc((packed >> 6u32) & 3u32) -% 1
+        out_s[idx +% 2usize] = i32.trunc((packed >> 8u32) & 3u32) -% 1
+        out_s[idx +% 3usize] = i32.trunc((packed >> 10u32) & 3u32) -% 1
+        idx = idx +% 4usize
+    }
+
+    cur.bit_buf = bit_buf
+    cur.bit_count = bit_count
+    cur.byte_pos = byte_pos
+    cur.bits_rem = bits_rem
+    cur.idx = idx
 }
 
 test "mp3 huffman tables round trip all 1378 big_values codewords and count1 tables" {
@@ -747,4 +1258,57 @@ test "mp3 huffman tables round trip all 1378 big_values codewords and count1 tab
         assert(out3[i] == 0)
     }
     assert(Mp3BitReader.bit_pos(in br3) == 8usize)
+
+    // Verify empty region 1 with forbidden table1 == 4 after early bit exhaustion in region 0 does not spuriously fail.
+    var br4 = Mp3BitReader.new(Vec.as_slice(short_buf))
+    var out4 = Vec.[i32].new()
+    Vec.resize(inout out4, 576usize, 0)
+    var out4_s = Vec.as_mut_slice(inout out4)
+    let rzero4 = HuffmanTables.decode_granule(in ht, inout br4, 8usize, 10u32, 10usize, 10usize, 1u8, 4u8, 0u8, 0u8, inout out4_s) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(rzero4 == 2usize)
+    assert(Mp3BitReader.bit_pos(in br4) == 8usize)
+
+    // Also verify non-empty region 1 with table1 == 4 is not entered/rejected when bits exhaust in region 0.
+    var br4b = Mp3BitReader.new(Vec.as_slice(short_buf))
+    var out4b_s = Vec.as_mut_slice(inout out4)
+    let rzero4b = HuffmanTables.decode_granule(in ht, inout br4b, 8usize, 10u32, 10usize, 16usize, 1u8, 4u8, 0u8, 0u8, inout out4b_s) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(rzero4b == 2usize)
+    assert(Mp3BitReader.bit_pos(in br4b) == 8usize)
+
+    // Verify invalid table0 >= 32 returns CodecError.InvalidData instead of panicking on table lookup.
+    var br5 = Mp3BitReader.new(Vec.as_slice(short_buf))
+    var out5_s = Vec.as_mut_slice(inout out4)
+    var got_bad_tbl = false
+    let _ = HuffmanTables.decode_granule(in ht, inout br5, 8usize, 2u32, 4usize, 4usize, 32u8, 0u8, 0u8, 0u8, inout out5_s) catch |e| {
+        got_bad_tbl = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidData)
+        0usize
+    }
+    assert(got_bad_tbl)
+
+    // Verify odd and inverted region1_start / region2_start are sanitized to even, monotonic bounds cleanly.
+    var br6 = Mp3BitReader.new(Vec.as_slice(stream))
+    var out6_s = Vec.as_mut_slice(inout out4)
+    let rzero6 = HuffmanTables.decode_granule(in ht, inout br6, 9usize, 4u32, 5usize, 3usize, 1u8, 1u8, 0u8, 1u8, inout out6_s) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((rzero6 <= 576usize) and (Mp3BitReader.bit_pos(in br6) == 9usize))
+
+    // Verify part2_3_end < current bit_pos produces rzero == 0 and seeks br cleanly back to part2_3_end.
+    var br7 = Mp3BitReader.new(Vec.as_slice(stream))
+    let _ = Mp3BitReader.read_bits_padded(inout br7, 10u32)
+    assert(Mp3BitReader.bit_pos(in br7) == 10usize)
+    var out7_s = Vec.as_mut_slice(inout out4)
+    let rzero7 = HuffmanTables.decode_granule(in ht, inout br7, 4usize, 2u32, 4usize, 4usize, 1u8, 0u8, 0u8, 0u8, inout out7_s) catch |_| {
+        assert(false)
+        99usize
+    }
+    assert(rzero7 == 0usize)
+    assert(Mp3BitReader.bit_pos(in br7) == 4usize)
 }

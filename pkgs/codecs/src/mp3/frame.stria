@@ -1,0 +1,1045 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// MPEG-1 / MPEG-2 / MPEG-2.5 Layer III framing, ID3v2/ID3v1/APEv2 tag handling, Xing/Info/VBRI VBR headers,
+// side information, and scale factor unpacking.
+
+module mp3/frame
+
+import core/error as cerr
+import mp3/huffman as huff
+import mp3/tables as mt
+import std/encoding/bin as bin
+
+pub const MPEG_VERSION_1: u8 = 1u8
+pub const MPEG_VERSION_2: u8 = 2u8
+pub const MPEG_VERSION_25: u8 = 25u8
+
+pub const CHANNEL_MODE_STEREO: u8 = 0u8
+pub const CHANNEL_MODE_JOINT_STEREO: u8 = 1u8
+pub const CHANNEL_MODE_DUAL_CHANNEL: u8 = 2u8
+pub const CHANNEL_MODE_MONO: u8 = 3u8
+
+// Parsed MPEG Layer III frame header.
+@flat
+pub struct Mp3Header {
+    mpeg_version: u8,
+    layer: u8,
+    has_crc: bool,
+    bitrate_kbps: u32,
+    sample_rate: u32,
+    padding: u8,
+    channel_mode: u8,
+    mode_ext: u8,
+    channels: u16,
+    samples_per_frame: u16,
+    frame_size: usize,
+    side_info_size: usize,
+    sr_table_idx: usize,
+}
+
+impl Mp3Header {
+    pub fn empty() -> Mp3Header {
+        Mp3Header.{
+            mpeg_version: 0u8,
+            layer: 0u8,
+            has_crc: false,
+            bitrate_kbps: 0u32,
+            sample_rate: 0u32,
+            padding: 0u8,
+            channel_mode: 0u8,
+            mode_ext: 0u8,
+            channels: 0u16,
+            samples_per_frame: 0u16,
+            frame_size: 0usize,
+            side_info_size: 0usize,
+            sr_table_idx: 0usize,
+        }
+    }
+
+    pub fn is_mpeg1(in self: Mp3Header) -> bool {
+        self.mpeg_version == MPEG_VERSION_1
+    }
+
+    pub fn granules(in self: Mp3Header) -> usize {
+        if self.mpeg_version == MPEG_VERSION_1 { 2usize } else { 1usize }
+    }
+
+    pub fn crc_size(in self: Mp3Header) -> usize {
+        if self.has_crc { 2usize } else { 0usize }
+    }
+
+    pub fn main_data_offset(in self: Mp3Header) -> usize {
+        4usize + Mp3Header.crc_size(in self) + self.side_info_size
+    }
+
+    pub fn main_data_size(in self: Mp3Header) -> usize {
+        let off = Mp3Header.main_data_offset(in self)
+        if self.frame_size <= off {
+            return 0usize
+        }
+        self.frame_size - off
+    }
+}
+
+// Parsed Xing / Info / VBRI metadata from the first frame.
+@flat
+pub struct VbrHeader {
+    is_vbr_header: bool,
+    has_frames: bool,
+    total_frames: u32,
+    has_lame_delay: bool,
+    encoder_delay: u32,
+    encoder_padding: u32,
+}
+
+impl VbrHeader {
+    pub fn none() -> VbrHeader {
+        VbrHeader.{
+            is_vbr_header: false,
+            has_frames: false,
+            total_frames: 0u32,
+            has_lame_delay: false,
+            encoder_delay: 0u32,
+            encoder_padding: 0u32,
+        }
+    }
+}
+
+// Per-granule, per-channel Layer III side information.
+@flat
+pub struct GranuleInfo {
+    part2_3_length: u32,
+    big_values: u32,
+    global_gain: u32,
+    scalefac_compress: u32,
+    window_switching: bool,
+    block_type: u8,
+    mixed_block: bool,
+    table_select: [u8; 3],
+    subblock_gain: [u8; 3],
+    region0_count: u8,
+    region1_count: u8,
+    preflag: bool,
+    scalefac_scale: u8,
+    count1_table: u8,
+}
+
+impl GranuleInfo {
+    pub fn empty() -> GranuleInfo {
+        GranuleInfo.{
+            part2_3_length: 0u32,
+            big_values: 0u32,
+            global_gain: 0u32,
+            scalefac_compress: 0u32,
+            window_switching: false,
+            block_type: 0u8,
+            mixed_block: false,
+            table_select: [0u8, 0u8, 0u8],
+            subblock_gain: [0u8, 0u8, 0u8],
+            region0_count: 0u8,
+            region1_count: 0u8,
+            preflag: false,
+            scalefac_scale: 0u8,
+            count1_table: 0u8,
+        }
+    }
+
+    // Computes (region1_start, region2_start) spectral line boundaries for Huffman decoding.
+    pub fn region_bounds(in self: GranuleInfo, sr_idx: usize) -> (usize, usize) {
+        if self.window_switching {
+            if (self.block_type == 2u8) and !self.mixed_block {
+                // 3 short bands * 3 windows (36 lines for 44.1/48/32/22.05/24/16/11.025/12 kHz, 72 for 8 kHz).
+                let r1 = 3usize * mt.band_index_short(sr_idx, 3usize)
+                return (r1, 576usize)
+            }
+            if self.mixed_block and (self.block_type == 2u8) and (sr_idx >= 3usize) {
+                // MPEG-2 / MPEG-2.5 mixed block switches after 6 long bands (36 lines, or 72 at 8 kHz).
+                let r1 = mt.band_index_long(sr_idx, 6usize)
+                return (r1, 576usize)
+            }
+            let r1 = mt.band_index_long(sr_idx, 8usize)
+            return (r1, 576usize)
+        }
+        let b1 = usize.from(self.region0_count) + 1usize
+        let b2_raw = b1 + usize.from(self.region1_count) + 1usize
+        let b2: usize = if b2_raw > 22usize { 22usize } else { b2_raw }
+        (mt.band_index_long(sr_idx, b1), mt.band_index_long(sr_idx, b2))
+    }
+}
+
+// Frame-level side information (up to 2 granules x 2 channels = 4 entries, indexed by gr * 2 + ch).
+@flat
+pub struct SideInfo {
+    main_data_begin: usize,
+    // scfsi[ch * 4 + band] for MPEG-1 (ch in 0..2, band in 0..4).
+    scfsi: [u8; 8],
+    granules: [GranuleInfo; 4],
+}
+
+// Unpacked scale factors for one granule/channel.
+@flat
+pub struct ScaleFactors {
+    long_sf: [u8; 22],
+    // short_sf[sfb * 3 + win] for sfb in 0..13, win in 0..3.
+    short_sf: [u8; 39],
+    // Bitmask of illegal MPEG-2 intensity stereo positions (indexed by long sfb or short sfb*3+win).
+    long_illegal: u32,
+    short_illegal: u64,
+    // MPEG-2 derives preflag from scalefac_compress.
+    preflag: bool,
+}
+
+impl ScaleFactors {
+    pub fn empty() -> ScaleFactors {
+        ScaleFactors.{
+            long_sf: [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ],
+            short_sf: [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ],
+            long_illegal: 0u32,
+            short_illegal: 0u64,
+            preflag: false,
+        }
+    }
+}
+
+fn match_bytes4(data: view [u8], off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if (off + 4usize) > Slice.len(data) {
+        return false
+    }
+    (data[off] == a) and (data[off + 1usize] == b) and (data[off + 2usize] == c) and (data[off + 3usize] == d)
+}
+
+// Skips one or more leading ID3v2.2 / v2.3 / v2.4 tags (including v2.4 footers).
+pub fn skip_id3v2(data: view [u8]) -> usize fails cerr.CodecError {
+    let n = Slice.len(data)
+    var pos: usize = 0usize
+    loop {
+        if (n - pos) < 10usize {
+            break
+        }
+        // "ID3"
+        if (data[pos] != 0x49u8) or (data[pos + 1usize] != 0x44u8) or (data[pos + 2usize] != 0x33u8) {
+            break
+        }
+        let major = data[pos + 3usize]
+        let rev = data[pos + 4usize]
+        let flags = data[pos + 5usize]
+        if (major == 0xFFu8) or (rev == 0xFFu8) {
+            break
+        }
+        let b0 = data[pos + 6usize]
+        let b1 = data[pos + 7usize]
+        let b2 = data[pos + 8usize]
+        let b3 = data[pos + 9usize]
+        if ((b0 | b1 | b2 | b3) & 0x80u8) != 0u8 {
+            fail cerr.CodecError.InvalidHeader
+        }
+        let body_size = (usize.from(b0) << 21usize) |
+        (usize.from(b1) << 14usize) |
+        (usize.from(b2) << 7usize) |
+        usize.from(b3)
+        let footer: usize = if (major >= 4u8) and ((flags & 0x10u8) != 0u8) { 10usize } else { 0usize }
+        let tag_total = 10usize + body_size + footer
+        if tag_total > (n - pos) {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        pos = pos + tag_total
+    }
+    pos
+}
+
+// Strips trailing ID3v1 ("TAG"), ID3v1+ ("TAG+"), and APEv2 ("APETAGEX") tags from the end of a stream.
+pub fn trim_trailing_tags(data: view [u8], start: usize) -> usize {
+    var end = Slice.len(data)
+    if start >= end {
+        return end
+    }
+    loop {
+        var trimmed = false
+        // ID3v1: 128 bytes starting with "TAG"
+        if ((end - start) >= 128usize) and
+            (data[end - 128usize] == 0x54u8) and
+            (data[end - 127usize] == 0x41u8) and
+            (data[end - 126usize] == 0x47u8)
+        {
+            end = end - 128usize
+            trimmed = true
+            // Enhanced ID3v1+ tag (227 bytes starting with "TAG+") directly preceding ID3v1.
+            if ((end - start) >= 227usize) and match_bytes4(data, end - 227usize, 0x54u8, 0x41u8, 0x47u8, 0x2Bu8) {
+                end = end - 227usize
+            }
+        }
+        // APEv2 footer: last 32 bytes starting with "APETAGEX".
+        if ((end - start) >= 32usize) and
+            match_bytes4(data, end - 32usize, 0x41u8, 0x50u8, 0x45u8, 0x54u8) and
+            match_bytes4(data, end - 28usize, 0x41u8, 0x47u8, 0x45u8, 0x58u8)
+        {
+            let ver = bin.read_u32_le(data, end - 24usize)
+            let tag_sz_u64 = u64.from(bin.read_u32_le(data, end - 20usize))
+            let flags = bin.read_u32_le(data, end - 12usize)
+            let has_hdr_u64: u64 = if (flags & 0x8000_0000u32) != 0u32 { 32u64 } else { 0u64 }
+            let total_u64 = tag_sz_u64 + has_hdr_u64
+            if ((ver == 1000u32) or (ver == 2000u32)) and
+                (tag_sz_u64 >= 32u64) and
+                (total_u64 <= u64.from(end - start))
+            {
+                end = end - usize.trunc(total_u64)
+                trimmed = true
+            }
+        }
+        if !trimmed {
+            break
+        }
+    }
+    end
+}
+
+// Parses and validates a 4-byte MPEG-1 / MPEG-2 / MPEG-2.5 Layer III frame header at `data[off..off+4]`.
+pub fn parse_header(data: view [u8], off: usize) -> Mp3Header fails cerr.CodecError {
+    if (off + 4usize) > Slice.len(data) {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let h = bin.read_u32_be(data, off)
+    if (h & 0xFFE0_0000u32) != 0xFFE0_0000u32 {
+        fail cerr.CodecError.InvalidSignature
+    }
+    let ver_bits = (h >> 19u32) & 3u32
+    let layer_bits = (h >> 17u32) & 3u32
+    let protection_bit = (h >> 16u32) & 1u32
+    let br_idx = usize.from((h >> 12u32) & 15u32)
+    let sr_idx_raw = usize.from((h >> 10u32) & 3u32)
+    let padding = u8.trunc((h >> 9u32) & 1u32)
+    let ch_mode = u8.trunc((h >> 6u32) & 3u32)
+    let mode_ext = u8.trunc((h >> 4u32) & 3u32)
+    let emphasis = h & 3u32
+
+    if (ver_bits == 1u32) or (layer_bits == 0u32) or (sr_idx_raw == 3usize) or (br_idx == 15usize) {
+        fail cerr.CodecError.InvalidHeader
+    }
+    // Only Layer III (layer_bits == 1) is supported.
+    if layer_bits != 1u32 {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    // Free-format bitrate (bitrate_index == 0) is guarded and rejected cleanly.
+    if br_idx == 0usize {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    // Emphasis value 2 is reserved by ISO/IEC 11172-3.
+    if emphasis == 2u32 {
+        fail cerr.CodecError.InvalidHeader
+    }
+
+    let mpeg_version: u8 = if ver_bits == 3u32 {
+        MPEG_VERSION_1
+    } else if ver_bits == 2u32 {
+        MPEG_VERSION_2
+    } else {
+        MPEG_VERSION_25
+    }
+    let sr_table_idx: usize = if ver_bits == 3u32 {
+        sr_idx_raw
+    } else if ver_bits == 2u32 {
+        3usize + sr_idx_raw
+    } else {
+        6usize + sr_idx_raw
+    }
+    let sample_rate = mt.SAMPLE_RATES[sr_table_idx]
+    let bitrate_kbps: u32 = if ver_bits == 3u32 {
+        mt.BITRATE_MPEG1_L3[br_idx]
+    } else {
+        mt.BITRATE_MPEG2_L3[br_idx]
+    }
+    let channels: u16 = if ch_mode == CHANNEL_MODE_MONO { 1u16 } else { 2u16 }
+    let samples_per_frame: u16 = if ver_bits == 3u32 { 1152u16 } else { 576u16 }
+    let coef: u32 = if ver_bits == 3u32 { 144000u32 } else { 72000u32 }
+    let frame_size = usize.from(((coef * bitrate_kbps) / sample_rate) + u32.from(padding))
+    let side_info_size: usize = if ver_bits == 3u32 {
+        if channels == 1u16 { 17usize } else { 32usize }
+    } else {
+        if channels == 1u16 { 9usize } else { 17usize }
+    }
+    let has_crc = protection_bit == 0u32
+    let min_frame = 4usize + (if has_crc { 2usize } else { 0usize }) + side_info_size
+    if frame_size < min_frame {
+        fail cerr.CodecError.InvalidHeader
+    }
+
+    Mp3Header.{
+        mpeg_version: mpeg_version,
+        layer: 3u8,
+        has_crc: has_crc,
+        bitrate_kbps: bitrate_kbps,
+        sample_rate: sample_rate,
+        padding: padding,
+        channel_mode: ch_mode,
+        mode_ext: mode_ext,
+        channels: channels,
+        samples_per_frame: samples_per_frame,
+        frame_size: frame_size,
+        side_info_size: side_info_size,
+        sr_table_idx: sr_table_idx,
+    }
+}
+
+pub fn headers_compatible(in a: Mp3Header, in b: Mp3Header) -> bool {
+    (a.mpeg_version == b.mpeg_version) and
+        (a.layer == b.layer) and
+        (a.sample_rate == b.sample_rate) and
+        (a.channels == b.channels)
+}
+
+// Maximum lookahead after recording an unconfirmed fallback header during initial sync,
+// bounding worst-case scanning to linear O(N) time on crafted repeating-header buffers.
+const MAX_FALLBACK_LOOKAHEAD: usize = 16384usize
+
+// Scans forward in `data[start..end]` for a valid Layer III frame header.
+// When `has_expected` is true and `start` is an exact, compatible, complete frame boundary,
+// returns in O(1) without lookahead (also preserving valid final frames followed by trailing junk).
+// During initial sync or resync after sync loss, validates consecutive compatible headers.
+pub fn find_next_frame(
+    data: view [u8],
+    start: usize,
+    end: usize,
+    has_expected: bool,
+    in expected: Mp3Header,
+) -> Option[(usize, Mp3Header)] {
+    if (start >= end) or ((end - start) < 4usize) {
+        return Option.[(usize, Mp3Header)].None
+    }
+
+    // O(1) fast path: when already synced, accept an exact compatible complete frame boundary immediately.
+    if has_expected and (data[start] == 0xFFu8) and ((data[start + 1usize] & 0xE0u8) == 0xE0u8) {
+        let exact_hdr = parse_header(data, start) catch |_| Mp3Header.empty()
+        if (exact_hdr.sample_rate > 0u32) and
+            headers_compatible(in expected, in exact_hdr) and
+            (exact_hdr.frame_size <= (end - start))
+        {
+            return Option.[(usize, Mp3Header)].Some((start, exact_hdr))
+        }
+    }
+
+    var pos = start
+    var fallback_pos: usize = 0usize
+    var fallback_hdr = Mp3Header.empty()
+    var has_fallback = false
+    var fallback_limit = end
+
+    loop {
+        if (pos >= fallback_limit) or ((end - pos) < 4usize) {
+            break
+        }
+        if (data[pos] != 0xFFu8) or ((data[pos + 1usize] & 0xE0u8) != 0xE0u8) {
+            pos = pos + 1usize
+            continue
+        }
+        let hdr = parse_header(data, pos) catch |_| {
+            pos = pos + 1usize
+            continue
+        }
+        if has_expected and !headers_compatible(in expected, in hdr) {
+            pos = pos + 1usize
+            continue
+        }
+        if hdr.frame_size > (end - pos) {
+            pos = pos + 1usize
+            continue
+        }
+        let next_pos = pos + hdr.frame_size
+        // Verify consecutive compatible frame header whenever enough bytes follow.
+        if (end - next_pos) >= 4usize {
+            let next_hdr = parse_header(data, next_pos) catch |_| Mp3Header.empty()
+            if (next_hdr.sample_rate > 0u32) and headers_compatible(in hdr, in next_hdr) {
+                return Option.[(usize, Mp3Header)].Some((pos, hdr))
+            }
+            // Only record an unconfirmed single-frame fallback during initial sync (!has_expected),
+            // and cap lookahead past it to guarantee O(N) total time on crafted inputs.
+            if !has_expected and !has_fallback {
+                fallback_pos = pos
+                fallback_hdr = hdr
+                has_fallback = true
+                if (end - pos) > MAX_FALLBACK_LOOKAHEAD {
+                    fallback_limit = pos + MAX_FALLBACK_LOOKAHEAD
+                }
+            }
+            pos = pos + 1usize
+            continue
+        }
+        // Reaches end cleanly (single-frame stream or final resynced frame).
+        return Option.[(usize, Mp3Header)].Some((pos, hdr))
+    }
+
+    if has_fallback {
+        return Option.[(usize, Mp3Header)].Some((fallback_pos, fallback_hdr))
+    }
+    Option.[(usize, Mp3Header)].None
+}
+
+fn is_printable_ascii(b: u8) -> bool {
+    (b >= 0x20u8) and (b <= 0x7Eu8)
+}
+
+// Detects Xing, Info, or VBRI VBR metadata header and optional LAME encoder delay/padding inside frame 0.
+pub fn parse_vbr_header(frame: view [u8], in hdr: Mp3Header) -> VbrHeader {
+    let flen = Slice.len(frame)
+    // LAME writes Xing/Info at 4 + side_info_size even when CRC-16 is present;
+    // some other encoders place it after header + CRC + side_info_size. Check both.
+    let base_off = 4usize + hdr.side_info_size
+    let crc_off = Mp3Header.main_data_offset(in hdr)
+    var xing_off = base_off
+    let has_at_base = match_bytes4(frame, base_off, 0x58u8, 0x69u8, 0x6Eu8, 0x67u8) or
+        match_bytes4(frame, base_off, 0x49u8, 0x6Eu8, 0x66u8, 0x6Fu8)
+    if !has_at_base and (crc_off != base_off) {
+        xing_off = crc_off
+    }
+
+    // Check "Xing" or "Info" tag.
+    let is_xing = match_bytes4(frame, xing_off, 0x58u8, 0x69u8, 0x6Eu8, 0x67u8)
+    let is_info = match_bytes4(frame, xing_off, 0x49u8, 0x6Eu8, 0x66u8, 0x6Fu8)
+    if (is_xing or is_info) and ((xing_off + 8usize) <= flen) {
+        let flags = bin.read_u32_be(frame, xing_off + 4usize)
+        var p = xing_off + 8usize
+        var has_frames = false
+        var total_frames: u32 = 0u32
+        if (flags & 1u32) != 0u32 {
+            if (p + 4usize) <= flen {
+                total_frames = bin.read_u32_be(frame, p)
+                has_frames = true
+            }
+            p = p + 4usize
+        }
+        if (flags & 2u32) != 0u32 {
+            p = p + 4usize
+        }
+        if (flags & 4u32) != 0u32 {
+            p = p + 100usize
+        }
+        if (flags & 8u32) != 0u32 {
+            p = p + 4usize
+        }
+
+        // Check for 24+ byte LAME / Lavc / Lavf encoder info tag carrying 12-bit delay and 12-bit padding.
+        var has_lame_delay = false
+        var enc_delay: u32 = 0u32
+        var enc_pad: u32 = 0u32
+        if (p + 24usize) <= flen {
+            let is_known_tag =
+            match_bytes4(frame, p, 0x4Cu8, 0x41u8, 0x4Du8, 0x45u8) or // "LAME"
+                match_bytes4(frame, p, 0x4Cu8, 0x61u8, 0x76u8, 0x63u8) or // "Lavc"
+                match_bytes4(frame, p, 0x4Cu8, 0x61u8, 0x76u8, 0x66u8) or // "Lavf"
+                match_bytes4(frame, p, 0x47u8, 0x4Fu8, 0x47u8, 0x4Fu8) // "GOGO"
+            var ascii_prefix = true
+            for k in 0usize..4usize {
+                if !is_printable_ascii(frame[p + k]) {
+                    ascii_prefix = false
+                }
+            }
+            if is_known_tag or (ascii_prefix and (frame[p + 9usize] != 0xFFu8)) {
+                let b21 = u32.from(frame[p + 21usize])
+                let b22 = u32.from(frame[p + 22usize])
+                let b23 = u32.from(frame[p + 23usize])
+                let d = (b21 << 4u32) | (b22 >> 4u32)
+                let pad = ((b22 & 0x0Fu32) << 8u32) | b23
+                if (d > 0u32) or (pad > 0u32) {
+                    enc_delay = d
+                    enc_pad = pad
+                    has_lame_delay = true
+                }
+            }
+        }
+        return VbrHeader.{
+            is_vbr_header: true,
+            has_frames: has_frames,
+            total_frames: total_frames,
+            has_lame_delay: has_lame_delay,
+            encoder_delay: enc_delay,
+            encoder_padding: enc_pad,
+        }
+    }
+
+    // Check Fraunhofer "VBRI" header at fixed offset 36 (4-byte header + 32 bytes).
+    let vbri_off: usize = 36usize
+    if match_bytes4(frame, vbri_off, 0x56u8, 0x42u8, 0x52u8, 0x49u8) and ((vbri_off + 26usize) <= flen) {
+        let total_frames = bin.read_u32_be(frame, vbri_off + 14usize)
+        return VbrHeader.{
+            is_vbr_header: true,
+            has_frames: true,
+            total_frames: total_frames,
+            has_lame_delay: false,
+            encoder_delay: 0u32,
+            encoder_padding: 0u32,
+        }
+    }
+
+    VbrHeader.none()
+}
+
+// Parses Layer III side information from `frame` right after the header (and optional CRC-16).
+pub fn parse_side_info(frame: view [u8], in hdr: Mp3Header) -> SideInfo fails cerr.CodecError {
+    let si_off = 4usize + Mp3Header.crc_size(in hdr)
+    let si_end = si_off + hdr.side_info_size
+    if si_end > Slice.len(frame) {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    var br = huff.Mp3BitReader.new(Slice.sub(frame, si_off, si_end))
+    let nch = usize.from(hdr.channels)
+    let ngr = Mp3Header.granules(in hdr)
+
+    var scfsi: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var granules: [GranuleInfo; 4] = [
+        GranuleInfo.empty(),
+        GranuleInfo.empty(),
+        GranuleInfo.empty(),
+        GranuleInfo.empty(),
+    ]
+    var main_data_begin: usize = 0usize
+
+    if Mp3Header.is_mpeg1(in hdr) {
+        main_data_begin = usize.from(huff.Mp3BitReader.read_bits(inout br, 9u32)?)
+        let priv_bits: u32 = if nch == 1usize { 5u32 } else { 3u32 }
+        let _ = huff.Mp3BitReader.read_bits(inout br, priv_bits)?
+        for ch in 0usize..nch {
+            for band in 0usize..4usize {
+                scfsi[(ch * 4usize) + band] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 1u32)?)
+            }
+        }
+    } else {
+        main_data_begin = usize.from(huff.Mp3BitReader.read_bits(inout br, 8u32)?)
+        let priv_bits: u32 = if nch == 1usize { 1u32 } else { 2u32 }
+        let _ = huff.Mp3BitReader.read_bits(inout br, priv_bits)?
+    }
+
+    for gr in 0usize..ngr {
+        for ch in 0usize..nch {
+            let p23 = huff.Mp3BitReader.read_bits(inout br, 12u32)?
+            let bv = huff.Mp3BitReader.read_bits(inout br, 9u32)?
+            if bv > 288u32 {
+                fail cerr.CodecError.InvalidData
+            }
+            let gg = huff.Mp3BitReader.read_bits(inout br, 8u32)?
+            let sfc_bits: u32 = if Mp3Header.is_mpeg1(in hdr) { 4u32 } else { 9u32 }
+            let sfc = huff.Mp3BitReader.read_bits(inout br, sfc_bits)?
+            let win_sw = huff.Mp3BitReader.read_bits(inout br, 1u32)? != 0u32
+
+            var btype: u8 = 0u8
+            var mixed = false
+            var tsel: [u8; 3] = [0u8, 0u8, 0u8]
+            var sbg: [u8; 3] = [0u8, 0u8, 0u8]
+            var r0: u8 = 0u8
+            var r1: u8 = 0u8
+
+            if win_sw {
+                btype = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 2u32)?)
+                if btype == 0u8 {
+                    fail cerr.CodecError.InvalidData
+                }
+                mixed = huff.Mp3BitReader.read_bits(inout br, 1u32)? != 0u32
+                tsel[0] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 5u32)?)
+                tsel[1] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 5u32)?)
+                sbg[0] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 3u32)?)
+                sbg[1] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 3u32)?)
+                sbg[2] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 3u32)?)
+                r0 = if (btype == 2u8) and !mixed { 8u8 } else { 7u8 }
+                r1 = 20u8 - r0
+            } else {
+                tsel[0] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 5u32)?)
+                tsel[1] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 5u32)?)
+                tsel[2] = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 5u32)?)
+                r0 = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 4u32)?)
+                r1 = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 3u32)?)
+            }
+
+            let preflag: bool = if Mp3Header.is_mpeg1(in hdr) {
+                huff.Mp3BitReader.read_bits(inout br, 1u32)? != 0u32
+            } else {
+                false
+            }
+            let sf_scale = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 1u32)?)
+            let c1_tbl = u8.trunc(huff.Mp3BitReader.read_bits(inout br, 1u32)?)
+
+            granules[(gr * 2usize) + ch] = GranuleInfo.{
+                part2_3_length: p23,
+                big_values: bv,
+                global_gain: gg,
+                scalefac_compress: sfc,
+                window_switching: win_sw,
+                block_type: btype,
+                mixed_block: mixed,
+                table_select: tsel,
+                subblock_gain: sbg,
+                region0_count: r0,
+                region1_count: r1,
+                preflag: preflag,
+                scalefac_scale: sf_scale,
+                count1_table: c1_tbl,
+            }
+        }
+    }
+
+    SideInfo.{
+        main_data_begin: main_data_begin,
+        scfsi: scfsi,
+        granules: granules,
+    }
+}
+
+// Reads Layer III scale factors for one granule/channel (MPEG-1 and MPEG-2/2.5).
+pub fn read_scale_factors(
+    in hdr: Mp3Header,
+    in si: SideInfo,
+    gr: usize,
+    ch: usize,
+    in prev_gr0: ScaleFactors,
+    inout br: huff.Mp3BitReader,
+) -> ScaleFactors {
+    let gi = si.granules[(gr * 2usize) + ch]
+    var out = ScaleFactors.empty()
+    out.preflag = gi.preflag
+
+    if Mp3Header.is_mpeg1(in hdr) {
+        let sfc = usize.from(gi.scalefac_compress & 15u32)
+        let slen1 = u32.from(mt.SLEN1_MPEG1[sfc])
+        let slen2 = u32.from(mt.SLEN2_MPEG1[sfc])
+
+        if gi.window_switching and (gi.block_type == 2u8) {
+            if gi.mixed_block {
+                for sfb in 0usize..8usize {
+                    out.long_sf[sfb] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen1))
+                }
+                for sfb in 3usize..6usize {
+                    for win in 0usize..3usize {
+                        out.short_sf[(sfb * 3usize) + win] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen1))
+                    }
+                }
+                for sfb in 6usize..12usize {
+                    for win in 0usize..3usize {
+                        out.short_sf[(sfb * 3usize) + win] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen2))
+                    }
+                }
+            } else {
+                for sfb in 0usize..6usize {
+                    for win in 0usize..3usize {
+                        out.short_sf[(sfb * 3usize) + win] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen1))
+                    }
+                }
+                for sfb in 6usize..12usize {
+                    for win in 0usize..3usize {
+                        out.short_sf[(sfb * 3usize) + win] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen2))
+                    }
+                }
+            }
+        } else {
+            let scf_base = ch * 4usize
+            // Group 0: bands 0..6
+            if (gr == 0usize) or (si.scfsi[scf_base] == 0u8) {
+                for sfb in 0usize..6usize {
+                    out.long_sf[sfb] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen1))
+                }
+            } else {
+                for sfb in 0usize..6usize {
+                    out.long_sf[sfb] = prev_gr0.long_sf[sfb]
+                }
+            }
+            // Group 1: bands 6..11
+            if (gr == 0usize) or (si.scfsi[scf_base + 1usize] == 0u8) {
+                for sfb in 6usize..11usize {
+                    out.long_sf[sfb] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen1))
+                }
+            } else {
+                for sfb in 6usize..11usize {
+                    out.long_sf[sfb] = prev_gr0.long_sf[sfb]
+                }
+            }
+            // Group 2: bands 11..16
+            if (gr == 0usize) or (si.scfsi[scf_base + 2usize] == 0u8) {
+                for sfb in 11usize..16usize {
+                    out.long_sf[sfb] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen2))
+                }
+            } else {
+                for sfb in 11usize..16usize {
+                    out.long_sf[sfb] = prev_gr0.long_sf[sfb]
+                }
+            }
+            // Group 3: bands 16..21
+            if (gr == 0usize) or (si.scfsi[scf_base + 3usize] == 0u8) {
+                for sfb in 16usize..21usize {
+                    out.long_sf[sfb] = u8.trunc(huff.Mp3BitReader.read_bits_padded(inout br, slen2))
+                }
+            } else {
+                for sfb in 16usize..21usize {
+                    out.long_sf[sfb] = prev_gr0.long_sf[sfb]
+                }
+            }
+        }
+        return out
+    }
+
+    // MPEG-2 / MPEG-2.5 (LSF) 9-bit scalefac_compress partition decoding.
+    let is_intensity = (hdr.channel_mode == CHANNEL_MODE_JOINT_STEREO) and
+        ((hdr.mode_ext & 1u8) != 0u8) and
+        (ch == 1usize)
+    let sfc = gi.scalefac_compress
+    var slen: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    var table_idx: usize = 0usize
+    out.preflag = false
+
+    if !is_intensity {
+        if sfc < 400u32 {
+            slen[0] = (sfc >> 4u32) / 5u32
+            slen[1] = (sfc >> 4u32) % 5u32
+            slen[2] = (sfc & 15u32) >> 2u32
+            slen[3] = sfc & 3u32
+            table_idx = 0usize
+        } else if sfc < 500u32 {
+            let s = sfc - 400u32
+            slen[0] = (s >> 2u32) / 5u32
+            slen[1] = (s >> 2u32) % 5u32
+            slen[2] = s & 3u32
+            slen[3] = 0u32
+            table_idx = 1usize
+        } else {
+            let s = sfc - 500u32
+            slen[0] = s / 3u32
+            slen[1] = s % 3u32
+            slen[2] = 0u32
+            slen[3] = 0u32
+            out.preflag = true
+            table_idx = 2usize
+        }
+    } else {
+        let isfc = sfc >> 1u32
+        if isfc < 180u32 {
+            slen[0] = isfc / 36u32
+            slen[1] = (isfc % 36u32) / 6u32
+            slen[2] = (isfc % 36u32) % 6u32
+            slen[3] = 0u32
+            table_idx = 3usize
+        } else if isfc < 244u32 {
+            let s = isfc - 180u32
+            slen[0] = (s & 63u32) >> 4u32
+            slen[1] = (s & 15u32) >> 2u32
+            slen[2] = s & 3u32
+            slen[3] = 0u32
+            table_idx = 4usize
+        } else {
+            let s = isfc - 244u32
+            slen[0] = s / 3u32
+            slen[1] = s % 3u32
+            slen[2] = 0u32
+            slen[3] = 0u32
+            table_idx = 5usize
+        }
+    }
+
+    let block_kind: usize = if gi.window_switching and (gi.block_type == 2u8) {
+        if gi.mixed_block { 2usize } else { 1usize }
+    } else {
+        0usize
+    }
+    let nsf_base = ((table_idx * 3usize) + block_kind) * 4usize
+
+    var raw_vals: [u8; 36] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var raw_illegal: [bool; 36] = [
+        false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false,
+    ]
+    var idx: usize = 0usize
+    for part in 0usize..4usize {
+        let count = usize.from(mt.LSF_NSF_TABLE[nsf_base + part])
+        let bits = slen[part]
+        let max_val = (1u32 << bits) - 1u32
+        for _ in 0usize..count {
+            if idx < 36usize {
+                let v = huff.Mp3BitReader.read_bits_padded(inout br, bits)
+                raw_vals[idx] = u8.trunc(v)
+                raw_illegal[idx] = (bits > 0u32) and (v == max_val)
+                idx = idx + 1usize
+            }
+        }
+    }
+
+    if block_kind == 0usize {
+        for sfb in 0usize..21usize {
+            out.long_sf[sfb] = raw_vals[sfb]
+            if raw_illegal[sfb] {
+                out.long_illegal = out.long_illegal | (1u32 << u32.trunc(sfb))
+            }
+        }
+    } else if block_kind == 1usize {
+        for k in 0usize..36usize {
+            out.short_sf[k] = raw_vals[k]
+            if raw_illegal[k] {
+                out.short_illegal = out.short_illegal | (1u64 << u64.from(k))
+            }
+        }
+    } else {
+        // Mixed block: first 6 values are long bands 0..6, next 27 values are short bands 3..12 (x3 windows).
+        for sfb in 0usize..6usize {
+            out.long_sf[sfb] = raw_vals[sfb]
+            if raw_illegal[sfb] {
+                out.long_illegal = out.long_illegal | (1u32 << u32.trunc(sfb))
+            }
+        }
+        var r = 6usize
+        for sfb in 3usize..12usize {
+            for win in 0usize..3usize {
+                let pos = (sfb * 3usize) + win
+                out.short_sf[pos] = raw_vals[r]
+                if raw_illegal[r] {
+                    out.short_illegal = out.short_illegal | (1u64 << u64.from(pos))
+                }
+                r = r + 1usize
+            }
+        }
+    }
+    out
+}
+
+test "mp3 frame id3v2 id3v1 apev2 header parsing free-format guard and sync scan" {
+    // 1. ID3v2.4 tag with 10-byte footer (flags = 0x10), body_size = 5 -> total = 10 + 5 + 10 = 25 bytes.
+    var tag_buf = Vec.[u8].new()
+    Vec.resize(inout tag_buf, 30usize, 0u8)
+    var ts = Vec.as_mut_slice(inout tag_buf)
+    ts[0usize] = 0x49u8 // I
+    ts[1usize] = 0x44u8 // D
+    ts[2usize] = 0x33u8 // 3
+    ts[3usize] = 4u8
+    ts[4usize] = 0u8
+    ts[5usize] = 0x10u8 // footer flag
+    ts[9usize] = 5u8
+    let skipped = skip_id3v2(Vec.as_slice(tag_buf)) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(skipped == 25usize)
+
+    // 2. Trailing APEv2 (32-byte footer only) + ID3v1 (128 bytes) trimming.
+    var tail_buf = Vec.[u8].new()
+    Vec.resize(inout tail_buf, 200usize, 0xAAu8)
+    var tbs = Vec.as_mut_slice(inout tail_buf)
+    // Put APEv2 footer at 40..72 (version=2000, size=32, flags=0).
+    for i in 40usize..72usize {
+        tbs[i] = 0u8
+    }
+    let ape: [u8; 8] = [0x41u8, 0x50u8, 0x45u8, 0x54u8, 0x41u8, 0x47u8, 0x45u8, 0x58u8]
+    for i in 0usize..8usize {
+        tbs[40usize + i] = ape[i]
+    }
+    tbs[48usize] = 0xD0u8 // 2000 LE = 0x07D0
+    tbs[49usize] = 0x07u8
+    tbs[52usize] = 32u8 // size = 32
+    // Put ID3v1 "TAG" at 72..200.
+    tbs[72usize] = 0x54u8
+    tbs[73usize] = 0x41u8
+    tbs[74usize] = 0x47u8
+    assert(trim_trailing_tags(Vec.as_slice(tail_buf), 0usize) == 40usize)
+
+    // 3. Valid MPEG-1 Layer III 128 kbps 44100 Hz joint stereo header: 0xFF 0xFB 0x90 0x64.
+    var m1_hdr = Vec.[u8].with_capacity(4usize)
+    Vec.push(inout m1_hdr, 0xFFu8)
+    Vec.push(inout m1_hdr, 0xFBu8)
+    Vec.push(inout m1_hdr, 0x90u8)
+    Vec.push(inout m1_hdr, 0x64u8)
+    let h1 = parse_header(Vec.as_slice(m1_hdr), 0usize) catch |_| {
+        assert(false)
+        Mp3Header.empty()
+    }
+    assert(h1.mpeg_version == MPEG_VERSION_1)
+    assert(h1.bitrate_kbps == 128u32)
+    assert(h1.sample_rate == 44100u32)
+    assert(h1.channels == 2u16)
+    assert(h1.frame_size == 417usize)
+    assert(h1.samples_per_frame == 1152u16)
+    assert(h1.side_info_size == 32usize)
+
+    // 4. Free-format bitrate_index == 0 (0xFF 0xFB 0x00 0x64) must fail UnsupportedFormat.
+    var free_hdr = Vec.[u8].with_capacity(4usize)
+    Vec.push(inout free_hdr, 0xFFu8)
+    Vec.push(inout free_hdr, 0xFBu8)
+    Vec.push(inout free_hdr, 0x00u8)
+    Vec.push(inout free_hdr, 0x64u8)
+    var got_free_err = false
+    let _ = parse_header(Vec.as_slice(free_hdr), 0usize) catch |e| {
+        got_free_err = cerr.CodecError.eq(in e, in cerr.CodecError.UnsupportedFormat)
+        Mp3Header.empty()
+    }
+    assert(got_free_err)
+
+    // 5. Sync scanner skips false sync inside junk and locks onto two consecutive valid 417-byte frames.
+    var stream = Vec.[u8].new()
+    Vec.resize(inout stream, 16usize + 417usize + 417usize, 0u8)
+    var ss = Vec.as_mut_slice(inout stream)
+    // False sync at offset 2 (valid header bytes, but wrong frame boundary!).
+    ss[2usize] = 0xFFu8
+    ss[3usize] = 0xFBu8
+    ss[4usize] = 0x90u8
+    ss[5usize] = 0x64u8
+    // Real consecutive frames at offset 16 and 16 + 417.
+    for i in 0usize..4usize {
+        ss[16usize + i] = m1_hdr[i]
+        ss[16usize + 417usize + i] = m1_hdr[i]
+    }
+    let found = find_next_frame(Vec.as_slice(stream), 0usize, Vec.len(stream), false, in h1)
+    match found {
+        .Some(pair) => {
+            assert(pair.0 == 16usize)
+            assert(pair.1.frame_size == 417usize)
+        },
+        .None => assert(false),
+    }
+
+    // 6. ID3v2.3 with flags = 0x10 must NOT add 10 footer bytes (footer exists only in ID3v2.4+).
+    var id3v23 = Vec.[u8].new()
+    Vec.resize(inout id3v23, 20usize, 0u8)
+    var v23 = Vec.as_mut_slice(inout id3v23)
+    v23[0usize] = 0x49u8
+    v23[1usize] = 0x44u8
+    v23[2usize] = 0x33u8
+    v23[3usize] = 3u8 // ID3v2.3
+    v23[5usize] = 0x10u8
+    v23[9usize] = 5u8
+    let skipped23 = skip_id3v2(Vec.as_slice(id3v23)) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(skipped23 == 15usize)
+
+    // 7. trim_trailing_tags handles start >= len and u32-wrapping APEv2 tag_sz safely.
+    var ape_ovf = Vec.[u8].new()
+    Vec.resize(inout ape_ovf, 64usize, 0u8)
+    var ao = Vec.as_mut_slice(inout ape_ovf)
+    for i in 0usize..8usize {
+        ao[32usize + i] = ape[i]
+    }
+    ao[40usize] = 0xD0u8 // version = 2000
+    ao[41usize] = 0x07u8
+    ao[44usize] = 0xF0u8 // tag_sz = 0xFFFF_FFF0 (would wrap with +32 in 32-bit math!)
+    ao[45usize] = 0xFFu8
+    ao[46usize] = 0xFFu8
+    ao[47usize] = 0xFFu8
+    ao[55usize] = 0x80u8 // flags = 0x8000_0000 (has 32-byte header)
+    assert(trim_trailing_tags(Vec.as_slice(ape_ovf), 0usize) == 64usize)
+    assert(trim_trailing_tags(Vec.as_slice(ape_ovf), 100usize) == 64usize)
+
+    // 8. GranuleInfo.region_bounds guards mixed_block with block_type == 2 on MPEG-2.
+    var gi_start = GranuleInfo.empty()
+    gi_start.window_switching = true
+    gi_start.block_type = 1u8
+    gi_start.mixed_block = true
+    let (r1_st, r2_st) = GranuleInfo.region_bounds(in gi_start, 3usize)
+    assert((r1_st == 54usize) and (r2_st == 576usize))
+    gi_start.block_type = 2u8
+    let (r1_mx, r2_mx) = GranuleInfo.region_bounds(in gi_start, 3usize)
+    assert((r1_mx == 36usize) and (r2_mx == 576usize))
+}

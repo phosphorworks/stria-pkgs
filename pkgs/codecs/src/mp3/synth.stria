@@ -1,0 +1,878 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Layer III requantization, stereo processing, short-block reordering, antialias butterflies,
+// f32x8 SIMD hybrid 36/12-point IMDCT, and f32x8 SIMD 32-band polyphase synthesis filterbank.
+
+module mp3/synth
+
+import mp3/frame as mf
+import mp3/tables as mt
+import std/math as math
+
+// Precomputed DSP tables shared across all frames and channels of an Mp3Decoder.
+pub struct SynthTables {
+    pow43: Vec[f32],
+    synth_win_d: Vec[f32],
+    synth_mat_n: Vec[f32],
+    imdct36_basis: Vec[f32],
+    imdct36_win: Vec[f32],
+    imdct12_basis: Vec[f32],
+    is_m1: Vec[f32],
+    is_m2: Vec[f32],
+}
+
+impl SynthTables {
+    pub fn new() -> SynthTables needs Alloc {
+        SynthTables.{
+            pow43: mt.build_pow43_table(),
+            synth_win_d: mt.build_synth_window(),
+            synth_mat_n: mt.build_synth_matrix(),
+            imdct36_basis: mt.build_imdct36_basis(),
+            imdct36_win: mt.build_imdct36_windows(),
+            imdct12_basis: mt.build_imdct12_basis(),
+            is_m1: mt.build_is_mpeg1_table(),
+            is_m2: mt.build_is_mpeg2_table(),
+        }
+    }
+}
+
+// Persistent per-channel IMDCT overlap-add state and 1024-sample polyphase synthesis FIFO.
+pub struct ChannelSynthState {
+    // 32 subbands * 18 overlap samples = 576 floats.
+    overlap: Vec[f32],
+    // 1024-sample FIFO ring buffer aligned on 64-sample boundaries.
+    fifo: Vec[f32],
+    fifo_pos: usize,
+}
+
+impl ChannelSynthState {
+    pub fn empty() -> ChannelSynthState {
+        ChannelSynthState.{
+            overlap: Vec.[f32].new(),
+            fifo: Vec.[f32].new(),
+            fifo_pos: 0usize,
+        }
+    }
+
+    pub fn new() -> ChannelSynthState needs Alloc {
+        var overlap = Vec.[f32].new()
+        Vec.resize(inout overlap, 576usize, 0.0f32)
+        var fifo = Vec.[f32].new()
+        Vec.resize(inout fifo, 1024usize, 0.0f32)
+        ChannelSynthState.{
+            overlap: move overlap,
+            fifo: move fifo,
+            fifo_pos: 0usize,
+        }
+    }
+
+    pub fn reset(inout self: ChannelSynthState) {
+        var ov = Vec.as_mut_slice(inout self.overlap)
+        for i in 0usize..576usize {
+            ov[i] = 0.0f32
+        }
+        var fi = Vec.as_mut_slice(inout self.fifo)
+        for i in 0usize..1024usize {
+            fi[i] = 0.0f32
+        }
+        self.fifo_pos = 0usize
+    }
+}
+
+fn requant_sample(val: i32, gain: f32, pow43: view [f32]) -> f32 {
+    if val == 0 {
+        return 0.0f32
+    }
+    let neg = val < 0
+    let mag: usize = if neg { usize.trunc(-val) } else { usize.trunc(val) }
+    let p: f32 = if mag < mt.POW43_LEN {
+        pow43[mag]
+    } else {
+        f32.trunc(math.pow(f64.from(mag), 4.0 / 3.0))
+    }
+    let out = p * gain
+    if neg { -out } else { out }
+}
+
+// Requantizes 576 Huffman spectral lines into floating-point MDCT coefficients in scalefactor-band order.
+pub fn requantize_granule(
+    in tbl: SynthTables,
+    in hdr: mf.Mp3Header,
+    in gi: mf.GranuleInfo,
+    in sf: mf.ScaleFactors,
+    is_vals: view [i32],
+    rzero: usize,
+    inout xr: view mut [f32],
+) {
+    let pow43 = Vec.as_slice(tbl.pow43)
+    for i in 0usize..576usize {
+        xr[i] = 0.0f32
+    }
+    if rzero == 0usize {
+        return
+    }
+    let sr_idx = hdr.sr_table_idx
+    let global_exp = i32.trunc(gi.global_gain) - 210
+    let sf_shift = u32.from(gi.scalefac_scale) + 1u32
+    let use_pre = sf.preflag
+
+    let is_short = gi.window_switching and (gi.block_type == 2u8)
+    let long_end: usize = if !is_short {
+        22usize
+    } else if gi.mixed_block {
+        if mf.Mp3Header.is_mpeg1(in hdr) { 8usize } else { 6usize }
+    } else {
+        0usize
+    }
+    let short_start: usize = if !is_short {
+        13usize
+    } else if gi.mixed_block {
+        3usize
+    } else {
+        0usize
+    }
+
+    var line: usize = 0usize
+    let long_base = sr_idx * 22usize
+    for sfb in 0usize..long_end {
+        let w = usize.from(mt.BAND_SIZE_LONG[long_base + sfb])
+        if line < rzero {
+            let pre: i32 = if use_pre { i32.from(mt.PRETAB[sfb]) } else { 0 }
+            let sf_val = i32.from(sf.long_sf[sfb]) + pre
+            let exp_q = global_exp - (sf_val << i32.trunc(sf_shift))
+            let gain = math.exp2_f32(f32.from(exp_q) * 0.25f32)
+            let end_l: usize = if (line + w) > rzero { rzero } else { line + w }
+            for i in line..end_l {
+                let v = is_vals[i]
+                if v != 0 {
+                    xr[i] = requant_sample(v, gain, pow43)
+                }
+            }
+        }
+        line = line + w
+    }
+
+    let short_base = sr_idx * 13usize
+    for sfb in short_start..13usize {
+        let w = usize.from(mt.BAND_SIZE_SHORT[short_base + sfb])
+        for win in 0usize..3usize {
+            if line < rzero {
+                let sbg = i32.from(gi.subblock_gain[win])
+                let sf_val = i32.from(sf.short_sf[(sfb * 3usize) + win])
+                let exp_q = global_exp - (8 * sbg) - (sf_val << i32.trunc(sf_shift))
+                let gain = math.exp2_f32(f32.from(exp_q) * 0.25f32)
+                let end_l: usize = if (line + w) > rzero { rzero } else { line + w }
+                for i in line..end_l {
+                    let v = is_vals[i]
+                    if v != 0 {
+                        xr[i] = requant_sample(v, gain, pow43)
+                    }
+                }
+            }
+            line = line + w
+        }
+    }
+}
+
+fn apply_ms_range(inout xr_l: view mut [f32], inout xr_r: view mut [f32], start: usize, end: usize) {
+    let inv_s2 = math.FRAC_1_SQRT_2_F32
+    for i in start..end {
+        let m = xr_l[i]
+        let s = xr_r[i]
+        xr_l[i] = (m + s) * inv_s2
+        xr_r[i] = (m - s) * inv_s2
+    }
+}
+
+// Applies Joint Stereo MS and/or Intensity Stereo (MPEG-1 and MPEG-2/2.5) in scalefactor-band order.
+pub fn process_stereo(
+    in tbl: SynthTables,
+    in hdr: mf.Mp3Header,
+    in gi_l: mf.GranuleInfo,
+    in gi_r: mf.GranuleInfo,
+    in sf_r: mf.ScaleFactors,
+    inout xr_l: view mut [f32],
+    inout xr_r: view mut [f32],
+) {
+    if (hdr.channel_mode != mf.CHANNEL_MODE_JOINT_STEREO) or (hdr.channels != 2u16) {
+        return
+    }
+    let ms_on = (hdr.mode_ext & 2u8) != 0u8
+    let is_on = (hdr.mode_ext & 1u8) != 0u8
+
+    if !is_on {
+        if ms_on {
+            apply_ms_range(inout xr_l, inout xr_r, 0usize, 576usize)
+        }
+        return
+    }
+
+    let sr_idx = hdr.sr_table_idx
+    let is_m1 = mf.Mp3Header.is_mpeg1(in hdr)
+    let is_short = gi_l.window_switching and (gi_l.block_type == 2u8)
+    let long_end: usize = if !is_short {
+        22usize
+    } else if gi_l.mixed_block {
+        if is_m1 { 8usize } else { 6usize }
+    } else {
+        0usize
+    }
+    let short_start: usize = if !is_short {
+        13usize
+    } else if gi_l.mixed_block {
+        3usize
+    } else {
+        0usize
+    }
+
+    let m1_tbl = Vec.as_slice(tbl.is_m1)
+    let m2_tbl = Vec.as_slice(tbl.is_m2)
+    let m2_scale_base = usize.from(gi_r.scalefac_compress & 1u32) * 64usize
+
+    var nz_short: [bool; 3] = [false, false, false]
+    var cursor: usize = 576usize
+    let short_base = sr_idx * 13usize
+
+    // Walk short bands backwards from 12 down to short_start.
+    var sfb_s = 13usize
+    loop {
+        if sfb_s <= short_start {
+            break
+        }
+        sfb_s = sfb_s - 1usize
+        let w = usize.from(mt.BAND_SIZE_SHORT[short_base + sfb_s])
+        // ISO/IEC 11172-3: band 12 inherits scalefactor from band 11 for intensity stereo.
+        let sf_sfb: usize = if sfb_s == 12usize { 11usize } else { sfb_s }
+        var win = 3usize
+        loop {
+            if win == 0usize {
+                break
+            }
+            win = win - 1usize
+            let start = cursor - w
+            if !nz_short[win] {
+                for j in start..cursor {
+                    if xr_r[j] != 0.0f32 {
+                        nz_short[win] = true
+                        break
+                    }
+                }
+            }
+            var applied_is = false
+            if !nz_short[win] {
+                let sf_pos = (sf_sfb * 3usize) + win
+                let pos = usize.from(sf_r.short_sf[sf_pos])
+                if is_m1 {
+                    if pos < 7usize {
+                        let kl = m1_tbl[pos]
+                        let kr = m1_tbl[7usize + pos]
+                        for j in start..cursor {
+                            let src = xr_l[j]
+                            xr_l[j] = src * kl
+                            xr_r[j] = src * kr
+                        }
+                        applied_is = true
+                    }
+                } else {
+                    let illegal = ((sf_r.short_illegal >> u64.from(sf_pos)) & 1u64) != 0u64
+                    if !illegal and (pos < 32usize) {
+                        let kl = m2_tbl[m2_scale_base + pos]
+                        let kr = m2_tbl[m2_scale_base + 32usize + pos]
+                        for j in start..cursor {
+                            let src = xr_l[j]
+                            xr_l[j] = src * kl
+                            xr_r[j] = src * kr
+                        }
+                        applied_is = true
+                    }
+                }
+            }
+            if !applied_is and ms_on {
+                apply_ms_range(inout xr_l, inout xr_r, start, cursor)
+            }
+            cursor = start
+        }
+    }
+
+    var nz_long = nz_short[0] or nz_short[1] or nz_short[2]
+    let long_base = sr_idx * 22usize
+    var sfb_l = long_end
+    loop {
+        if sfb_l == 0usize {
+            break
+        }
+        sfb_l = sfb_l - 1usize
+        let w = usize.from(mt.BAND_SIZE_LONG[long_base + sfb_l])
+        let start = cursor - w
+        if !nz_long {
+            for j in start..cursor {
+                if xr_r[j] != 0.0f32 {
+                    nz_long = true
+                    break
+                }
+            }
+        }
+        var applied_is = false
+        if !nz_long {
+            // ISO/IEC 11172-3: band 21 inherits scalefactor from band 20 for intensity stereo.
+            let sf_sfb: usize = if sfb_l == 21usize { 20usize } else { sfb_l }
+            let pos = usize.from(sf_r.long_sf[sf_sfb])
+            if is_m1 {
+                if pos < 7usize {
+                    let kl = m1_tbl[pos]
+                    let kr = m1_tbl[7usize + pos]
+                    for j in start..cursor {
+                        let src = xr_l[j]
+                        xr_l[j] = src * kl
+                        xr_r[j] = src * kr
+                    }
+                    applied_is = true
+                }
+            } else {
+                let illegal = ((sf_r.long_illegal >> u32.trunc(sf_sfb)) & 1u32) != 0u32
+                if !illegal and (pos < 32usize) {
+                    let kl = m2_tbl[m2_scale_base + pos]
+                    let kr = m2_tbl[m2_scale_base + 32usize + pos]
+                    for j in start..cursor {
+                        let src = xr_l[j]
+                        xr_l[j] = src * kl
+                        xr_r[j] = src * kr
+                    }
+                    applied_is = true
+                }
+            }
+        }
+        if !applied_is and ms_on {
+            apply_ms_range(inout xr_l, inout xr_r, start, cursor)
+        }
+        cursor = start
+    }
+}
+
+// Reorders short-block lines from Huffman (sfb, win, i) order into subband-contiguous (sb, win, k) order
+// so each 12-point short IMDCT reads 6 contiguous floats at `sb * 18 + win * 6 .. + 6`.
+pub fn reorder_short_blocks(
+    in hdr: mf.Mp3Header,
+    in gi: mf.GranuleInfo,
+    inout xr: view mut [f32],
+    inout scratch: view mut [f32],
+) {
+    if !gi.window_switching or (gi.block_type != 2u8) {
+        return
+    }
+    let sr_idx = hdr.sr_table_idx
+    let short_start: usize = if gi.mixed_block { 3usize } else { 0usize }
+    let switch_lines: usize = if !gi.mixed_block {
+        0usize
+    } else if sr_idx == 8usize {
+        72usize
+    } else {
+        36usize
+    }
+
+    for i in 0usize..switch_lines {
+        scratch[i] = xr[i]
+    }
+    for i in switch_lines..576usize {
+        scratch[i] = 0.0f32
+    }
+
+    let short_base = sr_idx * 13usize
+    var src = switch_lines
+    var win_line_base = switch_lines / 3usize
+    for sfb in short_start..13usize {
+        let w = usize.from(mt.BAND_SIZE_SHORT[short_base + sfb])
+        for win in 0usize..3usize {
+            for i in 0usize..w {
+                let line = win_line_base + i
+                let sb = line / 6usize
+                let k = line % 6usize
+                scratch[(sb * 18usize) + (win * 6usize) + k] = xr[src]
+                src = src + 1usize
+            }
+        }
+        win_line_base = win_line_base + w
+    }
+
+    for i in switch_lines..576usize {
+        xr[i] = scratch[i]
+    }
+}
+
+// Applies Layer III antialias butterflies to long subband boundaries.
+pub fn antialias(in hdr: mf.Mp3Header, in gi: mf.GranuleInfo, inout xr: view mut [f32]) {
+    let num_bounds: usize = if gi.window_switching and (gi.block_type == 2u8) {
+        if !gi.mixed_block {
+            0usize
+        } else if hdr.sr_table_idx == 8usize {
+            3usize
+        } else {
+            1usize
+        }
+    } else {
+        31usize
+    }
+
+    for sb in 0usize..num_bounds {
+        let center = (sb + 1usize) * 18usize
+        for i in 0usize..8usize {
+            let bu = xr[(center - 1usize) - i]
+            let bd = xr[center + i]
+            let cs = mt.AA_CS[i]
+            let ca = mt.AA_CA[i]
+            xr[(center - 1usize) - i] = (bu * cs) - (bd * ca)
+            xr[center + i] = (bd * cs) + (bu * ca)
+        }
+    }
+}
+
+// f32x8 SIMD 36-point IMDCT + windowing + overlap-add for a single subband.
+pub fn imdct36_subband_simd(
+    in tbl: SynthTables,
+    spec: view [f32],
+    spec_off: usize,
+    block_type: usize,
+    inout overlap: view mut [f32],
+    ov_off: usize,
+    inout out_sb: view mut [f32],
+    out_off: usize,
+) {
+    let basis = Vec.as_slice(tbl.imdct36_basis)
+    let wins = Vec.as_slice(tbl.imdct36_win)
+    let w_off = block_type * 40usize
+
+    var a0 = f32x8.splat(0.0f32)
+    var a1 = f32x8.splat(0.0f32)
+    var a2 = f32x8.splat(0.0f32)
+    var a3 = f32x8.splat(0.0f32)
+    var a4 = f32x8.splat(0.0f32)
+
+    for k in 0usize..18usize {
+        let xk = spec[spec_off + k]
+        if xk != 0.0f32 {
+            let vk = f32x8.splat(xk)
+            let row = k * 40usize
+            a0 = a0 + (vk * f32x8.load(basis, row))
+            a1 = a1 + (vk * f32x8.load(basis, row + 8usize))
+            a2 = a2 + (vk * f32x8.load(basis, row + 16usize))
+            a3 = a3 + (vk * f32x8.load(basis, row + 24usize))
+            a4 = a4 + (vk * f32x8.load(basis, row + 32usize))
+        }
+    }
+
+    a0 = a0 * f32x8.load(wins, w_off)
+    a1 = a1 * f32x8.load(wins, w_off + 8usize)
+    a2 = a2 * f32x8.load(wins, w_off + 16usize)
+    a3 = a3 * f32x8.load(wins, w_off + 24usize)
+    a4 = a4 * f32x8.load(wins, w_off + 32usize)
+
+    var tmp: [f32; 40] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    f32x8.store(inout tmp, 0usize, a0)
+    f32x8.store(inout tmp, 8usize, a1)
+    f32x8.store(inout tmp, 16usize, a2)
+    f32x8.store(inout tmp, 24usize, a3)
+    f32x8.store(inout tmp, 32usize, a4)
+
+    // Overlap-add first 18 samples (2 x f32x8 + 2 scalar tail) and save next 18 overlap samples.
+    f32x8.store(inout out_sb, out_off, f32x8.load(tmp, 0usize) + f32x8.load(overlap, ov_off))
+    f32x8.store(inout out_sb, out_off + 8usize, f32x8.load(tmp, 8usize) + f32x8.load(overlap, ov_off + 8usize))
+    out_sb[out_off + 16usize] = tmp[16usize] + overlap[ov_off + 16usize]
+    out_sb[out_off + 17usize] = tmp[17usize] + overlap[ov_off + 17usize]
+
+    f32x8.store(inout overlap, ov_off, f32x8.load(tmp, 18usize))
+    f32x8.store(inout overlap, ov_off + 8usize, f32x8.load(tmp, 26usize))
+    overlap[ov_off + 16usize] = tmp[34usize]
+    overlap[ov_off + 17usize] = tmp[35usize]
+}
+
+// f32x8 SIMD 3x12-point short-block IMDCT + overlap-add for a single subband.
+pub fn imdct12_subband_simd(
+    in tbl: SynthTables,
+    spec: view [f32],
+    spec_off: usize,
+    inout overlap: view mut [f32],
+    ov_off: usize,
+    inout out_sb: view mut [f32],
+    out_off: usize,
+) {
+    let basis = Vec.as_slice(tbl.imdct12_basis)
+    var buf: [f32; 36] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    var wtmp: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+
+    for win in 0usize..3usize {
+        var b0 = f32x8.splat(0.0f32)
+        var b1 = f32x8.splat(0.0f32)
+        let w_spec = spec_off + (win * 6usize)
+        for k in 0usize..6usize {
+            let xk = spec[w_spec + k]
+            if xk != 0.0f32 {
+                let vk = f32x8.splat(xk)
+                let row = k * 16usize
+                b0 = b0 + (vk * f32x8.load(basis, row))
+                b1 = b1 + (vk * f32x8.load(basis, row + 8usize))
+            }
+        }
+        f32x8.store(inout wtmp, 0usize, b0)
+        f32x8.store(inout wtmp, 8usize, b1)
+        let dst = 6usize + (win * 6usize)
+        for i in 0usize..12usize {
+            buf[dst + i] = buf[dst + i] + wtmp[i]
+        }
+    }
+
+    f32x8.store(inout out_sb, out_off, f32x8.load(buf, 0usize) + f32x8.load(overlap, ov_off))
+    f32x8.store(inout out_sb, out_off + 8usize, f32x8.load(buf, 8usize) + f32x8.load(overlap, ov_off + 8usize))
+    out_sb[out_off + 16usize] = buf[16usize] + overlap[ov_off + 16usize]
+    out_sb[out_off + 17usize] = buf[17usize] + overlap[ov_off + 17usize]
+
+    f32x8.store(inout overlap, ov_off, f32x8.load(buf, 18usize))
+    f32x8.store(inout overlap, ov_off + 8usize, f32x8.load(buf, 26usize))
+    overlap[ov_off + 16usize] = buf[34usize]
+    overlap[ov_off + 17usize] = buf[35usize]
+}
+
+// Runs hybrid IMDCT, overlap-add, and odd-subband frequency inversion across all 32 subbands.
+// Output layout: `out_sb[sb * 18 + t]` for sb in 0..32, t in 0..18.
+pub fn hybrid_imdct_channel(
+    in tbl: SynthTables,
+    in hdr: mf.Mp3Header,
+    in gi: mf.GranuleInfo,
+    spec: view [f32],
+    inout state: ChannelSynthState,
+    inout out_sb: view mut [f32],
+) {
+    let long_sbs: usize = if gi.window_switching and (gi.block_type == 2u8) {
+        if !gi.mixed_block {
+            0usize
+        } else if hdr.sr_table_idx == 8usize {
+            4usize
+        } else {
+            2usize
+        }
+    } else {
+        32usize
+    }
+
+    var ov = Vec.as_mut_slice(inout state.overlap)
+    for sb in 0usize..32usize {
+        let base = sb * 18usize
+        let bt: usize = if gi.window_switching and (gi.block_type == 2u8) and (sb < long_sbs) {
+            0usize
+        } else {
+            usize.from(gi.block_type)
+        }
+        if bt == 2usize {
+            imdct12_subband_simd(in tbl, spec, base, inout ov, base, inout out_sb, base)
+        } else {
+            imdct36_subband_simd(in tbl, spec, base, bt, inout ov, base, inout out_sb, base)
+        }
+        // Frequency inversion on odd subbands: negate odd time samples t = 1, 3, ..., 17.
+        if (sb & 1usize) == 1usize {
+            var t = 1usize
+            loop {
+                if t >= 18usize {
+                    break
+                }
+                out_sb[base + t] = -out_sb[base + t]
+                t = t + 2usize
+            }
+        }
+    }
+}
+
+// f32x8 SIMD 32-band polyphase synthesis filterbank step:
+// Consumes 32 subband samples `sb_in[0..32]` and writes 32 PCM samples to `pcm_out[0..32]`.
+pub fn polyphase_synth_step_simd(
+    in tbl: SynthTables,
+    sb_in: view [f32],
+    inout state: ChannelSynthState,
+    inout pcm_out: view mut [f32],
+) {
+    let mat_n = Vec.as_slice(tbl.synth_mat_n)
+    let win_d = Vec.as_slice(tbl.synth_win_d)
+
+    // 1. Matrixing: V[0..63] = sum_{k=0..31} sb_in[k] * N_T[k * 64 + i] in 8 f32x8 accumulators.
+    var v0 = f32x8.splat(0.0f32)
+    var v1 = f32x8.splat(0.0f32)
+    var v2 = f32x8.splat(0.0f32)
+    var v3 = f32x8.splat(0.0f32)
+    var v4 = f32x8.splat(0.0f32)
+    var v5 = f32x8.splat(0.0f32)
+    var v6 = f32x8.splat(0.0f32)
+    var v7 = f32x8.splat(0.0f32)
+
+    for k in 0usize..32usize {
+        let sk = sb_in[k]
+        if sk != 0.0f32 {
+            let vk = f32x8.splat(sk)
+            let row = k * 64usize
+            v0 = v0 + (vk * f32x8.load(mat_n, row))
+            v1 = v1 + (vk * f32x8.load(mat_n, row + 8usize))
+            v2 = v2 + (vk * f32x8.load(mat_n, row + 16usize))
+            v3 = v3 + (vk * f32x8.load(mat_n, row + 24usize))
+            v4 = v4 + (vk * f32x8.load(mat_n, row + 32usize))
+            v5 = v5 + (vk * f32x8.load(mat_n, row + 40usize))
+            v6 = v6 + (vk * f32x8.load(mat_n, row + 48usize))
+            v7 = v7 + (vk * f32x8.load(mat_n, row + 56usize))
+        }
+    }
+
+    // 2. Shift FIFO ring pointer by -64 mod 1024 and store V[0..63] into the 64-aligned slot.
+    let pos = (state.fifo_pos +% 960usize) & 1023usize
+    state.fifo_pos = pos
+    var fifo_mut = Vec.as_mut_slice(inout state.fifo)
+    f32x8.store(inout fifo_mut, pos, v0)
+    f32x8.store(inout fifo_mut, pos + 8usize, v1)
+    f32x8.store(inout fifo_mut, pos + 16usize, v2)
+    f32x8.store(inout fifo_mut, pos + 24usize, v3)
+    f32x8.store(inout fifo_mut, pos + 32usize, v4)
+    f32x8.store(inout fifo_mut, pos + 40usize, v5)
+    f32x8.store(inout fifo_mut, pos + 48usize, v6)
+    f32x8.store(inout fifo_mut, pos + 56usize, v7)
+
+    // 3. Polyphase windowing and 16-tap folding directly into 4 f32x8 PCM accumulators.
+    let fifo = Vec.as_slice(state.fifo)
+    var p0 = f32x8.splat(0.0f32)
+    var p1 = f32x8.splat(0.0f32)
+    var p2 = f32x8.splat(0.0f32)
+    var p3 = f32x8.splat(0.0f32)
+
+    for m in 0usize..8usize {
+        let v_even = (pos + (m * 128usize)) & 1023usize
+        let d_even = m * 64usize
+        p0 = p0 + (f32x8.load(fifo, v_even) * f32x8.load(win_d, d_even))
+        p1 = p1 + (f32x8.load(fifo, v_even + 8usize) * f32x8.load(win_d, d_even + 8usize))
+        p2 = p2 + (f32x8.load(fifo, v_even + 16usize) * f32x8.load(win_d, d_even + 16usize))
+        p3 = p3 + (f32x8.load(fifo, v_even + 24usize) * f32x8.load(win_d, d_even + 24usize))
+
+        let v_odd = ((pos + (m * 128usize) + 64usize) & 1023usize) + 32usize
+        let d_odd = d_even + 32usize
+        p0 = p0 + (f32x8.load(fifo, v_odd) * f32x8.load(win_d, d_odd))
+        p1 = p1 + (f32x8.load(fifo, v_odd + 8usize) * f32x8.load(win_d, d_odd + 8usize))
+        p2 = p2 + (f32x8.load(fifo, v_odd + 16usize) * f32x8.load(win_d, d_odd + 16usize))
+        p3 = p3 + (f32x8.load(fifo, v_odd + 24usize) * f32x8.load(win_d, d_odd + 24usize))
+    }
+
+    f32x8.store(inout pcm_out, 0usize, p0)
+    f32x8.store(inout pcm_out, 8usize, p1)
+    f32x8.store(inout pcm_out, 16usize, p2)
+    f32x8.store(inout pcm_out, 24usize, p3)
+}
+
+// Scalar reference implementations used to verify SIMD parity bit-for-bit / tight epsilon.
+fn imdct36_subband_scalar(
+    in tbl: SynthTables,
+    spec: view [f32],
+    spec_off: usize,
+    block_type: usize,
+    inout overlap: view mut [f32],
+    ov_off: usize,
+    inout out_sb: view mut [f32],
+    out_off: usize,
+) {
+    let basis = Vec.as_slice(tbl.imdct36_basis)
+    let wins = Vec.as_slice(tbl.imdct36_win)
+    let w_off = block_type * 40usize
+    var tmp: [f32; 36] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for k in 0usize..18usize {
+        let xk = spec[spec_off + k]
+        if xk != 0.0f32 {
+            let row = k * 40usize
+            for i in 0usize..36usize {
+                tmp[i] = tmp[i] + (xk * basis[row + i])
+            }
+        }
+    }
+    for i in 0usize..36usize {
+        tmp[i] = tmp[i] * wins[w_off + i]
+    }
+    for i in 0usize..18usize {
+        out_sb[out_off + i] = tmp[i] + overlap[ov_off + i]
+        overlap[ov_off + i] = tmp[18usize + i]
+    }
+}
+
+fn imdct12_subband_scalar(
+    in tbl: SynthTables,
+    spec: view [f32],
+    spec_off: usize,
+    inout overlap: view mut [f32],
+    ov_off: usize,
+    inout out_sb: view mut [f32],
+    out_off: usize,
+) {
+    let basis = Vec.as_slice(tbl.imdct12_basis)
+    var buf: [f32; 36] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for win in 0usize..3usize {
+        var wtmp: [f32; 12] = [
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        let w_spec = spec_off + (win * 6usize)
+        for k in 0usize..6usize {
+            let xk = spec[w_spec + k]
+            if xk != 0.0f32 {
+                let row = k * 16usize
+                for i in 0usize..12usize {
+                    wtmp[i] = wtmp[i] + (xk * basis[row + i])
+                }
+            }
+        }
+        let dst = 6usize + (win * 6usize)
+        for i in 0usize..12usize {
+            buf[dst + i] = buf[dst + i] + wtmp[i]
+        }
+    }
+    for i in 0usize..18usize {
+        out_sb[out_off + i] = buf[i] + overlap[ov_off + i]
+        overlap[ov_off + i] = buf[18usize + i]
+    }
+}
+
+fn polyphase_synth_step_scalar(
+    in tbl: SynthTables,
+    sb_in: view [f32],
+    inout state: ChannelSynthState,
+    inout pcm_out: view mut [f32],
+) {
+    let mat_n = Vec.as_slice(tbl.synth_mat_n)
+    let win_d = Vec.as_slice(tbl.synth_win_d)
+    let pos = (state.fifo_pos +% 960usize) & 1023usize
+    state.fifo_pos = pos
+    var fifo_mut = Vec.as_mut_slice(inout state.fifo)
+    for i in 0usize..64usize {
+        fifo_mut[pos + i] = 0.0f32
+    }
+    for k in 0usize..32usize {
+        let sk = sb_in[k]
+        if sk != 0.0f32 {
+            let row = k * 64usize
+            for i in 0usize..64usize {
+                fifo_mut[pos + i] = fifo_mut[pos + i] + (sk * mat_n[row + i])
+            }
+        }
+    }
+    let fifo = Vec.as_slice(state.fifo)
+    for j in 0usize..32usize {
+        var acc = 0.0f32
+        for m in 0usize..8usize {
+            let v_even = (pos + (m * 128usize)) & 1023usize
+            let v_odd = ((pos + (m * 128usize) + 64usize) & 1023usize) + 32usize
+            acc = acc + (fifo[v_even + j] * win_d[(m * 64usize) + j])
+            acc = acc + (fifo[v_odd + j] * win_d[(m * 64usize) + 32usize + j])
+        }
+        pcm_out[j] = acc
+    }
+}
+
+test "mp3 f32x8 simd imdct36 imdct12 and polyphase filterbank match scalar bit-for-bit" {
+    let tbl = SynthTables.new()
+
+    // 1. Test IMDCT-36 across block types 0 (normal), 1 (start), 3 (stop) and IMDCT-12 (short) over multiple steps.
+    var spec = Vec.[f32].with_capacity(18usize)
+    for k in 0usize..18usize {
+        Vec.push(inout spec, f32.trunc(math.sin(f64.from(k) * 0.73 + 0.2) * 1.25))
+    }
+
+    let btypes: [usize; 3] = [0usize, 1usize, 3usize]
+    for bi in 0usize..3usize {
+        let bt = btypes[bi]
+        var ov_simd = Vec.[f32].new()
+        Vec.resize(inout ov_simd, 18usize, 0.0f32)
+        var ov_scal = Vec.[f32].new()
+        Vec.resize(inout ov_scal, 18usize, 0.0f32)
+        var out_simd = Vec.[f32].new()
+        Vec.resize(inout out_simd, 18usize, 0.0f32)
+        var out_scal = Vec.[f32].new()
+        Vec.resize(inout out_scal, 18usize, 0.0f32)
+
+        for _ in 0usize..3usize {
+            var ovs_m = Vec.as_mut_slice(inout ov_simd)
+            var outs_m = Vec.as_mut_slice(inout out_simd)
+            imdct36_subband_simd(in tbl, Vec.as_slice(spec), 0usize, bt, inout ovs_m, 0usize, inout outs_m, 0usize)
+
+            var ovc_m = Vec.as_mut_slice(inout ov_scal)
+            var outc_m = Vec.as_mut_slice(inout out_scal)
+            imdct36_subband_scalar(in tbl, Vec.as_slice(spec), 0usize, bt, inout ovc_m, 0usize, inout outc_m, 0usize)
+
+            for i in 0usize..18usize {
+                assert(bitcast.[u32](out_simd[i]) == bitcast.[u32](out_scal[i]))
+                assert(bitcast.[u32](ov_simd[i]) == bitcast.[u32](ov_scal[i]))
+            }
+        }
+    }
+
+    // Short block IMDCT-12 parity.
+    var ov12_simd = Vec.[f32].new()
+    Vec.resize(inout ov12_simd, 18usize, 0.0f32)
+    var ov12_scal = Vec.[f32].new()
+    Vec.resize(inout ov12_scal, 18usize, 0.0f32)
+    var out12_simd = Vec.[f32].new()
+    Vec.resize(inout out12_simd, 18usize, 0.0f32)
+    var out12_scal = Vec.[f32].new()
+    Vec.resize(inout out12_scal, 18usize, 0.0f32)
+    for _ in 0usize..3usize {
+        var os1 = Vec.as_mut_slice(inout ov12_simd)
+        var oo1 = Vec.as_mut_slice(inout out12_simd)
+        imdct12_subband_simd(in tbl, Vec.as_slice(spec), 0usize, inout os1, 0usize, inout oo1, 0usize)
+
+        var os2 = Vec.as_mut_slice(inout ov12_scal)
+        var oo2 = Vec.as_mut_slice(inout out12_scal)
+        imdct12_subband_scalar(in tbl, Vec.as_slice(spec), 0usize, inout os2, 0usize, inout oo2, 0usize)
+
+        for i in 0usize..18usize {
+            assert(bitcast.[u32](out12_simd[i]) == bitcast.[u32](out12_scal[i]))
+            assert(bitcast.[u32](ov12_simd[i]) == bitcast.[u32](ov12_scal[i]))
+        }
+    }
+
+    // 2. Test 32-band polyphase synthesis filterbank across 24 steps (full FIFO wrap-around).
+    var st_simd = ChannelSynthState.new()
+    var st_scal = ChannelSynthState.new()
+    var sb = Vec.[f32].new()
+    Vec.resize(inout sb, 32usize, 0.0f32)
+    var pcm_simd = Vec.[f32].new()
+    Vec.resize(inout pcm_simd, 32usize, 0.0f32)
+    var pcm_scal = Vec.[f32].new()
+    Vec.resize(inout pcm_scal, 32usize, 0.0f32)
+
+    for step in 0usize..24usize {
+        var sbs = Vec.as_mut_slice(inout sb)
+        for k in 0usize..32usize {
+            sbs[k] = f32.trunc(math.cos(f64.from(step * 32usize + k) * 0.19) * 0.6)
+        }
+        var ps = Vec.as_mut_slice(inout pcm_simd)
+        var pc = Vec.as_mut_slice(inout pcm_scal)
+        polyphase_synth_step_simd(in tbl, Vec.as_slice(sb), inout st_simd, inout ps)
+        polyphase_synth_step_scalar(in tbl, Vec.as_slice(sb), inout st_scal, inout pc)
+
+        for j in 0usize..32usize {
+            assert(bitcast.[u32](pcm_simd[j]) == bitcast.[u32](pcm_scal[j]))
+        }
+    }
+}

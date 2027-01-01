@@ -75,8 +75,22 @@ impl MatchFinder {
     pub fn reset(inout self: Self) {
         let n = if Vec.len(self.slots) < HASH_SIZE { Vec.len(self.slots) } else { HASH_SIZE }
         var ts = Vec.as_mut_slice(inout self.slots)
-        for i in 0usize..n {
+        let lim4 = n & (~3usize)
+        let v_no = u32x4.splat(NO_POS)
+        var i: usize = 0usize
+        loop {
+            if i >= lim4 {
+                break
+            }
+            u32x4.store(inout ts, i, v_no)
+            i = i +% 4usize
+        }
+        loop {
+            if i >= n {
+                break
+            }
             ts[i] = NO_POS
+            i = i +% 1usize
         }
     }
 
@@ -136,8 +150,22 @@ impl Lzma1EncoderState {
     pub fn reset_probs(inout self: Self) {
         let n = Vec.len(self.probs)
         var ps = Vec.as_mut_slice(inout self.probs)
-        for i in 0usize..n {
+        let lim8 = n & (~7usize)
+        let v_init = u16x8.splat(rc.K_PROB_INIT)
+        var i: usize = 0usize
+        loop {
+            if i >= lim8 {
+                break
+            }
+            u16x8.store(inout ps, i, v_init)
+            i = i +% 8usize
+        }
+        loop {
+            if i >= n {
+                break
+            }
             ps[i] = rc.K_PROB_INIT
+            i = i +% 1usize
         }
         self.state = 0usize
         self.rep0 = 0u32
@@ -295,10 +323,31 @@ fn encode_eos_marker(
 fn match_len_at(data: view [u8], pos: usize, ref_pos: usize, max_len: usize) -> usize {
     var l: usize = 0usize
     loop {
-        if (l >= max_len) or (data[ref_pos + l] != data[pos + l]) {
+        if (l +% 16usize) > max_len {
             break
         }
-        l = l + 1usize
+        let a = u8x16.load(data, ref_pos +% l)
+        let b = u8x16.load(data, pos +% l)
+        if a != b {
+            let x = bitcast.[u32x4](a ^ b)
+            if x.x != 0u32 {
+                return l +% usize.from(u32.ctz(x.x) >> 3u32)
+            }
+            if x.y != 0u32 {
+                return l +% 4usize +% usize.from(u32.ctz(x.y) >> 3u32)
+            }
+            if x.z != 0u32 {
+                return l +% 8usize +% usize.from(u32.ctz(x.z) >> 3u32)
+            }
+            return l +% 12usize +% usize.from(u32.ctz(x.w) >> 3u32)
+        }
+        l = l +% 16usize
+    }
+    loop {
+        if (l >= max_len) or (data[ref_pos +% l] != data[pos +% l]) {
+            break
+        }
+        l = l +% 1usize
     }
     l
 }
@@ -873,4 +922,89 @@ test "lzma1 encoder precondition guards and decoder flipped last byte check" {
     }
     assert(saw_flip)
     assert(Vec.len(dec_out) == 0usize)
+}
+
+fn ref_match_len_scalar(data: view [u8], pos: usize, cand: usize, max_len: usize) -> usize {
+    var m: usize = 0usize
+    loop {
+        if (m >= max_len) or (data[cand + m] != data[pos + m]) {
+            break
+        }
+        m = m + 1usize
+    }
+    m
+}
+
+test "lzma1 simd match_len_at and decoder match copy cover all distances and mismatch positions" {
+    // 1. Exhaustive SIMD vs scalar match_len_at parity for every mismatch position 0..40 and max_len 0..68.
+    var buf = Vec.[u8].with_capacity(160usize)
+    for i in 0usize..160usize {
+        Vec.push(inout buf, u8.trunc(((i * 37usize) + 11usize) & 0xFFusize))
+    }
+    // Copy buf[0..68] into buf[80..148] so positions 0 and 80 match identically.
+    for i in 0usize..68usize {
+        var bm = Vec.as_mut_slice(inout buf)
+        bm[80usize + i] = bm[i]
+    }
+    for ml in 0usize..69usize {
+        assert(match_len_at(Vec.as_slice(buf), 80usize, 0usize, ml) == ref_match_len_scalar(Vec.as_slice(buf), 80usize, 0usize, ml))
+    }
+    for mm in 0usize..42usize {
+        let orig = buf[80usize + mm]
+        var bm1 = Vec.as_mut_slice(inout buf)
+        bm1[80usize + mm] = orig ^ 0x80u8
+        assert(match_len_at(Vec.as_slice(buf), 80usize, 0usize, 68usize) == mm)
+        assert(match_len_at(Vec.as_slice(buf), 80usize, 0usize, 68usize) == ref_match_len_scalar(Vec.as_slice(buf), 80usize, 0usize, 68usize))
+        var bm2 = Vec.as_mut_slice(inout buf)
+        bm2[80usize + mm] = orig ^ 0x01u8
+        assert(match_len_at(Vec.as_slice(buf), 80usize, 0usize, 68usize) == mm)
+        var bm3 = Vec.as_mut_slice(inout buf)
+        bm3[80usize + mm] = orig
+    }
+
+    // 2. Roundtrip payloads specifically targeting decoder back=1, 2, 3, 4, 5, 15, 16, 17, 64 with match lengths 16..273.
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 4096usize)
+    with Alloc = ta {
+        var payload = Vec.[u8].with_capacity(4096usize)
+        // back == 1 RLE runs (16, 17, 65, 273 bytes).
+        for _ in 0usize..17usize { Vec.push(inout payload, 0xAAu8) }
+        Vec.push(inout payload, 0x01u8)
+        for _ in 0usize..273usize { Vec.push(inout payload, 0x55u8) }
+        // back == 2 alternating pairs (67 bytes).
+        for i in 0usize..67usize { Vec.push(inout payload, if (i & 1usize) == 0usize { 0x12u8 } else { 0x34u8 }) }
+        // back == 3 overlapping triples (53 bytes).
+        for i in 0usize..53usize { Vec.push(inout payload, u8.trunc((i % 3usize) + 0x20usize)) }
+        // back == 4 repeating quads (85 bytes).
+        for i in 0usize..85usize { Vec.push(inout payload, u8.trunc((i % 4usize) + 0x40usize)) }
+        // back == 5 overlapping period (41 bytes).
+        for i in 0usize..41usize { Vec.push(inout payload, u8.trunc((i % 5usize) + 0x60usize)) }
+        // back == 15 overlapping period (61 bytes).
+        for i in 0usize..61usize { Vec.push(inout payload, u8.trunc((i % 15usize) + 0x80usize)) }
+        // back == 16 exact SIMD non-overlap boundary (100 bytes).
+        for i in 0usize..100usize { Vec.push(inout payload, u8.trunc((i % 16usize) + 0xA0usize)) }
+        // back == 17 non-aligned SIMD copy (113 bytes).
+        for i in 0usize..113usize { Vec.push(inout payload, u8.trunc((i % 17usize) + 0xC0usize)) }
+        // back == 64 long distant copy (200 bytes).
+        for i in 0usize..64usize { Vec.push(inout payload, u8.trunc(((i * 19usize) + 5usize) & 0xFFusize)) }
+        let base64 = Vec.len(payload) - 64usize
+        for i in 0usize..200usize { Vec.push(inout payload, payload[base64 + (i % 64usize)]) }
+
+        let opts = LzmaEncodeOptions.default_options()
+        let lim = lerr.LzmaLimits.default_limits()
+        let comp = encode_lzma1_raw_eos(Vec.as_slice(payload), opts) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let decoded = dec.decode_lzma1_raw_eos(opts.props, Vec.as_slice(comp), in lim) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.len(decoded) == Vec.len(payload))
+        for i in 0usize..Vec.len(payload) {
+            assert(decoded[i] == payload[i])
+        }
+    }
+    let stats = mem.TestingAllocator.stats(in ta)
+    assert(stats.live_allocs == 0usize)
+    assert(stats.live_bytes == 0usize)
 }

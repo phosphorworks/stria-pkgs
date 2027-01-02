@@ -4,7 +4,7 @@
 # stria-pkgs
 
 This repository provides first-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, and fonts.
-It also includes BCn textures, LZMA, Unity containers, platform shells, 2D rendering, D-Bus, UI engines, and `.sui` markup.
+It also includes BCn textures, LZMA, Unity containers, platform shells, 2D rendering, D-Bus, UI engines, widget kits, and `.sui` markup.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -28,6 +28,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_ui_inspect` | `pkgs/ui_inspect/` | Active | Provides headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, an 18-rule layout linter, and `DrawList` frame audits. |
 | `stria_dbus` | `pkgs/dbus/` | Active | Provides a pure-Stria zero-FFI D-Bus v0.43 wire codec, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, XML introspection, and client/service connection. |
 | `stria_ui_dsl` | `pkgs/ui_dsl/` | Active | Provides a pure-Stria `.sui` compiler, AOT code generator, bytecode VM, reactive DAG, hot-reloader, formatter, static linter, and LSP server. |
+| `stria_ui_kit` | `pkgs/ui_kit/` | Active | Provides a pure-Stria zero-FFI widget kit with 184 symbolic vector icons, controls, text and `SecretSink` password inputs, overlays, virtualized views, and desktop widgets. |
 
 ## Build
 
@@ -88,6 +89,7 @@ ui = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-comm
 ui_inspect = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_inspect" }
 dbus = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/dbus" }
 stria_ui_dsl = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_dsl" }
+stria_ui_kit = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_kit" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 

@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// Unified AudioOutput facade selecting between PipeWire, Linux ALSA, and deterministic Null sink.
+// Unified AudioOutput facade selecting between PipeWire, Linux ALSA, FreeBSD OSS, and deterministic Null sink.
 
 module backend/output
 
 import backend/alsa as alsa_mod
+import backend/oss as oss_mod
 import backend/pipewire/client as pw_mod
 import core/clip as clip_mod
 import core/error as aerr
@@ -21,6 +22,7 @@ pub enum BackendKind {
     Auto,
     PipeWire,
     Alsa,
+    Oss,
     Null,
 }
 
@@ -105,10 +107,11 @@ impl NullOutput {
 enum ActiveBackend {
     PipeWire(pw_mod.PipeWireOutput),
     Alsa(alsa_mod.AlsaOutput),
+    Oss(oss_mod.OssOutput),
     Null(NullOutput),
 }
 
-// Unified audio output facade wrapping PipeWire, Linux ALSA, or Null sink.
+// Unified audio output facade wrapping PipeWire, Linux ALSA, FreeBSD OSS, or Null sink.
 pub struct AudioOutput {
     kind: BackendKind,
     inner: ActiveBackend,
@@ -128,9 +131,17 @@ fn try_open_alsa(path: Str, spec: fmt.AudioSpec) -> Option[alsa_mod.AlsaSession]
     Option.[alsa_mod.AlsaSession].Some(move s)
 }
 
+fn try_open_oss(path: Str, spec: fmt.AudioSpec) -> Option[oss_mod.OssSession] needs Alloc {
+    let s = oss_mod.OssSession.open(path, spec) catch |_| {
+        return Option.[oss_mod.OssSession].None
+    }
+    Option.[oss_mod.OssSession].Some(move s)
+}
+
 fn start_auto_with_probes(
     try_pw: bool,
     try_alsa: bool,
+    try_oss: bool,
     stream_name: Str,
     move engine: mix_mod.MixerEngine,
 ) -> AudioOutput needs Alloc, Threads {
@@ -156,12 +167,24 @@ fn start_auto_with_probes(
             }
         }
     }
+    if try_oss {
+        let paths = oss_mod.OssOutput.probe_device_paths()
+        for i in 0usize..Vec.len(in paths) {
+            match try_open_oss(String.as_str(paths[i]), spec) {
+                .Some(sess) => {
+                    let oss_out = oss_mod.OssSession.attach(move sess, move engine)
+                    return AudioOutput.{ kind: BackendKind.Oss, inner: ActiveBackend.Oss(move oss_out) }
+                }
+                .None => {},
+            }
+        }
+    }
     let null_out = NullOutput.start(move engine, fmt.AudioSpec.block_duration_ns(in spec))
     AudioOutput.{ kind: BackendKind.Null, inner: ActiveBackend.Null(move null_out) }
 }
 
 impl AudioOutput {
-    // Starts audio output with the requested backend. Auto probes PipeWire -> ALSA -> Null cleanly.
+    // Starts audio output with the requested backend. Auto probes PipeWire -> ALSA -> OSS -> Null cleanly.
     pub fn start(
         kind: BackendKind,
         stream_name: Str,
@@ -193,7 +216,23 @@ impl AudioOutput {
                 }
                 fail aerr.AudioError.DeviceOpenFailed(String.from_str("failed to open any probed ALSA playback device"))
             }
-            .Auto => start_auto_with_probes(true, true, stream_name, move engine),
+            .Oss => {
+                let paths = oss_mod.OssOutput.probe_device_paths()
+                if Vec.len(in paths) == 0usize {
+                    fail aerr.AudioError.DeviceOpenFailed(String.from_str("no FreeBSD OSS playback device found in /dev/dsp*"))
+                }
+                for i in 0usize..Vec.len(in paths) {
+                    match try_open_oss(String.as_str(paths[i]), spec) {
+                        .Some(sess) => {
+                            let oss_out = oss_mod.OssSession.attach(move sess, move engine)
+                            return AudioOutput.{ kind: BackendKind.Oss, inner: ActiveBackend.Oss(move oss_out) }
+                        }
+                        .None => {},
+                    }
+                }
+                fail aerr.AudioError.DeviceOpenFailed(String.from_str("failed to open any probed OSS playback device"))
+            }
+            .Auto => start_auto_with_probes(true, true, true, stream_name, move engine),
         }
     }
 
@@ -208,9 +247,21 @@ impl AudioOutput {
         match move inner {
             .PipeWire(pw) => pw_mod.PipeWireOutput.stop(move pw),
             .Alsa(a) => alsa_mod.AlsaOutput.stop(move a),
+            .Oss(o) => oss_mod.OssOutput.stop(move o),
             .Null(n) => NullOutput.stop(move n),
         }
     }
+}
+
+fn expect_oss_start_fails(move engine: mix_mod.MixerEngine) -> bool needs Alloc, Threads {
+    let out = AudioOutput.start(BackendKind.Oss, "stria-audio-oss-only", move engine) catch |e| {
+        return match e {
+            .DeviceOpenFailed(_) => true,
+            _ => false,
+        }
+    }
+    let _ = AudioOutput.stop(move out)
+    false
 }
 
 test "null audio output drives mixer on dedicated thread and shuts down cleanly" {
@@ -266,11 +317,25 @@ test "null audio output drives mixer on dedicated thread and shuts down cleanly"
     assert(mix_mod.MixerEngine.spec(in recovered).sample_rate == 48000u32)
 
     // Verify Auto fallback chain cleanly falls back to Null when hardware backends are unavailable.
-    let auto_out = start_auto_with_probes(false, false, "stria-audio-auto-fallback", move recovered)
+    let auto_out = start_auto_with_probes(false, false, false, "stria-audio-auto-fallback", move recovered)
     match AudioOutput.backend_kind(in auto_out) {
         .Null => {},
         _ => assert(false),
     }
     let recovered2 = AudioOutput.stop(move auto_out)
     assert(mix_mod.MixerEngine.spec(in recovered2).sample_rate == 48000u32)
+
+    // Verify Auto with OSS probe enabled falls back cleanly to Null on non-FreeBSD hosts.
+    match target.os {
+        .FreeBSD => {}
+        _ => {
+            let auto_oss = start_auto_with_probes(false, false, true, "stria-audio-auto-oss", move recovered2)
+            match AudioOutput.backend_kind(in auto_oss) {
+                .Null => {},
+                _ => assert(false),
+            }
+            let recovered3 = AudioOutput.stop(move auto_oss)
+            assert(expect_oss_start_fails(move recovered3))
+        }
+    }
 }

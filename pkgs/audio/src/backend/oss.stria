@@ -1,0 +1,1030 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria zero-libc FreeBSD OSSv4 /dev/dsp ioctl playback backend.
+// Verified against FreeBSD 14/15 <sys/soundcard.h> and <sys/ioccom.h> ABI constants and structs.
+
+module backend/oss
+
+import core/error as aerr
+import core/format as fmt
+import mixer/engine as mix_mod
+import std/core as core
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+import std/sync/thread as thread
+
+// FreeBSD <sys/ioccom.h> ioctl direction flags and masks.
+pub const IOC_VOID: u64 = 0x2000_0000u64
+pub const IOC_OUT: u64 = 0x4000_0000u64
+pub const IOC_IN: u64 = 0x8000_0000u64
+pub const IOC_INOUT: u64 = 0xC000_0000u64
+pub const IOC_PARM_MASK: u64 = 0x1FFFu64
+
+pub const OSS_IOC_GROUP_DSP: u8 = 0x50u8
+pub const OSS_IOC_GROUP_MIXER: u8 = 0x4Du8
+
+// Verified FreeBSD 14/15 <sys/soundcard.h> OSSv4 ioctl request codes.
+pub const SNDCTL_DSP_HALT: u64 = 0x2000_5000u64
+pub const SNDCTL_DSP_RESET: u64 = SNDCTL_DSP_HALT
+pub const SNDCTL_DSP_SYNC: u64 = 0x2000_5001u64
+pub const SNDCTL_DSP_SPEED: u64 = 0xC004_5002u64
+pub const SNDCTL_DSP_GETBLKSIZE: u64 = 0x4004_5004u64
+pub const SNDCTL_DSP_SETFMT: u64 = 0xC004_5005u64
+pub const SNDCTL_DSP_CHANNELS: u64 = 0xC004_5006u64
+pub const SNDCTL_DSP_POST: u64 = 0x2000_5008u64
+pub const SNDCTL_DSP_SETFRAGMENT: u64 = 0xC004_500Au64
+pub const SNDCTL_DSP_GETFMTS: u64 = 0x4004_500Bu64
+pub const SNDCTL_DSP_GETOSPACE: u64 = 0x4010_500Cu64
+pub const SNDCTL_DSP_GETCAPS: u64 = 0x4004_500Fu64
+pub const SNDCTL_DSP_GETOPTR: u64 = 0x400C_5012u64
+pub const SNDCTL_DSP_GETODELAY: u64 = 0x4004_5017u64
+pub const SNDCTL_DSP_GETERROR: u64 = 0x4070_5019u64
+pub const SNDCTL_DSP_COOKEDMODE: u64 = 0x8004_501Eu64
+pub const SNDCTL_DSP_HALT_OUTPUT: u64 = 0x2000_5022u64
+pub const SNDCTL_DSP_POLICY: u64 = 0x8004_502Du64
+pub const OSS_GETVERSION: u64 = 0x4004_4D76u64
+
+// Verified FreeBSD <sys/soundcard.h> OSSv4 sample format masks (little-endian).
+pub const AFMT_QUERY: u32 = 0x0000_0000u32
+pub const AFMT_S16_LE: u32 = 0x0000_0010u32
+pub const AFMT_S32_LE: u32 = 0x0000_1000u32
+pub const AFMT_S24_LE: u32 = 0x0001_0000u32
+pub const AFMT_F32_LE: u32 = 0x1000_0000u32
+
+// Default fragment buffering parameters (~21 ms total at 48 kHz / 256 frames).
+pub const DEFAULT_NUM_FRAGMENTS: u32 = 4u32
+pub const MIN_NUM_FRAGMENTS: u32 = 2u32
+pub const MAX_NUM_FRAGMENTS: u32 = 0x7FFFu32
+pub const MIN_FRAG_SHIFT: u32 = 6u32
+pub const MAX_FRAG_SHIFT: u32 = 16u32
+pub const LOW_LATENCY_POLICY: i32 = 2
+
+// POSIX character device file type mask (st_mode & S_IFMT).
+const S_IFCHR: u32 = 0x2000u32
+
+// ---- Verified FreeBSD <sys/soundcard.h> C-ABI structs ----
+
+@flat @repr(C) @align(4)
+pub struct AudioBufInfo {
+    fragments: i32,
+    fragstotal: i32,
+    fragsize: i32,
+    bytes: i32,
+}
+
+static_assert(size_of.[AudioBufInfo]() == 16usize)
+static_assert(offset_of.[AudioBufInfo, fragments]() == 0usize)
+static_assert(offset_of.[AudioBufInfo, fragstotal]() == 4usize)
+static_assert(offset_of.[AudioBufInfo, fragsize]() == 8usize)
+static_assert(offset_of.[AudioBufInfo, bytes]() == 12usize)
+
+@flat @repr(C) @align(4)
+pub struct CountInfo {
+    bytes: i32,
+    blocks: i32,
+    ptr: i32,
+}
+
+static_assert(size_of.[CountInfo]() == 12usize)
+static_assert(offset_of.[CountInfo, bytes]() == 0usize)
+static_assert(offset_of.[CountInfo, blocks]() == 4usize)
+static_assert(offset_of.[CountInfo, ptr]() == 8usize)
+
+@flat @repr(C) @align(8)
+pub struct AudioErrInfo {
+    play_underruns: i32,
+    rec_overruns: i32,
+    play_ptradjust: u32,
+    rec_ptradjust: u32,
+    play_errorcount: i32,
+    rec_errorcount: i32,
+    play_lasterror: i32,
+    rec_lasterror: i32,
+    play_errorparm: i64,
+    rec_errorparm: i64,
+    filler: [i32; 16],
+}
+
+static_assert(size_of.[AudioErrInfo]() == 112usize)
+static_assert(offset_of.[AudioErrInfo, play_underruns]() == 0usize)
+static_assert(offset_of.[AudioErrInfo, rec_overruns]() == 4usize)
+static_assert(offset_of.[AudioErrInfo, play_ptradjust]() == 8usize)
+static_assert(offset_of.[AudioErrInfo, rec_ptradjust]() == 12usize)
+static_assert(offset_of.[AudioErrInfo, play_errorcount]() == 16usize)
+static_assert(offset_of.[AudioErrInfo, rec_errorcount]() == 20usize)
+static_assert(offset_of.[AudioErrInfo, play_lasterror]() == 24usize)
+static_assert(offset_of.[AudioErrInfo, rec_lasterror]() == 28usize)
+static_assert(offset_of.[AudioErrInfo, play_errorparm]() == 32usize)
+static_assert(offset_of.[AudioErrInfo, rec_errorparm]() == 40usize)
+static_assert(offset_of.[AudioErrInfo, filler]() == 48usize)
+
+@flat @align(4)
+struct I32Buf {
+    bytes: [u8; 4],
+}
+
+@flat @align(4)
+struct AudioBufInfoBuf {
+    bytes: [u8; 16],
+}
+
+@flat @align(4)
+struct CountInfoBuf {
+    bytes: [u8; 12],
+}
+
+@flat @align(8)
+struct AudioErrInfoBuf {
+    bytes: [u8; 112],
+}
+
+// Encodes a FreeBSD _IOC(dir, group, num, size) request number.
+pub fn ioc_encode(dir: u64, group: u8, num: u8, size: usize) -> u64 {
+    dir | ((u64.from(size) & IOC_PARM_MASK) << 16u64) | (u64.from(group) << 8u64) | u64.from(num)
+}
+
+// Encodes a FreeBSD _IO(group, num) request number.
+pub fn ioc_io(group: u8, num: u8) -> u64 {
+    ioc_encode(IOC_VOID, group, num, 0usize)
+}
+
+// Encodes a FreeBSD _IOR(group, num, size) request number.
+pub fn ioc_ior(group: u8, num: u8, size: usize) -> u64 {
+    ioc_encode(IOC_OUT, group, num, size)
+}
+
+// Encodes a FreeBSD _IOW(group, num, size) request number.
+pub fn ioc_iow(group: u8, num: u8, size: usize) -> u64 {
+    ioc_encode(IOC_IN, group, num, size)
+}
+
+// Encodes a FreeBSD _IOWR(group, num, size) request number.
+pub fn ioc_iowr(group: u8, num: u8, size: usize) -> u64 {
+    ioc_encode(IOC_INOUT, group, num, size)
+}
+
+// Returns the FreeBSD OSSv4 AFMT_* bitmask corresponding to sample_fmt.
+pub fn afmt_for_pcm_format(sample_fmt: fmt.PcmFormat) -> u32 {
+    match sample_fmt {
+        .F32 => AFMT_F32_LE,
+        .S32Le => AFMT_S32_LE,
+        .S24Le => AFMT_S24_LE,
+        .S16Le => AFMT_S16_LE,
+    }
+}
+
+// Maps an OSSv4 AFMT_* single-format bitmask back to PcmFormat, if supported.
+pub fn pcm_format_for_afmt(mask: u32) -> Option[fmt.PcmFormat] {
+    if mask == AFMT_F32_LE {
+        return Option.[fmt.PcmFormat].Some(fmt.PcmFormat.F32)
+    }
+    if mask == AFMT_S32_LE {
+        return Option.[fmt.PcmFormat].Some(fmt.PcmFormat.S32Le)
+    }
+    if mask == AFMT_S24_LE {
+        return Option.[fmt.PcmFormat].Some(fmt.PcmFormat.S24Le)
+    }
+    if mask == AFMT_S16_LE {
+        return Option.[fmt.PcmFormat].Some(fmt.PcmFormat.S16Le)
+    }
+    Option.[fmt.PcmFormat].None
+}
+
+// Computes the SNDCTL_DSP_SETFRAGMENT argument (num_frags << 16) | shift for spec and sample_fmt.
+// Rounds target fragment bytes up to the next power of 2 in [64, 65536] (shift in 6..=16).
+pub fn compute_fragment_arg(spec: fmt.AudioSpec, sample_fmt: fmt.PcmFormat, num_frags: u32) -> i32 {
+    let frame_bytes = u64.from(fmt.AudioSpec.frame_bytes(in spec, sample_fmt))
+    let target_bytes = u64.from(spec.buffer_frames) * frame_bytes
+    var shift = MIN_FRAG_SHIFT
+    loop {
+        if shift >= MAX_FRAG_SHIFT {
+            break
+        }
+        if (1u64 << u64.from(shift)) >= target_bytes {
+            break
+        }
+        shift = shift + 1u32
+    }
+    let clamped_frags = if num_frags < MIN_NUM_FRAGMENTS {
+        MIN_NUM_FRAGMENTS
+    } else if num_frags > MAX_NUM_FRAGMENTS {
+        MAX_NUM_FRAGMENTS
+    } else {
+        num_frags
+    }
+    bitcast.[i32]((clamped_frags << 16u32) | shift)
+}
+
+// Returns true when actual sample rate is positive and within +/- 2% of requested.
+pub fn is_rate_acceptable(requested: u32, actual: i32) -> bool {
+    if (requested == 0u32) or (actual <= 0) {
+        return false
+    }
+    let req_u = u64.from(requested)
+    let act_u = u64.from(u32.trunc(actual))
+    let diff = if act_u >= req_u { act_u - req_u } else { req_u - act_u }
+    (diff * 50u64) <= req_u
+}
+
+fn write_le_u32(inout b: view mut [u8], off: usize, v: u32) {
+    b[off] = u8.trunc(v & 0xFFu32)
+    b[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    b[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    b[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn write_le_i32(inout b: view mut [u8], off: usize, v: i32) {
+    write_le_u32(inout b, off, bitcast.[u32](v))
+}
+
+fn read_le_u32(b: view [u8], off: usize) -> u32 {
+    u32.from(b[off]) |
+    (u32.from(b[off + 1usize]) << 8u32) |
+    (u32.from(b[off + 2usize]) << 16u32) |
+    (u32.from(b[off + 3usize]) << 24u32)
+}
+
+fn read_le_i32(b: view [u8], off: usize) -> i32 {
+    bitcast.[i32](read_le_u32(b, off))
+}
+
+fn read_le_i64(b: view [u8], off: usize) -> i64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(b[off + i]) << u64.from(i * 8usize))
+    }
+    bitcast.[i64](acc)
+}
+
+// Decodes a 16-byte little-endian OSS audio_buf_info struct from buf.
+pub fn decode_audio_buf_info(buf: view [u8]) -> AudioBufInfo {
+    if Slice.len(buf) < 16usize {
+        return AudioBufInfo.{ ..zeroed }
+    }
+    AudioBufInfo.{
+        fragments: read_le_i32(buf, 0usize),
+        fragstotal: read_le_i32(buf, 4usize),
+        fragsize: read_le_i32(buf, 8usize),
+        bytes: read_le_i32(buf, 12usize),
+    }
+}
+
+// Decodes a 12-byte little-endian OSS count_info struct from buf.
+pub fn decode_count_info(buf: view [u8]) -> CountInfo {
+    if Slice.len(buf) < 12usize {
+        return CountInfo.{ ..zeroed }
+    }
+    CountInfo.{
+        bytes: read_le_i32(buf, 0usize),
+        blocks: read_le_i32(buf, 4usize),
+        ptr: read_le_i32(buf, 8usize),
+    }
+}
+
+// Decodes a 112-byte little-endian OSS audio_errinfo struct from buf.
+pub fn decode_audio_err_info(buf: view [u8]) -> AudioErrInfo {
+    if Slice.len(buf) < 112usize {
+        return AudioErrInfo.{ ..zeroed }
+    }
+    var out = AudioErrInfo.{ ..zeroed }
+    out.play_underruns = read_le_i32(buf, 0usize)
+    out.rec_overruns = read_le_i32(buf, 4usize)
+    out.play_ptradjust = read_le_u32(buf, 8usize)
+    out.rec_ptradjust = read_le_u32(buf, 12usize)
+    out.play_errorcount = read_le_i32(buf, 16usize)
+    out.rec_errorcount = read_le_i32(buf, 20usize)
+    out.play_lasterror = read_le_i32(buf, 24usize)
+    out.rec_lasterror = read_le_i32(buf, 28usize)
+    out.play_errorparm = read_le_i64(buf, 32usize)
+    out.rec_errorparm = read_le_i64(buf, 40usize)
+    for i in 0usize..16usize {
+        out.filler[i] = read_le_i32(buf, 48usize + (i * 4usize))
+    }
+    out
+}
+
+fn push_unique_path(inout paths: Vec[String], candidate: Str) needs Alloc {
+    if candidate == "" {
+        return
+    }
+    for i in 0usize..Vec.len(in paths) {
+        if String.as_str(paths[i]) == candidate {
+            return
+        }
+    }
+    Vec.push(inout paths, String.from_str(candidate))
+}
+
+// Builds the ordered deduplicated FreeBSD OSS device probe list from env overrides and /dev/dsp*.
+pub fn build_probe_candidates(oss_audiodev: Str, audiodev: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].with_capacity(11usize)
+    push_unique_path(inout out, oss_audiodev)
+    push_unique_path(inout out, audiodev)
+    push_unique_path(inout out, "/dev/dsp")
+    for unit in 0..8 {
+        let p = String.fmt("/dev/dsp{}", unit)
+        push_unique_path(inout out, String.as_str(p))
+    }
+    move out
+}
+
+@target(os = .FreeBSD)
+fn ioctl_i32(fd: i32, req: u64, val: i32) -> (i64, i32) {
+    var b = I32Buf.{ ..zeroed }
+    var bm = Slice.as_mut(inout b.bytes)
+    write_le_i32(inout bm, 0usize, val)
+    let rc = freebsd.ioctl_buf(fd, req, inout bm)
+    let out = read_le_i32(Slice.as_view(b.bytes), 0usize)
+    (rc, out)
+}
+
+// Queries queued output bytes in the kernel DSP buffer via SNDCTL_DSP_GETODELAY.
+pub fn query_output_delay_bytes(fd: i32) -> Option[u32] {
+    match target.os {
+        .FreeBSD => {
+            if fd < 0 {
+                return Option.[u32].None
+            }
+            let (rc, delay) = ioctl_i32(fd, SNDCTL_DSP_GETODELAY, 0)
+            if (rc < 0i64) or (delay < 0) {
+                return Option.[u32].None
+            }
+            Option.[u32].Some(u32.trunc(delay))
+        }
+        _ => Option.[u32].None,
+    }
+}
+
+// Configures an open FreeBSD OSS playback fd for spec.
+// Negotiates format (F32_LE -> S32_LE -> S24_LE -> S16_LE), channels, rate, and low-latency fragments.
+@target(os = .FreeBSD)
+fn configure_oss_fd(fd: i32, spec: fmt.AudioSpec) -> (fmt.PcmFormat, u32, u32, u32) needs Alloc fails aerr.AudioError {
+    // Enable cooked mode best-effort so FreeBSD's kernel vchan mixer shares the device across apps.
+    let _ = ioctl_i32(fd, SNDCTL_DSP_COOKEDMODE, 1)
+
+    var chosen_fmt = fmt.PcmFormat.F32
+    var fmt_ok = false
+    for attempt in 0..4 {
+        let req_fmt = if attempt == 0 {
+            fmt.PcmFormat.F32
+        } else if attempt == 1 {
+            fmt.PcmFormat.S32Le
+        } else if attempt == 2 {
+            fmt.PcmFormat.S24Le
+        } else {
+            fmt.PcmFormat.S16Le
+        }
+        let req_mask = afmt_for_pcm_format(req_fmt)
+        let (rc, actual) = ioctl_i32(fd, SNDCTL_DSP_SETFMT, bitcast.[i32](req_mask))
+        if (rc >= 0i64) and (bitcast.[u32](actual) == req_mask) {
+            chosen_fmt = req_fmt
+            fmt_ok = true
+            break
+        }
+    }
+    if !fmt_ok {
+        fail aerr.AudioError.DeviceConfigFailed(
+            String.from_str("SNDCTL_DSP_SETFMT failed for F32_LE, S32_LE, S24_LE, and S16_LE"),
+        )
+    }
+
+    let req_ch = i32.from(spec.channels)
+    let (ch_rc, actual_ch) = ioctl_i32(fd, SNDCTL_DSP_CHANNELS, req_ch)
+    if (ch_rc < 0i64) or (actual_ch != req_ch) {
+        fail aerr.AudioError.DeviceConfigFailed(
+            String.fmt("SNDCTL_DSP_CHANNELS({}) failed (rc={}, actual={})", req_ch, ch_rc, actual_ch),
+        )
+    }
+
+    let req_rate = i32.trunc(spec.sample_rate)
+    let (rate_rc, actual_rate) = ioctl_i32(fd, SNDCTL_DSP_SPEED, req_rate)
+    if (rate_rc < 0i64) or (!is_rate_acceptable(spec.sample_rate, actual_rate)) {
+        fail aerr.AudioError.DeviceConfigFailed(
+            String.fmt("SNDCTL_DSP_SPEED({}) failed (rc={}, actual={})", spec.sample_rate, rate_rc, actual_rate),
+        )
+    }
+
+    // Configure low-latency fragments before first write or GETOSPACE.
+    let frag_arg = compute_fragment_arg(spec, chosen_fmt, DEFAULT_NUM_FRAGMENTS)
+    let (frag_rc, _) = ioctl_i32(fd, SNDCTL_DSP_SETFRAGMENT, frag_arg)
+    if frag_rc < 0i64 {
+        let _ = ioctl_i32(fd, SNDCTL_DSP_POLICY, LOW_LATENCY_POLICY)
+    }
+
+    let default_frag_bytes = u32.trunc(usize.from(spec.buffer_frames) * fmt.AudioSpec.frame_bytes(in spec, chosen_fmt))
+    var frag_bytes = default_frag_bytes
+    var frag_count = DEFAULT_NUM_FRAGMENTS
+    var ospace = AudioBufInfoBuf.{ ..zeroed }
+    var osm = Slice.as_mut(inout ospace.bytes)
+    let osp_rc = freebsd.ioctl_buf(fd, SNDCTL_DSP_GETOSPACE, inout osm)
+    if osp_rc >= 0i64 {
+        let info = decode_audio_buf_info(Slice.as_view(ospace.bytes))
+        if info.fragsize > 0 {
+            frag_bytes = u32.trunc(info.fragsize)
+        }
+        if info.fragstotal > 0 {
+            frag_count = u32.trunc(info.fragstotal)
+        }
+    }
+
+    (chosen_fmt, u32.trunc(actual_rate), frag_bytes, frag_count)
+}
+
+// Opened and configured FreeBSD OSSv4 device session ready to attach a MixerEngine.
+pub struct OssSession {
+    fd: i32,
+    wake_rfd: i32,
+    wake_wfd: i32,
+    spec: fmt.AudioSpec,
+    sample_format: fmt.PcmFormat,
+    negotiated_rate: u32,
+    frag_bytes: u32,
+    frag_count: u32,
+}
+
+impl OssSession {
+    // Opens and configures device_path for spec before taking ownership of MixerEngine.
+    pub fn open(device_path: Str, spec: fmt.AudioSpec) -> OssSession needs Alloc fails aerr.AudioError {
+        match target.os {
+            .FreeBSD => {
+                // Open write-only and non-blocking so playback-only outputs never allocate capture vchans
+                // and a FIFO path fails immediately with -ENXIO instead of blocking.
+                let fd = freebsd.openat(
+                    freebsd.AT_FDCWD,
+                    device_path,
+                    freebsd.O_WRONLY | freebsd.O_NONBLOCK | freebsd.O_CLOEXEC,
+                    0u32,
+                )
+                if fd < 0 {
+                    fail aerr.AudioError.DeviceOpenFailed(String.fmt("open({}) failed ({})", device_path, fd))
+                }
+                let (sample_fmt, actual_rate, frag_bytes, frag_count) = configure_oss_fd(fd, spec) catch |e| {
+                    let _ = freebsd.close(fd)
+                    fail e
+                }
+                let nb_rc = freebsd.set_nonblocking(fd, true)
+                if nb_rc < 0 {
+                    let _ = freebsd.close(fd)
+                    fail aerr.AudioError.DeviceConfigFailed(String.fmt("set_nonblocking({}) failed ({})", device_path, nb_rc))
+                }
+                let (pipe_rc, wake_rfd, wake_wfd) = freebsd.pipe2(freebsd.O_NONBLOCK | freebsd.O_CLOEXEC)
+                if pipe_rc < 0 {
+                    let _ = freebsd.close(fd)
+                    fail aerr.AudioError.DeviceOpenFailed(String.fmt("pipe2 failed ({})", pipe_rc))
+                }
+                OssSession.{
+                    fd: fd,
+                    wake_rfd: wake_rfd,
+                    wake_wfd: wake_wfd,
+                    spec: spec,
+                    sample_format: sample_fmt,
+                    negotiated_rate: actual_rate,
+                    frag_bytes: frag_bytes,
+                    frag_count: frag_count,
+                }
+            }
+            _ => fail aerr.AudioError.DeviceOpenFailed(String.from_str("OSS backend is only supported on FreeBSD")),
+        }
+    }
+
+    // Closes an unattached OssSession and releases its file descriptors.
+    pub fn close(move session: OssSession) {
+        let OssSession { fd, wake_rfd, wake_wfd, .. } = move session
+        match target.os {
+            .FreeBSD => {
+                if fd >= 0 {
+                    let _ = freebsd.close(fd)
+                }
+                if wake_rfd >= 0 {
+                    let _ = freebsd.close(wake_rfd)
+                }
+                if wake_wfd >= 0 {
+                    let _ = freebsd.close(wake_wfd)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Returns the negotiated PCM sample format of this OSS session.
+    pub fn sample_format(in session: OssSession) -> fmt.PcmFormat {
+        session.sample_format
+    }
+
+    // Returns the negotiated hardware or vchan sample rate in Hz.
+    pub fn negotiated_rate(in session: OssSession) -> u32 {
+        session.negotiated_rate
+    }
+
+    // Returns the negotiated kernel fragment size in bytes.
+    pub fn frag_bytes(in session: OssSession) -> u32 {
+        session.frag_bytes
+    }
+
+    // Returns the negotiated kernel fragment count.
+    pub fn frag_count(in session: OssSession) -> u32 {
+        session.frag_count
+    }
+
+    // Attaches engine to a configured OSS session and starts the real-time playback thread.
+    pub fn attach(
+        move session: OssSession,
+        move engine: mix_mod.MixerEngine,
+    ) -> OssOutput needs Alloc, Threads {
+        let OssSession {
+            fd,
+            wake_rfd,
+            wake_wfd,
+            spec,
+            sample_format,
+            negotiated_rate,
+            frag_bytes,
+            frag_count,
+        } = move session
+        let stop_flag = ArcBox.[Atomic[bool]].new(Atomic.[bool].new(false))
+        let stop_rt = ArcBox.clone(in stop_flag)
+        let block_frames = usize.from(spec.buffer_frames)
+        let block_samples = block_frames * usize.from(spec.channels)
+        let frame_bytes = fmt.AudioSpec.frame_bytes(in spec, sample_format)
+        let out_bytes_len = block_frames * frame_bytes
+        var eng_slot = Option.[mix_mod.MixerEngine].Some(move engine)
+
+        let worker = Thread.spawn(own || -> Option[mix_mod.MixerEngine] needs Alloc {
+            thread.set_current_name("stria-oss-rt")
+            let taken = core.replace(inout eng_slot, Option.[mix_mod.MixerEngine].None)
+            match move taken {
+                .Some(e) => {
+                    var eng = move e
+                    match target.os {
+                        .FreeBSD => {
+                            // Pre-allocate render and PCM conversion buffers once: zero allocations in RT loop.
+                            var f32_buf = Vec.[f32].new()
+                            Vec.resize(inout f32_buf, block_samples, 0.0f32)
+                            var byte_buf = Vec.[u8].new()
+                            Vec.resize(inout byte_buf, out_bytes_len, 0u8)
+                            var err_buf = AudioErrInfoBuf.{ ..zeroed }
+
+                            var fatal_err = false
+                            var geterror_supported = true
+                            var block_counter: u64 = 0u64
+
+                            loop {
+                                if fatal_err {
+                                    break
+                                }
+                                let stopping = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                                if stopping {
+                                    break
+                                }
+
+                                var fm = Vec.as_mut_slice(inout f32_buf)
+                                mix_mod.MixerEngine.render_block(inout eng, inout fm)
+
+                                var bm = Vec.as_mut_slice(inout byte_buf)
+                                let encoded_bytes = match sample_format {
+                                    .F32 => fmt.f32_to_f32_le(Vec.as_slice(f32_buf), inout bm),
+                                    .S32Le => fmt.f32_to_s32_le(Vec.as_slice(f32_buf), inout bm),
+                                    .S24Le => fmt.f32_to_s24_le(Vec.as_slice(f32_buf), inout bm),
+                                    .S16Le => fmt.f32_to_s16_le(Vec.as_slice(f32_buf), inout bm),
+                                }
+
+                                let full_view = Vec.as_slice(byte_buf)
+                                var byte_off: usize = 0usize
+                                loop {
+                                    if byte_off >= encoded_bytes {
+                                        break
+                                    }
+                                    let stop_now = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                                    if stop_now {
+                                        break
+                                    }
+                                    let rem = Slice.sub(full_view, byte_off, encoded_bytes)
+                                    let wrc = freebsd.write(fd, rem)
+                                    if wrc > 0i64 {
+                                        let w_u = usize.trunc(wrc)
+                                        let avail = encoded_bytes - byte_off
+                                        if w_u >= avail {
+                                            byte_off = encoded_bytes
+                                        } else {
+                                            byte_off = byte_off + w_u
+                                        }
+                                    } else if wrc == -i64.from(freebsd.EINTR) {
+                                        // Retry immediately on signal interruption.
+                                    } else if (wrc == 0i64) or (wrc == -i64.from(freebsd.EAGAIN)) or (wrc == -i64.from(freebsd.EWOULDBLOCK)) {
+                                        // Sleep on kernel audio interrupt or stop wakeup pipe without spinning.
+                                        let (prc, rev0, rev1) = freebsd.poll2(
+                                            fd,
+                                            freebsd.POLLOUT,
+                                            wake_rfd,
+                                            freebsd.POLLIN,
+                                            50,
+                                        )
+                                        if prc < 0 {
+                                            if prc != -freebsd.EINTR {
+                                                fatal_err = true
+                                                break
+                                            }
+                                        } else {
+                                            if (rev1 & freebsd.POLLIN) != 0 {
+                                                break
+                                            }
+                                            if (rev1 & (freebsd.POLLHUP | freebsd.POLLERR | freebsd.POLLNVAL)) != 0 {
+                                                fatal_err = true
+                                                break
+                                            }
+                                            if (rev0 & (freebsd.POLLERR | freebsd.POLLHUP | freebsd.POLLNVAL)) != 0 {
+                                                fatal_err = true
+                                                break
+                                            }
+                                        }
+                                    } else {
+                                        // Fatal device error (-ENODEV, -EIO, -EBADF, -ENXIO, etc.): exit cleanly.
+                                        fatal_err = true
+                                        break
+                                    }
+                                }
+
+                                // Periodically poll OSS underrun counters without adding per-block syscall overhead.
+                                block_counter = block_counter +% 1u64
+                                if (!fatal_err) and geterror_supported and ((block_counter & 63u64) == 0u64) {
+                                    let stop_chk = ArcBox.with_ref(in stop_rt, |in a| Atomic.load(a, .acquire))
+                                    if !stop_chk {
+                                        var em = Slice.as_mut(inout err_buf.bytes)
+                                        let erc = freebsd.ioctl_buf(fd, SNDCTL_DSP_GETERROR, inout em)
+                                        if erc >= 0i64 {
+                                            let einfo = decode_audio_err_info(Slice.as_view(err_buf.bytes))
+                                            if einfo.play_underruns > 0 {
+                                                let capped = if einfo.play_underruns > 64 {
+                                                    64
+                                                } else {
+                                                    einfo.play_underruns
+                                                }
+                                                for _ in 0..capped {
+                                                    mix_mod.MixerEngine.record_underrun(in eng)
+                                                }
+                                            }
+                                        } else if (erc == -i64.from(freebsd.ENOTTY)) or
+                                            (erc == -i64.from(freebsd.EINVAL)) or
+                                            (erc == -i64.from(freebsd.ENOTSUP)) {
+                                            geterror_supported = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    Option.[mix_mod.MixerEngine].Some(move eng)
+                }
+                .None => Option.[mix_mod.MixerEngine].None,
+            }
+        })
+
+        OssOutput.{
+            fd: fd,
+            wake_rfd: wake_rfd,
+            wake_wfd: wake_wfd,
+            stop_flag: move stop_flag,
+            worker: move worker,
+            sample_format: sample_format,
+            negotiated_rate: negotiated_rate,
+            frag_bytes: frag_bytes,
+            frag_count: frag_count,
+        }
+    }
+}
+
+// Pure-Stria FreeBSD OSSv4 playback output driven by a dedicated thread and zero libc calls.
+pub struct OssOutput {
+    fd: i32,
+    wake_rfd: i32,
+    wake_wfd: i32,
+    stop_flag: ArcBox[Atomic[bool]],
+    worker: JoinHandle[Option[mix_mod.MixerEngine]],
+    sample_format: fmt.PcmFormat,
+    negotiated_rate: u32,
+    frag_bytes: u32,
+    frag_count: u32,
+}
+
+impl OssOutput {
+    // Probes FreeBSD OSS character device nodes (OSS_AUDIODEV, AUDIODEV, /dev/dsp, /dev/dsp0..7).
+    pub fn probe_device_paths() -> Vec[String] needs Alloc {
+        match target.os {
+            .FreeBSD => {
+                let env_oss = match freebsd.read_env("OSS_AUDIODEV") {
+                    .Some(v) => move v,
+                    .None => String.new(),
+                }
+                let env_audio = match freebsd.read_env("AUDIODEV") {
+                    .Some(v) => move v,
+                    .None => String.new(),
+                }
+                let candidates = build_probe_candidates(String.as_str(env_oss), String.as_str(env_audio))
+                var found = Vec.[String].new()
+                for i in 0usize..Vec.len(in candidates) {
+                    let p = String.as_str(candidates[i])
+                    // Require a character device node (follows symlinks and triggers devfs dsp_clone).
+                    let (st_rc, st_mode, _, _) = freebsd.stat_info(p, true)
+                    if (st_rc == 0) and ((st_mode & freebsd.S_IFMT) == S_IFCHR) {
+                        Vec.push(inout found, String.from_str(p))
+                    }
+                }
+                move found
+            }
+            _ => Vec.[String].new(),
+        }
+    }
+
+    // Opens the specified FreeBSD OSS playback device path (e.g. "/dev/dsp") and starts RT playback.
+    pub fn start_device(
+        device_path: Str,
+        move engine: mix_mod.MixerEngine,
+    ) -> OssOutput needs Alloc, Threads fails aerr.AudioError {
+        let spec = mix_mod.MixerEngine.spec(in engine)
+        let session = OssSession.open(device_path, spec)?
+        OssSession.attach(move session, move engine)
+    }
+
+    // Returns the negotiated PCM sample format of this OSS device.
+    pub fn sample_format(in out: OssOutput) -> fmt.PcmFormat {
+        out.sample_format
+    }
+
+    // Returns the negotiated sample rate of this OSS device in Hz.
+    pub fn negotiated_rate(in out: OssOutput) -> u32 {
+        out.negotiated_rate
+    }
+
+    // Returns the negotiated kernel fragment size in bytes.
+    pub fn frag_bytes(in out: OssOutput) -> u32 {
+        out.frag_bytes
+    }
+
+    // Returns the negotiated kernel fragment count.
+    pub fn frag_count(in out: OssOutput) -> u32 {
+        out.frag_count
+    }
+
+    // Queries queued kernel output delay bytes via SNDCTL_DSP_GETODELAY while the output is active.
+    pub fn output_delay_bytes(in out: OssOutput) -> Option[u32] {
+        query_output_delay_bytes(out.fd)
+    }
+
+    // Stops playback cleanly, wakes poll2 immediately, joins the worker before closing fds,
+    // halts residual kernel audio, and returns ownership of MixerEngine.
+    pub fn stop(move out: OssOutput) -> mix_mod.MixerEngine {
+        let OssOutput { fd, wake_rfd, wake_wfd, stop_flag, worker, .. } = move out
+        ArcBox.with_ref(in stop_flag, |in a| {
+            Atomic.store(a, true, .release)
+        })
+        match target.os {
+            .FreeBSD => {
+                if wake_wfd >= 0 {
+                    let wake_byte: [u8; 1] = [1u8]
+                    let _ = freebsd.write(wake_wfd, Slice.as_view(wake_byte))
+                }
+            }
+            _ => {}
+        }
+        let eng_opt = JoinHandle.join(move worker)
+        match target.os {
+            .FreeBSD => {
+                if fd >= 0 {
+                    let _ = freebsd.ioctl_raw(fd, SNDCTL_DSP_HALT_OUTPUT, 0i64)
+                    let _ = freebsd.close(fd)
+                }
+                if wake_rfd >= 0 {
+                    let _ = freebsd.close(wake_rfd)
+                }
+                if wake_wfd >= 0 {
+                    let _ = freebsd.close(wake_wfd)
+                }
+            }
+            _ => {}
+        }
+        match move eng_opt {
+            .Some(eng) => move eng,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+}
+
+test "oss freebsd ioctl constants afmt masks and struct layouts match soundcard.h" {
+    assert(SNDCTL_DSP_HALT == 0x2000_5000u64)
+    assert(SNDCTL_DSP_RESET == SNDCTL_DSP_HALT)
+    assert(SNDCTL_DSP_SYNC == 0x2000_5001u64)
+    assert(SNDCTL_DSP_SPEED == 0xC004_5002u64)
+    assert(SNDCTL_DSP_GETBLKSIZE == 0x4004_5004u64)
+    assert(SNDCTL_DSP_SETFMT == 0xC004_5005u64)
+    assert(SNDCTL_DSP_CHANNELS == 0xC004_5006u64)
+    assert(SNDCTL_DSP_POST == 0x2000_5008u64)
+    assert(SNDCTL_DSP_SETFRAGMENT == 0xC004_500Au64)
+    assert(SNDCTL_DSP_GETFMTS == 0x4004_500Bu64)
+    assert(SNDCTL_DSP_GETOSPACE == 0x4010_500Cu64)
+    assert(SNDCTL_DSP_GETCAPS == 0x4004_500Fu64)
+    assert(SNDCTL_DSP_GETOPTR == 0x400C_5012u64)
+    assert(SNDCTL_DSP_GETODELAY == 0x4004_5017u64)
+    assert(SNDCTL_DSP_GETERROR == 0x4070_5019u64)
+    assert(SNDCTL_DSP_COOKEDMODE == 0x8004_501Eu64)
+    assert(SNDCTL_DSP_HALT_OUTPUT == 0x2000_5022u64)
+    assert(SNDCTL_DSP_POLICY == 0x8004_502Du64)
+    assert(OSS_GETVERSION == 0x4004_4D76u64)
+
+    // Cross-check every ioctl constant against the FreeBSD _IOC encoder.
+    assert(ioc_io(OSS_IOC_GROUP_DSP, 0u8) == SNDCTL_DSP_HALT)
+    assert(ioc_io(OSS_IOC_GROUP_DSP, 1u8) == SNDCTL_DSP_SYNC)
+    assert(ioc_iowr(OSS_IOC_GROUP_DSP, 2u8, 4usize) == SNDCTL_DSP_SPEED)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 4u8, 4usize) == SNDCTL_DSP_GETBLKSIZE)
+    assert(ioc_iowr(OSS_IOC_GROUP_DSP, 5u8, 4usize) == SNDCTL_DSP_SETFMT)
+    assert(ioc_iowr(OSS_IOC_GROUP_DSP, 6u8, 4usize) == SNDCTL_DSP_CHANNELS)
+    assert(ioc_io(OSS_IOC_GROUP_DSP, 8u8) == SNDCTL_DSP_POST)
+    assert(ioc_iowr(OSS_IOC_GROUP_DSP, 10u8, 4usize) == SNDCTL_DSP_SETFRAGMENT)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 11u8, 4usize) == SNDCTL_DSP_GETFMTS)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 12u8, size_of.[AudioBufInfo]()) == SNDCTL_DSP_GETOSPACE)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 15u8, 4usize) == SNDCTL_DSP_GETCAPS)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 18u8, size_of.[CountInfo]()) == SNDCTL_DSP_GETOPTR)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 23u8, 4usize) == SNDCTL_DSP_GETODELAY)
+    assert(ioc_ior(OSS_IOC_GROUP_DSP, 25u8, size_of.[AudioErrInfo]()) == SNDCTL_DSP_GETERROR)
+    assert(ioc_iow(OSS_IOC_GROUP_DSP, 30u8, 4usize) == SNDCTL_DSP_COOKEDMODE)
+    assert(ioc_io(OSS_IOC_GROUP_DSP, 34u8) == SNDCTL_DSP_HALT_OUTPUT)
+    assert(ioc_iow(OSS_IOC_GROUP_DSP, 45u8, 4usize) == SNDCTL_DSP_POLICY)
+    assert(ioc_ior(OSS_IOC_GROUP_MIXER, 118u8, 4usize) == OSS_GETVERSION)
+
+    // Verify AFMT_* masks and round-trip conversions.
+    assert(AFMT_QUERY == 0x0000_0000u32)
+    assert(AFMT_S16_LE == 0x0000_0010u32)
+    assert(AFMT_S32_LE == 0x0000_1000u32)
+    assert(AFMT_S24_LE == 0x0001_0000u32)
+    assert(AFMT_F32_LE == 0x1000_0000u32)
+    assert(afmt_for_pcm_format(fmt.PcmFormat.F32) == AFMT_F32_LE)
+    assert(afmt_for_pcm_format(fmt.PcmFormat.S32Le) == AFMT_S32_LE)
+    assert(afmt_for_pcm_format(fmt.PcmFormat.S24Le) == AFMT_S24_LE)
+    assert(afmt_for_pcm_format(fmt.PcmFormat.S16Le) == AFMT_S16_LE)
+    assert(match pcm_format_for_afmt(AFMT_F32_LE) { .Some(.F32) => true, _ => false })
+    assert(match pcm_format_for_afmt(AFMT_S32_LE) { .Some(.S32Le) => true, _ => false })
+    assert(match pcm_format_for_afmt(AFMT_S24_LE) { .Some(.S24Le) => true, _ => false })
+    assert(match pcm_format_for_afmt(AFMT_S16_LE) { .Some(.S16Le) => true, _ => false })
+    assert(match pcm_format_for_afmt(AFMT_QUERY) { .None => true, _ => false })
+}
+
+test "oss compute_fragment_arg covers frame sizes channels formats and num_frags clamping" {
+    // 48 kHz stereo 256 frames: F32 = 2048 B (2^11), S32 = 2048 B (2^11), S24 = 1536 B -> 2048 B (2^11), S16 = 1024 B (2^10).
+    let stereo_256 = fmt.AudioSpec.default_stereo()
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.F32, 4u32) == 0x0004_000B)
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.S32Le, 4u32) == 0x0004_000B)
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.S24Le, 4u32) == 0x0004_000B)
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.S16Le, 4u32) == 0x0004_000A)
+
+    // Tiny mono S16 (16 frames * 2 B = 32 B) clamps shift up to MIN_FRAG_SHIFT (6 = 64 B).
+    let tiny_mono = fmt.AudioSpec.new(48000u32, 1u16, 16u32) catch |_| {
+        assert(false)
+        fmt.AudioSpec.default_stereo()
+    }
+    assert(compute_fragment_arg(tiny_mono, fmt.PcmFormat.S16Le, 4u32) == 0x0004_0006)
+    // Tiny mono F32 (16 frames * 4 B = 64 B) lands exactly on shift 6.
+    assert(compute_fragment_arg(tiny_mono, fmt.PcmFormat.F32, 4u32) == 0x0004_0006)
+
+    // Huge stereo F32 (16384 frames * 8 B = 131072 B) clamps shift down to MAX_FRAG_SHIFT (16 = 65536 B).
+    let huge_stereo = fmt.AudioSpec.new(48000u32, 2u16, 16384u32) catch |_| {
+        assert(false)
+        fmt.AudioSpec.default_stereo()
+    }
+    assert(compute_fragment_arg(huge_stereo, fmt.PcmFormat.F32, 4u32) == 0x0004_0010)
+    // Huge stereo S16 (16384 frames * 4 B = 65536 B) lands exactly on shift 16.
+    assert(compute_fragment_arg(huge_stereo, fmt.PcmFormat.S16Le, 4u32) == 0x0004_0010)
+
+    // Non-power-of-two buffer_frames rounds up to next power of 2: 300 frames * 2 B = 600 B -> 1024 B (shift 10).
+    let odd_mono = fmt.AudioSpec.new(48000u32, 1u16, 300u32) catch |_| {
+        assert(false)
+        fmt.AudioSpec.default_stereo()
+    }
+    assert(compute_fragment_arg(odd_mono, fmt.PcmFormat.S16Le, 3u32) == 0x0003_000A)
+
+    // num_frags clamping: < 2 -> 2, > 0x7FFF -> 0x7FFF.
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.F32, 0u32) == 0x0002_000B)
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.F32, 1u32) == 0x0002_000B)
+    assert(compute_fragment_arg(stereo_256, fmt.PcmFormat.F32, 100000u32) == 0x7FFF_000B)
+}
+
+fn expect_oss_open_fails(device_path: Str, spec: fmt.AudioSpec) -> bool needs Alloc {
+    let sess = OssSession.open(device_path, spec) catch |e| {
+        return match e {
+            .DeviceOpenFailed(_) => true,
+            _ => false,
+        }
+    }
+    OssSession.close(move sess)
+    false
+}
+
+test "oss struct decoders rate tolerance and probe candidate ordering" {
+    // AudioBufInfo decoding.
+    var ab = AudioBufInfoBuf.{ ..zeroed }
+    var abm = Slice.as_mut(inout ab.bytes)
+    write_le_i32(inout abm, 0usize, 3)
+    write_le_i32(inout abm, 4usize, 4)
+    write_le_i32(inout abm, 8usize, 2048)
+    write_le_i32(inout abm, 12usize, 6144)
+    let abi = decode_audio_buf_info(Slice.as_view(ab.bytes))
+    assert(abi.fragments == 3)
+    assert(abi.fragstotal == 4)
+    assert(abi.fragsize == 2048)
+    assert(abi.bytes == 6144)
+
+    // Short slice returns zeroed AudioBufInfo safely.
+    let short_buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let abi_short = decode_audio_buf_info(Slice.as_view(short_buf))
+    assert((abi_short.fragments == 0) and (abi_short.fragsize == 0))
+
+    // CountInfo decoding.
+    var ci_raw = CountInfoBuf.{ ..zeroed }
+    var cim = Slice.as_mut(inout ci_raw.bytes)
+    write_le_i32(inout cim, 0usize, 65536)
+    write_le_i32(inout cim, 4usize, 32)
+    write_le_i32(inout cim, 8usize, 4096)
+    let ci = decode_count_info(Slice.as_view(ci_raw.bytes))
+    assert(ci.bytes == 65536)
+    assert(ci.blocks == 32)
+    assert(ci.ptr == 4096)
+
+    // AudioErrInfo decoding.
+    var eb = AudioErrInfoBuf.{ ..zeroed }
+    var ebm = Slice.as_mut(inout eb.bytes)
+    write_le_i32(inout ebm, 0usize, 5)
+    write_le_i32(inout ebm, 4usize, 1)
+    write_le_u32(inout ebm, 8usize, 128u32)
+    write_le_u32(inout ebm, 12usize, 64u32)
+    write_le_i32(inout ebm, 16usize, 7)
+    write_le_i32(inout ebm, 20usize, 2)
+    write_le_i32(inout ebm, 24usize, 19)
+    write_le_i32(inout ebm, 28usize, 5)
+    write_le_u32(inout ebm, 32usize, 0x1234_5678u32)
+    write_le_u32(inout ebm, 36usize, 0u32)
+    write_le_u32(inout ebm, 40usize, 0x9ABC_DEF0u32)
+    write_le_u32(inout ebm, 44usize, 0u32)
+    write_le_i32(inout ebm, 48usize, 42)
+    write_le_i32(inout ebm, 108usize, -7)
+    let ei = decode_audio_err_info(Slice.as_view(eb.bytes))
+    assert(ei.play_underruns == 5)
+    assert(ei.rec_overruns == 1)
+    assert(ei.play_ptradjust == 128u32)
+    assert(ei.rec_ptradjust == 64u32)
+    assert(ei.play_errorcount == 7)
+    assert(ei.rec_errorcount == 2)
+    assert(ei.play_lasterror == 19)
+    assert(ei.rec_lasterror == 5)
+    assert(ei.play_errorparm == 0x1234_5678i64)
+    assert(ei.rec_errorparm == 0x9ABC_DEF0i64)
+    assert(ei.filler[0usize] == 42)
+    assert(ei.filler[15usize] == -7)
+
+    // Sample rate tolerance (+/- 2%).
+    assert(is_rate_acceptable(48000u32, 48000))
+    assert(is_rate_acceptable(48000u32, 47040))
+    assert(is_rate_acceptable(48000u32, 48960))
+    assert(!is_rate_acceptable(48000u32, 47039))
+    assert(!is_rate_acceptable(48000u32, 48961))
+    assert(!is_rate_acceptable(48000u32, 44100))
+    assert(!is_rate_acceptable(48000u32, 0))
+    assert(!is_rate_acceptable(48000u32, -48000))
+    assert(!is_rate_acceptable(0u32, 48000))
+
+    // Probe candidate precedence and deduplication.
+    let c1 = build_probe_candidates("/dev/dsp3", "/dev/dsp")
+    assert(Vec.len(in c1) == 9usize)
+    assert(String.as_str(c1[0usize]) == "/dev/dsp3")
+    assert(String.as_str(c1[1usize]) == "/dev/dsp")
+    assert(String.as_str(c1[2usize]) == "/dev/dsp0")
+    assert(String.as_str(c1[8usize]) == "/dev/dsp7")
+
+    let c2 = build_probe_candidates("/dev/dsp.custom", "/dev/dsp.custom")
+    assert(Vec.len(in c2) == 10usize)
+    assert(String.as_str(c2[0usize]) == "/dev/dsp.custom")
+    assert(String.as_str(c2[1usize]) == "/dev/dsp")
+
+    let c3 = build_probe_candidates("", "")
+    assert(Vec.len(in c3) == 9usize)
+    assert(String.as_str(c3[0usize]) == "/dev/dsp")
+    assert(String.as_str(c3[1usize]) == "/dev/dsp0")
+    assert(String.as_str(c3[8usize]) == "/dev/dsp7")
+
+    // Safe error-path checks that run unconditionally on both Linux and FreeBSD without touching /dev/dsp.
+    assert(match query_output_delay_bytes(-1) { .None => true, _ => false })
+    assert(expect_oss_open_fails("/dev/nonexistent_stria_oss_dsp", fmt.AudioSpec.default_stereo()))
+
+    // Probe paths safely without opening any audio hardware.
+    let probed = OssOutput.probe_device_paths()
+    match target.os {
+        .FreeBSD => {}
+        _ => {
+            assert(Vec.len(in probed) == 0usize)
+            assert(match query_output_delay_bytes(0) { .None => true, _ => false })
+            assert(expect_oss_open_fails("/dev/dsp", fmt.AudioSpec.default_stereo()))
+        }
+    }
+}

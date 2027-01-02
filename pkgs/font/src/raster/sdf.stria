@@ -9,6 +9,7 @@ import core/error as ferr
 import core/types as cty
 import outline/font as font_mod
 import raster/flatten as flt
+import std/core as core
 import std/math as math
 
 const COLOR_R: u8 = 1u8
@@ -25,6 +26,10 @@ const CORNER_SIN_THRESHOLD: f32 = 0.25f32
 @flat
 struct Edge {
     is_quad: bool,
+    has_start_norm: bool,
+    has_end_norm: bool,
+    color: u8,
+    contour_id: u32,
     x0: f32,
     y0: f32,
     cx: f32,
@@ -35,8 +40,133 @@ struct Edge {
     min_y: f32,
     max_x: f32,
     max_y: f32,
+    abx: f32,
+    aby: f32,
+    inv_ab_len_sq: f32,
+    inv_ab_len: f32,
+    brx: f32,
+    bry: f32,
+    start_dx: f32,
+    start_dy: f32,
+    end_dx: f32,
+    end_dy: f32,
+    start_nx: f32,
+    start_ny: f32,
+    end_nx: f32,
+    end_ny: f32,
+    abx64: f64,
+    aby64: f64,
+    brx64: f64,
+    bry64: f64,
+    quad_a: f64,
+    quad_b: f64,
+    quad_c_const: f64,
+    quad_bn: f64,
+    quad_bn_sq: f64,
+    quad_two_bn3: f64,
+    quad_shift: f64,
+}
+
+// Compact per-row active linear edge with row-invariant Y terms precomputed.
+@flat
+struct RowLinearEdge {
+    x0: f32,
+    abx: f32,
+    aby: f32,
+    inv_ab_len_sq: f32,
+    min_x: f32,
+    max_x: f32,
+    apy: f32,
+    apy_aby: f32,
+    dy_sq: f32,
+}
+
+// Compact per-row active quadratic edge with row-invariant cubic terms precomputed.
+@flat
+struct RowQuadEdge {
+    edge_idx: usize,
+    min_x: f32,
+    max_x: f32,
+    dy_sq: f32,
+    d0_y_sq: f32,
+    d1_y_sq: f32,
+    row_c_base: f64,
+    row_d_base: f64,
+}
+
+// Compact per-row active flattened segment crossing scanline py for fast winding tests.
+@flat
+struct RowWindSeg {
+    x0: f32,
+    dy: f32,
+    lhs: f32,
+    dir: i32,
+}
+
+// Compact per-row active edge metadata for MSDF AABB culling, sorted by dy_sq per row.
+@flat
+struct RowMsdfEdge {
+    edge_idx: usize,
+    min_x: f32,
+    max_x: f32,
+    dy_sq: f32,
     color: u8,
-    contour_id: u32,
+}
+
+// Reusable scratch workspace that eliminates per-glyph and per-contour heap allocations in SDF/MSDF.
+pub struct SdfScratch {
+    edges: Vec[Edge],
+    flat_segs: Vec[flt.LineSeg],
+    row_segs: Vec[RowWindSeg],
+    row_lin: Vec[RowLinearEdge],
+    row_quad: Vec[RowQuadEdge],
+    row_msdf: Vec[RowMsdfEdge],
+    corners: Vec[usize],
+}
+
+impl SdfScratch {
+    pub fn new() -> Self {
+        Self.{
+            edges: Vec.[Edge].new(),
+            flat_segs: Vec.[flt.LineSeg].new(),
+            row_segs: Vec.[RowWindSeg].new(),
+            row_lin: Vec.[RowLinearEdge].new(),
+            row_quad: Vec.[RowQuadEdge].new(),
+            row_msdf: Vec.[RowMsdfEdge].new(),
+            corners: Vec.[usize].new(),
+        }
+    }
+
+    pub fn with_capacity(edge_cap: usize) -> Self needs Alloc {
+        let seg_cap = if edge_cap < 32usize {
+            64usize
+        } else if edge_cap > (usize.MAX / 4usize) {
+            usize.MAX
+        } else {
+            edge_cap * 4usize
+        }
+        Self.{
+            edges: Vec.[Edge].with_capacity(edge_cap),
+            flat_segs: Vec.[flt.LineSeg].with_capacity(seg_cap),
+            row_segs: Vec.[RowWindSeg].with_capacity(16usize),
+            row_lin: Vec.[RowLinearEdge].with_capacity(edge_cap),
+            row_quad: Vec.[RowQuadEdge].with_capacity(edge_cap),
+            row_msdf: Vec.[RowMsdfEdge].with_capacity(edge_cap),
+            corners: Vec.[usize].with_capacity(16usize),
+        }
+    }
+}
+
+fn vec_cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    (ax * by) - (ay * bx)
+}
+
+fn vec_dot(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    (ax * bx) + (ay * by)
+}
+
+fn vec_len(x: f32, y: f32) -> f32 {
+    math.sqrt_f32((x * x) + (y * y))
 }
 
 fn make_edge(
@@ -67,8 +197,77 @@ fn make_edge(
             max_y = cy
         }
     }
+
+    let chord_x = x1 - x0
+    let chord_y = y1 - y0
+    let abx = if is_quad { cx - x0 } else { chord_x }
+    let aby = if is_quad { cy - y0 } else { chord_y }
+    let ab_len_sq = (abx * abx) + (aby * aby)
+    let inv_ab_len_sq = if (!is_quad) and (ab_len_sq > 1.0e-12f32) { 1.0f32 / ab_len_sq } else { 0.0f32 }
+    let ab_len = if !is_quad { math.sqrt_f32(ab_len_sq) } else { 0.0f32 }
+    let inv_ab_len = if (!is_quad) and (ab_len > 1.0e-7f32) { 1.0f32 / ab_len } else { 0.0f32 }
+
+    var start_dx = if is_quad { cx - x0 } else { chord_x }
+    var start_dy = if is_quad { cy - y0 } else { chord_y }
+    if (start_dx == 0.0f32) and (start_dy == 0.0f32) {
+        start_dx = chord_x
+        start_dy = chord_y
+    }
+    var end_dx = if is_quad { x1 - cx } else { chord_x }
+    var end_dy = if is_quad { y1 - cy } else { chord_y }
+    if (end_dx == 0.0f32) and (end_dy == 0.0f32) {
+        end_dx = chord_x
+        end_dy = chord_y
+    }
+
+    let start_len = vec_len(start_dx, start_dy)
+    let has_start_norm = start_len > 1.0e-6f32
+    let start_nx = if has_start_norm { start_dx / start_len } else { 0.0f32 }
+    let start_ny = if has_start_norm { start_dy / start_len } else { 0.0f32 }
+
+    let end_len = vec_len(end_dx, end_dy)
+    let has_end_norm = end_len > 1.0e-6f32
+    let end_nx = if has_end_norm { end_dx / end_len } else { 0.0f32 }
+    let end_ny = if has_end_norm { end_dy / end_len } else { 0.0f32 }
+
+    var brx: f32 = 0.0f32
+    var bry: f32 = 0.0f32
+    var abx64: f64 = 0.0
+    var aby64: f64 = 0.0
+    var brx64: f64 = 0.0
+    var bry64: f64 = 0.0
+    var quad_a: f64 = 0.0
+    var quad_b: f64 = 0.0
+    var quad_c_const: f64 = 0.0
+    var quad_bn: f64 = 0.0
+    var quad_bn_sq: f64 = 0.0
+    var quad_two_bn3: f64 = 0.0
+    var quad_shift: f64 = 0.0
+
+    if is_quad {
+        brx = (x1 - (2.0f32 * cx)) + x0
+        bry = (y1 - (2.0f32 * cy)) + y0
+        abx64 = f64.from(cx) - f64.from(x0)
+        aby64 = f64.from(cy) - f64.from(y0)
+        brx64 = (f64.from(x1) - (2.0 * f64.from(cx))) + f64.from(x0)
+        bry64 = (f64.from(y1) - (2.0 * f64.from(cy))) + f64.from(y0)
+        quad_a = (brx64 * brx64) + (bry64 * bry64)
+        quad_b = 3.0 * ((abx64 * brx64) + (aby64 * bry64))
+        quad_c_const = 2.0 * ((abx64 * abx64) + (aby64 * aby64))
+        if math.abs(quad_a) >= 1.0e-12 {
+            quad_bn = quad_b / quad_a
+            quad_bn_sq = quad_bn * quad_bn
+            quad_two_bn3 = 2.0 * quad_bn * quad_bn * quad_bn
+            quad_shift = quad_bn / 3.0
+        }
+    }
+
     Edge.{
         is_quad: is_quad,
+        has_start_norm: has_start_norm,
+        has_end_norm: has_end_norm,
+        color: COLOR_WHITE,
+        contour_id: contour_id,
         x0: x0,
         y0: y0,
         cx: cx,
@@ -79,15 +278,32 @@ fn make_edge(
         min_y: min_y,
         max_x: max_x,
         max_y: max_y,
-        color: COLOR_WHITE,
-        contour_id: contour_id,
+        abx: abx,
+        aby: aby,
+        inv_ab_len_sq: inv_ab_len_sq,
+        inv_ab_len: inv_ab_len,
+        brx: brx,
+        bry: bry,
+        start_dx: start_dx,
+        start_dy: start_dy,
+        end_dx: end_dx,
+        end_dy: end_dy,
+        start_nx: start_nx,
+        start_ny: start_ny,
+        end_nx: end_nx,
+        end_ny: end_ny,
+        abx64: abx64,
+        aby64: aby64,
+        brx64: brx64,
+        bry64: bry64,
+        quad_a: quad_a,
+        quad_b: quad_b,
+        quad_c_const: quad_c_const,
+        quad_bn: quad_bn,
+        quad_bn_sq: quad_bn_sq,
+        quad_two_bn3: quad_two_bn3,
+        quad_shift: quad_shift,
     }
-}
-
-fn aabb_dist_sq(in e: Edge, px: f32, py: f32) -> f32 {
-    let dx = if px < e.min_x { e.min_x - px } else if px > e.max_x { px - e.max_x } else { 0.0f32 }
-    let dy = if py < e.min_y { e.min_y - py } else if py > e.max_y { py - e.max_y } else { 0.0f32 }
-    (dx * dx) + (dy * dy)
 }
 
 @flat
@@ -98,46 +314,10 @@ struct SignedDist {
     edge_idx: usize,
 }
 
-fn vec_cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    (ax * by) - (ay * bx)
-}
-
-fn vec_dot(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    (ax * bx) + (ay * by)
-}
-
-fn vec_len(x: f32, y: f32) -> f32 {
-    math.sqrt_f32((x * x) + (y * y))
-}
-
-fn edge_start_dir(in e: Edge) -> (f32, f32) {
-    let dx = if e.is_quad { e.cx - e.x0 } else { e.x1 - e.x0 }
-    let dy = if e.is_quad { e.cy - e.y0 } else { e.y1 - e.y0 }
-    if (dx == 0.0f32) and (dy == 0.0f32) {
-        return (e.x1 - e.x0, e.y1 - e.y0)
-    }
-    (dx, dy)
-}
-
-fn edge_end_dir(in e: Edge) -> (f32, f32) {
-    let dx = if e.is_quad { e.x1 - e.cx } else { e.x1 - e.x0 }
-    let dy = if e.is_quad { e.y1 - e.cy } else { e.y1 - e.y0 }
-    if (dx == 0.0f32) and (dy == 0.0f32) {
-        return (e.x1 - e.x0, e.y1 - e.y0)
-    }
-    (dx, dy)
-}
-
-fn is_corner(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
-    let la = vec_len(ax, ay)
-    let lb = vec_len(bx, by)
-    if (la < 1.0e-6f32) or (lb < 1.0e-6f32) {
+fn is_corner_norm(has_a: bool, nax: f32, nay: f32, has_b: bool, nbx: f32, nby: f32) -> bool {
+    if (!has_a) or (!has_b) {
         return true
     }
-    let nax = ax / la
-    let nay = ay / la
-    let nbx = bx / lb
-    let nby = by / lb
     let dp = vec_dot(nax, nay, nbx, nby)
     let cr = math.abs_f32(vec_cross(nax, nay, nbx, nby))
     (dp <= 0.0f32) or (cr > CORNER_SIN_THRESHOLD)
@@ -327,53 +507,60 @@ fn build_edges(
 }
 
 // Assigns MSDF RGB channel masks at sharp corners of each contour (Chlumsky edge coloring).
-fn color_edges_msdf(inout edges: Vec[Edge]) needs Alloc {
+fn color_edges_msdf(inout edges: Vec[Edge], inout corners: Vec[usize]) needs Alloc {
     let total = Vec.len(edges)
     if total == 0usize {
         return
     }
+    var es = Vec.as_mut_slice(inout edges)
     let palette: [u8; 3] = [COLOR_MAGENTA, COLOR_YELLOW, COLOR_CYAN]
     var start: usize = 0usize
     loop {
         if start >= total {
             break
         }
-        let cid = edges[start].contour_id
+        let cid = es[start].contour_id
         var end = start + 1usize
         loop {
-            if (end >= total) or (edges[end].contour_id != cid) {
+            if (end >= total) or (es[end].contour_id != cid) {
                 break
             }
             end = end + 1usize
         }
         let count = end - start
         if count == 1usize {
-            edges[start].color = COLOR_WHITE
+            es[start].color = COLOR_WHITE
             start = end
             continue
         }
 
-        // Find corner indices within [start, end).
-        var corners = Vec.[usize].new()
+        // Find corner indices within [start, end) using reusable corners buffer and precomputed unit tangents.
+        Vec.clear(inout corners)
         for i in 0usize..count {
             let prev_idx = start + (if i == 0usize { count - 1usize } else { i - 1usize })
             let cur_idx = start + i
-            let d_prev = edge_end_dir(in edges[prev_idx])
-            let d_cur = edge_start_dir(in edges[cur_idx])
-            if is_corner(d_prev.0, d_prev.1, d_cur.0, d_cur.1) {
+            if is_corner_norm(
+                es[prev_idx].has_end_norm,
+                es[prev_idx].end_nx,
+                es[prev_idx].end_ny,
+                es[cur_idx].has_start_norm,
+                es[cur_idx].start_nx,
+                es[cur_idx].start_ny,
+            ) {
                 Vec.push(inout corners, i)
             }
         }
 
-        let n_corners = Vec.len(corners)
+        let cs = Vec.as_slice(corners)
+        let n_corners = Slice.len(cs)
         if n_corners == 0usize {
             // Smooth closed contour: all white preserves clean circular arcs.
             for i in start..end {
-                edges[i].color = COLOR_WHITE
+                es[i].color = COLOR_WHITE
             }
         } else if n_corners == 1usize {
             // Single corner (teardrop): assign Magenta, White, Cyan across the contour.
-            let c0 = corners[0usize]
+            let c0 = cs[0usize]
             for k in 0usize..count {
                 let idx = start + ((c0 + k) % count)
                 let col = if count == 2usize {
@@ -382,16 +569,16 @@ fn color_edges_msdf(inout edges: Vec[Edge]) needs Alloc {
                     let third = (k * 3usize) / count
                     if third == 0usize { COLOR_MAGENTA } else if third == 1usize { COLOR_WHITE } else { COLOR_CYAN }
                 }
-                edges[idx].color = col
+                es[idx].color = col
             }
         } else {
             // Multiple corners: switch channel mask at every sharp corner, avoiding wrap collision.
-            let first_c = corners[0usize]
+            let first_c = cs[0usize]
             var seg_color_idx: usize = 0usize
             var corner_ptr: usize = 0usize
             for step in 0usize..count {
                 let rel = (first_c + step) % count
-                if (step > 0usize) and (corner_ptr < n_corners) and (corners[corner_ptr] == rel) {
+                if (step > 0usize) and (corner_ptr < n_corners) and (cs[corner_ptr] == rel) {
                     seg_color_idx = (seg_color_idx + 1usize) % 3usize
                     // If this is the final corner segment before wrapping to first_c, avoid colliding with palette[0].
                     if ((corner_ptr + 1usize) == n_corners) and (seg_color_idx == 0usize) {
@@ -401,17 +588,18 @@ fn color_edges_msdf(inout edges: Vec[Edge]) needs Alloc {
                 } else if step == 0usize {
                     corner_ptr = 1usize
                 }
-                edges[start + rel].color = palette[seg_color_idx]
+                es[start + rel].color = palette[seg_color_idx]
             }
         }
         start = end
     }
 }
 
-// Solves real roots of a*t^3 + b*t^2 + c*t + d = 0 and returns root count (0..=3) in roots.
-fn solve_cubic_roots(a: f64, b: f64, c: f64, d: f64, inout roots: [f64; 3]) -> usize {
+// Solves real roots using precomputed cubic edge invariants (quad_a, quad_b, quad_bn, quad_bn_sq, quad_two_bn3, quad_shift).
+fn solve_quad_cubic_roots(in e: Edge, c: f64, d: f64, inout roots: [f64; 3]) -> usize {
+    let a = e.quad_a
     if math.abs(a) < 1.0e-12 {
-        // Quadratic: b*t^2 + c*t + d = 0
+        let b = e.quad_b
         if math.abs(b) < 1.0e-12 {
             if math.abs(c) < 1.0e-12 {
                 return 0usize
@@ -433,14 +621,13 @@ fn solve_cubic_roots(a: f64, b: f64, c: f64, d: f64, inout roots: [f64; 3]) -> u
         return 2usize
     }
 
-    let bn = b / a
     let cn = c / a
     let dn = d / a
-    let q = ((bn * bn) - (3.0 * cn)) / 9.0
-    let r = ((((2.0 * bn * bn * bn) - (9.0 * bn * cn)) + (27.0 * dn)) / 54.0)
+    let q = (e.quad_bn_sq - (3.0 * cn)) / 9.0
+    let r = (((e.quad_two_bn3 - (9.0 * e.quad_bn * cn)) + (27.0 * dn)) / 54.0)
     let r2 = r * r
     let q3 = q * q * q
-    let shift = bn / 3.0
+    let shift = e.quad_shift
 
     if r2 < q3 {
         let ratio = math.clamp(r / math.sqrt(q3), -1.0, 1.0)
@@ -464,54 +651,89 @@ fn solve_cubic_roots(a: f64, b: f64, c: f64, d: f64, inout roots: [f64; 3]) -> u
     1usize
 }
 
+// Fast unsigned squared distance to a quadratic Bezier edge for single-channel SDF (no sqrt, no sign, no ortho).
+fn unsigned_dist_sq_quad(
+    in e: Edge,
+    px: f32,
+    py: f32,
+    d0_y_sq: f32,
+    d1_y_sq: f32,
+    row_c_base: f64,
+    row_d_base: f64,
+) -> f32 {
+    let qax64 = f64.from(e.x0) - f64.from(px)
+    let c = row_c_base + (qax64 * e.brx64)
+    let d = row_d_base + (qax64 * e.abx64)
+
+    var roots: [f64; 3] = [0.0, 0.0, 0.0]
+    let n_roots = solve_quad_cubic_roots(in e, c, d, inout roots)
+
+    let d0_x = px - e.x0
+    var best_d_sq = (d0_x * d0_x) + d0_y_sq
+    let d1_x = px - e.x1
+    let d1_sq = (d1_x * d1_x) + d1_y_sq
+    if d1_sq < best_d_sq {
+        best_d_sq = d1_sq
+    }
+
+    for k in 0usize..n_roots {
+        let r = roots[k]
+        if (r > 0.0) and (r < 1.0) {
+            let t = f32.trunc(r)
+            let mt = 1.0f32 - t
+            let mt2 = mt * mt
+            let two_mt_t = 2.0f32 * mt * t
+            let t2 = t * t
+            let qx = (mt2 * e.x0) + (two_mt_t * e.cx) + (t2 * e.x1)
+            let qy = (mt2 * e.y0) + (two_mt_t * e.cy) + (t2 * e.y1)
+            let dx = px - qx
+            let dy = py - qy
+            let dsq = (dx * dx) + (dy * dy)
+            if dsq < best_d_sq {
+                best_d_sq = dsq
+            }
+        }
+    }
+    best_d_sq
+}
+
 fn signed_dist_linear(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) -> SignedDist {
-    let abx = e.x1 - e.x0
-    let aby = e.y1 - e.y0
     let apx = px - e.x0
     let apy = py - e.y0
-    let ab_len_sq = (abx * abx) + (aby * aby)
-    let t_raw = if ab_len_sq > 1.0e-12f32 { ((apx * abx) + (apy * aby)) / ab_len_sq } else { 0.0f32 }
+    let t_raw = ((apx * e.abx) + (apy * e.aby)) * e.inv_ab_len_sq
     let t = math.clamp_f32(t_raw, 0.0f32, 1.0f32)
-    let qx = e.x0 + (abx * t)
-    let qy = e.y0 + (aby * t)
+    let qx = e.x0 + (e.abx * t)
+    let qy = e.y0 + (e.aby * t)
     let dx = px - qx
     let dy = py - qy
     let d_mag = vec_len(dx, dy)
-    let cr = vec_cross(abx, aby, px - e.x0, py - e.y0)
+    let cr = vec_cross(e.abx, e.aby, apx, apy)
     let sign = if (orient * cr) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-    let ab_len = math.sqrt_f32(ab_len_sq)
-    let ortho = if (ab_len > 1.0e-7f32) and (d_mag > 1.0e-7f32) {
-        math.abs_f32(vec_cross(abx / ab_len, aby / ab_len, dx / d_mag, dy / d_mag))
+    let ortho = if (e.inv_ab_len > 0.0f32) and (d_mag > 1.0e-7f32) {
+        math.abs_f32(vec_cross(e.abx * e.inv_ab_len, e.aby * e.inv_ab_len, dx / d_mag, dy / d_mag))
     } else {
         0.0f32
     }
     SignedDist.{ dist: sign * d_mag, dot_ortho: ortho, t: t_raw, edge_idx: edge_idx }
 }
 
-fn signed_dist_quad(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) -> SignedDist {
+fn signed_dist_quad(in e: Edge, edge_idx: usize, px: f32, py: f32, py64: f64, orient: f32) -> SignedDist {
     let qax64 = f64.from(e.x0) - f64.from(px)
-    let qay64 = f64.from(e.y0) - f64.from(py)
-    let abx64 = f64.from(e.cx) - f64.from(e.x0)
-    let aby64 = f64.from(e.cy) - f64.from(e.y0)
-    let brx64 = (f64.from(e.x1) - (2.0 * f64.from(e.cx))) + f64.from(e.x0)
-    let bry64 = (f64.from(e.y1) - (2.0 * f64.from(e.cy))) + f64.from(e.y0)
-
-    let a = (brx64 * brx64) + (bry64 * bry64)
-    let b = 3.0 * ((abx64 * brx64) + (aby64 * bry64))
-    let c = (2.0 * ((abx64 * abx64) + (aby64 * aby64))) + ((qax64 * brx64) + (qay64 * bry64))
-    let d = (qax64 * abx64) + (qay64 * aby64)
+    let qay64 = f64.from(e.y0) - py64
+    let c = e.quad_c_const + ((qax64 * e.brx64) + (qay64 * e.bry64))
+    let d = (qax64 * e.abx64) + (qay64 * e.aby64)
 
     var roots: [f64; 3] = [0.0, 0.0, 0.0]
-    let n_roots = solve_cubic_roots(a, b, c, d, inout roots)
+    let n_roots = solve_quad_cubic_roots(in e, c, d, inout roots)
 
-    // Evaluate endpoints t = 0 and t = 1 using degenerate-safe endpoint tangents.
-    let start_dir = edge_start_dir(in e)
-    let end_dir = edge_end_dir(in e)
+    // Evaluate endpoints t = 0 and t = 1 using precomputed degenerate-safe endpoint tangents.
     let d0_x = px - e.x0
     let d0_y = py - e.y0
     var best_d_sq = (d0_x * d0_x) + (d0_y * d0_y)
     var best_t: f32 = 0.0f32
-    var best_sign: f32 = if (orient * vec_cross(start_dir.0, start_dir.1, d0_x, d0_y)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    var best_dx = d0_x
+    var best_dy = d0_y
+    var best_sign: f32 = if (orient * vec_cross(e.start_dx, e.start_dy, d0_x, d0_y)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
 
     let d1_x = px - e.x1
     let d1_y = py - e.y1
@@ -519,29 +741,31 @@ fn signed_dist_quad(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) 
     if d1_sq < best_d_sq {
         best_d_sq = d1_sq
         best_t = 1.0f32
-        best_sign = if (orient * vec_cross(end_dir.0, end_dir.1, d1_x, d1_y)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        best_dx = d1_x
+        best_dy = d1_y
+        best_sign = if (orient * vec_cross(e.end_dx, e.end_dy, d1_x, d1_y)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
     }
-
-    let abx = e.cx - e.x0
-    let aby = e.cy - e.y0
-    let brx = (e.x1 - (2.0f32 * e.cx)) + e.x0
-    let bry = (e.y1 - (2.0f32 * e.cy)) + e.y0
 
     for k in 0usize..n_roots {
         let r = roots[k]
         if (r > 0.0) and (r < 1.0) {
             let t = f32.trunc(r)
             let mt = 1.0f32 - t
-            let qx = (mt * mt * e.x0) + (2.0f32 * mt * t * e.cx) + (t * t * e.x1)
-            let qy = (mt * mt * e.y0) + (2.0f32 * mt * t * e.cy) + (t * t * e.y1)
+            let mt2 = mt * mt
+            let two_mt_t = 2.0f32 * mt * t
+            let t2 = t * t
+            let qx = (mt2 * e.x0) + (two_mt_t * e.cx) + (t2 * e.x1)
+            let qy = (mt2 * e.y0) + (two_mt_t * e.cy) + (t2 * e.y1)
             let dx = px - qx
             let dy = py - qy
             let dsq = (dx * dx) + (dy * dy)
             if dsq < best_d_sq {
                 best_d_sq = dsq
                 best_t = t
-                var tx = abx + (t * brx)
-                var ty = aby + (t * bry)
+                best_dx = dx
+                best_dy = dy
+                var tx = e.abx + (t * e.brx)
+                var ty = e.aby + (t * e.bry)
                 if (math.abs_f32(tx) < 1.0e-7f32) and (math.abs_f32(ty) < 1.0e-7f32) {
                     tx = e.x1 - e.x0
                     ty = e.y1 - e.y0
@@ -552,80 +776,72 @@ fn signed_dist_quad(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) 
     }
 
     let d_mag = math.sqrt_f32(best_d_sq)
-    var tan_x: f32 = 0.0f32
-    var tan_y: f32 = 0.0f32
-    if best_t <= 0.0f32 {
-        tan_x = start_dir.0
-        tan_y = start_dir.1
-    } else if best_t >= 1.0f32 {
-        tan_x = end_dir.0
-        tan_y = end_dir.1
-    } else {
-        tan_x = abx + (best_t * brx)
-        tan_y = aby + (best_t * bry)
-        if (math.abs_f32(tan_x) < 1.0e-7f32) and (math.abs_f32(tan_y) < 1.0e-7f32) {
-            tan_x = e.x1 - e.x0
-            tan_y = e.y1 - e.y0
+    var ortho: f32 = 0.0f32
+    if d_mag > 1.0e-7f32 {
+        let inv_d = 1.0f32 / d_mag
+        let ndx = best_dx * inv_d
+        let ndy = best_dy * inv_d
+        if best_t <= 0.0f32 {
+            if e.has_start_norm {
+                ortho = math.abs_f32(vec_cross(e.start_nx, e.start_ny, ndx, ndy))
+            }
+        } else if best_t >= 1.0f32 {
+            if e.has_end_norm {
+                ortho = math.abs_f32(vec_cross(e.end_nx, e.end_ny, ndx, ndy))
+            }
+        } else {
+            var tan_x = e.abx + (best_t * e.brx)
+            var tan_y = e.aby + (best_t * e.bry)
+            if (math.abs_f32(tan_x) < 1.0e-7f32) and (math.abs_f32(tan_y) < 1.0e-7f32) {
+                tan_x = e.x1 - e.x0
+                tan_y = e.y1 - e.y0
+            }
+            let tan_len = vec_len(tan_x, tan_y)
+            if tan_len > 1.0e-7f32 {
+                ortho = math.abs_f32(vec_cross(tan_x / tan_len, tan_y / tan_len, ndx, ndy))
+            }
         }
-    }
-    let tan_len = vec_len(tan_x, tan_y)
-    let mt = 1.0f32 - best_t
-    let qx = (mt * mt * e.x0) + (2.0f32 * mt * best_t * e.cx) + (best_t * best_t * e.x1)
-    let qy = (mt * mt * e.y0) + (2.0f32 * mt * best_t * e.cy) + (best_t * best_t * e.y1)
-    let dx = px - qx
-    let dy = py - qy
-    let ortho = if (tan_len > 1.0e-7f32) and (d_mag > 1.0e-7f32) {
-        math.abs_f32(vec_cross(tan_x / tan_len, tan_y / tan_len, dx / d_mag, dy / d_mag))
-    } else {
-        0.0f32
     }
     SignedDist.{ dist: best_sign * d_mag, dot_ortho: ortho, t: best_t, edge_idx: edge_idx }
 }
 
-fn edge_signed_dist(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) -> SignedDist {
+fn edge_signed_dist(in e: Edge, edge_idx: usize, px: f32, py: f32, py64: f64, orient: f32) -> SignedDist {
     if e.is_quad {
-        signed_dist_quad(in e, edge_idx, px, py, orient)
+        signed_dist_quad(in e, edge_idx, px, py, py64, orient)
     } else {
         signed_dist_linear(in e, edge_idx, px, py, orient)
     }
 }
 
-fn is_closer(in cand: SignedDist, in best: SignedDist) -> bool {
-    let ca = math.abs_f32(cand.dist)
-    let ba = math.abs_f32(best.dist)
+fn is_closer_abs(ca: f32, c_ortho: f32, c_idx: usize, ba: f32, b_ortho: f32, b_idx: usize) -> bool {
     if math.abs_f32(ca - ba) < 1.0e-4f32 {
-        return cand.dot_ortho > best.dot_ortho
+        if c_ortho != b_ortho {
+            return c_ortho > b_ortho
+        }
+        return c_idx < b_idx
     }
     ca < ba
 }
 
-// Converts true distance to pseudo-distance by extending endpoint tangents for crisp MSDF corners.
+// Converts true distance to pseudo-distance by extending precomputed unit endpoint tangents for crisp MSDF corners.
 fn to_pseudo_distance(in e: Edge, in sd: SignedDist, px: f32, py: f32, orient: f32) -> f32 {
     if sd.t <= 0.0f32 {
-        let dir = edge_start_dir(in e)
-        let len = vec_len(dir.0, dir.1)
-        if len > 1.0e-6f32 {
-            let nx = dir.0 / len
-            let ny = dir.1 / len
+        if e.has_start_norm {
             let apx = px - e.x0
             let apy = py - e.y0
-            if vec_dot(apx, apy, nx, ny) < 0.0f32 {
-                let pd = orient * vec_cross(nx, ny, apx, apy)
+            if vec_dot(apx, apy, e.start_nx, e.start_ny) < 0.0f32 {
+                let pd = orient * vec_cross(e.start_nx, e.start_ny, apx, apy)
                 if math.abs_f32(pd) < math.abs_f32(sd.dist) {
                     return pd
                 }
             }
         }
     } else if sd.t >= 1.0f32 {
-        let dir = edge_end_dir(in e)
-        let len = vec_len(dir.0, dir.1)
-        if len > 1.0e-6f32 {
-            let nx = dir.0 / len
-            let ny = dir.1 / len
+        if e.has_end_norm {
             let bpx = px - e.x1
             let bpy = py - e.y1
-            if vec_dot(bpx, bpy, nx, ny) > 0.0f32 {
-                let pd = orient * vec_cross(nx, ny, bpx, bpy)
+            if vec_dot(bpx, bpy, e.end_nx, e.end_ny) > 0.0f32 {
+                let pd = orient * vec_cross(e.end_nx, e.end_ny, bpx, bpy)
                 if math.abs_f32(pd) < math.abs_f32(sd.dist) {
                     return pd
                 }
@@ -635,26 +851,73 @@ fn to_pseudo_distance(in e: Edge, in sd: SignedDist, px: f32, py: f32, orient: f
     sd.dist
 }
 
-// Nonzero winding number test using flattened segments for exact SDF interior/exterior sign.
-fn winding_inside(segs: view [flt.LineSeg], px: f32, py: f32) -> bool {
-    var winding: i32 = 0
-    for i in 0usize..Slice.len(segs) {
-        let s = segs[i]
+// Builds the reusable per-row active segment list crossing scanline py.
+fn build_row_wind_segs(fs: view [flt.LineSeg], py: f32, inout row_segs: Vec[RowWindSeg]) needs Alloc {
+    Vec.clear(inout row_segs)
+    for i in 0usize..Slice.len(fs) {
+        let s = fs[i]
         if s.y0 <= py {
             if s.y1 > py {
-                let side = ((s.x1 - s.x0) * (py - s.y0)) - ((px - s.x0) * (s.y1 - s.y0))
-                if side > 0.0f32 {
-                    winding = winding + 1
-                }
+                Vec.push(
+                    inout row_segs,
+                    RowWindSeg.{
+                        x0: s.x0,
+                        dy: s.y1 - s.y0,
+                        lhs: (s.x1 - s.x0) * (py - s.y0),
+                        dir: 1,
+                    },
+                )
             }
         } else if s.y1 <= py {
-            let side = ((s.x1 - s.x0) * (py - s.y0)) - ((px - s.x0) * (s.y1 - s.y0))
-            if side < 0.0f32 {
-                winding = winding - 1
+            Vec.push(
+                inout row_segs,
+                RowWindSeg.{
+                    x0: s.x0,
+                    dy: s.y1 - s.y0,
+                    lhs: (s.x1 - s.x0) * (py - s.y0),
+                    dir: -1,
+                },
+            )
+        }
+    }
+}
+
+// Nonzero winding number test using row-filtered segments for a single pixel.
+fn winding_inside_row(row_segs: view [RowWindSeg], px: f32) -> bool {
+    var winding: i32 = 0
+    for i in 0usize..Slice.len(row_segs) {
+        let rs = row_segs[i]
+        let side = rs.lhs - ((px - rs.x0) * rs.dy)
+        if rs.dir > 0 {
+            if side > 0.0f32 {
+                winding = winding + 1
             }
+        } else if side < 0.0f32 {
+            winding = winding - 1
         }
     }
     winding != 0
+}
+
+// Vectorized 4-wide nonzero winding number test for 4 horizontal pixels using f32x4.
+fn winding_inside_row_x4(row_segs: view [RowWindSeg], px_v: f32x4) -> i32x4 {
+    let zero_f = f32x4.splat(0.0f32)
+    let zero_i = i32x4.splat(0)
+    let one_i = i32x4.splat(1)
+    let neg1_i = i32x4.splat(-1)
+    var wind_v = zero_i
+    for i in 0usize..Slice.len(row_segs) {
+        let rs = row_segs[i]
+        let side_v = f32x4.splat(rs.lhs) - ((px_v - f32x4.splat(rs.x0)) * f32x4.splat(rs.dy))
+        if rs.dir > 0 {
+            let m: boolx4 = side_v > zero_f
+            wind_v = wind_v +% gpu.select(m, one_i, zero_i)
+        } else {
+            let m: boolx4 = side_v < zero_f
+            wind_v = wind_v +% gpu.select(m, neg1_i, zero_i)
+        }
+    }
+    wind_v
 }
 
 fn glyph_orientation(segs: view [flt.LineSeg]) -> f32 {
@@ -695,27 +958,262 @@ fn validate_sdf_params(scale: f32, spread_px: f32, in limits: ferr.FontLimits) -
     if spread_px > 0.5f32 { spread_px } else { 0.5f32 }
 }
 
-// Generates a single-channel R8 Signed Distance Field bitmap for an OutlinePath.
-// Inside pixels map to > 128, edge maps to 128, outside pixels map to < 128.
-pub fn rasterize_sdf_outline(
+fn build_row_sdf_edges(
+    es: view [Edge],
+    py: f32,
+    py64: f64,
+    max_sq: f32,
+    inout scratch: SdfScratch,
+) needs Alloc {
+    Vec.clear(inout scratch.row_lin)
+    Vec.clear(inout scratch.row_quad)
+    for k in 0usize..Slice.len(es) {
+        let min_y = es[k].min_y
+        let max_y = es[k].max_y
+        let dy = if py < min_y { min_y - py } else if py > max_y { py - max_y } else { 0.0f32 }
+        let dy_sq = dy * dy
+        if dy_sq >= max_sq {
+            continue
+        }
+        if es[k].is_quad {
+            let y0 = es[k].y0
+            let qay64 = f64.from(y0) - py64
+            let d0_y = py - y0
+            let d1_y = py - es[k].y1
+            Vec.push(
+                inout scratch.row_quad,
+                RowQuadEdge.{
+                    edge_idx: k,
+                    min_x: es[k].min_x,
+                    max_x: es[k].max_x,
+                    dy_sq: dy_sq,
+                    d0_y_sq: d0_y * d0_y,
+                    d1_y_sq: d1_y * d1_y,
+                    row_c_base: es[k].quad_c_const + (qay64 * es[k].bry64),
+                    row_d_base: qay64 * es[k].aby64,
+                },
+            )
+        } else {
+            let apy = py - es[k].y0
+            let aby = es[k].aby
+            Vec.push(
+                inout scratch.row_lin,
+                RowLinearEdge.{
+                    x0: es[k].x0,
+                    abx: es[k].abx,
+                    aby: aby,
+                    inv_ab_len_sq: es[k].inv_ab_len_sq,
+                    min_x: es[k].min_x,
+                    max_x: es[k].max_x,
+                    apy: apy,
+                    apy_aby: apy * aby,
+                    dy_sq: dy_sq,
+                },
+            )
+        }
+    }
+}
+
+fn rasterize_sdf_row(
+    es: view [Edge],
+    row_lin: view [RowLinearEdge],
+    row_quad: view [RowQuadEdge],
+    row_segs: view [RowWindSeg],
+    ox: f32,
+    py: f32,
+    w: usize,
+    spread: f32,
+    max_sq: f32,
+    row_base: usize,
+    inout px_buf: view mut [u8],
+) {
+    let lin_count = Slice.len(row_lin)
+    let quad_count = Slice.len(row_quad)
+    let lim4 = w & (~3usize)
+    let half_v = f32x4.splat(0.5f32)
+    let c255_v = f32x4.splat(255.0f32)
+    let two_spread_v = f32x4.splat(2.0f32 * spread)
+    let zero_i = i32x4.splat(0)
+    let one_bits = u32x4.splat(0x3F80_0000u32)
+    let max_sq_u = u32x4.splat(bitcast.[u32](max_sq))
+
+    var col: usize = 0usize
+    loop {
+        if col >= lim4 {
+            break
+        }
+        let px0 = ox + f32.from(col) + 0.5f32
+        let px1 = px0 + 1.0f32
+        let px2 = px0 + 2.0f32
+        let px3 = px0 + 3.0f32
+        let px_v = f32x4.new(px0, px1, px2, px3)
+        var min_sq_u = max_sq_u
+        var max_lane_sq = max_sq
+
+        for k in 0usize..lin_count {
+            let r_min_x = row_lin[k].min_x
+            let r_max_x = row_lin[k].max_x
+            let dx_c = if px3 < r_min_x { r_min_x - px3 } else if px0 > r_max_x { px0 - r_max_x } else { 0.0f32 }
+            if ((dx_c * dx_c) + row_lin[k].dy_sq) >= max_lane_sq {
+                continue
+            }
+            let x0_v = f32x4.splat(row_lin[k].x0)
+            let abx_v = f32x4.splat(row_lin[k].abx)
+            let aby_v = f32x4.splat(row_lin[k].aby)
+            let apx_v = px_v - x0_v
+            let t_raw_v = ((apx_v * abx_v) + f32x4.splat(row_lin[k].apy_aby)) * f32x4.splat(row_lin[k].inv_ab_len_sq)
+            let t_pos_u = bitcast.[u32x4](vec.max(bitcast.[i32x4](t_raw_v), zero_i))
+            let t_v = bitcast.[f32x4](vec.min(t_pos_u, one_bits))
+            let qx_v = x0_v + (abx_v * t_v)
+            let dx_v = px_v - qx_v
+            let dy_v = f32x4.splat(row_lin[k].apy) - (aby_v * t_v)
+            let dsq_v = (dx_v * dx_v) + (dy_v * dy_v)
+            min_sq_u = vec.min(min_sq_u, bitcast.[u32x4](dsq_v))
+            max_lane_sq = bitcast.[f32](vec.reduce_max(min_sq_u))
+        }
+
+        var min_sq_v = bitcast.[f32x4](min_sq_u)
+        if quad_count > 0usize {
+            var ms0 = min_sq_v.x
+            var ms1 = min_sq_v.y
+            var ms2 = min_sq_v.z
+            var ms3 = min_sq_v.w
+            for k in 0usize..quad_count {
+                let q_min_x = row_quad[k].min_x
+                let q_max_x = row_quad[k].max_x
+                let q_dy_sq = row_quad[k].dy_sq
+                let dx_c = if px3 < q_min_x { q_min_x - px3 } else if px0 > q_max_x { px0 - q_max_x } else { 0.0f32 }
+                if ((dx_c * dx_c) + q_dy_sq) >= max_lane_sq {
+                    continue
+                }
+                let idx = row_quad[k].edge_idx
+                let d0_y_sq = row_quad[k].d0_y_sq
+                let d1_y_sq = row_quad[k].d1_y_sq
+                let row_c_base = row_quad[k].row_c_base
+                let row_d_base = row_quad[k].row_d_base
+                let dx0 = if px0 < q_min_x { q_min_x - px0 } else if px0 > q_max_x { px0 - q_max_x } else { 0.0f32 }
+                if ((dx0 * dx0) + q_dy_sq) < ms0 {
+                    let dsq = unsigned_dist_sq_quad(in es[idx], px0, py, d0_y_sq, d1_y_sq, row_c_base, row_d_base)
+                    if dsq < ms0 {
+                        ms0 = dsq
+                    }
+                }
+                let dx1 = if px1 < q_min_x { q_min_x - px1 } else if px1 > q_max_x { px1 - q_max_x } else { 0.0f32 }
+                if ((dx1 * dx1) + q_dy_sq) < ms1 {
+                    let dsq = unsigned_dist_sq_quad(in es[idx], px1, py, d0_y_sq, d1_y_sq, row_c_base, row_d_base)
+                    if dsq < ms1 {
+                        ms1 = dsq
+                    }
+                }
+                let dx2 = if px2 < q_min_x { q_min_x - px2 } else if px2 > q_max_x { px2 - q_max_x } else { 0.0f32 }
+                if ((dx2 * dx2) + q_dy_sq) < ms2 {
+                    let dsq = unsigned_dist_sq_quad(in es[idx], px2, py, d0_y_sq, d1_y_sq, row_c_base, row_d_base)
+                    if dsq < ms2 {
+                        ms2 = dsq
+                    }
+                }
+                let dx3 = if px3 < q_min_x { q_min_x - px3 } else if px3 > q_max_x { px3 - q_max_x } else { 0.0f32 }
+                if ((dx3 * dx3) + q_dy_sq) < ms3 {
+                    let dsq = unsigned_dist_sq_quad(in es[idx], px3, py, d0_y_sq, d1_y_sq, row_c_base, row_d_base)
+                    if dsq < ms3 {
+                        ms3 = dsq
+                    }
+                }
+                let hi01 = if ms0 > ms1 { ms0 } else { ms1 }
+                let hi23 = if ms2 > ms3 { ms2 } else { ms3 }
+                max_lane_sq = if hi01 > hi23 { hi01 } else { hi23 }
+            }
+            min_sq_v = f32x4.new(ms0, ms1, ms2, ms3)
+        }
+
+        let min_abs_v = vec.sqrt(min_sq_v)
+        let wind_v = winding_inside_row_x4(row_segs, px_v)
+        let inside_m: boolx4 = wind_v != zero_i
+        let signed_v = gpu.select(inside_m, min_abs_v, -min_abs_v)
+        let norm_v = half_v + (signed_v / two_spread_v)
+        let norm_pos_u = bitcast.[u32x4](vec.max(bitcast.[i32x4](norm_v), zero_i))
+        let clamped_v = bitcast.[f32x4](vec.min(norm_pos_u, one_bits))
+        let q_v = (clamped_v * c255_v) + half_v
+        let dst = row_base +% col
+        px_buf[dst] = u8.trunc(i32.trunc(q_v.x))
+        px_buf[dst +% 1usize] = u8.trunc(i32.trunc(q_v.y))
+        px_buf[dst +% 2usize] = u8.trunc(i32.trunc(q_v.z))
+        px_buf[dst +% 3usize] = u8.trunc(i32.trunc(q_v.w))
+        col = col +% 4usize
+    }
+
+    // Scalar tail for remaining < 4 pixels.
+    loop {
+        if col >= w {
+            break
+        }
+        let px = ox + f32.from(col) + 0.5f32
+        var min_sq = max_sq
+        for k in 0usize..lin_count {
+            let r_min_x = row_lin[k].min_x
+            let r_max_x = row_lin[k].max_x
+            let dx_b = if px < r_min_x { r_min_x - px } else if px > r_max_x { px - r_max_x } else { 0.0f32 }
+            if ((dx_b * dx_b) + row_lin[k].dy_sq) >= min_sq {
+                continue
+            }
+            let apx = px - row_lin[k].x0
+            let abx = row_lin[k].abx
+            let t_raw = ((apx * abx) + row_lin[k].apy_aby) * row_lin[k].inv_ab_len_sq
+            let t = math.clamp_f32(t_raw, 0.0f32, 1.0f32)
+            let qx = row_lin[k].x0 + (abx * t)
+            let dx = px - qx
+            let dy = row_lin[k].apy - (row_lin[k].aby * t)
+            let dsq = (dx * dx) + (dy * dy)
+            if dsq < min_sq {
+                min_sq = dsq
+            }
+        }
+        for k in 0usize..quad_count {
+            let q_min_x = row_quad[k].min_x
+            let q_max_x = row_quad[k].max_x
+            let dx_b = if px < q_min_x { q_min_x - px } else if px > q_max_x { px - q_max_x } else { 0.0f32 }
+            if ((dx_b * dx_b) + row_quad[k].dy_sq) >= min_sq {
+                continue
+            }
+            let dsq = unsigned_dist_sq_quad(
+                in es[row_quad[k].edge_idx],
+                px,
+                py,
+                row_quad[k].d0_y_sq,
+                row_quad[k].d1_y_sq,
+                row_quad[k].row_c_base,
+                row_quad[k].row_d_base,
+            )
+            if dsq < min_sq {
+                min_sq = dsq
+            }
+        }
+        let min_abs = math.sqrt_f32(min_sq)
+        let inside = winding_inside_row(row_segs, px)
+        let signed_d = if inside { min_abs } else { -min_abs }
+        px_buf[row_base +% col] = encode_sdf_u8(signed_d, spread)
+        col = col +% 1usize
+    }
+}
+
+// Generates a single-channel R8 Signed Distance Field bitmap using reusable scratch buffers.
+pub fn rasterize_sdf_outline_with_scratch(
     in path: cty.OutlinePath,
     scale: f32,
     spread_px: f32,
     in limits: ferr.FontLimits,
+    inout scratch: SdfScratch,
 ) -> cty.BitmapR8 needs Alloc fails ferr.FontError {
     let spread = validate_sdf_params(scale, spread_px, in limits)?
     flt.validate_path_scale(in path, scale, 0.0f32, in limits)?
     if scale == 0.0f32 {
         return cty.BitmapR8.empty()
     }
-    var edges = Vec.[Edge].new()
-    let bb = build_edges(in path, scale, in limits, inout edges)?
-    if bb.empty or (Vec.len(edges) == 0usize) {
+    let bb = build_edges(in path, scale, in limits, inout scratch.edges)?
+    if bb.empty or (Vec.len(scratch.edges) == 0usize) {
         return cty.BitmapR8.empty()
     }
-    var flat_segs = Vec.[flt.LineSeg].new()
-    let _ = flt.flatten_outline_checked(in path, scale, 0.0f32, 0.25f32, in limits, inout flat_segs)?
-    let orient = glyph_orientation(Vec.as_slice(flat_segs))
+    let _ = flt.flatten_outline_checked(in path, scale, 0.0f32, 0.25f32, in limits, inout scratch.flat_segs)?
 
     let pad = math.ceil_f32(spread)
     let rect = match flt.bounds_to_bitmap_rect(in bb, pad, in limits)? {
@@ -727,63 +1225,230 @@ pub fn rasterize_sdf_outline(
     let (x0_i, y0_i, width, height) = rect
 
     var bmp = cty.BitmapR8.new(width, height, x0_i, -y0_i, in limits)?
-    let es = Vec.as_slice(edges)
-    let fs = Vec.as_slice(flat_segs)
-    let e_count = Slice.len(es)
     let w = usize.from(width)
     let h = usize.from(height)
     let ox = f32.from(x0_i)
     let oy = f32.from(y0_i)
+    let max_dist = spread + 0.01f32
+    let max_sq = max_dist * max_dist
     var px_buf = Vec.as_mut_slice(inout bmp.pixels)
+    let edges_local = core.replace(inout scratch.edges, Vec.[Edge].new())
+    let flat_local = core.replace(inout scratch.flat_segs, Vec.[flt.LineSeg].new())
+    let es = Vec.as_slice(edges_local)
+    let fs = Vec.as_slice(flat_local)
 
     for row in 0usize..h {
         let py = oy + f32.from(row) + 0.5f32
-        let row_base = row * w
-        for col in 0usize..w {
-            let px = ox + f32.from(col) + 0.5f32
-            var min_abs: f32 = 1.0e30f32
-            var min_sq: f32 = 1.0e30f32
-            for k in 0usize..e_count {
-                if aabb_dist_sq(in es[k], px, py) >= min_sq {
-                    continue
-                }
-                let sd = edge_signed_dist(in es[k], k, px, py, orient)
-                let a = math.abs_f32(sd.dist)
-                if a < min_abs {
-                    min_abs = a
-                    min_sq = a * a
-                }
-            }
-            let inside = winding_inside(fs, px, py)
-            let signed_d = if inside { min_abs } else { -min_abs }
-            px_buf[row_base + col] = encode_sdf_u8(signed_d, spread)
-        }
+        let py64 = f64.from(py)
+        build_row_sdf_edges(es, py, py64, max_sq, inout scratch)
+        build_row_wind_segs(fs, py, inout scratch.row_segs)
+        rasterize_sdf_row(
+            es,
+            Vec.as_slice(scratch.row_lin),
+            Vec.as_slice(scratch.row_quad),
+            Vec.as_slice(scratch.row_segs),
+            ox,
+            py,
+            w,
+            spread,
+            max_sq,
+            row * w,
+            inout px_buf,
+        )
     }
+    scratch.edges = move edges_local
+    scratch.flat_segs = move flat_local
     move bmp
 }
 
-// Generates a 3-channel RGB8 Multi-Channel Signed Distance Field (MSDF) bitmap for an OutlinePath.
-pub fn rasterize_msdf_outline(
+// Generates a single-channel R8 Signed Distance Field bitmap for an OutlinePath.
+// Inside pixels map to > 128, edge maps to 128, outside pixels map to < 128.
+pub fn rasterize_sdf_outline(
     in path: cty.OutlinePath,
     scale: f32,
     spread_px: f32,
     in limits: ferr.FontLimits,
+) -> cty.BitmapR8 needs Alloc fails ferr.FontError {
+    var scratch = SdfScratch.with_capacity(Vec.len(path.cmds))
+    rasterize_sdf_outline_with_scratch(in path, scale, spread_px, in limits, inout scratch)?
+}
+
+fn fill_row_msdf_edges(es: view [Edge], py: f32, inout row_msdf: Vec[RowMsdfEdge]) {
+    var ms = Vec.as_mut_slice(inout row_msdf)
+    let n = Slice.len(es)
+    for k in 0usize..n {
+        let min_y = es[k].min_y
+        let max_y = es[k].max_y
+        let dy = if py < min_y { min_y - py } else if py > max_y { py - max_y } else { 0.0f32 }
+        let dy_sq = dy * dy
+        let item = RowMsdfEdge.{
+            edge_idx: k,
+            min_x: es[k].min_x,
+            max_x: es[k].max_x,
+            dy_sq: dy_sq,
+            color: es[k].color,
+        }
+        // Insertion-sort by ascending dy_sq so scanline-local edges tighten MSDF AABB bounds first.
+        var j = k
+        loop {
+            if j == 0usize {
+                break
+            }
+            if ms[j - 1usize].dy_sq <= dy_sq {
+                break
+            }
+            ms[j] = ms[j - 1usize]
+            j = j - 1usize
+        }
+        ms[j] = item
+    }
+}
+
+fn rasterize_msdf_row(
+    es: view [Edge],
+    row_msdf: view [RowMsdfEdge],
+    row_segs: view [RowWindSeg],
+    ox: f32,
+    py: f32,
+    py64: f64,
+    orient: f32,
+    w: usize,
+    spread: f32,
+    row_base: usize,
+    inout px_buf: view mut [u8],
+) {
+    let e_count = Slice.len(row_msdf)
+    for col in 0usize..w {
+        let px = ox + f32.from(col) + 0.5f32
+        var best_r = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+        var best_g = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+        var best_b = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+        var best_r_abs: f32 = 1.0e30f32
+        var best_g_abs: f32 = 1.0e30f32
+        var best_b_abs: f32 = 1.0e30f32
+        var has_r = false
+        var has_g = false
+        var has_b = false
+        var all_bound_sq: f32 = 1.0e30f32
+
+        for k in 0usize..e_count {
+            let rm = row_msdf[k]
+            if has_r and has_g and has_b and (rm.dy_sq > all_bound_sq) {
+                break
+            }
+            let col_mask = rm.color
+            var can_cull = true
+            var worst_d: f32 = 0.0f32
+            if (col_mask & COLOR_R) != 0u8 {
+                if !has_r {
+                    can_cull = false
+                } else if best_r_abs > worst_d {
+                    worst_d = best_r_abs
+                }
+            }
+            if can_cull and ((col_mask & COLOR_G) != 0u8) {
+                if !has_g {
+                    can_cull = false
+                } else if best_g_abs > worst_d {
+                    worst_d = best_g_abs
+                }
+            }
+            if can_cull and ((col_mask & COLOR_B) != 0u8) {
+                if !has_b {
+                    can_cull = false
+                } else if best_b_abs > worst_d {
+                    worst_d = best_b_abs
+                }
+            }
+            if can_cull {
+                let bound = worst_d + 1.0e-3f32
+                let bound_sq = bound * bound
+                if rm.dy_sq > bound_sq {
+                    continue
+                }
+                let dx = if px < rm.min_x { rm.min_x - px } else if px > rm.max_x { px - rm.max_x } else { 0.0f32 }
+                if ((dx * dx) + rm.dy_sq) > bound_sq {
+                    continue
+                }
+            }
+            let eidx = rm.edge_idx
+            let sd = edge_signed_dist(in es[eidx], eidx, px, py, py64, orient)
+            let sd_abs = math.abs_f32(sd.dist)
+            var updated = false
+            if (col_mask & COLOR_R) != 0u8 {
+                if (!has_r) or is_closer_abs(sd_abs, sd.dot_ortho, eidx, best_r_abs, best_r.dot_ortho, best_r.edge_idx) {
+                    best_r = sd
+                    best_r_abs = sd_abs
+                    has_r = true
+                    updated = true
+                }
+            }
+            if (col_mask & COLOR_G) != 0u8 {
+                if (!has_g) or is_closer_abs(sd_abs, sd.dot_ortho, eidx, best_g_abs, best_g.dot_ortho, best_g.edge_idx) {
+                    best_g = sd
+                    best_g_abs = sd_abs
+                    has_g = true
+                    updated = true
+                }
+            }
+            if (col_mask & COLOR_B) != 0u8 {
+                if (!has_b) or is_closer_abs(sd_abs, sd.dot_ortho, eidx, best_b_abs, best_b.dot_ortho, best_b.edge_idx) {
+                    best_b = sd
+                    best_b_abs = sd_abs
+                    has_b = true
+                    updated = true
+                }
+            }
+            if updated and has_r and has_g and has_b {
+                let hi_rg = if best_r_abs > best_g_abs { best_r_abs } else { best_g_abs }
+                let hi_all = (if hi_rg > best_b_abs { hi_rg } else { best_b_abs }) + 1.0e-3f32
+                all_bound_sq = hi_all * hi_all
+            }
+        }
+
+        var dr = if has_r { to_pseudo_distance(in es[best_r.edge_idx], in best_r, px, py, orient) } else { -spread }
+        var dg = if has_g { to_pseudo_distance(in es[best_g.edge_idx], in best_g, px, py, orient) } else { -spread }
+        var db = if has_b { to_pseudo_distance(in es[best_b.edge_idx], in best_b, px, py, orient) } else { -spread }
+
+        // Per-pixel nonzero-winding sign correction handles opposite-wound disjoint contours cleanly.
+        let med = median_f32(dr, dg, db)
+        let inside = winding_inside_row(row_segs, px)
+        if (med >= 0.0f32) != inside {
+            dr = -dr
+            dg = -dg
+            db = -db
+        }
+
+        let dst = row_base +% (col *% 3usize)
+        px_buf[dst] = encode_sdf_u8(dr, spread)
+        px_buf[dst +% 1usize] = encode_sdf_u8(dg, spread)
+        px_buf[dst +% 2usize] = encode_sdf_u8(db, spread)
+    }
+}
+
+// Generates a 3-channel RGB8 Multi-Channel Signed Distance Field (MSDF) bitmap using reusable scratch buffers.
+pub fn rasterize_msdf_outline_with_scratch(
+    in path: cty.OutlinePath,
+    scale: f32,
+    spread_px: f32,
+    in limits: ferr.FontLimits,
+    inout scratch: SdfScratch,
 ) -> cty.BitmapRgb8 needs Alloc fails ferr.FontError {
     let spread = validate_sdf_params(scale, spread_px, in limits)?
     flt.validate_path_scale(in path, scale, 0.0f32, in limits)?
     if scale == 0.0f32 {
         return cty.BitmapRgb8.empty()
     }
-    var edges = Vec.[Edge].new()
-    let bb = build_edges(in path, scale, in limits, inout edges)?
-    if bb.empty or (Vec.len(edges) == 0usize) {
+    let bb = build_edges(in path, scale, in limits, inout scratch.edges)?
+    if bb.empty or (Vec.len(scratch.edges) == 0usize) {
         return cty.BitmapRgb8.empty()
     }
-    color_edges_msdf(inout edges)
+    var corners = core.replace(inout scratch.corners, Vec.[usize].new())
+    color_edges_msdf(inout scratch.edges, inout corners)
+    scratch.corners = move corners
 
-    var flat_segs = Vec.[flt.LineSeg].new()
-    let _ = flt.flatten_outline_checked(in path, scale, 0.0f32, 0.25f32, in limits, inout flat_segs)?
-    let orient = glyph_orientation(Vec.as_slice(flat_segs))
+    let _ = flt.flatten_outline_checked(in path, scale, 0.0f32, 0.25f32, in limits, inout scratch.flat_segs)?
+    let orient = glyph_orientation(Vec.as_slice(scratch.flat_segs))
 
     let pad = math.ceil_f32(spread)
     let rect = match flt.bounds_to_bitmap_rect(in bb, pad, in limits)? {
@@ -795,108 +1460,80 @@ pub fn rasterize_msdf_outline(
     let (x0_i, y0_i, width, height) = rect
 
     var bmp = cty.BitmapRgb8.new(width, height, x0_i, -y0_i, in limits)?
-    let es = Vec.as_slice(edges)
-    let fs = Vec.as_slice(flat_segs)
-    let e_count = Slice.len(es)
+    let e_count = Vec.len(scratch.edges)
+    Vec.resize(
+        inout scratch.row_msdf,
+        e_count,
+        RowMsdfEdge.{ edge_idx: 0usize, min_x: 0.0f32, max_x: 0.0f32, dy_sq: 0.0f32, color: COLOR_WHITE },
+    )
     let w = usize.from(width)
     let h = usize.from(height)
     let ox = f32.from(x0_i)
     let oy = f32.from(y0_i)
     var px_buf = Vec.as_mut_slice(inout bmp.pixels)
+    let edges_local = core.replace(inout scratch.edges, Vec.[Edge].new())
+    let flat_local = core.replace(inout scratch.flat_segs, Vec.[flt.LineSeg].new())
+    let es = Vec.as_slice(edges_local)
+    let fs = Vec.as_slice(flat_local)
 
     for row in 0usize..h {
         let py = oy + f32.from(row) + 0.5f32
-        let row_base = row * w * 3usize
-        for col in 0usize..w {
-            let px = ox + f32.from(col) + 0.5f32
-            var best_r = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
-            var best_g = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
-            var best_b = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
-            var has_r = false
-            var has_g = false
-            var has_b = false
-
-            for k in 0usize..e_count {
-                let col_mask = es[k].color
-                var can_cull = true
-                var worst_d: f32 = 0.0f32
-                if (col_mask & COLOR_R) != 0u8 {
-                    if !has_r {
-                        can_cull = false
-                    } else {
-                        let dr_abs = math.abs_f32(best_r.dist)
-                        if dr_abs > worst_d {
-                            worst_d = dr_abs
-                        }
-                    }
-                }
-                if can_cull and ((col_mask & COLOR_G) != 0u8) {
-                    if !has_g {
-                        can_cull = false
-                    } else {
-                        let dg_abs = math.abs_f32(best_g.dist)
-                        if dg_abs > worst_d {
-                            worst_d = dg_abs
-                        }
-                    }
-                }
-                if can_cull and ((col_mask & COLOR_B) != 0u8) {
-                    if !has_b {
-                        can_cull = false
-                    } else {
-                        let db_abs = math.abs_f32(best_b.dist)
-                        if db_abs > worst_d {
-                            worst_d = db_abs
-                        }
-                    }
-                }
-                if can_cull {
-                    let bound = worst_d + 1.0e-3f32
-                    if aabb_dist_sq(in es[k], px, py) > (bound * bound) {
-                        continue
-                    }
-                }
-                let sd = edge_signed_dist(in es[k], k, px, py, orient)
-                if (col_mask & COLOR_R) != 0u8 {
-                    if (!has_r) or is_closer(in sd, in best_r) {
-                        best_r = sd
-                        has_r = true
-                    }
-                }
-                if (col_mask & COLOR_G) != 0u8 {
-                    if (!has_g) or is_closer(in sd, in best_g) {
-                        best_g = sd
-                        has_g = true
-                    }
-                }
-                if (col_mask & COLOR_B) != 0u8 {
-                    if (!has_b) or is_closer(in sd, in best_b) {
-                        best_b = sd
-                        has_b = true
-                    }
-                }
-            }
-
-            var dr = if has_r { to_pseudo_distance(in es[best_r.edge_idx], in best_r, px, py, orient) } else { -spread }
-            var dg = if has_g { to_pseudo_distance(in es[best_g.edge_idx], in best_g, px, py, orient) } else { -spread }
-            var db = if has_b { to_pseudo_distance(in es[best_b.edge_idx], in best_b, px, py, orient) } else { -spread }
-
-            // Per-pixel nonzero-winding sign correction handles opposite-wound disjoint contours cleanly.
-            let med = median_f32(dr, dg, db)
-            let inside = winding_inside(fs, px, py)
-            if (med >= 0.0f32) != inside {
-                dr = -dr
-                dg = -dg
-                db = -db
-            }
-
-            let dst = row_base + (col * 3usize)
-            px_buf[dst] = encode_sdf_u8(dr, spread)
-            px_buf[dst + 1usize] = encode_sdf_u8(dg, spread)
-            px_buf[dst + 2usize] = encode_sdf_u8(db, spread)
-        }
+        let py64 = f64.from(py)
+        fill_row_msdf_edges(es, py, inout scratch.row_msdf)
+        build_row_wind_segs(fs, py, inout scratch.row_segs)
+        rasterize_msdf_row(
+            es,
+            Vec.as_slice(scratch.row_msdf),
+            Vec.as_slice(scratch.row_segs),
+            ox,
+            py,
+            py64,
+            orient,
+            w,
+            spread,
+            row * w * 3usize,
+            inout px_buf,
+        )
     }
+    scratch.edges = move edges_local
+    scratch.flat_segs = move flat_local
     move bmp
+}
+
+// Generates a 3-channel RGB8 Multi-Channel Signed Distance Field (MSDF) bitmap for an OutlinePath.
+pub fn rasterize_msdf_outline(
+    in path: cty.OutlinePath,
+    scale: f32,
+    spread_px: f32,
+    in limits: ferr.FontLimits,
+) -> cty.BitmapRgb8 needs Alloc fails ferr.FontError {
+    var scratch = SdfScratch.with_capacity(Vec.len(path.cmds))
+    rasterize_msdf_outline_with_scratch(in path, scale, spread_px, in limits, inout scratch)?
+}
+
+// Rasterizes a glyph from font into an R8 Signed Distance Field using reusable scratch buffers.
+pub fn rasterize_sdf_glyph_with_scratch(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    spread_px: f32,
+    inout scratch: SdfScratch,
+) -> (cty.GlyphMetrics, cty.BitmapR8) needs Alloc fails ferr.FontError {
+    let lim = font_mod.Font.limits(in font)
+    let _ = validate_sdf_params(px_size, spread_px, in lim)?
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let hm = font_mod.Font.h_metrics(in font, gid)?
+    let path = font_mod.Font.glyph_outline(in font, gid)?
+    let bmp = rasterize_sdf_outline_with_scratch(in path, scale, spread_px, in lim, inout scratch)?
+    let m = cty.GlyphMetrics.{
+        advance_width: f32.from(hm.advance_width) * scale,
+        left_side_bearing: f32.from(hm.left_side_bearing) * scale,
+        width: bmp.width,
+        height: bmp.height,
+        bearing_x: bmp.bearing_x,
+        bearing_y: bmp.bearing_y,
+    }
+    (m, move bmp)
 }
 
 // Rasterizes a glyph from font into an R8 Signed Distance Field.
@@ -906,12 +1543,24 @@ pub fn rasterize_sdf_glyph(
     px_size: f32,
     spread_px: f32,
 ) -> (cty.GlyphMetrics, cty.BitmapR8) needs Alloc fails ferr.FontError {
+    var scratch = SdfScratch.new()
+    rasterize_sdf_glyph_with_scratch(in font, gid, px_size, spread_px, inout scratch)?
+}
+
+// Rasterizes a glyph from font into an RGB8 Multi-Channel Signed Distance Field using reusable scratch buffers.
+pub fn rasterize_msdf_glyph_with_scratch(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    spread_px: f32,
+    inout scratch: SdfScratch,
+) -> (cty.GlyphMetrics, cty.BitmapRgb8) needs Alloc fails ferr.FontError {
     let lim = font_mod.Font.limits(in font)
     let _ = validate_sdf_params(px_size, spread_px, in lim)?
     let scale = font_mod.Font.scale_for_px(in font, px_size)
     let hm = font_mod.Font.h_metrics(in font, gid)?
     let path = font_mod.Font.glyph_outline(in font, gid)?
-    let bmp = rasterize_sdf_outline(in path, scale, spread_px, in lim)?
+    let bmp = rasterize_msdf_outline_with_scratch(in path, scale, spread_px, in lim, inout scratch)?
     let m = cty.GlyphMetrics.{
         advance_width: f32.from(hm.advance_width) * scale,
         left_side_bearing: f32.from(hm.left_side_bearing) * scale,
@@ -930,21 +1579,8 @@ pub fn rasterize_msdf_glyph(
     px_size: f32,
     spread_px: f32,
 ) -> (cty.GlyphMetrics, cty.BitmapRgb8) needs Alloc fails ferr.FontError {
-    let lim = font_mod.Font.limits(in font)
-    let _ = validate_sdf_params(px_size, spread_px, in lim)?
-    let scale = font_mod.Font.scale_for_px(in font, px_size)
-    let hm = font_mod.Font.h_metrics(in font, gid)?
-    let path = font_mod.Font.glyph_outline(in font, gid)?
-    let bmp = rasterize_msdf_outline(in path, scale, spread_px, in lim)?
-    let m = cty.GlyphMetrics.{
-        advance_width: f32.from(hm.advance_width) * scale,
-        left_side_bearing: f32.from(hm.left_side_bearing) * scale,
-        width: bmp.width,
-        height: bmp.height,
-        bearing_x: bmp.bearing_x,
-        bearing_y: bmp.bearing_y,
-    }
-    (m, move bmp)
+    var scratch = SdfScratch.new()
+    rasterize_msdf_glyph_with_scratch(in font, gid, px_size, spread_px, inout scratch)?
 }
 
 fn median_u8(a: u8, b: u8, c: u8) -> u8 {
@@ -1000,10 +1636,17 @@ test "sdf and msdf sharp square sign and corner preservation" {
 test "sdf msdf degenerate curves opposite-wound contours cubic double roots and bad params" {
     let lim = ferr.FontLimits.default_limits()
 
-    // 1. Cubic solver double root (t - 0.5)^2 * (t - 0.2) = t^3 - 1.2*t^2 + 0.45*t - 0.05
-    // and triple root (t - 0.5)^3 = t^3 - 1.5*t^2 + 0.75*t - 0.125.
+    // 1. Production cubic solver double root (t - 0.5)^2 * (t - 0.2) = t^3 - 1.2*t^2 + 0.45*t - 0.05,
+    // triple root (t - 0.5)^3 = t^3 - 1.5*t^2 + 0.75*t - 0.125, and degenerate quadratic (a = 0).
+    var e1 = make_edge(true, 0.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 0.0f32, 0u32)
+    e1.quad_a = 1.0
+    e1.quad_b = -1.2
+    e1.quad_bn = -1.2
+    e1.quad_bn_sq = (-1.2) * (-1.2)
+    e1.quad_two_bn3 = 2.0 * (-1.2) * (-1.2) * (-1.2)
+    e1.quad_shift = -1.2 / 3.0
     var r1: [f64; 3] = [0.0, 0.0, 0.0]
-    let n1 = solve_cubic_roots(1.0, -1.2, 0.45, -0.05, inout r1)
+    let n1 = solve_quad_cubic_roots(in e1, 0.45, -0.05, inout r1)
     assert(n1 >= 2usize)
     var found_05 = false
     var found_02 = false
@@ -1017,9 +1660,23 @@ test "sdf msdf degenerate curves opposite-wound contours cubic double roots and 
     }
     assert(found_05 and found_02)
 
+    var e2 = make_edge(true, 0.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 0.0f32, 0u32)
+    e2.quad_a = 1.0
+    e2.quad_b = -1.5
+    e2.quad_bn = -1.5
+    e2.quad_bn_sq = (-1.5) * (-1.5)
+    e2.quad_two_bn3 = 2.0 * (-1.5) * (-1.5) * (-1.5)
+    e2.quad_shift = -1.5 / 3.0
     var r2: [f64; 3] = [0.0, 0.0, 0.0]
-    let n2 = solve_cubic_roots(1.0, -1.5, 0.75, -0.125, inout r2)
+    let n2 = solve_quad_cubic_roots(in e2, 0.75, -0.125, inout r2)
     assert((n2 >= 1usize) and (math.abs(r2[0usize] - 0.5) < 1.0e-5))
+
+    var e3 = make_edge(true, 0.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 0.0f32, 0u32)
+    e3.quad_a = 0.0
+    e3.quad_b = 1.0
+    var r3: [f64; 3] = [0.0, 0.0, 0.0]
+    let n3 = solve_quad_cubic_roots(in e3, -0.7, 0.1, inout r3)
+    assert((n3 == 2usize) and (math.abs(r3[0usize] - 0.5) < 1.0e-5) and (math.abs(r3[1usize] - 0.2) < 1.0e-5))
 
     // 2. Degenerate zero-length CubicTo + quadratic with control point == start point (c == p0).
     var deg = cty.OutlinePath.new()
@@ -1088,4 +1745,194 @@ test "sdf msdf degenerate curves opposite-wound contours cubic double roots and 
         cty.BitmapRgb8.empty()
     }
     assert(hit_inf_spread)
+}
+
+fn ref_winding_inside(segs: view [flt.LineSeg], px: f32, py: f32) -> bool {
+    var winding: i32 = 0
+    for i in 0usize..Slice.len(segs) {
+        let s = segs[i]
+        if s.y0 <= py {
+            if s.y1 > py {
+                let side = ((s.x1 - s.x0) * (py - s.y0)) - ((px - s.x0) * (s.y1 - s.y0))
+                if side > 0.0f32 {
+                    winding = winding + 1
+                }
+            }
+        } else if s.y1 <= py {
+            let side = ((s.x1 - s.x0) * (py - s.y0)) - ((px - s.x0) * (s.y1 - s.y0))
+            if side < 0.0f32 {
+                winding = winding - 1
+            }
+        }
+    }
+    winding != 0
+}
+
+fn ref_edge_dist_uncull(in e: Edge, edge_idx: usize, px: f32, py: f32, orient: f32) -> SignedDist {
+    edge_signed_dist(in e, edge_idx, px, py, f64.from(py), orient)
+}
+
+fn assert_sdf_msdf_parity(in path: cty.OutlinePath, scale: f32, spread_px: f32, inout scratch: SdfScratch) needs Alloc {
+    let lim = ferr.FontLimits.default_limits()
+    let spread = if spread_px > 0.5f32 { spread_px } else { 0.5f32 }
+
+    let sdf_fast = rasterize_sdf_outline_with_scratch(in path, scale, spread_px, in lim, inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    let sdf_fresh = rasterize_sdf_outline(in path, scale, spread_px, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert((sdf_fast.width == sdf_fresh.width) and (sdf_fast.height == sdf_fresh.height))
+    assert(Vec.len(sdf_fast.pixels) == Vec.len(sdf_fresh.pixels))
+    for i in 0usize..Vec.len(sdf_fast.pixels) {
+        assert(sdf_fast.pixels[i] == sdf_fresh.pixels[i])
+    }
+
+    let msdf_fast = rasterize_msdf_outline_with_scratch(in path, scale, spread_px, in lim, inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    let msdf_fresh = rasterize_msdf_outline(in path, scale, spread_px, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert((msdf_fast.width == msdf_fresh.width) and (msdf_fast.height == msdf_fresh.height))
+    assert(Vec.len(msdf_fast.pixels) == Vec.len(msdf_fresh.pixels))
+    for i in 0usize..Vec.len(msdf_fast.pixels) {
+        assert(msdf_fast.pixels[i] == msdf_fresh.pixels[i])
+    }
+
+    // Brute-force unculled scalar reference over every pixel and every edge.
+    var edges = Vec.[Edge].new()
+    let bb = build_edges(in path, scale, in lim, inout edges) catch |_| {
+        assert(false)
+        return
+    }
+    var corners = Vec.[usize].new()
+    color_edges_msdf(inout edges, inout corners)
+    var flat_segs = Vec.[flt.LineSeg].new()
+    let _ = flt.flatten_outline_checked(in path, scale, 0.0f32, 0.25f32, in lim, inout flat_segs) catch |_| {
+        assert(false)
+        return
+    }
+    let orient = glyph_orientation(Vec.as_slice(flat_segs))
+    let pad = math.ceil_f32(spread)
+    let rect = match flt.bounds_to_bitmap_rect(in bb, pad, in lim) catch |_| {
+        assert(false)
+        Option.[(i32, i32, u32, u32)].None
+    } {
+        .Some(r) => r,
+        .None => {
+            assert(false)
+            return
+        },
+    }
+    let (x0_i, y0_i, width, height) = rect
+    assert((sdf_fast.width == width) and (sdf_fast.height == height))
+    assert((msdf_fast.width == width) and (msdf_fast.height == height))
+
+    let es = Vec.as_slice(edges)
+    let fs = Vec.as_slice(flat_segs)
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let ox = f32.from(x0_i)
+    let oy = f32.from(y0_i)
+
+    for row in 0usize..h {
+        let py = oy + f32.from(row) + 0.5f32
+        for col in 0usize..w {
+            let px = ox + f32.from(col) + 0.5f32
+            let inside = ref_winding_inside(fs, px, py)
+
+            // Unculled SDF reference.
+            var min_abs: f32 = 1.0e30f32
+            var best_r = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+            var best_g = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+            var best_b = SignedDist.{ dist: -1.0e30f32, dot_ortho: 0.0f32, t: 0.5f32, edge_idx: 0usize }
+            var has_r = false
+            var has_g = false
+            var has_b = false
+
+            for k in 0usize..Slice.len(es) {
+                let sd = ref_edge_dist_uncull(in es[k], k, px, py, orient)
+                let a = math.abs_f32(sd.dist)
+                if a < min_abs {
+                    min_abs = a
+                }
+                let cm = es[k].color
+                if (cm & COLOR_R) != 0u8 {
+                    if (!has_r) or is_closer_abs(a, sd.dot_ortho, k, math.abs_f32(best_r.dist), best_r.dot_ortho, best_r.edge_idx) {
+                        best_r = sd
+                        has_r = true
+                    }
+                }
+                if (cm & COLOR_G) != 0u8 {
+                    if (!has_g) or is_closer_abs(a, sd.dot_ortho, k, math.abs_f32(best_g.dist), best_g.dot_ortho, best_g.edge_idx) {
+                        best_g = sd
+                        has_g = true
+                    }
+                }
+                if (cm & COLOR_B) != 0u8 {
+                    if (!has_b) or is_closer_abs(a, sd.dot_ortho, k, math.abs_f32(best_b.dist), best_b.dot_ortho, best_b.edge_idx) {
+                        best_b = sd
+                        has_b = true
+                    }
+                }
+            }
+
+            let ref_sdf_u8 = encode_sdf_u8(if inside { min_abs } else { -min_abs }, spread)
+            assert(sdf_fast.pixels[(row * w) + col] == ref_sdf_u8)
+
+            var dr = if has_r { to_pseudo_distance(in es[best_r.edge_idx], in best_r, px, py, orient) } else { -spread }
+            var dg = if has_g { to_pseudo_distance(in es[best_g.edge_idx], in best_g, px, py, orient) } else { -spread }
+            var db = if has_b { to_pseudo_distance(in es[best_b.edge_idx], in best_b, px, py, orient) } else { -spread }
+            if (median_f32(dr, dg, db) >= 0.0f32) != inside {
+                dr = -dr
+                dg = -dg
+                db = -db
+            }
+            let base3 = ((row * w) + col) * 3usize
+            assert(msdf_fast.pixels[base3] == encode_sdf_u8(dr, spread))
+            assert(msdf_fast.pixels[base3 + 1usize] == encode_sdf_u8(dg, spread))
+            assert(msdf_fast.pixels[base3 + 2usize] == encode_sdf_u8(db, spread))
+        }
+    }
+}
+
+test "sdf and msdf exact pixel parity against scalar reference on curved linear multi-contour odd widths" {
+    var scratch = SdfScratch.new()
+
+    // 1. Odd-width linear multi-contour glyph (13x15 -> 21x23 at spread=4).
+    var lin = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout lin, 0.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout lin, 13.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout lin, 13.0f32, 15.0f32)
+    cty.OutlinePath.line_to(inout lin, 0.0f32, 15.0f32)
+    cty.OutlinePath.close(inout lin)
+    cty.OutlinePath.move_to(inout lin, 4.0f32, 4.0f32)
+    cty.OutlinePath.line_to(inout lin, 4.0f32, 11.0f32)
+    cty.OutlinePath.line_to(inout lin, 9.0f32, 11.0f32)
+    cty.OutlinePath.line_to(inout lin, 9.0f32, 4.0f32)
+    cty.OutlinePath.close(inout lin)
+    assert_sdf_msdf_parity(in lin, 1.0f32, 4.0f32, inout scratch)
+
+    // 2. Odd-width curved (quadratic + cubic) + linear + counter-wound hole glyph (17x19 -> 25x27).
+    var curv = cty.OutlinePath.new()
+    cty.OutlinePath.move_to(inout curv, 0.0f32, 0.0f32)
+    cty.OutlinePath.line_to(inout curv, 10.0f32, 0.0f32)
+    cty.OutlinePath.quad_to(inout curv, 17.0f32, 0.0f32, 17.0f32, 9.5f32)
+    cty.OutlinePath.cubic_to(inout curv, 17.0f32, 17.0f32, 12.0f32, 19.0f32, 6.0f32, 19.0f32)
+    cty.OutlinePath.line_to(inout curv, 0.0f32, 19.0f32)
+    cty.OutlinePath.close(inout curv)
+    cty.OutlinePath.move_to(inout curv, 4.0f32, 5.0f32)
+    cty.OutlinePath.line_to(inout curv, 4.0f32, 14.0f32)
+    cty.OutlinePath.quad_to(inout curv, 12.0f32, 14.0f32, 12.0f32, 9.5f32)
+    cty.OutlinePath.quad_to(inout curv, 12.0f32, 5.0f32, 4.0f32, 5.0f32)
+    cty.OutlinePath.close(inout curv)
+    assert_sdf_msdf_parity(in curv, 1.0f32, 4.0f32, inout scratch)
+
+    // 3. Non-power-of-two spread (3.0f32) reusing the same SdfScratch.
+    assert_sdf_msdf_parity(in curv, 1.0f32, 3.0f32, inout scratch)
 }

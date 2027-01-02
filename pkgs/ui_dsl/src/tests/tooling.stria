@@ -1,0 +1,1024 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Unit and protocol tests for the .sui formatter, static linter, and LSP server.
+// Covers rules SUI-L001 through SUI-L009, UTF-16 positions, and framing caps.
+// Verifies zero leaks under TestingAllocator across all tooling pipelines.
+
+module tests/tooling
+
+import core/capability as caps
+import core/span as span
+import core/spirv_validator as spirv
+import core/types as types
+import fmt/format as fmt_mod
+import ir/checker as checker
+import ir/sui_ir as sui_ir
+import lint/lint as lint_mod
+import lsp/protocol as proto
+import lsp/server as lsp_server
+import parser/parser as parser_mod
+import std/io/stream as stream
+import std/json as json
+import std/json/doc as jdoc
+import std/mem as mem
+import vm/expr_vm as vm
+import vm/reactive as reactive
+
+fn str_contains(hay: Str, needle: Str) -> bool {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let lim = (hn - nn) + 1usize
+    for i in 0usize..lim {
+        var ok = true
+        for j in 0usize..nn {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn find_rule_hint(in diags: Vec[lint_mod.LintDiagnostic], rule: lint_mod.LintRuleId) -> String needs Alloc {
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        if diags[i].rule == rule {
+            return String.from_str(String.as_str(diags[i].hint))
+        }
+    }
+    String.new()
+}
+
+fn count_rule(in diags: Vec[lint_mod.LintDiagnostic], rule: lint_mod.LintRuleId) -> usize {
+    var count: usize = 0usize
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        if diags[i].rule == rule {
+            count = count + 1usize
+        }
+    }
+    count
+}
+
+fn assert_def_location(body: Str, expected_uri: Str, sl: u32, sc: u32, el: u32, ec: u32) needs Alloc {
+    let doc = json.parse(body) catch |_| {
+        assert(false)
+        return
+    }
+    let root = jdoc.JsonDoc.root(in doc)
+    let res = match jdoc.JsonDoc.object_get(in doc, root, "result") {
+        .Some(r) => r,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    match jdoc.JsonDoc.get_str(in doc, res, "uri") {
+        .Some(u) => assert(u == expected_uri),
+        .None => assert(false),
+    }
+    let rng = match jdoc.JsonDoc.object_get(in doc, res, "range") {
+        .Some(r) => r,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    let st = match jdoc.JsonDoc.object_get(in doc, rng, "start") {
+        .Some(s) => s,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    let en = match jdoc.JsonDoc.object_get(in doc, rng, "end") {
+        .Some(e) => e,
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    let got_sl = match jdoc.JsonDoc.object_get(in doc, st, "line") {
+        .Some(n) => match jdoc.JsonDoc.as_u32(in doc, n) { .Some(v) => v, .None => 9999u32 },
+        .None => 9999u32,
+    }
+    let got_sc = match jdoc.JsonDoc.object_get(in doc, st, "character") {
+        .Some(n) => match jdoc.JsonDoc.as_u32(in doc, n) { .Some(v) => v, .None => 9999u32 },
+        .None => 9999u32,
+    }
+    let got_el = match jdoc.JsonDoc.object_get(in doc, en, "line") {
+        .Some(n) => match jdoc.JsonDoc.as_u32(in doc, n) { .Some(v) => v, .None => 9999u32 },
+        .None => 9999u32,
+    }
+    let got_ec = match jdoc.JsonDoc.object_get(in doc, en, "character") {
+        .Some(n) => match jdoc.JsonDoc.as_u32(in doc, n) { .Some(v) => v, .None => 9999u32 },
+        .None => 9999u32,
+    }
+    assert((got_sl == sl) and (got_sc == sc) and (got_el == el) and (got_ec == ec))
+}
+
+fn init_server(inout srv: lsp_server.SuiLspServer) needs Alloc {
+    let f = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    assert(Vec.len(f) == 1usize)
+    assert(lsp_server.SuiLspServer.is_initialized(in srv))
+}
+
+fn decode_all_frames(bytes: view [u8]) -> Vec[String] needs Alloc {
+    var dec = proto.FrameDecoder.new()
+    proto.FrameDecoder.feed(inout dec, bytes)
+    var frames = Vec.[String].new()
+    loop {
+        let next = proto.FrameDecoder.next_frame(inout dec) catch |_| {
+            assert(false)
+            Option.[String].None
+        }
+        match move next {
+            .Some(body) => Vec.push(inout frames, move body),
+            .None => { break }
+        }
+    }
+    frames
+}
+
+fn send_rpc(inout srv: lsp_server.SuiLspServer, json_body: Str) -> Vec[String] needs Alloc {
+    let framed = proto.encode_frame(json_body)
+    let out = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, String.as_str(framed))
+    decode_all_frames(Vec.as_slice(out))
+}
+
+fn send_raw(inout srv: lsp_server.SuiLspServer, raw: Str) -> Vec[String] needs Alloc {
+    let out = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, raw)
+    decode_all_frames(Vec.as_slice(out))
+}
+
+fn send_did_open(inout srv: lsp_server.SuiLspServer, uri: Str, text: Str) -> Vec[String] needs Alloc {
+    var pdoc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout pdoc)
+    let td = jdoc.JsonDoc.add_object(inout pdoc)
+    jdoc.JsonDoc.object_set(inout pdoc, td, "uri", jdoc.JsonDoc.add_string(inout pdoc, uri))
+    jdoc.JsonDoc.object_set(inout pdoc, td, "languageId", jdoc.JsonDoc.add_string(inout pdoc, "sui"))
+    jdoc.JsonDoc.object_set(inout pdoc, td, "version", jdoc.JsonDoc.add_i64(inout pdoc, 1i64))
+    jdoc.JsonDoc.object_set(inout pdoc, td, "text", jdoc.JsonDoc.add_string(inout pdoc, text))
+    jdoc.JsonDoc.object_set(inout pdoc, root, "textDocument", td)
+    jdoc.JsonDoc.set_root(inout pdoc, root)
+    let msg = proto.build_notification("textDocument/didOpen", in pdoc, root)
+    send_rpc(inout srv, String.as_str(msg))
+}
+
+fn send_did_change_full(inout srv: lsp_server.SuiLspServer, uri: Str, version: i64, text: Str) -> Vec[String] needs Alloc {
+    var pdoc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout pdoc)
+    let td = jdoc.JsonDoc.add_object(inout pdoc)
+    jdoc.JsonDoc.object_set(inout pdoc, td, "uri", jdoc.JsonDoc.add_string(inout pdoc, uri))
+    jdoc.JsonDoc.object_set(inout pdoc, td, "version", jdoc.JsonDoc.add_i64(inout pdoc, version))
+    let arr = jdoc.JsonDoc.add_array(inout pdoc)
+    let ch = jdoc.JsonDoc.add_object(inout pdoc)
+    jdoc.JsonDoc.object_set(inout pdoc, ch, "text", jdoc.JsonDoc.add_string(inout pdoc, text))
+    jdoc.JsonDoc.array_push(inout pdoc, arr, ch)
+    jdoc.JsonDoc.object_set(inout pdoc, root, "textDocument", td)
+    jdoc.JsonDoc.object_set(inout pdoc, root, "contentChanges", arr)
+    jdoc.JsonDoc.set_root(inout pdoc, root)
+    let msg = proto.build_notification("textDocument/didChange", in pdoc, root)
+    send_rpc(inout srv, String.as_str(msg))
+}
+
+fn make_valid_frag_spirv() -> Vec[u32] needs Alloc {
+    var w = Vec.[u32].new()
+    Vec.push(inout w, spirv.SPIRV_MAGIC)
+    Vec.push(inout w, 0x00010300u32)
+    Vec.push(inout w, 0u32)
+    Vec.push(inout w, 16u32)
+    Vec.push(inout w, 0u32)
+    Vec.push(inout w, (2u32 << 16u32) | u32.from(spirv.OP_CAPABILITY))
+    Vec.push(inout w, spirv.CAP_SHADER)
+    Vec.push(inout w, (5u32 << 16u32) | u32.from(spirv.OP_ENTRY_POINT))
+    Vec.push(inout w, spirv.EXEC_MODEL_FRAGMENT)
+    Vec.push(inout w, 1u32)
+    Vec.push(inout w, 0x6E69616Du32)
+    Vec.push(inout w, 0u32)
+    Vec.push(inout w, (2u32 << 16u32) | u32.from(spirv.OP_LABEL))
+    Vec.push(inout w, 2u32)
+    Vec.push(inout w, (2u32 << 16u32) | u32.from(spirv.OP_BRANCH))
+    Vec.push(inout w, 3u32)
+    Vec.push(inout w, (2u32 << 16u32) | u32.from(spirv.OP_LABEL))
+    Vec.push(inout w, 3u32)
+    w
+}
+
+fn make_looping_spirv() -> Vec[u32] needs Alloc {
+    var w = make_valid_frag_spirv()
+    Vec.push(inout w, (2u32 << 16u32) | u32.from(spirv.OP_BRANCH))
+    Vec.push(inout w, 2u32)
+    w
+}
+
+const COMPLEX_BAR_MESSY: Str = "// top panel header\nrequires capability clock,workspaces,battery,audio,theme\nimport ui.kit as Kit\nimport ui.motion as Motion\n/* panel surface */\nLayerSurface { // root bar\n  id: bar; layer: .Top; anchors: .Top|.Left|.Right; height: 36; exclusive_zone: 36\n  Row {\n    width: .Fill; height: .Fill; padding: insets(12,4); gap: 8; background: theme.panel_bg\n    Repeater {\n      id: ws_rep\n      model: workspaces.items\n      // workspace pill delegate\n      delegate: Box {\n        id: ws_pill; height: 24; radius: .Capsule\n        background: model.active?theme.accent:theme.surface_muted\n        hover_background: theme.surface_hover\n        scale: hovered?1.04:1.0\n        Transition { animate background,scale using Motion.snappy }\n        Text { id: ws_label; text: model.name; color: theme.text }\n        on click => workspaces.activate(model.id)\n      }\n    }\n    Spacer{width:.Fill}\n    Box {\n      id: batt; height: 24; background: theme.surface_muted\n      state \"low\" when battery.percent<=15&&!battery.charging { background: theme.danger_bg }\n      Text { id: batt_txt; text: \"${battery.percent}% // literal not comment\"; color: theme.text }\n    }\n  }\n  /* trailing inside root */\n}\n// trailing eof comment\n"
+
+const COMPLEX_LOCK_MESSY: Str = "requires capability clock, pam_auth, theme, shader_effect\nimport ui.kit as Kit\nimport ui.motion as Motion\nLockSurface {\n  id: lock\n  property bool shaking: false\n  ShaderEffect { id: bg_fx; width: .Fill; height: .Fill; shader: \"effects/aurora.frag\"; uniform float speed: 0.4; uniform color tint: theme.accent }\n  Column {\n    id: card; width: 340; padding: insets(28); shadow: shadow(blur: 32, dy: 12, alpha: 0.35); offset_x: shaking ? -10 : 0\n    Transition { animate offset_x using Motion.bouncy }\n    Text { id: lock_clock; text: clock.format(\"%H:%M\"); font: font(size: 56, weight: .Light, tabular: true); color: theme.text }\n    Kit.PasswordField { id: pw; placeholder: \"Unlock\"; secret_sink: pam_auth.password_sink; disabled: pam_auth.busy; hover_background: theme.surface_hover; on submit => pam_auth.authenticate() }\n  }\n  on pam_auth.failed => { shaking = true; after(120ms) => { shaking = false } }\n}\n"
+
+const PRECEDENCE_SUI: Str = "Box {\n  id: calc\n  property int a: (2 + 3) * 4\n  property int b: 10 - (3 - 1)\n  property bool c: !(true && false)\n  property int d: -(2 + 5)\n  /* multi-line\n   * block comment\n   */\n  width: a + b + d\n  visible: c\n}\n"
+
+test "formatter is strictly idempotent, preserves comments, and preserves compiled IR semantics" {
+    let fixtures: [Str; 3] = [COMPLEX_BAR_MESSY, COMPLEX_LOCK_MESSY, PRECEDENCE_SUI]
+    for i in 0usize..3usize {
+        let src = fixtures[i]
+        let pass1 = fmt_mod.format_sui(src) catch |_| {
+            assert(false)
+            String.new()
+        }
+        let p1 = String.as_str(pass1)
+        let pass2 = fmt_mod.format_sui(p1) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(pass2) == p1)
+        assert(fmt_mod.check_formatted(p1))
+    }
+
+    // Verify comment preservation and canonical layout on COMPLEX_BAR_MESSY.
+    let bar_fmt = fmt_mod.format_sui(COMPLEX_BAR_MESSY) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let bar_s = String.as_str(bar_fmt)
+    assert(str_contains(bar_s, "// top panel header\nrequires capability clock, workspaces, battery, audio, theme\n"))
+    assert(str_contains(bar_s, "/* panel surface */\nLayerSurface { // root bar\n"))
+    assert(str_contains(bar_s, "anchors: .Top | .Left | .Right"))
+    assert(str_contains(bar_s, "    // workspace pill delegate\n"))
+    assert(str_contains(bar_s, "animate background, scale using Motion.snappy"))
+    assert(str_contains(bar_s, "Spacer { width: .Fill }"))
+    assert(str_contains(bar_s, "\"${battery.percent}% // literal not comment\""))
+    assert(str_contains(bar_s, "    /* trailing inside root */\n}"))
+    assert(str_contains(bar_s, "// trailing eof comment\n"))
+
+    // Verify semantic preservation: compiled IR counts match before and after formatting.
+    let schema = lint_mod.default_desktop_schema()
+    let ir_before = checker.check_and_lower(COMPLEX_BAR_MESSY, parser_mod.parse(COMPLEX_BAR_MESSY), in schema.policy, in schema.host_registry)
+    let ir_after = checker.check_and_lower(bar_s, parser_mod.parse(bar_s), in schema.policy, in schema.host_registry)
+    assert(!span.DiagList.has_errors(in ir_before.diags))
+    assert(!span.DiagList.has_errors(in ir_after.diags))
+    assert(sui_ir.SuiIr.node_count(in ir_before.ir) == sui_ir.SuiIr.node_count(in ir_after.ir))
+    assert(sui_ir.SuiIr.binding_count(in ir_before.ir) == sui_ir.SuiIr.binding_count(in ir_after.ir))
+    assert(sui_ir.SuiIr.state_count(in ir_before.ir) == sui_ir.SuiIr.state_count(in ir_after.ir))
+    assert(sui_ir.SuiIr.transition_count(in ir_before.ir) == sui_ir.SuiIr.transition_count(in ir_after.ir))
+    assert(sui_ir.SuiIr.handler_count(in ir_before.ir) == sui_ir.SuiIr.handler_count(in ir_after.ir))
+
+    // Verify precedence preservation by executing formatted PRECEDENCE_SUI on ExprVm.
+    let prec_fmt = fmt_mod.format_sui(PRECEDENCE_SUI) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let prec_s = String.as_str(prec_fmt)
+    assert(str_contains(prec_s, "(2 + 3) * 4"))
+    assert(str_contains(prec_s, "10 - (3 - 1)"))
+    assert(str_contains(prec_s, "!(true && false)"))
+    assert(str_contains(prec_s, "-(2 + 5)"))
+    assert(str_contains(prec_s, "/* multi-line\n     * block comment\n     */"))
+    var prec_out = checker.check_and_lower(prec_s, parser_mod.parse(prec_s), in schema.policy, in schema.host_registry)
+    assert(!span.DiagList.has_errors(in prec_out.diags))
+    var inst = reactive.UiInstance.from_ir(checker.CheckOutput.take_ir(inout prec_out)) catch |_| {
+        assert(false)
+        return
+    }
+    let host = vm.HostEnv.new()
+    let _ = (reactive.UiInstance.evaluate_frame(inout inst, in host, vm.DEFAULT_FRAME_FUEL) catch |_| {
+        assert(false)
+        return
+    })
+    match reactive.UiInstance.get_prop(in inst, "calc", "a") {
+        .Some(v) => assert(v.i_val == 20i64),
+        .None => assert(false),
+    }
+    match reactive.UiInstance.get_prop(in inst, "calc", "b") {
+        .Some(v) => assert(v.i_val == 8i64),
+        .None => assert(false),
+    }
+    match reactive.UiInstance.get_prop(in inst, "calc", "c") {
+        .Some(v) => assert(v.b_val),
+        .None => assert(false),
+    }
+    match reactive.UiInstance.get_prop(in inst, "calc", "d") {
+        .Some(v) => assert(v.i_val == -7i64),
+        .None => assert(false),
+    }
+
+    // Verify the formatter rejects invalid syntax cleanly.
+    var rejected = false
+    let _ = (fmt_mod.format_sui("Box { broken === ") catch |_| {
+        rejected = true
+        String.new()
+    })
+    assert(rejected)
+    assert(!fmt_mod.check_formatted("Box { broken === "))
+
+    // Regression tests: comments inside Transition (with '}'), ';' before Transition,
+    // nested braces in string interpolation, multi-line block comments, and comment before delegate.
+    let edge_fixtures: [Str; 4] = [
+        "import ui.motion as Motion\nBox {\n    Transition {\n        // smooth }\n        animate opacity using Motion.snappy\n        /* end } */\n    }\n}\n",
+        "import ui.motion as Motion\nBox { width: 10px; Transition { // keep\n animate opacity using Motion.snappy } }\n",
+        "Box { Text { text: \"${\"a{b\"}\" } }\n",
+        "Repeater {\n    /* multi-line\n       comment */ // trailing\n    delegate: Box { width: 10px }\n}\n",
+    ]
+    for i in 0usize..4usize {
+        let f1 = fmt_mod.format_sui(edge_fixtures[i]) catch |_| {
+            assert(false)
+            String.new()
+        }
+        let s1 = String.as_str(f1)
+        assert(Slice.len(s1) > 0usize)
+        let f2 = fmt_mod.format_sui(s1) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(f2) == s1)
+        assert(fmt_mod.check_formatted(s1))
+    }
+    let tr_fmt = fmt_mod.format_sui(edge_fixtures[0usize]) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(str_contains(String.as_str(tr_fmt), "// smooth }"))
+    assert(str_contains(String.as_str(tr_fmt), "/* end } */"))
+    assert(str_contains(String.as_str(tr_fmt), "animate opacity using Motion.snappy"))
+    let interp_fmt = fmt_mod.format_sui(edge_fixtures[2usize]) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(str_contains(String.as_str(interp_fmt), "\"${\"a{b\"}\""))
+}
+
+test "linter tests every static rule SUI-L001 through SUI-L009 (positive trigger and clean pass)" {
+    var schema = lint_mod.default_desktop_schema()
+    lint_mod.SchemaRegistry.add_shader_blob(inout schema, "effects/safe.frag", make_valid_frag_spirv())
+    lint_mod.SchemaRegistry.add_shader_blob(inout schema, "effects/loop.frag", make_looping_spirv())
+    let cfg = lint_mod.LintConfig.default_config()
+
+    // SUI-L001: Unused property (positive & clean pass)
+    let l1_bad = "Box { property int unused_num: 42; width: 100px }\n"
+    let d1_bad = lint_mod.lint_sui(l1_bad, in schema, in cfg)
+    assert(lint_mod.has_rule(in d1_bad, lint_mod.LintRuleId.UnusedProperty))
+    let l1_ok = "Box { property int used_num: 42; width: used_num }\n"
+    let d1_ok = lint_mod.lint_sui(l1_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d1_ok, lint_mod.LintRuleId.UnusedProperty))
+
+    // SUI-L002: Unreachable / duplicate state (positive duplicate, positive const-false, clean pass)
+    let l2_dup = "Box { state \"hot\" when hovered { opacity: 0.9 } state \"hot\" when hovered { opacity: 0.8 } }\n"
+    let d2_dup = lint_mod.lint_sui(l2_dup, in schema, in cfg)
+    assert(lint_mod.has_rule(in d2_dup, lint_mod.LintRuleId.UnreachableOrDuplicateState))
+    let l2_false = "Box { state \"dead\" when false { opacity: 0.5 } }\n"
+    let d2_false = lint_mod.lint_sui(l2_false, in schema, in cfg)
+    assert(lint_mod.has_rule(in d2_false, lint_mod.LintRuleId.UnreachableOrDuplicateState))
+    let l2_ok = "Box { state \"hover\" when hovered { opacity: 0.9 } }\n"
+    let d2_ok = lint_mod.lint_sui(l2_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d2_ok, lint_mod.LintRuleId.UnreachableOrDuplicateState))
+
+    // SUI-L003: Missing Accessible.name (positive & clean pass)
+    let l3_bad = "requires capability theme\nIconButton { icon: \"close\"; hover_background: theme.surface_hover }\n"
+    let d3_bad = lint_mod.lint_sui(l3_bad, in schema, in cfg)
+    assert(lint_mod.has_rule(in d3_bad, lint_mod.LintRuleId.MissingAccessibleName))
+    let l3_ok = "requires capability theme\nIconButton { icon: \"close\"; accessible_name: \"Close panel\"; hover_background: theme.surface_hover }\n"
+    let d3_ok = lint_mod.lint_sui(l3_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d3_ok, lint_mod.LintRuleId.MissingAccessibleName))
+
+    // SUI-L004: Missing hover/focus feedback (positive & clean pass)
+    let l4_bad = "Button { text: \"Save\" }\n"
+    let d4_bad = lint_mod.lint_sui(l4_bad, in schema, in cfg)
+    assert(lint_mod.has_rule(in d4_bad, lint_mod.LintRuleId.MissingHoverOrFocusFeedback))
+    let l4_ok = "requires capability theme\nButton { text: \"Save\"; hover_background: theme.surface_hover; focus_ring: true }\n"
+    let d4_ok = lint_mod.lint_sui(l4_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d4_ok, lint_mod.LintRuleId.MissingHoverOrFocusFeedback))
+
+    // SUI-L005: Invalid theme.* token with closest-match suggestion (positive & clean pass)
+    let l5_bad = "requires capability theme\nBox { background: theme.accnt }\n"
+    let d5_bad = lint_mod.lint_sui(l5_bad, in schema, in cfg)
+    assert(lint_mod.has_rule(in d5_bad, lint_mod.LintRuleId.InvalidThemeToken))
+    let l5_hint = find_rule_hint(in d5_bad, lint_mod.LintRuleId.InvalidThemeToken)
+    assert(str_contains(String.as_str(l5_hint), "theme.accent"))
+    let l5_ok = "requires capability theme\nBox { background: theme.accent; border_color: theme.border_focus }\n"
+    let d5_ok = lint_mod.lint_sui(l5_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d5_ok, lint_mod.LintRuleId.InvalidThemeToken))
+
+    // SUI-L006: Unknown widget or property with typo suggestion (positive & clean pass)
+    let l6_bad_w = "Buttn { width: 80px }\n"
+    let d6_bad_w = lint_mod.lint_sui(l6_bad_w, in schema, in cfg)
+    assert(lint_mod.has_rule(in d6_bad_w, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+    let l6_hint_w = find_rule_hint(in d6_bad_w, lint_mod.LintRuleId.UnknownWidgetOrProperty)
+    assert(str_contains(String.as_str(l6_hint_w), "Button"))
+
+    let l6_bad_p = "Box { widht: 80px }\n"
+    let d6_bad_p = lint_mod.lint_sui(l6_bad_p, in schema, in cfg)
+    assert(lint_mod.has_rule(in d6_bad_p, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+    let l6_hint_p = find_rule_hint(in d6_bad_p, lint_mod.LintRuleId.UnknownWidgetOrProperty)
+    assert(str_contains(String.as_str(l6_hint_p), "width"))
+
+    let l6_ok = "Box { width: 80px; height: 40px }\n"
+    let d6_ok = lint_mod.lint_sui(l6_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d6_ok, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+
+    // SUI-L007: Capability & SecretSink hygiene (unknown method, missing capability, SecretSink read, clean pass)
+    let l7_bad_meth = "requires capability audio\nButton { text: \"Mute\"; focus_ring: true; on click => audio.toggle_mut() }\n"
+    let d7_bad_meth = lint_mod.lint_sui(l7_bad_meth, in schema, in cfg)
+    assert(lint_mod.has_rule(in d7_bad_meth, lint_mod.LintRuleId.CapabilityOrSecretHygiene))
+    let l7_hint = find_rule_hint(in d7_bad_meth, lint_mod.LintRuleId.CapabilityOrSecretHygiene)
+    assert(str_contains(String.as_str(l7_hint), "audio.toggle_mute"))
+
+    let l7_bad_cap = "Box { visible: battery.charging }\n"
+    let d7_bad_cap = lint_mod.lint_sui(l7_bad_cap, in schema, in cfg)
+    assert(lint_mod.has_rule(in d7_bad_cap, lint_mod.LintRuleId.CapabilityOrSecretHygiene))
+
+    let l7_bad_secret = "requires capability pam_auth\nLockSurface { PasswordField { id: pw; placeholder: \"PIN\"; focus_ring: true; secret_sink: pam_auth.password_sink } Text { text: pw.text } }\n"
+    let d7_bad_secret = lint_mod.lint_sui(l7_bad_secret, in schema, in cfg)
+    assert(lint_mod.has_rule(in d7_bad_secret, lint_mod.LintRuleId.CapabilityOrSecretHygiene))
+
+    let l7_ok = "requires capability pam_auth\nLockSurface { PasswordField { id: pw; placeholder: \"PIN\"; focus_ring: true; secret_sink: pam_auth.password_sink } Text { text: pam_auth.error } }\n"
+    let d7_ok = lint_mod.lint_sui(l7_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d7_ok, lint_mod.LintRuleId.CapabilityOrSecretHygiene))
+
+    // SUI-L008: Shader safety (missing bounds, unsafe SPIR-V loop, clean pass)
+    let l8_no_bounds = "requires capability shader_effect\nShaderEffect { shader: \"effects/safe.frag\" }\n"
+    let d8_no_bounds = lint_mod.lint_sui(l8_no_bounds, in schema, in cfg)
+    assert(lint_mod.has_rule(in d8_no_bounds, lint_mod.LintRuleId.ShaderSafety))
+
+    let l8_bad_spv = "requires capability shader_effect\nShaderEffect { width: .Fill; height: .Fill; shader: \"effects/loop.frag\" }\n"
+    let d8_bad_spv = lint_mod.lint_sui(l8_bad_spv, in schema, in cfg)
+    assert(lint_mod.has_rule(in d8_bad_spv, lint_mod.LintRuleId.ShaderSafety))
+
+    let l8_ok = "requires capability shader_effect\nShaderEffect { width: .Fill; height: .Fill; shader: \"effects/safe.frag\" }\n"
+    let d8_ok = lint_mod.lint_sui(l8_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d8_ok, lint_mod.LintRuleId.ShaderSafety))
+
+    // SUI-L009: Empty block & dead self-binding (each sub-rule tested independently + clean passes)
+    let l9_empty_box = "Column { Box {} }\n"
+    let d9_empty_box = lint_mod.lint_sui(l9_empty_box, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_empty_box, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_empty_state = "Box { state \"empty\" when hovered {} }\n"
+    let d9_empty_state = lint_mod.lint_sui(l9_empty_state, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_empty_state, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_self_bind = "Box { property int x: 1; x: x }\n"
+    let d9_self_bind = lint_mod.lint_sui(l9_self_bind, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_self_bind, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_self_id_bind = "Box { id: self_id; property int x: 1; x: self_id.x }\n"
+    let d9_self_id_bind = lint_mod.lint_sui(l9_self_id_bind, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_self_id_bind, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_empty_handler = "Button { text: \"Go\"; focus_ring: true; on click => {} }\n"
+    let d9_empty_handler = lint_mod.lint_sui(l9_empty_handler, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_empty_handler, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_self_assign = "Button { text: \"Go\"; focus_ring: true; property int x: 1; width: x; on click => { x = x } }\n"
+    let d9_self_assign = lint_mod.lint_sui(l9_self_assign, in schema, in cfg)
+    assert(lint_mod.has_rule(in d9_self_assign, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    // String literal matching target name (`mode = "mode"`) is NOT a self-assignment.
+    let l9_str_assign = "Button { text: \"Go\"; focus_ring: true; property string mode: \"idle\"; accessible_name: mode; on click => { mode = \"mode\" } }\n"
+    let d9_str_assign = lint_mod.lint_sui(l9_str_assign, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d9_str_assign, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    let l9_ok = "Column { Spacer { width: .Fill } }\n"
+    let d9_ok = lint_mod.lint_sui(l9_ok, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d9_ok, lint_mod.LintRuleId.EmptyBlockOrDeadBinding))
+
+    // Config toggling & strict mode: verify baseline Warning and strict promotion with matching rule ID.
+    let d_base = lint_mod.lint_sui(l4_bad, in schema, in cfg)
+    assert(Vec.len(d_base) == 1usize)
+    assert(d_base[0usize].rule == lint_mod.LintRuleId.MissingHoverOrFocusFeedback)
+    assert(d_base[0usize].severity == lint_mod.LintSeverity.Warning)
+
+    var custom_cfg = lint_mod.LintConfig.strict_config()
+    lint_mod.LintConfig.set_rule_enabled(inout custom_cfg, lint_mod.LintRuleId.UnusedProperty, false)
+    let d_sup = lint_mod.lint_sui(l1_bad, in schema, in custom_cfg)
+    assert(!lint_mod.has_rule(in d_sup, lint_mod.LintRuleId.UnusedProperty))
+    let d_strict = lint_mod.lint_sui(l4_bad, in schema, in custom_cfg)
+    assert(Vec.len(d_strict) == 1usize)
+    assert(d_strict[0usize].rule == lint_mod.LintRuleId.MissingHoverOrFocusFeedback)
+    assert(d_strict[0usize].severity == lint_mod.LintSeverity.Error)
+}
+
+test "linter regression coverage: overflow, huge idents, dedup, syntax-error SUI-L007, imports, a11y, shader, policy" {
+    var schema = lint_mod.default_desktop_schema()
+    lint_mod.SchemaRegistry.add_shader_blob(inout schema, "effects/safe.frag", make_valid_frag_spirv())
+    let cfg = lint_mod.LintConfig.default_config()
+
+    // 1. Huge 25-digit integer and i64.MIN literal in state condition must not overflow.
+    let big_int_src = "Box { state \"big\" when 9999999999999999999999999 == 1 { opacity: 0.5 } state \"min\" when -9223372036854775808 == 0 { opacity: 0.4 } }\n"
+    let d_big = lint_mod.lint_sui(big_int_src, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d_big, lint_mod.LintRuleId.UnreachableOrDuplicateState))
+
+    // 2. Huge >150-char unknown widget, property, and theme token complete without Levenshtein DoS.
+    let huge_src = "requires capability theme\nAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa { bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: theme.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }\n"
+    let d_huge = lint_mod.lint_sui(huge_src, in schema, in cfg)
+    assert(lint_mod.has_rule(in d_huge, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+    assert(lint_mod.has_rule(in d_huge, lint_mod.LintRuleId.InvalidThemeToken))
+    let huge_hint = find_rule_hint(in d_huge, lint_mod.LintRuleId.InvalidThemeToken)
+    assert(!str_contains(String.as_str(huge_hint), "Did you mean"))
+
+    // 3. Push-diag dedup preserves distinct messages sharing the same (rule, span).
+    let d_both_l7 = lint_mod.lint_sui("LockSurface { Text { text: pam_auth.password_sink } }\n", in schema, in cfg)
+    assert(count_rule(in d_both_l7, lint_mod.LintRuleId.CapabilityOrSecretHygiene) >= 2usize)
+    let d_both_l8 = lint_mod.lint_sui("requires capability shader_effect\nShaderEffect {}\n", in schema, in cfg)
+    assert(count_rule(in d_both_l8, lint_mod.LintRuleId.ShaderSafety) >= 2usize)
+
+    // 4. SUI-L007 still fires on partially invalid documents with syntax errors.
+    let partial_err_src = "LockSurface {\n    Text { text: pam_auth.password_sink }\n    Box { visible: battery.charging }\n    broken ===\n}\n"
+    let d_partial = lint_mod.lint_sui(partial_err_src, in schema, in cfg)
+    assert(lint_mod.has_rule(in d_partial, lint_mod.LintRuleId.ParseError))
+    assert(count_rule(in d_partial, lint_mod.LintRuleId.CapabilityOrSecretHygiene) >= 2usize)
+
+    // Undeclared host service call on a valid document emits exactly one SUI-L007 diagnostic.
+    let call_cap_src = "Button { text: \"Mute\"; focus_ring: true; on click => audio.toggle_mute() }\n"
+    let d_call_cap = lint_mod.lint_sui(call_cap_src, in schema, in cfg)
+    var cap_msg_count: usize = 0usize
+    for i in 0usize..Vec.len(d_call_cap) {
+        if (d_call_cap[i].rule == lint_mod.LintRuleId.CapabilityOrSecretHygiene) and str_contains(String.as_str(d_call_cap[i].message), "requires 'requires capability") {
+            cap_msg_count = cap_msg_count + 1usize
+        }
+    }
+    assert(cap_msg_count == 1usize)
+
+    // 5. Imported qualified widgets pass SUI-L006. Standalone components and signals omit SUI-E002.
+    let imp_src = "import ui.kit as Kit\nBox { Kit.CustomCard { width: 10px } }\n"
+    let d_imp = lint_mod.lint_sui(imp_src, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d_imp, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+
+    let comp_sig_src = "component Badge { width: 20px }\nBox { signal clicked(x: int)\n width: 10px }\n"
+    let d_cs = lint_mod.lint_sui(comp_sig_src, in schema, in cfg)
+    assert(!lint_mod.has_rule(in d_cs, lint_mod.LintRuleId.CompileError))
+
+    // 6. SUI-L006 unknown property inside state block.
+    let st_unk = "Box { state \"hot\" when hovered { widht: 10px } }\n"
+    let d_st_unk = lint_mod.lint_sui(st_unk, in schema, in cfg)
+    assert(lint_mod.has_rule(in d_st_unk, lint_mod.LintRuleId.UnknownWidgetOrProperty))
+
+    // 7. SUI-L008: path traversal, dynamic shader expression, missing shader, and explicit bounds clean pass.
+    let d_trav = lint_mod.lint_sui("requires capability shader_effect\nShaderEffect { width: .Fill; height: .Fill; shader: \"../evil.frag\" }\n", in schema, in cfg)
+    assert(lint_mod.has_rule(in d_trav, lint_mod.LintRuleId.ShaderSafety))
+    let d_dyn = lint_mod.lint_sui("requires capability shader_effect\nShaderEffect { property string p: \"a.frag\"; width: .Fill; height: .Fill; shader: p }\n", in schema, in cfg)
+    assert(lint_mod.has_rule(in d_dyn, lint_mod.LintRuleId.ShaderSafety))
+    let d_bounds = lint_mod.lint_sui("requires capability shader_effect\nShaderEffect { bounds: \"full\"; shader: \"effects/safe.frag\" }\n", in schema, in cfg)
+    assert(!lint_mod.has_rule(in d_bounds, lint_mod.LintRuleId.ShaderSafety))
+
+    // 8. SUI-L007 CapabilityDenied under restrictive desktop bar policy.
+    var bar_schema = lint_mod.default_desktop_schema()
+    bar_schema.policy = caps.CapabilityPolicy.desktop_bar_policy()
+    let d_denied = lint_mod.lint_sui("requires capability pam_auth\nBox { width: 10px }\n", in bar_schema, in cfg)
+    assert(lint_mod.has_rule(in d_denied, lint_mod.LintRuleId.CapabilityOrSecretHygiene))
+
+    // 9. A11y refinements: focusable: false exempt, focus_ring: false insufficient, empty text insufficient.
+    let d_nofocus = lint_mod.lint_sui("ScrollView { focusable: false; width: .Fill }\n", in schema, in cfg)
+    assert(!lint_mod.has_rule(in d_nofocus, lint_mod.LintRuleId.MissingHoverOrFocusFeedback))
+    let d_ring_false = lint_mod.lint_sui("Button { text: \"OK\"; focus_ring: false }\n", in schema, in cfg)
+    assert(lint_mod.has_rule(in d_ring_false, lint_mod.LintRuleId.MissingHoverOrFocusFeedback))
+    let d_empty_txt = lint_mod.lint_sui("Button { text: \"\"; focus_ring: true }\n", in schema, in cfg)
+    assert(lint_mod.has_rule(in d_empty_txt, lint_mod.LintRuleId.MissingAccessibleName))
+}
+
+test "LSP server full JSON-RPC lifecycle, sync, hover, completion, definition, formatting, and UTF-16" {
+    var srv = lsp_server.SuiLspServer.default_server()
+
+    // 1. Initialize + initialized (tested via chunked byte feeding).
+    let init_req = proto.encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    let init_s = String.as_str(init_req)
+    let split = Slice.len(init_s) / 2usize
+    let out_part1 = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, Slice.sub(init_s, 0usize, split))
+    assert(Vec.len(out_part1) == 0usize)
+    let out_part2 = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, Slice.sub(init_s, split, Slice.len(init_s)))
+    let init_frames = decode_all_frames(Vec.as_slice(out_part2))
+    assert(Vec.len(init_frames) == 1usize)
+    let init_body = String.as_str(init_frames[0usize])
+    assert(str_contains(init_body, "\"hoverProvider\":true"))
+    assert(str_contains(init_body, "\"definitionProvider\":true"))
+    assert(str_contains(init_body, "\"documentFormattingProvider\":true"))
+    assert(str_contains(init_body, "\"triggerCharacters\":[\".\",\":\",\" \"]"))
+    assert(str_contains(init_body, "\"change\":2"))
+    assert(lsp_server.SuiLspServer.is_initialized(in srv))
+
+    // 2. didOpen with an invalid theme token -> immediately emits publishDiagnostics with SUI-L005.
+    let open_doc = "requires capability theme, audio\nBox {\n    id: panel\n    property bool active: false\n    background: theme.accnt\n    Button {\n        text: \"🚀 Mute\"\n        hover_background: theme.surface_hover\n        visible: panel.active\n        on click => audio.toggle_mute()\n    }\n}\n"
+    let dframes1 = send_did_open(inout srv, "file:///panel.sui", open_doc)
+    assert(Vec.len(dframes1) == 1usize)
+    assert(str_contains(String.as_str(dframes1[0usize]), "\"textDocument/publishDiagnostics\""))
+    assert(str_contains(String.as_str(dframes1[0usize]), "\"SUI-L005\""))
+    assert(str_contains(String.as_str(dframes1[0usize]), "theme.accent"))
+
+    // 3. didChange incremental edit: fix `accnt` -> `accent` on line 4 cols 22..27 -> clears SUI-L005.
+    let dframes2 = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":4,\"character\":22},\"end\":{\"line\":4,\"character\":27}},\"text\":\"accent\"}]}}")
+    assert(Vec.len(dframes2) == 1usize)
+    assert(!str_contains(String.as_str(dframes2[0usize]), "\"SUI-L005\""))
+
+    // 4. Batched multi-frame hover requests in one buffer: widget, property, theme token, service method, prop.
+    var hover_wire = Vec.[u8].new()
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":5,\"character\":6}}}", inout hover_wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":7,\"character\":10}}}", inout hover_wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":7,\"character\":35}}}", inout hover_wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":9,\"character\":28}}}", inout hover_wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":3,\"character\":20}}}", inout hover_wire)
+    let hover_out = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, Vec.as_slice(hover_wire))
+    let hframes = decode_all_frames(Vec.as_slice(hover_out))
+    assert(Vec.len(hframes) == 5usize)
+    assert(str_contains(String.as_str(hframes[0usize]), "widget Button"))
+    assert(str_contains(String.as_str(hframes[1usize]), "Button.hover_background"))
+    assert(str_contains(String.as_str(hframes[2usize]), "theme.surface_hover"))
+    assert(str_contains(String.as_str(hframes[3usize]), "audio.toggle_mute"))
+    assert(str_contains(String.as_str(hframes[4usize]), "property bool active"))
+
+    // 5. Go-to-definition tests: `panel` -> line 2 cols 8..13, `panel.active` -> line 3 cols 18..24.
+    let def_id_out = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":8,\"character\":19}}}")
+    let def_prop_out = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"},\"position\":{\"line\":8,\"character\":25}}}")
+    assert(Vec.len(def_id_out) == 1usize)
+    assert_def_location(String.as_str(def_id_out[0usize]), "file:///panel.sui", 2u32, 8u32, 2u32, 13u32)
+    assert(Vec.len(def_prop_out) == 1usize)
+    assert_def_location(String.as_str(def_prop_out[0usize]), "file:///panel.sui", 3u32, 18u32, 3u32, 24u32)
+
+    // 6. Context-aware completions: `theme.`, `audio.`, declared prop in expr, enclosing widget properties.
+    let comp_src = "requires capability theme, audio\nLayerSurface {\n    property bool flag: true\n    background: theme.\n    on click => audio.\n    visible: fl\n    exc\n}\n"
+    let _ = send_did_open(inout srv, "file:///comp.sui", comp_src)
+
+    let c_theme = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp.sui\"},\"position\":{\"line\":3,\"character\":22}}}")
+    assert(Vec.len(c_theme) == 1usize)
+    assert(str_contains(String.as_str(c_theme[0usize]), "\"surface_hover\""))
+    assert(str_contains(String.as_str(c_theme[0usize]), "\"font_mono_tabular\""))
+
+    let c_svc = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp.sui\"},\"position\":{\"line\":4,\"character\":22}}}")
+    assert(Vec.len(c_svc) == 1usize)
+    assert(str_contains(String.as_str(c_svc[0usize]), "\"toggle_mute\""))
+    assert(str_contains(String.as_str(c_svc[0usize]), "\"step_volume\""))
+
+    let c_prop = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp.sui\"},\"position\":{\"line\":5,\"character\":15}}}")
+    assert(Vec.len(c_prop) == 1usize)
+    assert(str_contains(String.as_str(c_prop[0usize]), "\"flag\""))
+
+    let c_wprop = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp.sui\"},\"position\":{\"line\":6,\"character\":7}}}")
+    assert(Vec.len(c_wprop) == 1usize)
+    assert(str_contains(String.as_str(c_wprop[0usize]), "\"exclusive_zone\""))
+
+    // 7. Formatting request on messy document.
+    let _ = send_did_open(inout srv, "file:///messy.sui", "Box{width:10px;height:20px}")
+    let fmt_out = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///messy.sui\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    assert(Vec.len(fmt_out) == 1usize)
+    assert(str_contains(String.as_str(fmt_out[0usize]), "\"newText\""))
+    assert(str_contains(String.as_str(fmt_out[0usize]), "width: 10px"))
+
+    // 8. UTF-16 surrogate pair test: "🚀" is 4 UTF-8 bytes and 2 UTF-16 code units.
+    let utf16_line = "        text: \"🚀 Mute\"\n"
+    let utf16_idx = lsp_server.LineIndex.build(utf16_line)
+    let m_off = lsp_server.LineIndex.lsp_pos_to_offset(in utf16_idx, utf16_line, 0u32, 18u32)
+    assert(utf16_line[m_off] == 'M')
+    let (back_l, back_c) = lsp_server.LineIndex.offset_to_lsp_pos(in utf16_idx, utf16_line, m_off)
+    assert((back_l == 0u32) and (back_c == 18u32))
+
+    // Incremental didChange replacing "Mute" -> "Audio" after surrogate-pair emoji on line 6 cols 18..22.
+    let _ = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\",\"version\":3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":6,\"character\":18},\"end\":{\"line\":6,\"character\":22}},\"text\":\"Audio\"}]}}")
+    match lsp_server.SuiLspServer.get_doc_text(in srv, "file:///panel.sui") {
+        .Some(updated) => assert(str_contains(String.as_str(updated), "\"🚀 Audio\"")),
+        .None => assert(false),
+    }
+
+    // 9. didClose clears document and emits empty diagnostics.
+    let close_out = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///messy.sui\"}}}")
+    assert(Vec.len(close_out) == 1usize)
+    assert(str_contains(String.as_str(close_out[0usize]), "\"diagnostics\":[]"))
+
+    // 10. Shutdown + post-shutdown rejection + exit.
+    let shut_out = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}")
+    assert(Vec.len(shut_out) == 1usize)
+    assert(str_contains(String.as_str(shut_out[0usize]), "\"result\":null"))
+    assert(lsp_server.SuiLspServer.is_shutdown(in srv))
+
+    let after_shut = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///panel.sui\"}}}")
+    assert(Vec.len(after_shut) == 1usize)
+    assert(str_contains(String.as_str(after_shut[0usize]), "-32600"))
+
+    let _ = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    assert(lsp_server.SuiLspServer.should_exit(in srv))
+    assert(lsp_server.SuiLspServer.exit_code(in srv) == 0)
+}
+
+test "LSP full-sync didChange, component/state definition, top-level completion, formatting no-op, and exit without shutdown" {
+    var srv = lsp_server.SuiLspServer.default_server()
+    init_server(inout srv)
+
+    let src_v1 = "component Badge {\n    width: 24px\n}\n\nBox {\n    state \"active\" when hovered {\n        opacity: 0.8\n    }\n\n    Badge {\n        id: b1\n    }\n}\n"
+    let _ = send_did_open(inout srv, "file:///comp_def.sui", src_v1)
+
+    // Go-to-definition on `Badge` usage at line 9, col 6 -> resolves to line 0 cols 10..15.
+    let def_comp = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp_def.sui\"},\"position\":{\"line\":9,\"character\":6}}}")
+    assert(Vec.len(def_comp) == 1usize)
+    assert_def_location(String.as_str(def_comp[0usize]), "file:///comp_def.sui", 0u32, 10u32, 0u32, 15u32)
+
+    // Go-to-definition on `state "active"` at line 5, col 13 -> resolves to line 5 cols 11..17.
+    let def_state = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp_def.sui\"},\"position\":{\"line\":5,\"character\":13}}}")
+    assert(Vec.len(def_state) == 1usize)
+    assert_def_location(String.as_str(def_state[0usize]), "file:///comp_def.sui", 5u32, 11u32, 5u32, 17u32)
+
+    // Full-sync didChange to canonical formatted text -> formatting returns empty array `[]`.
+    let canon_v1 = fmt_mod.format_sui(src_v1) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(Slice.len(String.as_str(canon_v1)) > 0usize)
+    let _ = send_did_change_full(inout srv, "file:///comp_def.sui", 2i64, String.as_str(canon_v1))
+    let fmt_noop = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///comp_def.sui\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    assert(Vec.len(fmt_noop) == 1usize)
+    assert(str_contains(String.as_str(fmt_noop[0usize]), "\"result\":[]"))
+
+    // Top-level completion suggests widgets and keywords (`LayerSurface`).
+    let _ = send_did_open(inout srv, "file:///top.sui", "Lay")
+    let top_comp = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///top.sui\"},\"position\":{\"line\":0,\"character\":3}}}")
+    assert(Vec.len(top_comp) == 1usize)
+    assert(str_contains(String.as_str(top_comp[0usize]), "\"LayerSurface\""))
+
+    // Formatting a document with syntax errors returns an empty array `[]`.
+    let fmt_err = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///top.sui\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    assert(Vec.len(fmt_err) == 1usize)
+    assert(str_contains(String.as_str(fmt_err[0usize]), "\"result\":[]"))
+
+    // Exit without prior shutdown sets exit_code == 1 per LSP spec.
+    let _ = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    assert(lsp_server.SuiLspServer.should_exit(in srv))
+    assert(lsp_server.SuiLspServer.exit_code(in srv) == 1)
+}
+
+test "LSP regressions: unclosed escape, pre-init, notifications, JSON-RPC errors, dotted hover/def, completions, caps" {
+    // 1. Pre-init lifecycle. Requests return -32002. Notifications drop silently.
+    var srv = lsp_server.SuiLspServer.default_server()
+    let pre_req = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.sui\"}}}")
+    assert(Vec.len(pre_req) == 1usize)
+    assert(str_contains(String.as_str(pre_req[0usize]), "-32002"))
+    let pre_notif = send_did_open(inout srv, "file:///pre.sui", "Box {}")
+    assert(Vec.len(pre_notif) == 0usize)
+    assert(lsp_server.SuiLspServer.open_doc_count(in srv) == 0usize)
+
+    // 2. JSON-RPC 2.0 validation. Covers -32700, -32600, -32601, and -32602.
+    // Also checks string request IDs and silent notification handling.
+    let e_parse = send_rpc(inout srv, "{broken json")
+    assert(Vec.len(e_parse) == 1usize)
+    assert(str_contains(String.as_str(e_parse[0usize]), "-32700"))
+
+    let e_nonobj = send_rpc(inout srv, "[1, 2, 3]")
+    assert(Vec.len(e_nonobj) == 1usize)
+    assert(str_contains(String.as_str(e_nonobj[0usize]), "-32600"))
+
+    let e_ver = send_rpc(inout srv, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"initialize\"}")
+    assert(Vec.len(e_ver) == 1usize)
+    assert(str_contains(String.as_str(e_ver[0usize]), "-32600"))
+
+    let e_badid = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"initialize\"}")
+    assert(Vec.len(e_badid) == 1usize)
+    assert(str_contains(String.as_str(e_badid[0usize]), "-32600"))
+
+    // String request id on initialize.
+    let init_str = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":\"req-42\",\"method\":\"initialize\",\"params\":{}}")
+    assert(Vec.len(init_str) == 1usize)
+    assert(str_contains(String.as_str(init_str[0usize]), "\"id\":\"req-42\""))
+    assert(str_contains(String.as_str(init_str[0usize]), "\"capabilities\""))
+
+    // Request methods sent as notifications (no `id`) must produce zero output frames.
+    let n_hover = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"params\":{}}")
+    assert(Vec.len(n_hover) == 0usize)
+    let n_comp = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"params\":{}}")
+    assert(Vec.len(n_comp) == 0usize)
+    let n_def = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"params\":{}}")
+    assert(Vec.len(n_def) == 0usize)
+    let n_fmt = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/formatting\",\"params\":{}}")
+    assert(Vec.len(n_fmt) == 0usize)
+
+    // Unknown method (-32601) and invalid params (-32602).
+    let e_meth = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/unknown\",\"params\":{}}")
+    assert(Vec.len(e_meth) == 1usize)
+    assert(str_contains(String.as_str(e_meth[0usize]), "-32601"))
+
+    let e_par = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{}}")
+    assert(Vec.len(e_par) == 1usize)
+    assert(str_contains(String.as_str(e_par[0usize]), "-32602"))
+
+    // 3. Unclosed string ending in `\` must not panic on definition or hover.
+    let _ = send_did_open(inout srv, "file:///esc.sui", "Box { state \"a\\")
+    let esc_def = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///esc.sui\"},\"position\":{\"line\":0,\"character\":14}}}")
+    assert(Vec.len(esc_def) == 1usize)
+    assert(str_contains(String.as_str(esc_def[0usize]), "\"result\":null"))
+    let esc_hov = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///esc.sui\"},\"position\":{\"line\":0,\"character\":14}}}")
+    assert(Vec.len(esc_hov) == 1usize)
+
+    // 4. Dotted hover resolves `panel.width` to Box.width and rejects unknown prefixes.
+    // Dotted definition returns null for `theme.active`.
+    let dot_src = "requires capability theme\nBox {\n    id: panel\n    property bool active: false\n    width: panel.width\n    color: theme.active\n    height: unknown_el.width\n}\n"
+    let _ = send_did_open(inout srv, "file:///dot.sui", dot_src)
+    let hov_pw = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///dot.sui\"},\"position\":{\"line\":4,\"character\":19}}}")
+    assert(Vec.len(hov_pw) == 1usize)
+    assert(str_contains(String.as_str(hov_pw[0usize]), "Box.width"))
+
+    let hov_unk = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///dot.sui\"},\"position\":{\"line\":6,\"character\":25}}}")
+    assert(Vec.len(hov_unk) == 1usize)
+    assert(str_contains(String.as_str(hov_unk[0usize]), "\"result\":null"))
+
+    let def_th = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///dot.sui\"},\"position\":{\"line\":5,\"character\":19}}}")
+    assert(Vec.len(def_th) == 1usize)
+    assert(str_contains(String.as_str(def_th[0usize]), "\"result\":null"))
+
+    // 5. Enclosing widget resolves Box after `state "s" when mode == .Active {`.
+    // Also checks `when ba` completion, PasswordField filtering, and enum shorthands.
+    let state_comp_src = "requires capability battery, pam_auth\nBox {\n    PasswordField {\n        id: pw\n    }\n    state \"s\" when mode == .Active {\n        wid\n    }\n    Text {\n        text: pw.\n        width: .\n    }\n    state \"low\" when ba\n}\n"
+    let _ = send_did_open(inout srv, "file:///sc.sui", state_comp_src)
+
+    let c_box = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///sc.sui\"},\"position\":{\"line\":6,\"character\":11}}}")
+    assert(Vec.len(c_box) == 1usize)
+    assert(str_contains(String.as_str(c_box[0usize]), "\"width\""))
+
+    let c_when = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///sc.sui\"},\"position\":{\"line\":12,\"character\":23}}}")
+    assert(Vec.len(c_when) == 1usize)
+    assert(str_contains(String.as_str(c_when[0usize]), "\"battery\""))
+
+    let c_pw = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///sc.sui\"},\"position\":{\"line\":9,\"character\":17}}}")
+    assert(Vec.len(c_pw) == 1usize)
+    assert(str_contains(String.as_str(c_pw[0usize]), "\"has_text\""))
+    assert(str_contains(String.as_str(c_pw[0usize]), "\"length\""))
+    assert(!str_contains(String.as_str(c_pw[0usize]), "\"secret_sink\""))
+    assert(!str_contains(String.as_str(c_pw[0usize]), "\"text\""))
+
+    let c_enum = send_rpc(inout srv, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///sc.sui\"},\"position\":{\"line\":10,\"character\":16}}}")
+    assert(Vec.len(c_enum) == 1usize)
+    assert(str_contains(String.as_str(c_enum[0usize]), "\"Fill\""))
+    assert(str_contains(String.as_str(c_enum[0usize]), "\"Center\""))
+
+    // 6. Incremental edit count cap (1024 edits max per didChange).
+    let _ = send_did_open(inout srv, "file:///cap.sui", "Box {}")
+    var cap_pdoc = json.new_doc()
+    let cap_root = jdoc.JsonDoc.add_object(inout cap_pdoc)
+    let cap_td = jdoc.JsonDoc.add_object(inout cap_pdoc)
+    jdoc.JsonDoc.object_set(inout cap_pdoc, cap_td, "uri", jdoc.JsonDoc.add_string(inout cap_pdoc, "file:///cap.sui"))
+    jdoc.JsonDoc.object_set(inout cap_pdoc, cap_td, "version", jdoc.JsonDoc.add_i64(inout cap_pdoc, 2i64))
+    let cap_arr = jdoc.JsonDoc.add_array(inout cap_pdoc)
+    for _ in 0usize..1050usize {
+        let ch = jdoc.JsonDoc.add_object(inout cap_pdoc)
+        let rng = jdoc.JsonDoc.add_object(inout cap_pdoc)
+        let st = jdoc.JsonDoc.add_object(inout cap_pdoc)
+        jdoc.JsonDoc.object_set(inout cap_pdoc, st, "line", jdoc.JsonDoc.add_i64(inout cap_pdoc, 0i64))
+        jdoc.JsonDoc.object_set(inout cap_pdoc, st, "character", jdoc.JsonDoc.add_i64(inout cap_pdoc, 0i64))
+        let en = jdoc.JsonDoc.add_object(inout cap_pdoc)
+        jdoc.JsonDoc.object_set(inout cap_pdoc, en, "line", jdoc.JsonDoc.add_i64(inout cap_pdoc, 0i64))
+        jdoc.JsonDoc.object_set(inout cap_pdoc, en, "character", jdoc.JsonDoc.add_i64(inout cap_pdoc, 0i64))
+        jdoc.JsonDoc.object_set(inout cap_pdoc, rng, "start", st)
+        jdoc.JsonDoc.object_set(inout cap_pdoc, rng, "end", en)
+        jdoc.JsonDoc.object_set(inout cap_pdoc, ch, "range", rng)
+        jdoc.JsonDoc.object_set(inout cap_pdoc, ch, "text", jdoc.JsonDoc.add_string(inout cap_pdoc, " "))
+        jdoc.JsonDoc.array_push(inout cap_pdoc, cap_arr, ch)
+    }
+    jdoc.JsonDoc.object_set(inout cap_pdoc, cap_root, "textDocument", cap_td)
+    jdoc.JsonDoc.object_set(inout cap_pdoc, cap_root, "contentChanges", cap_arr)
+    jdoc.JsonDoc.set_root(inout cap_pdoc, cap_root)
+    let cap_notif = proto.build_notification("textDocument/didChange", in cap_pdoc, cap_root)
+    let _ = send_rpc(inout srv, String.as_str(cap_notif))
+    match lsp_server.SuiLspServer.get_doc_text(in srv, "file:///cap.sui") {
+        .Some(txt) => assert(Slice.len(String.as_str(txt)) == (6usize + 1024usize)),
+        .None => assert(false),
+    }
+}
+
+test "LSP framing rejects malformed/oversized Content-Length and runs over generic stream loop" {
+    // 1. Oversized Content-Length rejected cleanly without OOM.
+    var srv = lsp_server.SuiLspServer.default_server()
+    lsp_server.SuiLspServer.with_max_frame_bytes(inout srv, 128usize)
+    let err_out = send_raw(inout srv, "Content-Length: 99999999\r\n\r\n{}")
+    assert(Vec.len(err_out) == 1usize)
+    assert(str_contains(String.as_str(err_out[0usize]), "-32600"))
+    assert(str_contains(String.as_str(err_out[0usize]), "maximum allowed frame size"))
+
+    // 2. Malformed headers (missing Content-Length, negative/non-numeric Content-Length) rejected cleanly.
+    let err_out2 = send_raw(inout srv, "Content-Type: application/vscode-jsonrpc\r\n\r\n{}")
+    assert(Vec.len(err_out2) == 1usize)
+    assert(str_contains(String.as_str(err_out2[0usize]), "missing Content-Length"))
+
+    let err_out3 = send_raw(inout srv, "Content-Length: -5\r\n\r\n{}")
+    assert(Vec.len(err_out3) == 1usize)
+    assert(str_contains(String.as_str(err_out3[0usize]), "invalid Content-Length"))
+
+    // 3. Direct FrameDecoder tests: HeaderTooLarge, InvalidHeader, conflicting Content-Length, InvalidUtf8 recovery.
+    var dec_hdr = proto.FrameDecoder.new()
+    var huge_hdr = Vec.[u8].new()
+    for _ in 0usize..9000usize {
+        Vec.push(inout huge_hdr, 'A')
+    }
+    proto.FrameDecoder.feed(inout dec_hdr, Vec.as_slice(huge_hdr))
+    var got_hdr_too_large = false
+    let _ = (proto.FrameDecoder.next_frame(inout dec_hdr) catch |fe| {
+        got_hdr_too_large = fe == proto.FrameError.HeaderTooLarge
+        Option.[String].None
+    })
+    assert(got_hdr_too_large)
+
+    var dec_inv = proto.FrameDecoder.new()
+    proto.FrameDecoder.feed(inout dec_inv, "MalformedHeaderLine\r\n\r\n")
+    var got_inv_hdr = false
+    let _ = (proto.FrameDecoder.next_frame(inout dec_inv) catch |fe| {
+        got_inv_hdr = fe == proto.FrameError.InvalidHeader
+        Option.[String].None
+    })
+    assert(got_inv_hdr)
+
+    var dec_dup = proto.FrameDecoder.new()
+    proto.FrameDecoder.feed(inout dec_dup, "Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}")
+    var got_dup_err = false
+    let _ = (proto.FrameDecoder.next_frame(inout dec_dup) catch |fe| {
+        got_dup_err = fe == proto.FrameError.InvalidContentLength
+        Option.[String].None
+    })
+    assert(got_dup_err)
+
+    // Invalid UTF-8 frame followed by valid initialize frame in a single handle_raw_bytes call.
+    var utf8_srv = lsp_server.SuiLspServer.default_server()
+    var mixed_wire = Vec.[u8].new()
+    let bad_hdr: Str = "Content-Length: 2\r\n\r\n"
+    for i in 0usize..Slice.len(bad_hdr) {
+        Vec.push(inout mixed_wire, bad_hdr[i])
+    }
+    Vec.push(inout mixed_wire, 0xFFu8)
+    Vec.push(inout mixed_wire, 0xFEu8)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", inout mixed_wire)
+    let mixed_out = lsp_server.SuiLspServer.handle_raw_bytes(inout utf8_srv, Vec.as_slice(mixed_wire))
+    let mixed_frames = decode_all_frames(Vec.as_slice(mixed_out))
+    assert(Vec.len(mixed_frames) == 2usize)
+    assert(str_contains(String.as_str(mixed_frames[0usize]), "-32700"))
+    assert(str_contains(String.as_str(mixed_frames[1usize]), "\"capabilities\""))
+    assert(lsp_server.SuiLspServer.is_initialized(in utf8_srv))
+
+    // 4. Generic stream loop (same path as run_stdio_loop) over Cursor.
+    var stream_srv = lsp_server.SuiLspServer.default_server()
+    var wire_in = Vec.[u8].new()
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", inout wire_in)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}", inout wire_in)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}", inout wire_in)
+    var reader = stream.Cursor.from_bytes(Vec.as_slice(wire_in))
+    var writer = stream.Cursor.new()
+    let code = lsp_server.SuiLspServer.run_stream_loop(inout stream_srv, inout reader, inout writer) catch |_| {
+        assert(false)
+        -1
+    }
+    assert(code == 0)
+    let out_frames = decode_all_frames(stream.Cursor.as_slice(in writer))
+    assert(Vec.len(out_frames) == 2usize)
+    assert(str_contains(String.as_str(out_frames[0usize]), "\"capabilities\""))
+    assert(str_contains(String.as_str(out_frames[1usize]), "\"result\":null"))
+}
+
+fn run_tooling_suite_for_leak_check() needs Alloc {
+    let f1 = fmt_mod.format_sui(COMPLEX_BAR_MESSY) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(Slice.len(String.as_str(f1)) > 0usize)
+    assert(fmt_mod.check_formatted(String.as_str(f1)))
+    let f2 = fmt_mod.format_sui(COMPLEX_LOCK_MESSY) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(Slice.len(String.as_str(f2)) > 0usize)
+    assert(fmt_mod.check_formatted(String.as_str(f2)))
+
+    var schema = lint_mod.default_desktop_schema()
+    lint_mod.SchemaRegistry.add_shader_blob(inout schema, "effects/loop.frag", make_looping_spirv())
+    let cfg = lint_mod.LintConfig.default_config()
+    let d1 = lint_mod.lint_sui("requires capability theme\nBox { property int dead: 1; background: theme.accnt; Button { text: \"ok\" } }\n", in schema, in cfg)
+    assert(Vec.len(d1) >= 2usize)
+
+    var srv = lsp_server.SuiLspServer.new(move schema, cfg)
+    var wire = Vec.[u8].new()
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\",\"languageId\":\"sui\",\"version\":1,\"text\":\"requires capability theme\\nBox { id: r; property bool f: false; background: theme.accnt }\\n\"}}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":55},\"end\":{\"line\":1,\"character\":60}},\"text\":\"accent\"}]}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\"},\"position\":{\"line\":1,\"character\":56}}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\"},\"position\":{\"line\":1,\"character\":55}}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\"}}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.sui\"}}}", inout wire)
+    proto.append_frame_bytes("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}", inout wire)
+    let out = lsp_server.SuiLspServer.handle_raw_bytes(inout srv, Vec.as_slice(wire))
+    assert(Vec.len(out) > 0usize)
+}
+
+test "formatter, linter, and LSP server pass strict TestingAllocator zero-leak check" {
+    var ta = mem.TestingAllocator.with_capacity(8388608usize, 32768usize)
+    with Alloc = ta {
+        run_tooling_suite_for_leak_check()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

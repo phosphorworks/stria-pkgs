@@ -1,0 +1,1887 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria Language Server Protocol (LSP) server for .sui declarative UI files.
+// Tracks open documents with UTF-8 and UTF-16 line indexing and full or incremental sync.
+// Serves live diagnostics, Markdown hover, completions, definitions, formatting, and stdio I/O.
+
+module lsp/server
+
+import core/capability as caps
+import core/span as span
+import core/types as types
+import fmt/format as fmt_mod
+import lexer/lexer as lexer
+import lexer/token as tok
+import lint/lint as lint_mod
+import lsp/protocol as proto
+import parser/ast as ast
+import parser/parser as parser_mod
+import std/collections/str_map as str_map
+import std/io/fd as io_fd
+import std/io/stream as stream
+import std/json as json
+import std/json/doc as jdoc
+import std/text/utf8 as utf8
+
+const LSP_SERVER_NAME: Str = "sui-lsp"
+const LSP_SERVER_VERSION: Str = "0.4.0"
+const MAX_DOC_BYTES: usize = proto.MAX_CONTENT_LENGTH
+const MAX_EDITS_PER_CHANGE: usize = 1024usize
+
+// Precomputed UTF-8 line start byte offsets with UTF-16 LSP column conversion.
+pub struct LineIndex {
+    line_starts: Vec[usize],
+}
+
+pub struct DocumentState {
+    uri: String,
+    version: i64,
+    text: String,
+    line_index: LineIndex,
+}
+
+pub struct SuiLspServer {
+    schema: lint_mod.SchemaRegistry,
+    lint_config: lint_mod.LintConfig,
+    docs: str_map.StrMap[DocumentState],
+    decoder: proto.FrameDecoder,
+    initialized: bool,
+    shutdown_requested: bool,
+    exit_requested: bool,
+    exit_code: i32,
+}
+
+@flat
+struct ReadScratch4K {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct CursorContext {
+    offset: usize,
+    word_start: usize,
+    word_end: usize,
+    has_dot: bool,
+    prefix_start: usize,
+    prefix_end: usize,
+    after_colon: bool,
+    in_string: bool,
+    str_start: usize,
+    str_end: usize,
+}
+
+impl LineIndex {
+    pub fn build(text: Str) -> LineIndex needs Alloc {
+        var starts = Vec.[usize].new()
+        Vec.push(inout starts, 0usize)
+        let n = Slice.len(text)
+        for i in 0usize..n {
+            if text[i] == '\n' {
+                Vec.push(inout starts, i + 1usize)
+            }
+        }
+        LineIndex.{ line_starts: move starts }
+    }
+
+    // Converts a UTF-8 byte offset into a 0-based LSP (line, UTF-16 character) pair.
+    pub fn offset_to_lsp_pos(in idx: LineIndex, text: Str, byte_offset: usize) -> (u32, u32) {
+        let n = Slice.len(text)
+        let off = if byte_offset < n { byte_offset } else { n }
+        let n_lines = Vec.len(idx.line_starts)
+        if n_lines == 0usize {
+            return (0u32, 0u32)
+        }
+        var lo: usize = 0usize
+        var hi: usize = n_lines
+        loop {
+            if (lo + 1usize) >= hi {
+                break
+            }
+            let mid = lo + ((hi - lo) / 2usize)
+            if idx.line_starts[mid] <= off {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let line_start = idx.line_starts[lo]
+        var pos = line_start
+        var utf16_col: u32 = 0u32
+        loop {
+            if pos >= off {
+                break
+            }
+            let dec = utf8.decode_next(text, pos)
+            if !dec.ok or (dec.len == 0usize) {
+                pos = pos + 1usize
+                utf16_col = utf16_col +% 1u32
+            } else {
+                pos = pos + dec.len
+                if dec.codepoint > 0xFFFFu32 {
+                    utf16_col = utf16_col +% 2u32
+                } else {
+                    utf16_col = utf16_col +% 1u32
+                }
+            }
+        }
+        (u32.trunc(lo), utf16_col)
+    }
+
+    // Converts a 0-based LSP (line, UTF-16 character) position into a UTF-8 byte offset.
+    pub fn lsp_pos_to_offset(in idx: LineIndex, text: Str, line: u32, utf16_col: u32) -> usize {
+        let n = Slice.len(text)
+        let n_lines = Vec.len(idx.line_starts)
+        let li = usize.from(line)
+        if li >= n_lines {
+            return n
+        }
+        let line_start = idx.line_starts[li]
+        var line_end = if (li + 1usize) < n_lines {
+            let next_start = idx.line_starts[li + 1usize]
+            if next_start > 0usize { next_start - 1usize } else { 0usize }
+        } else {
+            n
+        }
+        if (line_end > line_start) and (text[line_end - 1usize] == '\r') {
+            line_end = line_end - 1usize
+        }
+        var pos = line_start
+        var units: u32 = 0u32
+        loop {
+            if (pos >= line_end) or (units >= utf16_col) {
+                break
+            }
+            let dec = utf8.decode_next(text, pos)
+            if !dec.ok or (dec.len == 0usize) {
+                pos = pos + 1usize
+                units = units +% 1u32
+            } else {
+                let step: u32 = if dec.codepoint > 0xFFFFu32 { 2u32 } else { 1u32 }
+                if (units +% step) > utf16_col {
+                    break
+                }
+                pos = pos + dec.len
+                units = units +% step
+            }
+        }
+        pos
+    }
+}
+
+pub fn apply_incremental_edit(
+    text: Str,
+    in idx: LineIndex,
+    start_line: u32,
+    start_char: u32,
+    end_line: u32,
+    end_char: u32,
+    replacement: Str,
+) -> String needs Alloc {
+    let n = Slice.len(text)
+    let raw_s = LineIndex.lsp_pos_to_offset(in idx, text, start_line, start_char)
+    let raw_e = LineIndex.lsp_pos_to_offset(in idx, text, end_line, end_char)
+    let s = if raw_s < n { raw_s } else { n }
+    var e = if raw_e < n { raw_e } else { n }
+    if e < s {
+        e = s
+    }
+    var out = String.with_capacity(s + Slice.len(replacement) + (n - e))
+    String.push_str(inout out, Slice.sub(text, 0usize, s))
+    String.push_str(inout out, replacement)
+    String.push_str(inout out, Slice.sub(text, e, n))
+    out
+}
+
+fn try_apply_incremental_edit_bounded(
+    text: Str,
+    in idx: LineIndex,
+    start_line: u32,
+    start_char: u32,
+    end_line: u32,
+    end_char: u32,
+    replacement: Str,
+    max_bytes: usize,
+) -> Option[String] needs Alloc {
+    let n = Slice.len(text)
+    let raw_s = LineIndex.lsp_pos_to_offset(in idx, text, start_line, start_char)
+    let raw_e = LineIndex.lsp_pos_to_offset(in idx, text, end_line, end_char)
+    let s = if raw_s < n { raw_s } else { n }
+    var e = if raw_e < n { raw_e } else { n }
+    if e < s {
+        e = s
+    }
+    let kept = s + (n - e)
+    let rep_len = Slice.len(replacement)
+    if (kept > max_bytes) or (rep_len > (max_bytes - kept)) {
+        return Option.[String].None
+    }
+    var out = String.with_capacity(kept + rep_len)
+    String.push_str(inout out, Slice.sub(text, 0usize, s))
+    String.push_str(inout out, replacement)
+    String.push_str(inout out, Slice.sub(text, e, n))
+    Option.[String].Some(move out)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z')) or ((b >= '0') and (b <= '9')) or (b == '_')
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+fn starts_with_ci(s: Str, prefix: Str) -> bool {
+    let pn = Slice.len(prefix)
+    if pn == 0usize {
+        return true
+    }
+    if Slice.len(s) < pn {
+        return false
+    }
+    for i in 0usize..pn {
+        if ascii_lower(s[i]) != ascii_lower(prefix[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn value_type_label(vt: types.ValueType) -> Str {
+    match vt {
+        .Bool => "bool",
+        .I32 => "int",
+        .I64 => "i64",
+        .F32 => "float",
+        .F64 => "f64",
+        .Str => "string",
+        .Color => "color",
+        .Length => "length",
+        .Insets => "insets",
+        .Duration => "duration",
+        .Enum => "enum",
+        .SecretSink => "secret_sink (write-only)",
+        .ListModel => "list_model",
+        .ComponentRef => "component",
+        .Font => "font",
+        .Shadow => "shadow",
+        .Unit => "unit",
+        .Unknown => "any",
+    }
+}
+
+fn analyze_cursor(text: Str, byte_offset: usize) -> CursorContext {
+    let n = Slice.len(text)
+    let off = if byte_offset < n { byte_offset } else { n }
+
+    // Check whether cursor sits inside a double-quoted string literal on this line.
+    var line_start = off
+    loop {
+        if (line_start == 0usize) or (text[line_start - 1usize] == '\n') {
+            break
+        }
+        line_start = line_start - 1usize
+    }
+    var line_end = off
+    loop {
+        if (line_end >= n) or (text[line_end] == '\n') {
+            break
+        }
+        line_end = line_end + 1usize
+    }
+
+    var in_string = false
+    var str_start: usize = 0usize
+    var str_end: usize = 0usize
+    var p = line_start
+    loop {
+        if p >= line_end {
+            break
+        }
+        if text[p] == '"' {
+            let s0 = p + 1usize
+            p = s0
+            loop {
+                if p >= line_end {
+                    break
+                }
+                if text[p] == '\\' {
+                    p = if (p + 2usize) <= line_end { p + 2usize } else { line_end }
+                    continue
+                }
+                if text[p] == '"' {
+                    break
+                }
+                p = p + 1usize
+            }
+            let clamped_p = if p < line_end { p } else { line_end }
+            if (off >= s0) and (off <= clamped_p) {
+                in_string = true
+                str_start = s0
+                str_end = clamped_p
+                break
+            }
+            if p < line_end {
+                p = p + 1usize
+            }
+            continue
+        }
+        p = p + 1usize
+    }
+
+    var ws = off
+    loop {
+        if (ws == 0usize) or !is_ident_byte(text[ws - 1usize]) {
+            break
+        }
+        ws = ws - 1usize
+    }
+    var we = off
+    loop {
+        if (we >= n) or !is_ident_byte(text[we]) {
+            break
+        }
+        we = we + 1usize
+    }
+
+    var has_dot = false
+    var ps: usize = 0usize
+    var pe: usize = 0usize
+    if (ws > 0usize) and (text[ws - 1usize] == '.') {
+        has_dot = true
+        pe = ws - 1usize
+        ps = pe
+        loop {
+            if (ps == 0usize) or !is_ident_byte(text[ps - 1usize]) {
+                break
+            }
+            ps = ps - 1usize
+        }
+    }
+
+    // Check if there is a ':', '=', or `when` keyword before this token on the current statement segment.
+    var after_colon = false
+    let expr_start = if has_dot { ps } else { ws }
+    var scan = expr_start
+    var seg_start = line_start
+    loop {
+        if scan <= line_start {
+            break
+        }
+        scan = scan - 1usize
+        let b = text[scan]
+        if (b == '{') or (b == ';') {
+            seg_start = scan + 1usize
+            break
+        }
+        if (b == ':') or (b == '=') {
+            after_colon = true
+            break
+        }
+    }
+    if !after_colon and (expr_start >= (seg_start + 4usize)) {
+        var wp = seg_start
+        loop {
+            if (wp + 4usize) > expr_start {
+                break
+            }
+            if (text[wp] == 'w') and (text[wp + 1usize] == 'h') and (text[wp + 2usize] == 'e') and (text[wp + 3usize] == 'n') {
+                let left_ok = (wp == seg_start) or !is_ident_byte(text[wp - 1usize])
+                let right_ok = ((wp + 4usize) == expr_start) or !is_ident_byte(text[wp + 4usize])
+                if left_ok and right_ok {
+                    after_colon = true
+                    break
+                }
+            }
+            wp = wp + 1usize
+        }
+    }
+
+    CursorContext.{
+        offset: off,
+        word_start: ws,
+        word_end: we,
+        has_dot: has_dot,
+        prefix_start: ps,
+        prefix_end: pe,
+        after_colon: after_colon,
+        in_string: in_string,
+        str_start: str_start,
+        str_end: str_end,
+    }
+}
+
+// Finds the enclosing widget type name at byte_offset, handling incomplete/unclosed documents via token scan.
+fn find_enclosing_widget(text: Str, byte_offset: usize) -> Option[String] needs Alloc {
+    let ts = lexer.lex(text)
+    let n = tok.TokenStream.len(in ts)
+    var stack = Vec.[String].new()
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let k = tok.TokenStream.kind_at(in ts, i)
+        let sp = tok.TokenStream.span_at(in ts, i)
+        if usize.from(sp.start) >= byte_offset {
+            break
+        }
+        if k == tok.TokenKind.LBrace {
+            var block_name = String.new()
+            if i >= 1usize {
+                let pk = tok.TokenStream.kind_at(in ts, i - 1usize)
+                if pk == tok.TokenKind.Ident {
+                    let psp = tok.TokenStream.span_at(in ts, i - 1usize)
+                    let pname = span.Span.slice(text, psp)
+                    // Determine widget header start (`Type` or `Qual.Type`) and reject state/handler headers.
+                    var hdr_start = i - 1usize
+                    var is_non_widget = false
+                    if (i >= 2usize) and (tok.TokenStream.kind_at(in ts, i - 2usize) == tok.TokenKind.Dot) {
+                        if (i >= 3usize) and (tok.TokenStream.kind_at(in ts, i - 3usize) == tok.TokenKind.Ident) {
+                            hdr_start = i - 3usize
+                        } else {
+                            // Enum shorthand such as `.Active {` inside a `when` condition.
+                            is_non_widget = true
+                        }
+                    }
+                    if !is_non_widget and (hdr_start > 0usize) {
+                        var back = hdr_start
+                        loop {
+                            if back == 0usize {
+                                break
+                            }
+                            if (tok.TokenStream.flags_at(in ts, back) & tok.TOK_FLAG_NEWLINE_BEFORE) != 0u8 {
+                                break
+                            }
+                            back = back - 1usize
+                            let bk = tok.TokenStream.kind_at(in ts, back)
+                            if (bk == tok.TokenKind.LBrace) or (bk == tok.TokenKind.RBrace) or (bk == tok.TokenKind.Semicolon) {
+                                break
+                            }
+                            if (bk == tok.TokenKind.KwWhen) or (bk == tok.TokenKind.KwState) or (bk == tok.TokenKind.KwOn) or (bk == tok.TokenKind.KwAfter) or (bk == tok.TokenKind.Arrow) {
+                                is_non_widget = true
+                                break
+                            }
+                        }
+                    }
+                    if !is_non_widget and (Slice.len(pname) > 0usize) and (pname[0usize] >= 'A') and (pname[0usize] <= 'Z') {
+                        block_name = String.from_str(pname)
+                    }
+                }
+            }
+            Vec.push(inout stack, move block_name)
+        } else if k == tok.TokenKind.RBrace {
+            if Vec.len(stack) > 0usize {
+                let _ = Vec.pop(inout stack)
+            }
+        }
+        i = i + 1usize
+    }
+
+    var idx = Vec.len(stack)
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        if Slice.len(String.as_str(stack[idx])) > 0usize {
+            return Option.[String].Some(String.from_str(String.as_str(stack[idx])))
+        }
+    }
+    Option.[String].None
+}
+
+fn brace_depth_at(text: Str, byte_offset: usize) -> usize needs Alloc {
+    let ts = lexer.lex(text)
+    let n = tok.TokenStream.len(in ts)
+    var depth: usize = 0usize
+    for i in 0usize..n {
+        let sp = tok.TokenStream.span_at(in ts, i)
+        if usize.from(sp.start) >= byte_offset {
+            break
+        }
+        let k = tok.TokenStream.kind_at(in ts, i)
+        if k == tok.TokenKind.LBrace {
+            depth = depth + 1usize
+        } else if (k == tok.TokenKind.RBrace) and (depth > 0usize) {
+            depth = depth - 1usize
+        }
+    }
+    depth
+}
+
+fn make_lsp_range_node(
+    inout doc: jdoc.JsonDoc,
+    start_line: u32,
+    start_char: u32,
+    end_line: u32,
+    end_char: u32,
+) -> jdoc.NodeId needs Alloc {
+    let range_obj = jdoc.JsonDoc.add_object(inout doc)
+    let s_obj = jdoc.JsonDoc.add_object(inout doc)
+    let sl = jdoc.JsonDoc.add_i64(inout doc, i64.from(start_line))
+    let sc = jdoc.JsonDoc.add_i64(inout doc, i64.from(start_char))
+    jdoc.JsonDoc.object_set(inout doc, s_obj, "line", sl)
+    jdoc.JsonDoc.object_set(inout doc, s_obj, "character", sc)
+
+    let e_obj = jdoc.JsonDoc.add_object(inout doc)
+    let el = jdoc.JsonDoc.add_i64(inout doc, i64.from(end_line))
+    let ec = jdoc.JsonDoc.add_i64(inout doc, i64.from(end_char))
+    jdoc.JsonDoc.object_set(inout doc, e_obj, "line", el)
+    jdoc.JsonDoc.object_set(inout doc, e_obj, "character", ec)
+
+    jdoc.JsonDoc.object_set(inout doc, range_obj, "start", s_obj)
+    jdoc.JsonDoc.object_set(inout doc, range_obj, "end", e_obj)
+    range_obj
+}
+
+fn make_span_range_node(
+    inout doc: jdoc.JsonDoc,
+    in idx: LineIndex,
+    text: Str,
+    sp: span.Span,
+) -> jdoc.NodeId needs Alloc {
+    let (sl, sc) = LineIndex.offset_to_lsp_pos(in idx, text, usize.from(sp.start))
+    let (el, ec) = LineIndex.offset_to_lsp_pos(in idx, text, usize.from(sp.end))
+    make_lsp_range_node(inout doc, sl, sc, el, ec)
+}
+
+fn add_completion_item(
+    inout doc: jdoc.JsonDoc,
+    arr: jdoc.NodeId,
+    label: Str,
+    kind: i64,
+    detail: Str,
+    documentation: Str,
+    insert_text: Str,
+) needs Alloc {
+    let item = jdoc.JsonDoc.add_object(inout doc)
+    let l_n = jdoc.JsonDoc.add_string(inout doc, label)
+    let k_n = jdoc.JsonDoc.add_i64(inout doc, kind)
+    jdoc.JsonDoc.object_set(inout doc, item, "label", l_n)
+    jdoc.JsonDoc.object_set(inout doc, item, "kind", k_n)
+    if Slice.len(detail) > 0usize {
+        let d_n = jdoc.JsonDoc.add_string(inout doc, detail)
+        jdoc.JsonDoc.object_set(inout doc, item, "detail", d_n)
+    }
+    if Slice.len(documentation) > 0usize {
+        let doc_obj = jdoc.JsonDoc.add_object(inout doc)
+        let mk = jdoc.JsonDoc.add_string(inout doc, "markdown")
+        let mv = jdoc.JsonDoc.add_string(inout doc, documentation)
+        jdoc.JsonDoc.object_set(inout doc, doc_obj, "kind", mk)
+        jdoc.JsonDoc.object_set(inout doc, doc_obj, "value", mv)
+        jdoc.JsonDoc.object_set(inout doc, item, "documentation", doc_obj)
+    }
+    if Slice.len(insert_text) > 0usize {
+        let it_n = jdoc.JsonDoc.add_string(inout doc, insert_text)
+        jdoc.JsonDoc.object_set(inout doc, item, "insertText", it_n)
+    }
+    jdoc.JsonDoc.array_push(inout doc, arr, item)
+}
+
+fn build_publish_diagnostics_frame(
+    uri: Str,
+    text: Str,
+    in idx: LineIndex,
+    in schema: lint_mod.SchemaRegistry,
+    in cfg: lint_mod.LintConfig,
+    inout out: Vec[u8],
+) needs Alloc {
+    let diags = lint_mod.lint_sui(text, in schema, in cfg)
+    var pdoc = json.new_doc()
+    let params = jdoc.JsonDoc.add_object(inout pdoc)
+    let uri_n = jdoc.JsonDoc.add_string(inout pdoc, uri)
+    jdoc.JsonDoc.object_set(inout pdoc, params, "uri", uri_n)
+    let arr = jdoc.JsonDoc.add_array(inout pdoc)
+
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        let d_obj = jdoc.JsonDoc.add_object(inout pdoc)
+        let r_obj = make_span_range_node(inout pdoc, in idx, text, diags[i].span)
+        jdoc.JsonDoc.object_set(inout pdoc, d_obj, "range", r_obj)
+        let sev_val = match diags[i].severity {
+            .Error => proto.LSP_SEV_ERROR,
+            .Warning => proto.LSP_SEV_WARNING,
+            .Info => proto.LSP_SEV_INFORMATION,
+        }
+        let sev_n = jdoc.JsonDoc.add_i64(inout pdoc, sev_val)
+        jdoc.JsonDoc.object_set(inout pdoc, d_obj, "severity", sev_n)
+        let code_n = jdoc.JsonDoc.add_string(inout pdoc, lint_mod.LintRuleId.code(diags[i].rule))
+        jdoc.JsonDoc.object_set(inout pdoc, d_obj, "code", code_n)
+        let src_n = jdoc.JsonDoc.add_string(inout pdoc, LSP_SERVER_NAME)
+        jdoc.JsonDoc.object_set(inout pdoc, d_obj, "source", src_n)
+
+        var full_msg = String.from_str(String.as_str(diags[i].message))
+        if Slice.len(String.as_str(diags[i].hint)) > 0usize {
+            String.push_str(inout full_msg, " ")
+            String.push_str(inout full_msg, String.as_str(diags[i].hint))
+        }
+        let msg_n = jdoc.JsonDoc.add_string(inout pdoc, String.as_str(full_msg))
+        jdoc.JsonDoc.object_set(inout pdoc, d_obj, "message", msg_n)
+        jdoc.JsonDoc.array_push(inout pdoc, arr, d_obj)
+    }
+
+    jdoc.JsonDoc.object_set(inout pdoc, params, "diagnostics", arr)
+    jdoc.JsonDoc.set_root(inout pdoc, params)
+    let notif = proto.build_notification("textDocument/publishDiagnostics", in pdoc, params)
+    proto.append_frame_bytes(String.as_str(notif), inout out)
+}
+
+fn build_empty_diagnostics_frame(uri: Str, inout out: Vec[u8]) needs Alloc {
+    var pdoc = json.new_doc()
+    let params = jdoc.JsonDoc.add_object(inout pdoc)
+    let uri_n = jdoc.JsonDoc.add_string(inout pdoc, uri)
+    let arr = jdoc.JsonDoc.add_array(inout pdoc)
+    jdoc.JsonDoc.object_set(inout pdoc, params, "uri", uri_n)
+    jdoc.JsonDoc.object_set(inout pdoc, params, "diagnostics", arr)
+    jdoc.JsonDoc.set_root(inout pdoc, params)
+    let notif = proto.build_notification("textDocument/publishDiagnostics", in pdoc, params)
+    proto.append_frame_bytes(String.as_str(notif), inout out)
+}
+
+fn build_initialize_result_node(inout doc: jdoc.JsonDoc) -> jdoc.NodeId needs Alloc {
+    let root = jdoc.JsonDoc.add_object(inout doc)
+    let caps_obj = jdoc.JsonDoc.add_object(inout doc)
+
+    let sync_obj = jdoc.JsonDoc.add_object(inout doc)
+    let oc_n = jdoc.JsonDoc.add_bool(inout doc, true)
+    let ch_n = jdoc.JsonDoc.add_i64(inout doc, proto.LSP_SYNC_INCREMENTAL)
+    jdoc.JsonDoc.object_set(inout doc, sync_obj, "openClose", oc_n)
+    jdoc.JsonDoc.object_set(inout doc, sync_obj, "change", ch_n)
+    jdoc.JsonDoc.object_set(inout doc, caps_obj, "textDocumentSync", sync_obj)
+
+    let hover_n = jdoc.JsonDoc.add_bool(inout doc, true)
+    jdoc.JsonDoc.object_set(inout doc, caps_obj, "hoverProvider", hover_n)
+
+    let comp_obj = jdoc.JsonDoc.add_object(inout doc)
+    let trig_arr = jdoc.JsonDoc.add_array(inout doc)
+    let t_dot = jdoc.JsonDoc.add_string(inout doc, ".")
+    let t_col = jdoc.JsonDoc.add_string(inout doc, ":")
+    let t_sp = jdoc.JsonDoc.add_string(inout doc, " ")
+    jdoc.JsonDoc.array_push(inout doc, trig_arr, t_dot)
+    jdoc.JsonDoc.array_push(inout doc, trig_arr, t_col)
+    jdoc.JsonDoc.array_push(inout doc, trig_arr, t_sp)
+    jdoc.JsonDoc.object_set(inout doc, comp_obj, "triggerCharacters", trig_arr)
+    jdoc.JsonDoc.object_set(inout doc, caps_obj, "completionProvider", comp_obj)
+
+    let def_n = jdoc.JsonDoc.add_bool(inout doc, true)
+    jdoc.JsonDoc.object_set(inout doc, caps_obj, "definitionProvider", def_n)
+
+    let fmt_n = jdoc.JsonDoc.add_bool(inout doc, true)
+    jdoc.JsonDoc.object_set(inout doc, caps_obj, "documentFormattingProvider", fmt_n)
+
+    jdoc.JsonDoc.object_set(inout doc, root, "capabilities", caps_obj)
+
+    let info_obj = jdoc.JsonDoc.add_object(inout doc)
+    let name_n = jdoc.JsonDoc.add_string(inout doc, LSP_SERVER_NAME)
+    let ver_n = jdoc.JsonDoc.add_string(inout doc, LSP_SERVER_VERSION)
+    jdoc.JsonDoc.object_set(inout doc, info_obj, "name", name_n)
+    jdoc.JsonDoc.object_set(inout doc, info_obj, "version", ver_n)
+    jdoc.JsonDoc.object_set(inout doc, root, "serverInfo", info_obj)
+
+    root
+}
+
+fn compute_hover_markdown(
+    text: Str,
+    byte_offset: usize,
+    in schema: lint_mod.SchemaRegistry,
+) -> Option[(String, span.Span)] needs Alloc {
+    let cur = analyze_cursor(text, byte_offset)
+    let word = Slice.sub(text, cur.word_start, cur.word_end)
+    if Slice.len(word) == 0usize {
+        return Option.[(String, span.Span)].None
+    }
+    let word_sp = span.Span.new(cur.word_start, cur.word_end)
+
+    // 1. Dotted member access: theme.<token>, <service>.<member>, or <element_id>.<prop>.
+    if cur.has_dot and (cur.prefix_end > cur.prefix_start) {
+        let prefix = Slice.sub(text, cur.prefix_start, cur.prefix_end)
+        let full_sp = span.Span.new(cur.prefix_start, cur.word_end)
+        if prefix == "theme" {
+            match lint_mod.ThemeTokenCatalog.find(in schema.theme_tokens, word) {
+                .Some(tidx) => {
+                    let vt = value_type_label(schema.theme_tokens.tokens[tidx].val_type)
+                    let cat = String.as_str(schema.theme_tokens.tokens[tidx].category)
+                    let doc = String.as_str(schema.theme_tokens.tokens[tidx].doc)
+                    let md = String.fmt("```sui\ntheme.{}: {}\n```\nCategory: `{}`\n\n{}", word, vt, cat, doc)
+                    return Option.[(String, span.Span)].Some((move md, full_sp))
+                }
+                .None => {}
+            }
+            return Option.[(String, span.Span)].None
+        }
+        match caps.HostRegistry.find_service(in schema.host_registry, prefix) {
+            .Some(sidx) => {
+                let cap_name = String.as_str(schema.host_registry.services[sidx].capability)
+                match caps.HostRegistry.find_prop(in schema.host_registry, sidx, word) {
+                    .Some(pidx) => {
+                        let vt = value_type_label(schema.host_registry.services[sidx].props[pidx].val_type)
+                        let wo = schema.host_registry.services[sidx].props[pidx].write_only
+                        let note = if wo { "Write-only SecretSink field." } else { "Reactive host service property." }
+                        let md = String.fmt("```sui\n{}.{}: {}\n```\nRequires capability `{}`. {}", prefix, word, vt, cap_name, note)
+                        return Option.[(String, span.Span)].Some((move md, full_sp))
+                    }
+                    .None => {}
+                }
+                match caps.HostRegistry.find_action(in schema.host_registry, sidx, word) {
+                    .Some(aidx) => {
+                        let ret = value_type_label(schema.host_registry.services[sidx].actions[aidx].ret_type)
+                        let pure_s = if schema.host_registry.services[sidx].actions[aidx].is_pure { "pure expression method" } else { "imperative event action" }
+                        let argc = Vec.len(schema.host_registry.services[sidx].actions[aidx].param_types)
+                        let md = String.fmt("```sui\n{}.{}(/* {} arg(s) */) -> {}\n```\nRequires capability `{}` ({}).", prefix, word, argc, ret, cap_name, pure_s)
+                        return Option.[(String, span.Span)].Some((move md, full_sp))
+                    }
+                    .None => {}
+                }
+                match caps.HostRegistry.find_signal(in schema.host_registry, sidx, word) {
+                    .Some(sig_idx) => {
+                        let pt = value_type_label(schema.host_registry.services[sidx].signals[sig_idx].param_type)
+                        let md = String.fmt("```sui\non {}.{} ({})\n```\nHost service signal requiring capability `{}`.", prefix, word, pt, cap_name)
+                        return Option.[(String, span.Span)].Some((move md, full_sp))
+                    }
+                    .None => {}
+                }
+                return Option.[(String, span.Span)].None
+            }
+            .None => {}
+        }
+
+        // Check element id.<prop> on a node declared with `id: <prefix>`.
+        let ast_doc_dot = parser_mod.parse(text)
+        let n_nodes_dot = Vec.len(ast_doc_dot.nodes.parent)
+        for i in 0usize..n_nodes_dot {
+            if ast_doc_dot.nodes.has_id[i] {
+                let id_s = span.Span.slice(text, span.Span.{ start: ast_doc_dot.nodes.id_start[i], end: ast_doc_dot.nodes.id_end[i] })
+                if id_s == prefix {
+                    let target_nid = u32.trunc(i)
+                    let tname = span.Span.slice(text, span.Span.{ start: ast_doc_dot.nodes.type_start[i], end: ast_doc_dot.nodes.type_end[i] })
+                    let n_pd_dot = Vec.len(ast_doc_dot.prop_decls.node_idx)
+                    for p in 0usize..n_pd_dot {
+                        if ast_doc_dot.prop_decls.node_idx[p] == target_nid {
+                            let pn = span.Span.slice(text, span.Span.{ start: ast_doc_dot.prop_decls.name_start[p], end: ast_doc_dot.prop_decls.name_end[p] })
+                            if pn == word {
+                                let pt = span.Span.slice(text, span.Span.{ start: ast_doc_dot.prop_decls.type_start[p], end: ast_doc_dot.prop_decls.type_end[p] })
+                                let md = String.fmt("```sui\nproperty {} {}.{}\n```\nDeclared property on `{}` (`{}`).", pt, prefix, word, prefix, tname)
+                                return Option.[(String, span.Span)].Some((move md, full_sp))
+                            }
+                        }
+                    }
+                    match lint_mod.SchemaRegistry.find_widget(in schema, tname) {
+                        .Some(widx) => {
+                            match lint_mod.WidgetSchema.find_prop(in schema.widgets[widx], word) {
+                                .Some(pidx) => {
+                                    let vt = value_type_label(schema.widgets[widx].props[pidx].val_type)
+                                    let def_v = String.as_str(schema.widgets[widx].props[pidx].default_val)
+                                    let pdoc = String.as_str(schema.widgets[widx].props[pidx].doc)
+                                    let md = if Slice.len(def_v) > 0usize {
+                                        String.fmt("```sui\n{}.{}: {} = {}\n```\n{}", tname, word, vt, def_v, pdoc)
+                                    } else {
+                                        String.fmt("```sui\n{}.{}: {}\n```\n{}", tname, word, vt, pdoc)
+                                    }
+                                    return Option.[(String, span.Span)].Some((move md, full_sp))
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        return Option.[(String, span.Span)].None
+    }
+
+    // 2. Host service identifier itself (including `theme`).
+    if word == "theme" {
+        let count = Vec.len(schema.theme_tokens.tokens)
+        let md = String.fmt("```sui\nservice theme\n```\nDesign token catalog ({} tokens). Requires capability `theme`.", count)
+        return Option.[(String, span.Span)].Some((move md, word_sp))
+    }
+    match caps.HostRegistry.find_service(in schema.host_registry, word) {
+        .Some(sidx) => {
+            let cap_name = String.as_str(schema.host_registry.services[sidx].capability)
+            let np = Vec.len(schema.host_registry.services[sidx].props)
+            let na = Vec.len(schema.host_registry.services[sidx].actions)
+            let md = String.fmt("```sui\nservice {}\n```\nRequires capability `{}`. Exposes {} properties and {} methods.", word, cap_name, np, na)
+            return Option.[(String, span.Span)].Some((move md, word_sp))
+        }
+        .None => {}
+    }
+
+    // 3. Declared local property or uniform.
+    let ast_doc = parser_mod.parse(text)
+    let n_pd = Vec.len(ast_doc.prop_decls.node_idx)
+    for i in 0usize..n_pd {
+        let pn = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.name_start[i], end: ast_doc.prop_decls.name_end[i] })
+        if pn == word {
+            let pt = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.type_start[i], end: ast_doc.prop_decls.type_end[i] })
+            let kw = if ast_doc.prop_decls.is_uniform[i] {
+                "uniform"
+            } else if ast_doc.prop_decls.is_persistent[i] {
+                "property persistent"
+            } else {
+                "property"
+            }
+            let md = String.fmt("```sui\n{} {} {}\n```\nDeclared reactive property.", kw, pt, pn)
+            return Option.[(String, span.Span)].Some((move md, word_sp))
+        }
+    }
+
+    // 4. Widget type hover.
+    match lint_mod.SchemaRegistry.find_widget(in schema, word) {
+        .Some(widx) => {
+            let wdoc = String.as_str(schema.widgets[widx].doc)
+            let nprops = Vec.len(schema.widgets[widx].props)
+            let role = if schema.widgets[widx].interactive { "Interactive widget" } else { "UI element" }
+            let md = String.fmt("```sui\nwidget {}\n```\n{} ({} schema properties).\n\n{}", word, role, nprops, wdoc)
+            return Option.[(String, span.Span)].Some((move md, word_sp))
+        }
+        .None => {}
+    }
+
+    // 5. Widget property inside enclosing widget.
+    match find_enclosing_widget(text, byte_offset) {
+        .Some(enclosing) => {
+            let enc_s = String.as_str(enclosing)
+            match lint_mod.SchemaRegistry.find_widget(in schema, enc_s) {
+                .Some(widx) => {
+                    match lint_mod.WidgetSchema.find_prop(in schema.widgets[widx], word) {
+                        .Some(pidx) => {
+                            let vt = value_type_label(schema.widgets[widx].props[pidx].val_type)
+                            let def_v = String.as_str(schema.widgets[widx].props[pidx].default_val)
+                            let pdoc = String.as_str(schema.widgets[widx].props[pidx].doc)
+                            let md = if Slice.len(def_v) > 0usize {
+                                String.fmt("```sui\n{}.{}: {} = {}\n```\n{}", enc_s, word, vt, def_v, pdoc)
+                            } else {
+                                String.fmt("```sui\n{}.{}: {}\n```\n{}", enc_s, word, vt, pdoc)
+                            }
+                            return Option.[(String, span.Span)].Some((move md, word_sp))
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // 6. Element id hover.
+    let n_nodes = Vec.len(ast_doc.nodes.parent)
+    for i in 0usize..n_nodes {
+        if ast_doc.nodes.has_id[i] {
+            let id_s = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+            if id_s == word {
+                let tn = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.type_start[i], end: ast_doc.nodes.type_end[i] })
+                let md = String.fmt("```sui\nid {}: {}\n```\nElement identifier in current document.", id_s, tn)
+                return Option.[(String, span.Span)].Some((move md, word_sp))
+            }
+        }
+    }
+
+    Option.[(String, span.Span)].None
+}
+
+fn compute_completions(
+    text: Str,
+    byte_offset: usize,
+    in schema: lint_mod.SchemaRegistry,
+    inout rdoc: jdoc.JsonDoc,
+) -> jdoc.NodeId needs Alloc {
+    let arr = jdoc.JsonDoc.add_array(inout rdoc)
+    let cur = analyze_cursor(text, byte_offset)
+    let typed = Slice.sub(text, cur.word_start, cur.offset)
+    let ast_doc = parser_mod.parse(text)
+
+    // 1. Dotted completion: `theme.<prefix>`, `<service>.<prefix>`, `<id>.<prefix>`, or `.EnumVariant`.
+    if cur.has_dot {
+        if cur.prefix_end > cur.prefix_start {
+            let prefix = Slice.sub(text, cur.prefix_start, cur.prefix_end)
+            if prefix == "theme" {
+                let tn = Vec.len(schema.theme_tokens.tokens)
+                for i in 0usize..tn {
+                    let tname = String.as_str(schema.theme_tokens.tokens[i].name)
+                    if starts_with_ci(tname, typed) {
+                        let vt = schema.theme_tokens.tokens[i].val_type
+                        let kind = if vt == types.ValueType.Color { proto.LSP_COMP_COLOR } else { proto.LSP_COMP_CONSTANT }
+                        let detail = value_type_label(vt)
+                        let doc_s = String.as_str(schema.theme_tokens.tokens[i].doc)
+                        add_completion_item(inout rdoc, arr, tname, kind, detail, doc_s, tname)
+                    }
+                }
+                return arr
+            }
+
+            match caps.HostRegistry.find_service(in schema.host_registry, prefix) {
+                .Some(sidx) => {
+                    let np = Vec.len(schema.host_registry.services[sidx].props)
+                    for i in 0usize..np {
+                        let pname = String.as_str(schema.host_registry.services[sidx].props[i].name)
+                        if starts_with_ci(pname, typed) {
+                            let detail = value_type_label(schema.host_registry.services[sidx].props[i].val_type)
+                            add_completion_item(inout rdoc, arr, pname, proto.LSP_COMP_PROPERTY, detail, "", pname)
+                        }
+                    }
+                    let na = Vec.len(schema.host_registry.services[sidx].actions)
+                    for i in 0usize..na {
+                        let aname = String.as_str(schema.host_registry.services[sidx].actions[i].name)
+                        if starts_with_ci(aname, typed) {
+                            let ret = value_type_label(schema.host_registry.services[sidx].actions[i].ret_type)
+                            let detail = String.fmt("fn -> {}", ret)
+                            let ins = String.fmt("{}()", aname)
+                            add_completion_item(inout rdoc, arr, aname, proto.LSP_COMP_METHOD, String.as_str(detail), "", String.as_str(ins))
+                        }
+                    }
+                    let ns = Vec.len(schema.host_registry.services[sidx].signals)
+                    for i in 0usize..ns {
+                        let sname = String.as_str(schema.host_registry.services[sidx].signals[i].name)
+                        if starts_with_ci(sname, typed) {
+                            add_completion_item(inout rdoc, arr, sname, proto.LSP_COMP_EVENT, "host signal", "", sname)
+                        }
+                    }
+                    return arr
+                }
+                .None => {}
+            }
+
+            // Check element id.<prop>.
+            let n_nodes = Vec.len(ast_doc.nodes.parent)
+            for i in 0usize..n_nodes {
+                if ast_doc.nodes.has_id[i] {
+                    let id_s = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+                    if id_s == prefix {
+                        let nid = u32.trunc(i)
+                        let tname = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.type_start[i], end: ast_doc.nodes.type_end[i] })
+                        let n_pd = Vec.len(ast_doc.prop_decls.node_idx)
+                        for p in 0usize..n_pd {
+                            if ast_doc.prop_decls.node_idx[p] == nid {
+                                let pn = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.name_start[p], end: ast_doc.prop_decls.name_end[p] })
+                                if starts_with_ci(pn, typed) {
+                                    let pt = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.type_start[p], end: ast_doc.prop_decls.type_end[p] })
+                                    add_completion_item(inout rdoc, arr, pn, proto.LSP_COMP_PROPERTY, pt, "", pn)
+                                }
+                            }
+                        }
+                        match lint_mod.SchemaRegistry.find_widget(in schema, tname) {
+                            .Some(widx) => {
+                                let nwp = Vec.len(schema.widgets[widx].props)
+                                for p in 0usize..nwp {
+                                    let pn = String.as_str(schema.widgets[widx].props[p].name)
+                                    // Never suggest reading write-only SecretSink fields from PasswordField.
+                                    if (tname == "PasswordField") and ((pn == "secret_sink") or (pn == "text") or (pn == "value")) {
+                                        continue
+                                    }
+                                    if starts_with_ci(pn, typed) {
+                                        let detail = value_type_label(schema.widgets[widx].props[p].val_type)
+                                        add_completion_item(inout rdoc, arr, pn, proto.LSP_COMP_PROPERTY, detail, "", pn)
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        return arr
+                    }
+                }
+            }
+            return arr
+        }
+
+        // Enum shorthand after bare `.` (e.g. `.Fill`, `.Center`, `.Capsule`).
+        let variants: [Str; 14] = [
+            "Fill", "Auto", "Center", "Start", "End", "Top", "Bottom",
+            "Left", "Right", "Capsule", "Squircle", "Rounded", "Transparent", "Surface",
+        ]
+        for i in 0usize..14usize {
+            if starts_with_ci(variants[i], typed) {
+                add_completion_item(inout rdoc, arr, variants[i], proto.LSP_COMP_ENUM, "enum variant", "", variants[i])
+            }
+        }
+        return arr
+    }
+
+    // 2. Expression/value position (after ':' or '='): declared props, services, element ids, hovered.
+    if cur.after_colon {
+        let n_pd = Vec.len(ast_doc.prop_decls.node_idx)
+        for i in 0usize..n_pd {
+            let pn = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.name_start[i], end: ast_doc.prop_decls.name_end[i] })
+            if starts_with_ci(pn, typed) {
+                let pt = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.type_start[i], end: ast_doc.prop_decls.type_end[i] })
+                add_completion_item(inout rdoc, arr, pn, proto.LSP_COMP_VARIABLE, pt, "Declared property.", pn)
+            }
+        }
+        if starts_with_ci("hovered", typed) {
+            add_completion_item(inout rdoc, arr, "hovered", proto.LSP_COMP_VARIABLE, "bool", "True while the pointer hovers the enclosing element.", "hovered")
+        }
+        let n_svc = Vec.len(schema.host_registry.services)
+        for i in 0usize..n_svc {
+            let sname = String.as_str(schema.host_registry.services[i].name)
+            if starts_with_ci(sname, typed) {
+                let detail = String.fmt("host service ({})", String.as_str(schema.host_registry.services[i].capability))
+                add_completion_item(inout rdoc, arr, sname, proto.LSP_COMP_MODULE, String.as_str(detail), "", sname)
+            }
+        }
+        let n_nodes = Vec.len(ast_doc.nodes.parent)
+        for i in 0usize..n_nodes {
+            if ast_doc.nodes.has_id[i] {
+                let id_s = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+                if starts_with_ci(id_s, typed) {
+                    let tn = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.type_start[i], end: ast_doc.nodes.type_end[i] })
+                    add_completion_item(inout rdoc, arr, id_s, proto.LSP_COMP_FIELD, tn, "Element id reference.", id_s)
+                }
+            }
+        }
+        return arr
+    }
+
+    // 3. Top-level context (depth == 0): surface/widget types and top-level keywords.
+    let depth = brace_depth_at(text, byte_offset)
+    if depth == 0usize {
+        if starts_with_ci("requires", typed) {
+            add_completion_item(inout rdoc, arr, "requires capability", proto.LSP_COMP_KEYWORD, "declaration", "Declare required host capabilities.", "requires capability ")
+        }
+        if starts_with_ci("import", typed) {
+            add_completion_item(inout rdoc, arr, "import", proto.LSP_COMP_KEYWORD, "declaration", "Import a .sui component module.", "import ")
+        }
+        if starts_with_ci("component", typed) {
+            add_completion_item(inout rdoc, arr, "component", proto.LSP_COMP_KEYWORD, "declaration", "Define a reusable component.", "component ")
+        }
+        let nw = Vec.len(schema.widgets)
+        for i in 0usize..nw {
+            let wname = String.as_str(schema.widgets[i].name)
+            if starts_with_ci(wname, typed) {
+                let wdoc = String.as_str(schema.widgets[i].doc)
+                let ins = String.fmt("{} {{\n    \n}}", wname)
+                add_completion_item(inout rdoc, arr, wname, proto.LSP_COMP_CLASS, "widget", wdoc, String.as_str(ins))
+            }
+        }
+        return arr
+    }
+
+    // 4. Inside a widget block: valid properties of the enclosing widget + child widgets + block keywords.
+    match find_enclosing_widget(text, byte_offset) {
+        .Some(enclosing) => {
+            match lint_mod.SchemaRegistry.find_widget(in schema, String.as_str(enclosing)) {
+                .Some(widx) => {
+                    if starts_with_ci("id", typed) {
+                        add_completion_item(inout rdoc, arr, "id", proto.LSP_COMP_PROPERTY, "identifier", "Unique element identifier.", "id: ")
+                    }
+                    let nwp = Vec.len(schema.widgets[widx].props)
+                    for i in 0usize..nwp {
+                        let pname = String.as_str(schema.widgets[widx].props[i].name)
+                        if starts_with_ci(pname, typed) {
+                            let detail = value_type_label(schema.widgets[widx].props[i].val_type)
+                            let pdoc = String.as_str(schema.widgets[widx].props[i].doc)
+                            let ins = String.fmt("{}: ", pname)
+                            add_completion_item(inout rdoc, arr, pname, proto.LSP_COMP_PROPERTY, detail, pdoc, String.as_str(ins))
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // Block-level keywords & child widget types.
+    if starts_with_ci("property", typed) {
+        add_completion_item(inout rdoc, arr, "property", proto.LSP_COMP_KEYWORD, "declaration", "Declare a reactive property.", "property ")
+    }
+    if starts_with_ci("state", typed) {
+        add_completion_item(inout rdoc, arr, "state", proto.LSP_COMP_KEYWORD, "declaration", "Declare a conditional visual state.", "state \"\" when ")
+    }
+    if starts_with_ci("Transition", typed) {
+        add_completion_item(inout rdoc, arr, "Transition", proto.LSP_COMP_KEYWORD, "declaration", "Declare spring motion transitions.", "Transition {\n    animate \n}")
+    }
+    if starts_with_ci("on", typed) {
+        add_completion_item(inout rdoc, arr, "on", proto.LSP_COMP_KEYWORD, "handler", "Declare an event or host signal handler.", "on ")
+    }
+
+    let nw = Vec.len(schema.widgets)
+    for i in 0usize..nw {
+        let wname = String.as_str(schema.widgets[i].name)
+        if starts_with_ci(wname, typed) {
+            let wdoc = String.as_str(schema.widgets[i].doc)
+            let ins = String.fmt("{} {{\n    \n}}", wname)
+            add_completion_item(inout rdoc, arr, wname, proto.LSP_COMP_CLASS, "widget", wdoc, String.as_str(ins))
+        }
+    }
+    arr
+}
+
+fn compute_definition_span(text: Str, byte_offset: usize) -> Option[span.Span] needs Alloc {
+    let cur = analyze_cursor(text, byte_offset)
+    let ast_doc = parser_mod.parse(text)
+
+    // Check state name inside string literal (e.g. `state "low"`).
+    if cur.in_string and (cur.str_end > cur.str_start) {
+        let s_txt = Slice.sub(text, cur.str_start, cur.str_end)
+        let n_st = Vec.len(ast_doc.states.node_idx)
+        for i in 0usize..n_st {
+            let sn = span.Span.slice(text, span.Span.{ start: ast_doc.states.name_start[i], end: ast_doc.states.name_end[i] })
+            if sn == s_txt {
+                return Option.[span.Span].Some(span.Span.{ start: ast_doc.states.name_start[i], end: ast_doc.states.name_end[i] })
+            }
+        }
+    }
+
+    let word = Slice.sub(text, cur.word_start, cur.word_end)
+    if Slice.len(word) == 0usize {
+        return Option.[span.Span].None
+    }
+
+    // 1. Dotted `<id>.<prop>` reference -> resolve prop on target node with that id.
+    if cur.has_dot and (cur.prefix_end > cur.prefix_start) {
+        let prefix = Slice.sub(text, cur.prefix_start, cur.prefix_end)
+        let n_nodes = Vec.len(ast_doc.nodes.parent)
+        for i in 0usize..n_nodes {
+            if ast_doc.nodes.has_id[i] {
+                let id_s = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+                if id_s == prefix {
+                    let target_nid = u32.trunc(i)
+                    let n_pd = Vec.len(ast_doc.prop_decls.node_idx)
+                    for p in 0usize..n_pd {
+                        if ast_doc.prop_decls.node_idx[p] == target_nid {
+                            let pn = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.name_start[p], end: ast_doc.prop_decls.name_end[p] })
+                            if pn == word {
+                                return Option.[span.Span].Some(span.Span.{ start: ast_doc.prop_decls.name_start[p], end: ast_doc.prop_decls.name_end[p] })
+                            }
+                        }
+                    }
+                    let n_b = Vec.len(ast_doc.bindings.node_idx)
+                    for b in 0usize..n_b {
+                        if ast_doc.bindings.node_idx[b] == target_nid {
+                            let bn = span.Span.slice(text, span.Span.{ start: ast_doc.bindings.name_start[b], end: ast_doc.bindings.name_end[b] })
+                            if bn == word {
+                                return Option.[span.Span].Some(span.Span.{ start: ast_doc.bindings.name_start[b], end: ast_doc.bindings.name_end[b] })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Option.[span.Span].None
+    }
+
+    // 2. Local declared property / uniform.
+    let n_pd = Vec.len(ast_doc.prop_decls.node_idx)
+    for i in 0usize..n_pd {
+        let pn = span.Span.slice(text, span.Span.{ start: ast_doc.prop_decls.name_start[i], end: ast_doc.prop_decls.name_end[i] })
+        if pn == word {
+            return Option.[span.Span].Some(span.Span.{ start: ast_doc.prop_decls.name_start[i], end: ast_doc.prop_decls.name_end[i] })
+        }
+    }
+
+    // 3. Element id target.
+    let n_nodes = Vec.len(ast_doc.nodes.parent)
+    for i in 0usize..n_nodes {
+        if ast_doc.nodes.has_id[i] {
+            let id_s = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+            if id_s == word {
+                return Option.[span.Span].Some(span.Span.{ start: ast_doc.nodes.id_start[i], end: ast_doc.nodes.id_end[i] })
+            }
+        }
+    }
+
+    // 4. Local `component` definition.
+    for i in 0usize..n_nodes {
+        if ast_doc.nodes.is_component_def[i] {
+            let tn = span.Span.slice(text, span.Span.{ start: ast_doc.nodes.type_start[i], end: ast_doc.nodes.type_end[i] })
+            if tn == word {
+                return Option.[span.Span].Some(span.Span.{ start: ast_doc.nodes.type_start[i], end: ast_doc.nodes.type_end[i] })
+            }
+        }
+    }
+
+    // 5. State definition matching word.
+    let n_st = Vec.len(ast_doc.states.node_idx)
+    for i in 0usize..n_st {
+        let sn = span.Span.slice(text, span.Span.{ start: ast_doc.states.name_start[i], end: ast_doc.states.name_end[i] })
+        if sn == word {
+            return Option.[span.Span].Some(span.Span.{ start: ast_doc.states.name_start[i], end: ast_doc.states.name_end[i] })
+        }
+    }
+
+    Option.[span.Span].None
+}
+
+fn extract_uri_and_pos(in doc: jdoc.JsonDoc, params_id: jdoc.NodeId) -> Option[(String, u32, u32)] needs Alloc {
+    let td_id = match jdoc.JsonDoc.object_get(in doc, params_id, "textDocument") {
+        .Some(id) => id,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let uri_s = match jdoc.JsonDoc.get_str(in doc, td_id, "uri") {
+        .Some(u) => u,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let pos_id = match jdoc.JsonDoc.object_get(in doc, params_id, "position") {
+        .Some(id) => id,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let line_id = match jdoc.JsonDoc.object_get(in doc, pos_id, "line") {
+        .Some(id) => id,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let char_id = match jdoc.JsonDoc.object_get(in doc, pos_id, "character") {
+        .Some(id) => id,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let line_v = match jdoc.JsonDoc.as_u32(in doc, line_id) {
+        .Some(v) => v,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    let char_v = match jdoc.JsonDoc.as_u32(in doc, char_id) {
+        .Some(v) => v,
+        .None => { return Option.[(String, u32, u32)].None }
+    }
+    Option.[(String, u32, u32)].Some((String.from_str(uri_s), line_v, char_v))
+}
+
+impl SuiLspServer {
+    pub fn new(move schema: lint_mod.SchemaRegistry, cfg: lint_mod.LintConfig) -> SuiLspServer {
+        SuiLspServer.{
+            schema: move schema,
+            lint_config: cfg,
+            docs: str_map.StrMap.[DocumentState].new(),
+            decoder: proto.FrameDecoder.new(),
+            initialized: false,
+            shutdown_requested: false,
+            exit_requested: false,
+            exit_code: 0,
+        }
+    }
+
+    pub fn default_server() -> SuiLspServer needs Alloc {
+        SuiLspServer.new(lint_mod.default_desktop_schema(), lint_mod.LintConfig.default_config())
+    }
+
+    pub fn with_max_frame_bytes(inout self: SuiLspServer, max_bytes: usize) {
+        self.decoder = proto.FrameDecoder.with_max_bytes(max_bytes)
+    }
+
+    pub fn is_initialized(in self: SuiLspServer) -> bool {
+        self.initialized
+    }
+
+    pub fn is_shutdown(in self: SuiLspServer) -> bool {
+        self.shutdown_requested
+    }
+
+    pub fn should_exit(in self: SuiLspServer) -> bool {
+        self.exit_requested
+    }
+
+    pub fn exit_code(in self: SuiLspServer) -> i32 {
+        self.exit_code
+    }
+
+    pub fn open_doc_count(in self: SuiLspServer) -> usize {
+        str_map.StrMap.len(in self.docs)
+    }
+
+    pub fn get_doc_text(in self: SuiLspServer, uri: Str) -> Option[String] needs Alloc {
+        str_map.StrMap.with_ref(in self.docs, uri, |in d| -> String needs Alloc {
+            String.from_str(String.as_str(d.text))
+        })
+    }
+
+    fn dispatch_json_message(inout self: SuiLspServer, body: Str, inout out: Vec[u8]) needs Alloc {
+        let req_doc = json.parse(body) catch |_| {
+            let err_resp = proto.build_error_response(in proto.RpcId.null_id(), proto.ERR_PARSE_ERROR, "invalid JSON-RPC payload")
+            proto.append_frame_bytes(String.as_str(err_resp), inout out)
+            return
+        }
+        let root = jdoc.JsonDoc.root(in req_doc)
+        if jdoc.JsonDoc.node_kind(in req_doc, root) != jdoc.JsonKind.Object {
+            let err_resp = proto.build_error_response(in proto.RpcId.null_id(), proto.ERR_INVALID_REQUEST, "JSON-RPC message must be an object")
+            proto.append_frame_bytes(String.as_str(err_resp), inout out)
+            return
+        }
+
+        // Validate JSON-RPC 2.0 protocol version.
+        match jdoc.JsonDoc.get_str(in req_doc, root, "jsonrpc") {
+            .Some(ver_s) => {
+                if ver_s != "2.0" {
+                    let err_resp = proto.build_error_response(in proto.RpcId.null_id(), proto.ERR_INVALID_REQUEST, "JSON-RPC version must be 2.0")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            .None => {
+                let err_resp = proto.build_error_response(in proto.RpcId.null_id(), proto.ERR_INVALID_REQUEST, "missing JSON-RPC version 2.0")
+                proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                return
+            }
+        }
+
+        // Validate JSON-RPC id when present (integer, string, or null).
+        var has_id = false
+        var rpc_id = proto.RpcId.null_id()
+        match jdoc.JsonDoc.object_get(in req_doc, root, "id") {
+            .Some(id_n) => {
+                match proto.RpcId.try_from_json(in req_doc, id_n) {
+                    .Some(valid_id) => {
+                        has_id = true
+                        rpc_id = move valid_id
+                    }
+                    .None => {
+                        let err_resp = proto.build_error_response(in proto.RpcId.null_id(), proto.ERR_INVALID_REQUEST, "JSON-RPC id must be an integer, string, or null")
+                        proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                        return
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let method = match jdoc.JsonDoc.get_str(in req_doc, root, "method") {
+            .Some(m) => m,
+            .None => {
+                if has_id {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_REQUEST, "missing JSON-RPC method")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                }
+                return
+            }
+        }
+
+        // Lifecycle: exit notification is always accepted.
+        if method == "exit" {
+            self.exit_requested = true
+            self.exit_code = if self.shutdown_requested { 0 } else { 1 }
+            return
+        }
+
+        // Reject requests after shutdown.
+        if self.shutdown_requested {
+            if has_id {
+                let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_REQUEST, "server is shutting down")
+                proto.append_frame_bytes(String.as_str(err_resp), inout out)
+            }
+            return
+        }
+
+        // Lifecycle: initialize.
+        if method == "initialize" {
+            self.initialized = true
+            if !has_id {
+                return
+            }
+            var rdoc = json.new_doc()
+            let res_node = build_initialize_result_node(inout rdoc)
+            jdoc.JsonDoc.set_root(inout rdoc, res_node)
+            let resp = proto.build_response(in rpc_id, in rdoc, res_node)
+            proto.append_frame_bytes(String.as_str(resp), inout out)
+            return
+        }
+
+        // Reject non-initialize requests before initialize. Drop pre-init notifications.
+        if !self.initialized {
+            if has_id {
+                let err_resp = proto.build_error_response(in rpc_id, proto.ERR_SERVER_NOT_INITIALIZED, "server not initialized")
+                proto.append_frame_bytes(String.as_str(err_resp), inout out)
+            }
+            return
+        }
+
+        if method == "initialized" {
+            return
+        }
+
+        if method == "shutdown" {
+            self.shutdown_requested = true
+            if has_id {
+                let resp = proto.build_null_response(in rpc_id)
+                proto.append_frame_bytes(String.as_str(resp), inout out)
+            }
+            return
+        }
+
+        let params_opt = jdoc.JsonDoc.object_get(in req_doc, root, "params")
+
+        // Document Sync: textDocument/didOpen.
+        if method == "textDocument/didOpen" {
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => { return }
+            }
+            let td_id = match jdoc.JsonDoc.object_get(in req_doc, params_id, "textDocument") {
+                .Some(t) => t,
+                .None => { return }
+            }
+            let uri_s = match jdoc.JsonDoc.get_str(in req_doc, td_id, "uri") {
+                .Some(u) => u,
+                .None => { return }
+            }
+            let text_s = match jdoc.JsonDoc.get_str(in req_doc, td_id, "text") {
+                .Some(t) => t,
+                .None => "",
+            }
+            if Slice.len(text_s) > MAX_DOC_BYTES {
+                return
+            }
+            let ver: i64 = match jdoc.JsonDoc.object_get(in req_doc, td_id, "version") {
+                .Some(vn) => match jdoc.JsonDoc.as_i64(in req_doc, vn) { .Some(v) => v, .None => 0i64 },
+                .None => 0i64,
+            }
+            let idx = LineIndex.build(text_s)
+            build_publish_diagnostics_frame(uri_s, text_s, in idx, in self.schema, in self.lint_config, inout out)
+            let state = DocumentState.{
+                uri: String.from_str(uri_s),
+                version: ver,
+                text: String.from_str(text_s),
+                line_index: move idx,
+            }
+            let _ = str_map.StrMap.insert(inout self.docs, uri_s, move state)
+            return
+        }
+
+        // Document Sync: textDocument/didChange (full + incremental range edits).
+        if method == "textDocument/didChange" {
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => { return }
+            }
+            let td_id = match jdoc.JsonDoc.object_get(in req_doc, params_id, "textDocument") {
+                .Some(t) => t,
+                .None => { return }
+            }
+            let uri_s = match jdoc.JsonDoc.get_str(in req_doc, td_id, "uri") {
+                .Some(u) => u,
+                .None => { return }
+            }
+            let ver: i64 = match jdoc.JsonDoc.object_get(in req_doc, td_id, "version") {
+                .Some(vn) => match jdoc.JsonDoc.as_i64(in req_doc, vn) { .Some(v) => v, .None => 0i64 },
+                .None => 0i64,
+            }
+            let changes_id = match jdoc.JsonDoc.object_get(in req_doc, params_id, "contentChanges") {
+                .Some(c) => c,
+                .None => { return }
+            }
+            var cur_text = match SuiLspServer.get_doc_text(in self, uri_s) {
+                .Some(t) => move t,
+                .None => String.new(),
+            }
+            var cur_idx = LineIndex.build(String.as_str(cur_text))
+            var cur_item = jdoc.JsonDoc.array_head(in req_doc, changes_id)
+            var edit_count: usize = 0usize
+            loop {
+                if (cur_item == jdoc.JSON_NONE) or (edit_count >= MAX_EDITS_PER_CHANGE) {
+                    break
+                }
+                edit_count = edit_count + 1usize
+                let ch_node = jdoc.JsonDoc.array_item_val(in req_doc, cur_item)
+                let new_txt = match jdoc.JsonDoc.get_str(in req_doc, ch_node, "text") {
+                    .Some(t) => t,
+                    .None => "",
+                }
+                var applied_bounded = true
+                match jdoc.JsonDoc.object_get(in req_doc, ch_node, "range") {
+                    .Some(r_node) => {
+                        let s_opt = jdoc.JsonDoc.object_get(in req_doc, r_node, "start")
+                        let e_opt = jdoc.JsonDoc.object_get(in req_doc, r_node, "end")
+                        match s_opt {
+                            .Some(sn) => {
+                                match e_opt {
+                                    .Some(en) => {
+                                        let sl = match jdoc.JsonDoc.object_get(in req_doc, sn, "line") {
+                                            .Some(x) => match jdoc.JsonDoc.as_u32(in req_doc, x) { .Some(v) => v, .None => 0u32 },
+                                            .None => 0u32,
+                                        }
+                                        let sc = match jdoc.JsonDoc.object_get(in req_doc, sn, "character") {
+                                            .Some(x) => match jdoc.JsonDoc.as_u32(in req_doc, x) { .Some(v) => v, .None => 0u32 },
+                                            .None => 0u32,
+                                        }
+                                        let el = match jdoc.JsonDoc.object_get(in req_doc, en, "line") {
+                                            .Some(x) => match jdoc.JsonDoc.as_u32(in req_doc, x) { .Some(v) => v, .None => 0u32 },
+                                            .None => 0u32,
+                                        }
+                                        let ec = match jdoc.JsonDoc.object_get(in req_doc, en, "character") {
+                                            .Some(x) => match jdoc.JsonDoc.as_u32(in req_doc, x) { .Some(v) => v, .None => 0u32 },
+                                            .None => 0u32,
+                                        }
+                                        match try_apply_incremental_edit_bounded(String.as_str(cur_text), in cur_idx, sl, sc, el, ec, new_txt, MAX_DOC_BYTES) {
+                                            .Some(next_text) => {
+                                                cur_text = move next_text
+                                                cur_idx = LineIndex.build(String.as_str(cur_text))
+                                            }
+                                            .None => {
+                                                applied_bounded = false
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        if Slice.len(new_txt) > MAX_DOC_BYTES {
+                                            applied_bounded = false
+                                        } else {
+                                            cur_text = String.from_str(new_txt)
+                                            cur_idx = LineIndex.build(String.as_str(cur_text))
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {
+                                if Slice.len(new_txt) > MAX_DOC_BYTES {
+                                    applied_bounded = false
+                                } else {
+                                    cur_text = String.from_str(new_txt)
+                                    cur_idx = LineIndex.build(String.as_str(cur_text))
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if Slice.len(new_txt) > MAX_DOC_BYTES {
+                            applied_bounded = false
+                        } else {
+                            cur_text = String.from_str(new_txt)
+                            cur_idx = LineIndex.build(String.as_str(cur_text))
+                        }
+                    }
+                }
+                if !applied_bounded {
+                    break
+                }
+                cur_item = jdoc.JsonDoc.array_item_next(in req_doc, cur_item)
+            }
+            build_publish_diagnostics_frame(uri_s, String.as_str(cur_text), in cur_idx, in self.schema, in self.lint_config, inout out)
+            let state = DocumentState.{
+                uri: String.from_str(uri_s),
+                version: ver,
+                text: move cur_text,
+                line_index: move cur_idx,
+            }
+            let _ = str_map.StrMap.insert(inout self.docs, uri_s, move state)
+            return
+        }
+
+        // Document Sync: textDocument/didClose.
+        if method == "textDocument/didClose" {
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => { return }
+            }
+            let td_id = match jdoc.JsonDoc.object_get(in req_doc, params_id, "textDocument") {
+                .Some(t) => t,
+                .None => { return }
+            }
+            let uri_s = match jdoc.JsonDoc.get_str(in req_doc, td_id, "uri") {
+                .Some(u) => u,
+                .None => { return }
+            }
+            let _ = str_map.StrMap.remove(inout self.docs, uri_s)
+            build_empty_diagnostics_frame(uri_s, inout out)
+            return
+        }
+
+        // Hover: textDocument/hover.
+        if method == "textDocument/hover" {
+            if !has_id {
+                return
+            }
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing params for hover")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let (uri_owned, line_v, char_v) = match extract_uri_and_pos(in req_doc, params_id) {
+                .Some(v) => move v,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "invalid hover params")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let resp_opt = str_map.StrMap.with_ref(in self.docs, String.as_str(uri_owned), |in d| -> String needs Alloc {
+                let ts = String.as_str(d.text)
+                let off = LineIndex.lsp_pos_to_offset(in d.line_index, ts, line_v, char_v)
+                match compute_hover_markdown(ts, off, in self.schema) {
+                    .Some((md, hsp)) => {
+                        var rdoc = json.new_doc()
+                        let res = jdoc.JsonDoc.add_object(inout rdoc)
+                        let contents = jdoc.JsonDoc.add_object(inout rdoc)
+                        let mk = jdoc.JsonDoc.add_string(inout rdoc, "markdown")
+                        let mv = jdoc.JsonDoc.add_string(inout rdoc, String.as_str(md))
+                        jdoc.JsonDoc.object_set(inout rdoc, contents, "kind", mk)
+                        jdoc.JsonDoc.object_set(inout rdoc, contents, "value", mv)
+                        jdoc.JsonDoc.object_set(inout rdoc, res, "contents", contents)
+                        let r_obj = make_span_range_node(inout rdoc, in d.line_index, ts, hsp)
+                        jdoc.JsonDoc.object_set(inout rdoc, res, "range", r_obj)
+                        jdoc.JsonDoc.set_root(inout rdoc, res)
+                        proto.build_response(in rpc_id, in rdoc, res)
+                    }
+                    .None => proto.build_null_response(in rpc_id),
+                }
+            })
+            match move resp_opt {
+                .Some(resp) => {
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+                .None => {
+                    let resp = proto.build_null_response(in rpc_id)
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+            }
+            return
+        }
+
+        // Completion: textDocument/completion.
+        if method == "textDocument/completion" {
+            if !has_id {
+                return
+            }
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing params for completion")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let (uri_owned, line_v, char_v) = match extract_uri_and_pos(in req_doc, params_id) {
+                .Some(v) => move v,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "invalid completion params")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let resp_opt = str_map.StrMap.with_ref(in self.docs, String.as_str(uri_owned), |in d| -> String needs Alloc {
+                let ts = String.as_str(d.text)
+                let off = LineIndex.lsp_pos_to_offset(in d.line_index, ts, line_v, char_v)
+                var rdoc = json.new_doc()
+                let arr = compute_completions(ts, off, in self.schema, inout rdoc)
+                jdoc.JsonDoc.set_root(inout rdoc, arr)
+                proto.build_response(in rpc_id, in rdoc, arr)
+            })
+            match move resp_opt {
+                .Some(resp) => {
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+                .None => {
+                    var empty_doc = json.new_doc()
+                    let empty_arr = jdoc.JsonDoc.add_array(inout empty_doc)
+                    jdoc.JsonDoc.set_root(inout empty_doc, empty_arr)
+                    let resp = proto.build_response(in rpc_id, in empty_doc, empty_arr)
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+            }
+            return
+        }
+
+        // Definition: textDocument/definition.
+        if method == "textDocument/definition" {
+            if !has_id {
+                return
+            }
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing params for definition")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let (uri_owned, line_v, char_v) = match extract_uri_and_pos(in req_doc, params_id) {
+                .Some(v) => move v,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "invalid definition params")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let uri_s = String.as_str(uri_owned)
+            let resp_opt = str_map.StrMap.with_ref(in self.docs, uri_s, |in d| -> String needs Alloc {
+                let ts = String.as_str(d.text)
+                let off = LineIndex.lsp_pos_to_offset(in d.line_index, ts, line_v, char_v)
+                match compute_definition_span(ts, off) {
+                    .Some(dsp) => {
+                        var rdoc = json.new_doc()
+                        let loc = jdoc.JsonDoc.add_object(inout rdoc)
+                        let un = jdoc.JsonDoc.add_string(inout rdoc, uri_s)
+                        let rn = make_span_range_node(inout rdoc, in d.line_index, ts, dsp)
+                        jdoc.JsonDoc.object_set(inout rdoc, loc, "uri", un)
+                        jdoc.JsonDoc.object_set(inout rdoc, loc, "range", rn)
+                        jdoc.JsonDoc.set_root(inout rdoc, loc)
+                        proto.build_response(in rpc_id, in rdoc, loc)
+                    }
+                    .None => proto.build_null_response(in rpc_id),
+                }
+            })
+            match move resp_opt {
+                .Some(resp) => {
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+                .None => {
+                    let resp = proto.build_null_response(in rpc_id)
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+            }
+            return
+        }
+
+        // Formatting: textDocument/formatting.
+        if method == "textDocument/formatting" {
+            if !has_id {
+                return
+            }
+            let params_id = match params_opt {
+                .Some(p) => p,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing params for formatting")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let td_id = match jdoc.JsonDoc.object_get(in req_doc, params_id, "textDocument") {
+                .Some(t) => t,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing textDocument for formatting")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let uri_s = match jdoc.JsonDoc.get_str(in req_doc, td_id, "uri") {
+                .Some(u) => u,
+                .None => {
+                    let err_resp = proto.build_error_response(in rpc_id, proto.ERR_INVALID_PARAMS, "missing uri for formatting")
+                    proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                    return
+                }
+            }
+            let resp_opt = str_map.StrMap.with_ref(in self.docs, uri_s, |in d| -> String needs Alloc {
+                var rdoc = json.new_doc()
+                let edits = jdoc.JsonDoc.add_array(inout rdoc)
+                let ts = String.as_str(d.text)
+                var fmt_ok = true
+                let formatted = fmt_mod.format_sui(ts) catch |_| {
+                    fmt_ok = false
+                    String.new()
+                }
+                if fmt_ok and (String.as_str(formatted) != ts) {
+                    let (end_line, end_char) = LineIndex.offset_to_lsp_pos(in d.line_index, ts, Slice.len(ts))
+                    let edit = jdoc.JsonDoc.add_object(inout rdoc)
+                    let r_obj = make_lsp_range_node(inout rdoc, 0u32, 0u32, end_line, end_char)
+                    let nt = jdoc.JsonDoc.add_string(inout rdoc, String.as_str(formatted))
+                    jdoc.JsonDoc.object_set(inout rdoc, edit, "range", r_obj)
+                    jdoc.JsonDoc.object_set(inout rdoc, edit, "newText", nt)
+                    jdoc.JsonDoc.array_push(inout rdoc, edits, edit)
+                }
+                jdoc.JsonDoc.set_root(inout rdoc, edits)
+                proto.build_response(in rpc_id, in rdoc, edits)
+            })
+            match move resp_opt {
+                .Some(resp) => {
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+                .None => {
+                    var empty_doc = json.new_doc()
+                    let empty_arr = jdoc.JsonDoc.add_array(inout empty_doc)
+                    jdoc.JsonDoc.set_root(inout empty_doc, empty_arr)
+                    let resp = proto.build_response(in rpc_id, in empty_doc, empty_arr)
+                    proto.append_frame_bytes(String.as_str(resp), inout out)
+                }
+            }
+            return
+        }
+
+        // Unknown request method -> standard JSON-RPC MethodNotFound error.
+        if has_id {
+            let msg = String.fmt("method '{}' is not supported", method)
+            let err_resp = proto.build_error_response(in rpc_id, proto.ERR_METHOD_NOT_FOUND, String.as_str(msg))
+            proto.append_frame_bytes(String.as_str(err_resp), inout out)
+        }
+    }
+
+    // Feeds raw incoming bytes into the framing decoder and returns framed JSON-RPC output bytes.
+    pub fn handle_raw_bytes(inout self: SuiLspServer, bytes: view [u8]) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].new()
+        proto.FrameDecoder.feed(inout self.decoder, bytes)
+        loop {
+            if self.exit_requested {
+                break
+            }
+            var had_frame_err = false
+            var is_utf8_err = false
+            var err_code = proto.ERR_INVALID_REQUEST
+            var err_msg: Str = ""
+            let next_opt = proto.FrameDecoder.next_frame(inout self.decoder) catch |fe| {
+                had_frame_err = true
+                if fe == proto.FrameError.InvalidUtf8 {
+                    is_utf8_err = true
+                    err_code = proto.ERR_PARSE_ERROR
+                } else {
+                    err_code = proto.ERR_INVALID_REQUEST
+                }
+                err_msg = proto.FrameError.message(fe)
+                Option.[String].None
+            }
+            if had_frame_err {
+                let err_resp = proto.build_error_response(in proto.RpcId.null_id(), err_code, err_msg)
+                proto.append_frame_bytes(String.as_str(err_resp), inout out)
+                if is_utf8_err {
+                    continue
+                }
+                break
+            }
+            match move next_opt {
+                .Some(body) => {
+                    SuiLspServer.dispatch_json_message(inout self, String.as_str(body), inout out)
+                }
+                .None => { break }
+            }
+        }
+        out
+    }
+
+    // Runs the LSP transport loop over any std/io/stream Read and Write pair until EOF or exit.
+    pub fn run_stream_loop[R: stream.Read, W: stream.Write](
+        inout self: SuiLspServer,
+        inout reader: R,
+        inout writer: W,
+    ) -> i32 needs Alloc fails stream.IoError {
+        var scratch = ReadScratch4K.{ ..zeroed }
+        loop {
+            if self.exit_requested {
+                break
+            }
+            var buf_mut = Slice.as_mut(inout scratch.bytes)
+            var interrupted = false
+            let got = R.read(inout reader, inout buf_mut) catch |e| {
+                match e {
+                    .Interrupted => {
+                        interrupted = true
+                        0usize
+                    }
+                    _ => { fail e }
+                }
+            }
+            if interrupted {
+                continue
+            }
+            if got == 0usize {
+                break
+            }
+            let chunk = Slice.sub(Slice.as_view(scratch.bytes), 0usize, got)
+            let resp_bytes = SuiLspServer.handle_raw_bytes(inout self, chunk)
+            if Vec.len(resp_bytes) > 0usize {
+                stream.write_all(inout writer, Vec.as_slice(resp_bytes))?
+                W.flush(inout writer)?
+            }
+        }
+        self.exit_code
+    }
+
+    // Runs the LSP server directly over process standard input and standard output.
+    pub fn run_stdio_loop(inout self: SuiLspServer) -> i32 needs Alloc fails stream.IoError {
+        var stdin_r = io_fd.stdin()
+        var stdout_w = io_fd.stdout()
+        SuiLspServer.run_stream_loop(inout self, inout stdin_r, inout stdout_w)?
+    }
+}

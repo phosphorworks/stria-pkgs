@@ -34,7 +34,8 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `pkgs/wayland/` | Pure-Stria Wayland 1.26 client, protocol bindings, XKB parser, and Linux `evdev` gamepad support |
 | `pkgs/wayland/tools/scanner/` | Pure-Stria Wayland XML protocol scanner built on `pkgs/xml` |
 | `pkgs/x11/` | Pure-Stria zero-FFI X11R7.7 client (`stria_x11`) with MIT-SHM, DRI3/Present, RandR, XInput2, XKB, ICCCM/EWMH, and selection/XDND support |
-| `pkgs/codecs/` | Pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs |
+| `pkgs/codecs/` | Pure-Stria PNG Third Edition (with APNG), JPEG (Baseline and Progressive), WebP (VP8L, VP8, and VP8X/ALPH), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, FSB5, and MP3 codecs |
+| `pkgs/svg/` | Pure-Stria SVG parser, analytic anti-aliased RGBA8 software rasterizer, and quadratic Bezier vector extractor over `pkgs/xml` |
 | `pkgs/vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, Wayland/X11 WSI and DMA-BUF helpers, and headless offscreen rendering |
 | `pkgs/vulkan/tools/scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `pkgs/xml` |
 | `pkgs/audio/` | Lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA `ioctl` backends, and deterministic offline renderer |
@@ -71,6 +72,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/vulkan/tools/scanner
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/audio
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/codecs
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/svg
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/font
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/bcn
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/lzma

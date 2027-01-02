@@ -1,0 +1,436 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// SIMD-accelerated 8x8 separable IDCT (i32x4) and YCbCr/Gray/RGB/CMYK/YCCK -> RGBA8 conversion.
+
+module jpeg/idct
+
+import jpeg/types as jtypes
+
+// 12-bit fixed-point IDCT constants (round(c * 4096)).
+const C_0541: i32 = 2217
+const C_M184: i32 = -7568
+const C_0765: i32 = 3135
+const C_1175: i32 = 4816
+const C_0298: i32 = 1223
+const C_2053: i32 = 8410
+const C_3072: i32 = 12586
+const C_1501: i32 = 6149
+const C_M089: i32 = -3686
+const C_M256: i32 = -10498
+const C_M196: i32 = -8035
+const C_M039: i32 = -1598
+
+@flat
+struct I32Buf64 {
+    data: [i32; 64],
+}
+
+@flat
+struct I16Buf64 {
+    data: [i16; 64],
+}
+
+@flat
+struct U16Buf64 {
+    data: [u16; 64],
+}
+
+@flat
+struct U8Buf64 {
+    data: [u8; 64],
+}
+
+// Executes one 4-wide SIMD 1D 8-point IDCT across four parallel lanes using i32x4.
+fn idct_1d_x4(
+    s0: i32x4,
+    s1: i32x4,
+    s2: i32x4,
+    s3: i32x4,
+    s4: i32x4,
+    s5: i32x4,
+    s6: i32x4,
+    s7: i32x4,
+    bias: i32x4,
+) -> [i32x4; 8] {
+    // Even part.
+    let p1 = (s2 +% s6) *% i32x4.splat(C_0541)
+    let t2 = p1 +% (s6 *% i32x4.splat(C_M184))
+    let t3 = p1 +% (s2 *% i32x4.splat(C_0765))
+    let t0 = (s0 +% s4) *% i32x4.splat(4096)
+    let t1 = (s0 -% s4) *% i32x4.splat(4096)
+    let x0 = (t0 +% t3) +% bias
+    let x3 = (t0 -% t3) +% bias
+    let x1 = (t1 +% t2) +% bias
+    let x2 = (t1 -% t2) +% bias
+
+    // Odd part.
+    let o0 = s7
+    let o1 = s5
+    let o2 = s3
+    let o3 = s1
+    let op3 = o0 +% o2
+    let op4 = o1 +% o3
+    let op1 = o0 +% o3
+    let op2 = o1 +% o2
+    let op5 = (op3 +% op4) *% i32x4.splat(C_1175)
+
+    let m0 = o0 *% i32x4.splat(C_0298)
+    let m1 = o1 *% i32x4.splat(C_2053)
+    let m2 = o2 *% i32x4.splat(C_3072)
+    let m3 = o3 *% i32x4.splat(C_1501)
+    let q1 = op5 +% (op1 *% i32x4.splat(C_M089))
+    let q2 = op5 +% (op2 *% i32x4.splat(C_M256))
+    let q3 = op3 *% i32x4.splat(C_M196)
+    let q4 = op4 *% i32x4.splat(C_M039)
+
+    let y3 = m3 +% q1 +% q4
+    let y2 = m2 +% q2 +% q3
+    let y1 = m1 +% q2 +% q4
+    let y0 = m0 +% q1 +% q3
+
+    [
+        x0 +% y3,
+        x1 +% y2,
+        x2 +% y1,
+        x3 +% y0,
+        x3 -% y0,
+        x2 -% y1,
+        x1 -% y2,
+        x0 -% y3,
+    ]
+}
+
+fn clamp_u8_i32(v: i32) -> u8 {
+    if v <= 0 {
+        return 0u8
+    }
+    if v >= 255 {
+        return 255u8
+    }
+    u8.trunc(v)
+}
+
+// Dequantizes a zigzag-ordered 8x8 coefficient block and runs SIMD 8x8 separable IDCT
+// into an 8x8 output byte block (row-major).
+pub fn dequant_and_idct_8x8(
+    coeffs_zz: view [i16],
+    quant_zz: view [u16],
+    inout out_px: [u8; 64],
+) {
+    // Fast DC-only check.
+    var has_ac = false
+    for i in 1usize..64usize {
+        if coeffs_zz[i] != 0i16 {
+            has_ac = true
+            break
+        }
+    }
+    if !has_ac {
+        let dc_dq = i32.from(coeffs_zz[0]) * i32.from(quant_zz[0])
+        let val = clamp_u8_i32(((dc_dq + 4) >> 3) + 128)
+        let splat = u8x16.splat(val)
+        u8x16.store(inout out_px, 0usize, splat)
+        u8x16.store(inout out_px, 16usize, splat)
+        u8x16.store(inout out_px, 32usize, splat)
+        u8x16.store(inout out_px, 48usize, splat)
+        return
+    }
+
+    // Dequantize from zigzag into natural 8x8 order.
+    var blk_box = I32Buf64.{ ..zeroed }
+    var blk = blk_box.data
+    for i in 0usize..64usize {
+        let c = i32.from(coeffs_zz[i])
+        if c != 0 {
+            let nat = jtypes.ZIGZAG_TO_NATURAL[i]
+            blk[nat] = c * i32.from(quant_zz[i])
+        }
+    }
+
+    // Pass 1: SIMD 1D IDCT on columns 0..3 and 4..7, transposing into tmp[col * 8 + row].
+    var tmp_box = I32Buf64.{ ..zeroed }
+    var tmp = tmp_box.data
+    let bias1 = i32x4.splat(512)
+
+    for half in 0usize..2usize {
+        let cbase = half << 2usize
+        let r0 = i32x4.new(blk[cbase], blk[cbase + 1usize], blk[cbase + 2usize], blk[cbase + 3usize])
+        let r1 = i32x4.new(blk[8usize + cbase], blk[9usize + cbase], blk[10usize + cbase], blk[11usize + cbase])
+        let r2 = i32x4.new(blk[16usize + cbase], blk[17usize + cbase], blk[18usize + cbase], blk[19usize + cbase])
+        let r3 = i32x4.new(blk[24usize + cbase], blk[25usize + cbase], blk[26usize + cbase], blk[27usize + cbase])
+        let r4 = i32x4.new(blk[32usize + cbase], blk[33usize + cbase], blk[34usize + cbase], blk[35usize + cbase])
+        let r5 = i32x4.new(blk[40usize + cbase], blk[41usize + cbase], blk[42usize + cbase], blk[43usize + cbase])
+        let r6 = i32x4.new(blk[48usize + cbase], blk[49usize + cbase], blk[50usize + cbase], blk[51usize + cbase])
+        let r7 = i32x4.new(blk[56usize + cbase], blk[57usize + cbase], blk[58usize + cbase], blk[59usize + cbase])
+
+        let res = idct_1d_x4(r0, r1, r2, r3, r4, r5, r6, r7, bias1)
+        for row in 0usize..8usize {
+            let v = res[row]
+            tmp[(cbase << 3usize) +% row] = v.x >> 10
+            tmp[((cbase +% 1usize) << 3usize) +% row] = v.y >> 10
+            tmp[((cbase +% 2usize) << 3usize) +% row] = v.z >> 10
+            tmp[((cbase +% 3usize) << 3usize) +% row] = v.w >> 10
+        }
+    }
+
+    // Pass 2: SIMD 1D IDCT on transposed rows (rows 0..3 and 4..7), shifting by 17 with +128 level shift.
+    let bias2 = i32x4.splat(65536 + (128 << 17))
+    let z_i = i32x4.splat(0)
+    let m_i = i32x4.splat(255)
+
+    for half in 0usize..2usize {
+        let rbase = half << 2usize
+        let c0 = i32x4.new(tmp[rbase], tmp[rbase + 1usize], tmp[rbase + 2usize], tmp[rbase + 3usize])
+        let c1 = i32x4.new(tmp[8usize + rbase], tmp[9usize + rbase], tmp[10usize + rbase], tmp[11usize + rbase])
+        let c2 = i32x4.new(tmp[16usize + rbase], tmp[17usize + rbase], tmp[18usize + rbase], tmp[19usize + rbase])
+        let c3 = i32x4.new(tmp[24usize + rbase], tmp[25usize + rbase], tmp[26usize + rbase], tmp[27usize + rbase])
+        let c4 = i32x4.new(tmp[32usize + rbase], tmp[33usize + rbase], tmp[34usize + rbase], tmp[35usize + rbase])
+        let c5 = i32x4.new(tmp[40usize + rbase], tmp[41usize + rbase], tmp[42usize + rbase], tmp[43usize + rbase])
+        let c6 = i32x4.new(tmp[48usize + rbase], tmp[49usize + rbase], tmp[50usize + rbase], tmp[51usize + rbase])
+        let c7 = i32x4.new(tmp[56usize + rbase], tmp[57usize + rbase], tmp[58usize + rbase], tmp[59usize + rbase])
+
+        let res = idct_1d_x4(c0, c1, c2, c3, c4, c5, c6, c7, bias2)
+        for col in 0usize..8usize {
+            let v = res[col]
+            let shifted = i32x4.new(v.x >> 17, v.y >> 17, v.z >> 17, v.w >> 17)
+            let clamped = vec.min(vec.max(shifted, z_i), m_i)
+            out_px[(rbase << 3usize) +% col] = u8.trunc(clamped.x)
+            out_px[((rbase +% 1usize) << 3usize) +% col] = u8.trunc(clamped.y)
+            out_px[((rbase +% 2usize) << 3usize) +% col] = u8.trunc(clamped.z)
+            out_px[((rbase +% 3usize) << 3usize) +% col] = u8.trunc(clamped.w)
+        }
+    }
+}
+
+fn pack_rgba_u32(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32.from(r) | (u32.from(g) << 8u32) | (u32.from(b) << 16u32) | (u32.from(a) << 24u32)
+}
+
+// SIMD YCbCr (BT.601 full-range JPEG) -> RGBA8 row conversion (4 pixels per f32x4 iteration).
+pub fn ycbcr_row_to_rgba8_simd(
+    y_row: view [u8],
+    cb_row: view [u8],
+    cr_row: view [u8],
+    inout dst_rgba: view mut [u8],
+    dst_off: usize,
+    width: usize,
+) {
+    let c128 = f32x4.splat(128.0f32)
+    let c_cr_r = f32x4.splat(1.402f32)
+    let c_cb_g = f32x4.splat(-0.344136f32)
+    let c_cr_g = f32x4.splat(-0.714136f32)
+    let c_cb_b = f32x4.splat(1.772f32)
+    let c_half = f32x4.splat(0.5f32)
+    let c_zero = f32x4.splat(0.0f32)
+    let c_255 = f32x4.splat(255.0f32)
+
+    var x: usize = 0usize
+    loop {
+        if (x +% 4usize) > width {
+            break
+        }
+        let yv = f32x4.new(
+            f32.from(y_row[x]),
+            f32.from(y_row[x +% 1usize]),
+            f32.from(y_row[x +% 2usize]),
+            f32.from(y_row[x +% 3usize]),
+        )
+        let cb = f32x4.new(
+            f32.from(cb_row[x]),
+            f32.from(cb_row[x +% 1usize]),
+            f32.from(cb_row[x +% 2usize]),
+            f32.from(cb_row[x +% 3usize]),
+        ) - c128
+        let cr = f32x4.new(
+            f32.from(cr_row[x]),
+            f32.from(cr_row[x +% 1usize]),
+            f32.from(cr_row[x +% 2usize]),
+            f32.from(cr_row[x +% 3usize]),
+        ) - c128
+
+        let rv = vec.min(vec.max(vec.fma(cr, c_cr_r, yv) + c_half, c_zero), c_255)
+        let gv = vec.min(vec.max(vec.fma(cr, c_cr_g, vec.fma(cb, c_cb_g, yv)) + c_half, c_zero), c_255)
+        let bv = vec.min(vec.max(vec.fma(cb, c_cb_b, yv) + c_half, c_zero), c_255)
+
+        let p0 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.x)), u8.trunc(f32.to_i32_sat(gv.x)), u8.trunc(f32.to_i32_sat(bv.x)), 255u8)
+        let p1 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.y)), u8.trunc(f32.to_i32_sat(gv.y)), u8.trunc(f32.to_i32_sat(bv.y)), 255u8)
+        let p2 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.z)), u8.trunc(f32.to_i32_sat(gv.z)), u8.trunc(f32.to_i32_sat(bv.z)), 255u8)
+        let p3 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.w)), u8.trunc(f32.to_i32_sat(gv.w)), u8.trunc(f32.to_i32_sat(bv.w)), 255u8)
+        u8x16.store(inout dst_rgba, dst_off +% (x << 2usize), bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+        x = x +% 4usize
+    }
+
+    // Scalar tail.
+    loop {
+        if x >= width {
+            break
+        }
+        let yf = f32.from(y_row[x])
+        let cbf = f32.from(cb_row[x]) - 128.0f32
+        let crf = f32.from(cr_row[x]) - 128.0f32
+        let r = clamp_u8_i32(f32.to_i32_sat((yf + (1.402f32 * crf)) + 0.5f32))
+        let g = clamp_u8_i32(f32.to_i32_sat(((yf - (0.344136f32 * cbf)) - (0.714136f32 * crf)) + 0.5f32))
+        let b = clamp_u8_i32(f32.to_i32_sat((yf + (1.772f32 * cbf)) + 0.5f32))
+        let o = dst_off +% (x << 2usize)
+        dst_rgba[o] = r
+        dst_rgba[o +% 1usize] = g
+        dst_rgba[o +% 2usize] = b
+        dst_rgba[o +% 3usize] = 255u8
+        x = x +% 1usize
+    }
+}
+
+// SIMD Grayscale -> RGBA8 row conversion (4 pixels per u8x16 store).
+pub fn gray_row_to_rgba8_simd(
+    y_row: view [u8],
+    inout dst_rgba: view mut [u8],
+    dst_off: usize,
+    width: usize,
+) {
+    var x: usize = 0usize
+    loop {
+        if (x +% 4usize) > width {
+            break
+        }
+        let g0 = y_row[x]
+        let g1 = y_row[x +% 1usize]
+        let g2 = y_row[x +% 2usize]
+        let g3 = y_row[x +% 3usize]
+        let p0 = pack_rgba_u32(g0, g0, g0, 255u8)
+        let p1 = pack_rgba_u32(g1, g1, g1, 255u8)
+        let p2 = pack_rgba_u32(g2, g2, g2, 255u8)
+        let p3 = pack_rgba_u32(g3, g3, g3, 255u8)
+        u8x16.store(inout dst_rgba, dst_off +% (x << 2usize), bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+        x = x +% 4usize
+    }
+    loop {
+        if x >= width {
+            break
+        }
+        let g = y_row[x]
+        let o = dst_off +% (x << 2usize)
+        dst_rgba[o] = g
+        dst_rgba[o +% 1usize] = g
+        dst_rgba[o +% 2usize] = g
+        dst_rgba[o +% 3usize] = 255u8
+        x = x +% 1usize
+    }
+}
+
+// RGB planar -> RGBA8 row conversion.
+pub fn rgb_row_to_rgba8_simd(
+    r_row: view [u8],
+    g_row: view [u8],
+    b_row: view [u8],
+    inout dst_rgba: view mut [u8],
+    dst_off: usize,
+    width: usize,
+) {
+    var x: usize = 0usize
+    loop {
+        if (x +% 4usize) > width {
+            break
+        }
+        let p0 = pack_rgba_u32(r_row[x], g_row[x], b_row[x], 255u8)
+        let p1 = pack_rgba_u32(r_row[x +% 1usize], g_row[x +% 1usize], b_row[x +% 1usize], 255u8)
+        let p2 = pack_rgba_u32(r_row[x +% 2usize], g_row[x +% 2usize], b_row[x +% 2usize], 255u8)
+        let p3 = pack_rgba_u32(r_row[x +% 3usize], g_row[x +% 3usize], b_row[x +% 3usize], 255u8)
+        u8x16.store(inout dst_rgba, dst_off +% (x << 2usize), bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+        x = x +% 4usize
+    }
+    loop {
+        if x >= width {
+            break
+        }
+        let o = dst_off +% (x << 2usize)
+        dst_rgba[o] = r_row[x]
+        dst_rgba[o +% 1usize] = g_row[x]
+        dst_rgba[o +% 2usize] = b_row[x]
+        dst_rgba[o +% 3usize] = 255u8
+        x = x +% 1usize
+    }
+}
+
+// CMYK / YCCK planar -> RGBA8 row conversion (Adobe inverted convention).
+pub fn cmyk_row_to_rgba8(
+    c_row: view [u8],
+    m_row: view [u8],
+    y_row: view [u8],
+    k_row: view [u8],
+    is_ycck: bool,
+    inout dst_rgba: view mut [u8],
+    dst_off: usize,
+    width: usize,
+) {
+    for x in 0usize..width {
+        let k = i32.from(k_row[x])
+        var c_val: i32 = i32.from(c_row[x])
+        var m_val: i32 = i32.from(m_row[x])
+        var y_val: i32 = i32.from(y_row[x])
+        if is_ycck {
+            let yf = f32.from(c_val)
+            let cbf = f32.from(m_val) - 128.0f32
+            let crf = f32.from(y_val) - 128.0f32
+            c_val = 255 - i32.from(clamp_u8_i32(f32.to_i32_sat((yf + (1.402f32 * crf)) + 0.5f32)))
+            m_val = 255 - i32.from(clamp_u8_i32(f32.to_i32_sat(((yf - (0.344136f32 * cbf)) - (0.714136f32 * crf)) + 0.5f32)))
+            y_val = 255 - i32.from(clamp_u8_i32(f32.to_i32_sat((yf + (1.772f32 * cbf)) + 0.5f32)))
+        }
+        let r = u8.trunc((c_val * k) / 255)
+        let g = u8.trunc((m_val * k) / 255)
+        let b = u8.trunc((y_val * k) / 255)
+        let o = dst_off +% (x << 2usize)
+        dst_rgba[o] = r
+        dst_rgba[o +% 1usize] = g
+        dst_rgba[o +% 2usize] = b
+        dst_rgba[o +% 3usize] = 255u8
+    }
+}
+
+test "jpeg simd idct dc-only and ac basis and ycbcr simd conversion" {
+    // 1. DC-only block: DC = 80 * 8 = 640 with q=1 => pixel = 80 + 128 = 208.
+    var coeffs_box = I16Buf64.{ ..zeroed }
+    var quant_box = U16Buf64.{ ..zeroed }
+    for i in 0usize..64usize {
+        quant_box.data[i] = 1u16
+    }
+    coeffs_box.data[0] = 640i16
+    var out_dc_box = U8Buf64.{ ..zeroed }
+    dequant_and_idct_8x8(Slice.as_view(coeffs_box.data), Slice.as_view(quant_box.data), inout out_dc_box.data)
+    for i in 0usize..64usize {
+        assert(out_dc_box.data[i] == 208u8)
+    }
+
+    // 2. Non-zero AC basis F(0, 1) = 400 (zigzag index 1): cos(pi/16) gradient across columns.
+    coeffs_box.data[0] = 0i16
+    coeffs_box.data[1] = 400i16
+    var out_ac_box = U8Buf64.{ ..zeroed }
+    dequant_and_idct_8x8(Slice.as_view(coeffs_box.data), Slice.as_view(quant_box.data), inout out_ac_box.data)
+    let out_ac = out_ac_box.data
+    // All rows must be identical and monotonically decreasing left to right across columns.
+    for r in 0usize..8usize {
+        assert(out_ac[r * 8usize] == out_ac[0])
+        assert(out_ac[(r * 8usize) + 7usize] == out_ac[7])
+    }
+    assert((out_ac[0] > 190u8) and (out_ac[7] < 65u8))
+    assert((out_ac[0] > out_ac[1]) and (out_ac[1] > out_ac[2]) and (out_ac[2] > out_ac[3]))
+    assert((out_ac[3] > out_ac[4]) and (out_ac[4] > out_ac[5]) and (out_ac[5] > out_ac[6]) and (out_ac[6] > out_ac[7]))
+
+    // 3. SIMD YCbCr -> RGBA8 conversion (pure white, black, red, blue, neutral gray).
+    let y_in: [u8; 5] = [255u8, 0u8, 76u8, 29u8, 128u8]
+    let cb_in: [u8; 5] = [128u8, 128u8, 85u8, 255u8, 128u8]
+    let cr_in: [u8; 5] = [128u8, 128u8, 255u8, 107u8, 128u8]
+    var rgba: [u8; 20] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var rgba_s = Slice.as_mut(inout rgba)
+    ycbcr_row_to_rgba8_simd(Slice.as_view(y_in), Slice.as_view(cb_in), Slice.as_view(cr_in), inout rgba_s, 0usize, 5usize)
+    // White
+    assert((rgba[0] == 255u8) and (rgba[1] == 255u8) and (rgba[2] == 255u8) and (rgba[3] == 255u8))
+    // Black
+    assert((rgba[4] == 0u8) and (rgba[5] == 0u8) and (rgba[6] == 0u8) and (rgba[7] == 255u8))
+    // Red (approx 254, 0, 0)
+    assert((rgba[8] >= 252u8) and (rgba[9] <= 3u8) and (rgba[10] <= 3u8) and (rgba[11] == 255u8))
+    // Blue (approx 0, 0, 254)
+    assert((rgba[12] <= 3u8) and (rgba[13] <= 3u8) and (rgba[14] >= 252u8) and (rgba[15] == 255u8))
+    // Neutral gray tail pixel
+    assert((rgba[16] == 128u8) and (rgba[17] == 128u8) and (rgba[18] == 128u8) and (rgba[19] == 255u8))
+}

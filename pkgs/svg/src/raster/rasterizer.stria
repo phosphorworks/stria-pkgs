@@ -1,0 +1,1518 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Analytic anti-aliased RGBA8 SVG software rasterizer with 4x/8x vertical supersampling,
+// nonzero/evenodd winding, stroke expansion (caps, joins, dasharray), linear/radial
+// gradients, clipPath masks, group opacity layers, and SIMD row alpha compositing.
+
+module raster/rasterizer
+
+import core/error as serr
+import core/types as stypes
+import dom/tree as dom
+import path/parser as pparse
+import std/math as math
+import style/css as css
+
+@flat
+struct EdgeSeg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dir: i32, // +1 downward, -1 upward
+    inv_slope: f32,
+}
+
+@flat
+struct Crossing {
+    x: f32,
+    dir: i32,
+}
+
+// Reusable scratch workspace to eliminate per-render steady-state allocations.
+pub struct SvgRasterScratch {
+    edges: Vec[EdgeSeg],
+    crossings: Vec[Crossing],
+    row_cov: Vec[f32],
+    sub_pts: Vec[stypes.Vec2],
+    sub_lens: Vec[usize],
+    sub_closed: Vec[bool],
+    dash_pts: Vec[stypes.Vec2],
+    left_pts: Vec[stypes.Vec2],
+    right_pts: Vec[stypes.Vec2],
+    active_uses: Vec[u32],
+}
+
+impl SvgRasterScratch {
+    pub fn new() -> SvgRasterScratch needs Alloc {
+        SvgRasterScratch.{
+            edges: Vec.[EdgeSeg].new(),
+            crossings: Vec.[Crossing].new(),
+            row_cov: Vec.[f32].new(),
+            sub_pts: Vec.[stypes.Vec2].new(),
+            sub_lens: Vec.[usize].new(),
+            sub_closed: Vec.[bool].new(),
+            dash_pts: Vec.[stypes.Vec2].new(),
+            left_pts: Vec.[stypes.Vec2].new(),
+            right_pts: Vec.[stypes.Vec2].new(),
+            active_uses: Vec.[u32].new(),
+        }
+    }
+
+    pub fn with_capacity(edge_cap: usize, row_width: usize) -> SvgRasterScratch needs Alloc {
+        SvgRasterScratch.{
+            edges: Vec.[EdgeSeg].with_capacity(edge_cap),
+            crossings: Vec.[Crossing].with_capacity(64usize),
+            row_cov: Vec.[f32].with_capacity(row_width),
+            sub_pts: Vec.[stypes.Vec2].with_capacity(edge_cap),
+            sub_lens: Vec.[usize].with_capacity(16usize),
+            sub_closed: Vec.[bool].with_capacity(16usize),
+            dash_pts: Vec.[stypes.Vec2].with_capacity(edge_cap),
+            left_pts: Vec.[stypes.Vec2].with_capacity(edge_cap),
+            right_pts: Vec.[stypes.Vec2].with_capacity(edge_cap),
+            active_uses: Vec.[u32].with_capacity(16usize),
+        }
+    }
+}
+
+fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 - v } else { v }
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+fn push_edge(inout edges: Vec[EdgeSeg], ax: f32, ay: f32, bx: f32, by: f32, max_segs: usize) needs Alloc fails serr.SvgError {
+    let dy = by - ay
+    if abs_f32(dy) < 1.0e-5f32 {
+        return
+    }
+    if Vec.len(edges) >= max_segs {
+        fail serr.SvgError.LimitExceeded
+    }
+    if dy > 0.0f32 {
+        Vec.push(inout edges, EdgeSeg.{
+            x0: ax,
+            y0: ay,
+            x1: bx,
+            y1: by,
+            dir: 1,
+            inv_slope: (bx - ax) / dy,
+        })
+    } else {
+        Vec.push(inout edges, EdgeSeg.{
+            x0: bx,
+            y0: by,
+            x1: ax,
+            y1: ay,
+            dir: -1,
+            inv_slope: (ax - bx) / (0.0f32 - dy),
+        })
+    }
+}
+
+// Adaptive de Casteljau quadratic Bezier flattening into polyline points.
+fn flatten_quad_pts(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    tol: f32,
+    depth: u32,
+    inout pts: Vec[stypes.Vec2],
+    max_pts: usize,
+) needs Alloc fails serr.SvgError {
+    let mx = (x0 + x2) * 0.5f32
+    let my = (y0 + y2) * 0.5f32
+    let dx = abs_f32(x1 - mx)
+    let dy = abs_f32(y1 - my)
+    if ((dx + dy) <= tol) or (depth >= 10u32) {
+        if Vec.len(pts) >= max_pts {
+            fail serr.SvgError.LimitExceeded
+        }
+        Vec.push(inout pts, stypes.Vec2.new(x2, y2))
+        return
+    }
+    let q0x = (x0 + x1) * 0.5f32
+    let q0y = (y0 + y1) * 0.5f32
+    let q1x = (x1 + x2) * 0.5f32
+    let q1y = (y1 + y2) * 0.5f32
+    let midx = (q0x + q1x) * 0.5f32
+    let midy = (q0y + q1y) * 0.5f32
+    flatten_quad_pts(x0, y0, q0x, q0y, midx, midy, tol, depth + 1u32, inout pts, max_pts)?
+    flatten_quad_pts(midx, midy, q1x, q1y, x2, y2, tol, depth + 1u32, inout pts, max_pts)?
+}
+
+// Adaptive de Casteljau cubic Bezier flattening into polyline points.
+fn flatten_cubic_pts(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    x3: f32,
+    y3: f32,
+    tol: f32,
+    depth: u32,
+    inout pts: Vec[stypes.Vec2],
+    max_pts: usize,
+) needs Alloc fails serr.SvgError {
+    let d1x = abs_f32(((3.0f32 * x1) - (2.0f32 * x0)) - x3)
+    let d1y = abs_f32(((3.0f32 * y1) - (2.0f32 * y0)) - y3)
+    let d2x = abs_f32(((3.0f32 * x2) - x0) - (2.0f32 * x3))
+    let d2y = abs_f32(((3.0f32 * y2) - y0) - (2.0f32 * y3))
+    let flat_err = (if d1x > d2x { d1x } else { d2x }) + (if d1y > d2y { d1y } else { d2y })
+    if (flat_err <= (tol * 6.0f32)) or (depth >= 10u32) {
+        if Vec.len(pts) >= max_pts {
+            fail serr.SvgError.LimitExceeded
+        }
+        Vec.push(inout pts, stypes.Vec2.new(x3, y3))
+        return
+    }
+    let p01x = (x0 + x1) * 0.5f32
+    let p01y = (y0 + y1) * 0.5f32
+    let p12x = (x1 + x2) * 0.5f32
+    let p12y = (y1 + y2) * 0.5f32
+    let p23x = (x2 + x3) * 0.5f32
+    let p23y = (y2 + y3) * 0.5f32
+    let p012x = (p01x + p12x) * 0.5f32
+    let p012y = (p01y + p12y) * 0.5f32
+    let p123x = (p12x + p23x) * 0.5f32
+    let p123y = (p12y + p23y) * 0.5f32
+    let midx = (p012x + p123x) * 0.5f32
+    let midy = (p012y + p123y) * 0.5f32
+    flatten_cubic_pts(x0, y0, p01x, p01y, p012x, p012y, midx, midy, tol, depth + 1u32, inout pts, max_pts)?
+    flatten_cubic_pts(midx, midy, p123x, p123y, p23x, p23y, x3, y3, tol, depth + 1u32, inout pts, max_pts)?
+}
+
+// Flattens a transformed PathData into subpaths stored in scratch.sub_pts / sub_lens / sub_closed.
+fn flatten_path_subpaths(
+    in path: pparse.PathData,
+    xf: stypes.Affine2D,
+    tol: f32,
+    max_pts: usize,
+    inout scratch: SvgRasterScratch,
+) needs Alloc fails serr.SvgError {
+    Vec.clear(inout scratch.sub_pts)
+    Vec.clear(inout scratch.sub_lens)
+    Vec.clear(inout scratch.sub_closed)
+
+    let cmds = Vec.as_slice(path.cmds)
+    let n = Slice.len(cmds)
+    var cur_start: usize = 0usize
+    var has_sub = false
+    var cur_pt = stypes.Vec2.zero()
+
+    for i in 0usize..n {
+        let c = cmds[i]
+        match c.kind {
+            .MoveTo => {
+                if has_sub {
+                    Vec.push(inout scratch.sub_lens, Vec.len(scratch.sub_pts) - cur_start)
+                    Vec.push(inout scratch.sub_closed, false)
+                }
+                cur_start = Vec.len(scratch.sub_pts)
+                cur_pt = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                if Vec.len(scratch.sub_pts) >= max_pts {
+                    fail serr.SvgError.LimitExceeded
+                }
+                Vec.push(inout scratch.sub_pts, cur_pt)
+                has_sub = true
+            }
+            .LineTo => {
+                if !has_sub {
+                    continue
+                }
+                let p = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                if Vec.len(scratch.sub_pts) >= max_pts {
+                    fail serr.SvgError.LimitExceeded
+                }
+                Vec.push(inout scratch.sub_pts, p)
+                cur_pt = p
+            }
+            .QuadTo => {
+                if !has_sub {
+                    continue
+                }
+                let p1 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x1, c.y1))
+                let p2 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                flatten_quad_pts(cur_pt.x, cur_pt.y, p1.x, p1.y, p2.x, p2.y, tol, 0u32, inout scratch.sub_pts, max_pts)?
+                cur_pt = p2
+            }
+            .CubicTo => {
+                if !has_sub {
+                    continue
+                }
+                let p1 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x1, c.y1))
+                let p2 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x2, c.y2))
+                let p3 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                flatten_cubic_pts(cur_pt.x, cur_pt.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, tol, 0u32, inout scratch.sub_pts, max_pts)?
+                cur_pt = p3
+            }
+            .Close => {
+                if has_sub {
+                    Vec.push(inout scratch.sub_lens, Vec.len(scratch.sub_pts) - cur_start)
+                    Vec.push(inout scratch.sub_closed, true)
+                    has_sub = false
+                }
+            }
+        }
+    }
+    if has_sub {
+        Vec.push(inout scratch.sub_lens, Vec.len(scratch.sub_pts) - cur_start)
+        Vec.push(inout scratch.sub_closed, false)
+    }
+}
+
+fn subpaths_to_fill_edges(inout scratch: SvgRasterScratch, max_segs: usize) needs Alloc fails serr.SvgError {
+    Vec.clear(inout scratch.edges)
+    let nsub = Vec.len(scratch.sub_lens)
+    var off: usize = 0usize
+    for s in 0usize..nsub {
+        let len = scratch.sub_lens[s]
+        if len >= 2usize {
+            for i in 0usize..(len - 1usize) {
+                let a = scratch.sub_pts[off +% i]
+                let b = scratch.sub_pts[off +% i +% 1usize]
+                push_edge(inout scratch.edges, a.x, a.y, b.x, b.y, max_segs)?
+            }
+            // Fill always closes each subpath implicitly.
+            let last = scratch.sub_pts[off +% len - 1usize]
+            let first = scratch.sub_pts[off]
+            push_edge(inout scratch.edges, last.x, last.y, first.x, first.y, max_segs)?
+        }
+        off = off +% len
+    }
+}
+
+// --- Stroke Expansion (caps, joins, miter limit, dasharray) ---
+
+fn emit_arc_fan(
+    cx: f32,
+    cy: f32,
+    r: f32,
+    a0: f32,
+    delta: f32,
+    inout pts: Vec[stypes.Vec2],
+    max_pts: usize,
+) needs Alloc fails serr.SvgError {
+    var steps: usize = usize.trunc(f32.to_i32_sat(math.ceil_f32((abs_f32(delta) * r) * 0.5f32)))
+    if steps < 4usize { steps = 4usize }
+    if steps > 24usize { steps = 24usize }
+    for i in 1usize..steps {
+        let t = f32.from(i) / f32.from(steps)
+        let ang = a0 + (delta * t)
+        let (sa, ca) = math.sin_cos_f32(ang)
+        if Vec.len(pts) >= max_pts {
+            fail serr.SvgError.LimitExceeded
+        }
+        Vec.push(inout pts, stypes.Vec2.new(cx + (ca * r), cy + (sa * r)))
+    }
+}
+
+fn append_stroke_polyline(
+    use_dash_pts: bool,
+    pts_off: usize,
+    pts_len: usize,
+    closed: bool,
+    half_w: f32,
+    line_cap: stypes.LineCap,
+    join: stypes.LineJoin,
+    miter_limit: f32,
+    max_segs: usize,
+    inout scratch: SvgRasterScratch,
+) needs Alloc fails serr.SvgError {
+    let n = pts_len
+    if n < 2usize {
+        return
+    }
+    Vec.clear(inout scratch.left_pts)
+    Vec.clear(inout scratch.right_pts)
+
+    let seg_count: usize = if closed { n } else { n - 1usize }
+    for i in 0usize..seg_count {
+        let i1 = (i +% 1usize) % n
+        let p0 = if use_dash_pts { scratch.dash_pts[pts_off +% i] } else { scratch.sub_pts[pts_off +% i] }
+        let p1 = if use_dash_pts { scratch.dash_pts[pts_off +% i1] } else { scratch.sub_pts[pts_off +% i1] }
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let len = f32.sqrt((dx * dx) + (dy * dy))
+        if len < 1.0e-5f32 {
+            continue
+        }
+        let ux = dx / len
+        let uy = dy / len
+        let nx = (0.0f32 - uy) * half_w
+        let ny = ux * half_w
+
+        let l0 = stypes.Vec2.new(p0.x + nx, p0.y + ny)
+        let l1 = stypes.Vec2.new(p1.x + nx, p1.y + ny)
+        let r0 = stypes.Vec2.new(p0.x - nx, p0.y - ny)
+        let r1 = stypes.Vec2.new(p1.x - nx, p1.y - ny)
+
+        // Emit quad for this segment.
+        push_edge(inout scratch.edges, l0.x, l0.y, l1.x, l1.y, max_segs)?
+        push_edge(inout scratch.edges, l1.x, l1.y, r1.x, r1.y, max_segs)?
+        push_edge(inout scratch.edges, r1.x, r1.y, r0.x, r0.y, max_segs)?
+        push_edge(inout scratch.edges, r0.x, r0.y, l0.x, l0.y, max_segs)?
+
+        // Start cap (first segment of open polyline).
+        if (!closed) and (i == 0usize) {
+            match line_cap {
+                .Square => {
+                    let ex = ux * half_w
+                    let ey = uy * half_w
+                    let c0 = stypes.Vec2.new(l0.x - ex, l0.y - ey)
+                    let c1 = stypes.Vec2.new(r0.x - ex, r0.y - ey)
+                    push_edge(inout scratch.edges, c0.x, c0.y, l0.x, l0.y, max_segs)?
+                    push_edge(inout scratch.edges, l0.x, l0.y, r0.x, r0.y, max_segs)?
+                    push_edge(inout scratch.edges, r0.x, r0.y, c1.x, c1.y, max_segs)?
+                    push_edge(inout scratch.edges, c1.x, c1.y, c0.x, c0.y, max_segs)?
+                }
+                .Round => {
+                    Vec.clear(inout scratch.left_pts)
+                    Vec.push(inout scratch.left_pts, l0)
+                    let a0 = math.atan2_f32(ny, nx)
+                    emit_arc_fan(p0.x, p0.y, half_w, a0, math.PI_F32, inout scratch.left_pts, max_segs)?
+                    Vec.push(inout scratch.left_pts, r0)
+                    for k in 0usize..(Vec.len(scratch.left_pts) - 1usize) {
+                        let qa = scratch.left_pts[k]
+                        let qb = scratch.left_pts[k +% 1usize]
+                        push_edge(inout scratch.edges, qa.x, qa.y, qb.x, qb.y, max_segs)?
+                    }
+                    push_edge(inout scratch.edges, r0.x, r0.y, l0.x, l0.y, max_segs)?
+                }
+                .Butt => {}
+            }
+        }
+        // End cap (last segment of open polyline).
+        if (!closed) and ((i +% 1usize) == seg_count) {
+            match line_cap {
+                .Square => {
+                    let ex = ux * half_w
+                    let ey = uy * half_w
+                    let c0 = stypes.Vec2.new(l1.x + ex, l1.y + ey)
+                    let c1 = stypes.Vec2.new(r1.x + ex, r1.y + ey)
+                    push_edge(inout scratch.edges, l1.x, l1.y, c0.x, c0.y, max_segs)?
+                    push_edge(inout scratch.edges, c0.x, c0.y, c1.x, c1.y, max_segs)?
+                    push_edge(inout scratch.edges, c1.x, c1.y, r1.x, r1.y, max_segs)?
+                    push_edge(inout scratch.edges, r1.x, r1.y, l1.x, l1.y, max_segs)?
+                }
+                .Round => {
+                    Vec.clear(inout scratch.left_pts)
+                    Vec.push(inout scratch.left_pts, r1)
+                    let a0 = math.atan2_f32(0.0f32 - ny, 0.0f32 - nx)
+                    emit_arc_fan(p1.x, p1.y, half_w, a0, math.PI_F32, inout scratch.left_pts, max_segs)?
+                    Vec.push(inout scratch.left_pts, l1)
+                    for k in 0usize..(Vec.len(scratch.left_pts) - 1usize) {
+                        let qa = scratch.left_pts[k]
+                        let qb = scratch.left_pts[k +% 1usize]
+                        push_edge(inout scratch.edges, qa.x, qa.y, qb.x, qb.y, max_segs)?
+                    }
+                    push_edge(inout scratch.edges, l1.x, l1.y, r1.x, r1.y, max_segs)?
+                }
+                .Butt => {}
+            }
+        }
+
+        // Line join with next segment at vertex p1.
+        if closed or ((i +% 1usize) < seg_count) {
+            let i2 = (i +% 2usize) % n
+            let p2 = if use_dash_pts { scratch.dash_pts[pts_off +% i2] } else { scratch.sub_pts[pts_off +% i2] }
+            let dx2 = p2.x - p1.x
+            let dy2 = p2.y - p1.y
+            let len2 = f32.sqrt((dx2 * dx2) + (dy2 * dy2))
+            if len2 >= 1.0e-5f32 {
+                let ux2 = dx2 / len2
+                let uy2 = dy2 / len2
+                let nx2 = (0.0f32 - uy2) * half_w
+                let ny2 = ux2 * half_w
+                let cross = (ux * uy2) - (uy * ux2)
+                if abs_f32(cross) > 1.0e-4f32 {
+                    let oa = if cross > 0.0f32 { stypes.Vec2.new(p1.x - nx, p1.y - ny) } else { stypes.Vec2.new(p1.x + nx, p1.y + ny) }
+                    let ob = if cross > 0.0f32 { stypes.Vec2.new(p1.x - nx2, p1.y - ny2) } else { stypes.Vec2.new(p1.x + nx2, p1.y + ny2) }
+                    var do_bevel = false
+                    match join {
+                        .Bevel => {
+                            do_bevel = true
+                        }
+                        .Miter => {
+                            let dot = (ux * ux2) + (uy * uy2)
+                            let half_cos = f32.sqrt(if (1.0f32 + dot) > 0.0f32 { (1.0f32 + dot) * 0.5f32 } else { 0.0f32 })
+                            if (half_cos > 1.0e-4f32) and ((1.0f32 / half_cos) <= miter_limit) {
+                                let t_num = ((ob.x - oa.x) * uy2) - ((ob.y - oa.y) * ux2)
+                                let t = t_num / cross
+                                let mx = oa.x + (t * ux)
+                                let my = oa.y + (t * uy)
+                                push_edge(inout scratch.edges, p1.x, p1.y, oa.x, oa.y, max_segs)?
+                                push_edge(inout scratch.edges, oa.x, oa.y, mx, my, max_segs)?
+                                push_edge(inout scratch.edges, mx, my, ob.x, ob.y, max_segs)?
+                                push_edge(inout scratch.edges, ob.x, ob.y, p1.x, p1.y, max_segs)?
+                            } else {
+                                do_bevel = true
+                            }
+                        }
+                        .Round => {
+                            Vec.clear(inout scratch.right_pts)
+                            Vec.push(inout scratch.right_pts, oa)
+                            let ang0 = math.atan2_f32(oa.y - p1.y, oa.x - p1.x)
+                            let ang1 = math.atan2_f32(ob.y - p1.y, ob.x - p1.x)
+                            var delta = ang1 - ang0
+                            if cross > 0.0f32 {
+                                if delta < 0.0f32 { delta = delta + (2.0f32 * math.PI_F32) }
+                            } else {
+                                if delta > 0.0f32 { delta = delta - (2.0f32 * math.PI_F32) }
+                            }
+                            emit_arc_fan(p1.x, p1.y, half_w, ang0, delta, inout scratch.right_pts, max_segs)?
+                            Vec.push(inout scratch.right_pts, ob)
+                            let rp0 = scratch.right_pts[0]
+                            push_edge(inout scratch.edges, p1.x, p1.y, rp0.x, rp0.y, max_segs)?
+                            for k in 0usize..(Vec.len(scratch.right_pts) - 1usize) {
+                                let qa = scratch.right_pts[k]
+                                let qb = scratch.right_pts[k +% 1usize]
+                                push_edge(inout scratch.edges, qa.x, qa.y, qb.x, qb.y, max_segs)?
+                            }
+                            push_edge(inout scratch.edges, ob.x, ob.y, p1.x, p1.y, max_segs)?
+                        }
+                    }
+                    if do_bevel {
+                        push_edge(inout scratch.edges, p1.x, p1.y, oa.x, oa.y, max_segs)?
+                        push_edge(inout scratch.edges, oa.x, oa.y, ob.x, ob.y, max_segs)?
+                        push_edge(inout scratch.edges, ob.x, ob.y, p1.x, p1.y, max_segs)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn subpaths_to_stroke_edges(
+    in style: css.Style,
+    xf_scale: f32,
+    max_segs: usize,
+    inout scratch: SvgRasterScratch,
+) needs Alloc fails serr.SvgError {
+    Vec.clear(inout scratch.edges)
+    let half_w = (style.stroke_width * xf_scale) * 0.5f32
+    if half_w <= 1.0e-4f32 {
+        return
+    }
+    let dash_raw = Vec.as_slice(style.stroke_dasharray)
+    let dash_len = Slice.len(dash_raw)
+    var dash_period: f32 = 0.0f32
+    for i in 0usize..dash_len {
+        dash_period = dash_period + (dash_raw[i] * xf_scale)
+    }
+    let has_dash = (dash_len > 0usize) and (dash_period > 1.0e-4f32)
+
+    let nsub = Vec.len(scratch.sub_lens)
+    var off: usize = 0usize
+    for s in 0usize..nsub {
+        let len = scratch.sub_lens[s]
+        let closed = scratch.sub_closed[s]
+        if len >= 2usize {
+            if !has_dash {
+                append_stroke_polyline(
+                    false,
+                    off,
+                    len,
+                    closed,
+                    half_w,
+                    style.stroke_linecap,
+                    style.stroke_linejoin,
+                    style.stroke_miterlimit,
+                    max_segs,
+                    inout scratch,
+                )?
+            } else {
+                // Walk polyline applying dash pattern (doubling odd-length pattern per SVG spec).
+                let pat_n = if (dash_len & 1usize) == 1usize { dash_len * 2usize } else { dash_len }
+                let full_period = if (dash_len & 1usize) == 1usize { dash_period * 2.0f32 } else { dash_period }
+                var d_off = math.rem_euclid_f32(style.stroke_dashoffset * xf_scale, full_period)
+                var pat_idx: usize = 0usize
+                var drawing = true
+                var rem = dash_raw[0] * xf_scale
+                loop {
+                    if d_off < rem {
+                        rem = rem - d_off
+                        break
+                    }
+                    d_off = d_off - rem
+                    pat_idx = (pat_idx +% 1usize) % pat_n
+                    drawing = !drawing
+                    rem = dash_raw[pat_idx % dash_len] * xf_scale
+                }
+
+                Vec.clear(inout scratch.dash_pts)
+                let seg_n = if closed { len } else { len - 1usize }
+                for i in 0usize..seg_n {
+                    var a = scratch.sub_pts[off +% i]
+                    let b = scratch.sub_pts[off +% ((i +% 1usize) % len)]
+                    var seg_dx = b.x - a.x
+                    var seg_dy = b.y - a.y
+                    var seg_rem = f32.sqrt((seg_dx * seg_dx) + (seg_dy * seg_dy))
+                    if seg_rem < 1.0e-5f32 {
+                        continue
+                    }
+                    let ux = seg_dx / seg_rem
+                    let uy = seg_dy / seg_rem
+                    if drawing and (Vec.len(scratch.dash_pts) == 0usize) {
+                        Vec.push(inout scratch.dash_pts, a)
+                    }
+                    loop {
+                        if seg_rem <= 1.0e-5f32 {
+                            break
+                        }
+                        let step = if rem < seg_rem { rem } else { seg_rem }
+                        let nx = a.x + (ux * step)
+                        let ny = a.y + (uy * step)
+                        let next_pt = stypes.Vec2.new(nx, ny)
+                        if drawing {
+                            Vec.push(inout scratch.dash_pts, next_pt)
+                        }
+                        a = next_pt
+                        seg_rem = seg_rem - step
+                        rem = rem - step
+                        if rem <= 1.0e-5f32 {
+                            let dlen = Vec.len(scratch.dash_pts)
+                            if drawing and (dlen >= 2usize) {
+                                append_stroke_polyline(
+                                    true,
+                                    0usize,
+                                    dlen,
+                                    false,
+                                    half_w,
+                                    style.stroke_linecap,
+                                    style.stroke_linejoin,
+                                    style.stroke_miterlimit,
+                                    max_segs,
+                                    inout scratch,
+                                )?
+                            }
+                            Vec.clear(inout scratch.dash_pts)
+                            pat_idx = (pat_idx +% 1usize) % pat_n
+                            drawing = !drawing
+                            rem = dash_raw[pat_idx % dash_len] * xf_scale
+                            if drawing {
+                                Vec.push(inout scratch.dash_pts, a)
+                            }
+                        }
+                    }
+                }
+                let final_dlen = Vec.len(scratch.dash_pts)
+                if drawing and (final_dlen >= 2usize) {
+                    append_stroke_polyline(
+                        true,
+                        0usize,
+                        final_dlen,
+                        false,
+                        half_w,
+                        style.stroke_linecap,
+                        style.stroke_linejoin,
+                        style.stroke_miterlimit,
+                        max_segs,
+                        inout scratch,
+                    )?
+                }
+            }
+        }
+        off = off +% len
+    }
+}
+
+// --- Gradient Sampling ---
+
+fn apply_spread(t_in: f32, spread: stypes.SpreadMethod) -> f32 {
+    match spread {
+        .Pad => clamp01(t_in),
+        .Repeat => math.rem_euclid_f32(t_in, 1.0f32),
+        .Reflect => {
+            let m = math.rem_euclid_f32(t_in, 2.0f32)
+            if m > 1.0f32 { 2.0f32 - m } else { m }
+        }
+    }
+}
+
+fn eval_gradient_stops(
+    in doc: dom.SvgDocument,
+    in grad: dom.GradientDef,
+    t_raw: f32,
+    current_color: stypes.Rgba8,
+) -> f32x4 {
+    let slen = usize.from(grad.stop_len)
+    if slen == 0usize {
+        return f32x4.splat(0.0f32)
+    }
+    let sstart = usize.from(grad.stop_start)
+    let t = apply_spread(t_raw, grad.spread)
+    let stops = Vec.as_slice(doc.stops)
+
+    var idx: usize = 0usize
+    loop {
+        if ((idx +% 1usize) >= slen) or (stops[sstart +% idx +% 1usize].offset >= t) {
+            break
+        }
+        idx = idx +% 1usize
+    }
+
+    let st0 = stops[sstart +% idx]
+    let c0_raw = if st0.is_current_color { current_color } else { st0.color }
+    var c0 = stypes.Rgba8.to_f32x4(c0_raw)
+    c0 = f32x4.new(c0.x, c0.y, c0.z, c0.w * st0.opacity)
+
+    if ((idx +% 1usize) >= slen) or (t <= st0.offset) {
+        return c0
+    }
+    let st1 = stops[sstart +% idx +% 1usize]
+    let c1_raw = if st1.is_current_color { current_color } else { st1.color }
+    var c1 = stypes.Rgba8.to_f32x4(c1_raw)
+    c1 = f32x4.new(c1.x, c1.y, c1.z, c1.w * st1.opacity)
+
+    let span = st1.offset - st0.offset
+    if span <= 1.0e-6f32 {
+        return c1
+    }
+    let frac = clamp01((t - st0.offset) / span)
+    let vf = f32x4.splat(frac)
+    let v1f = f32x4.splat(1.0f32 - frac)
+    (c0 * v1f) + (c1 * vf)
+}
+
+fn sample_gradient(
+    in doc: dom.SvgDocument,
+    grad_idx: usize,
+    px: f32,
+    py: f32,
+    inv_grad_xf: stypes.Affine2D,
+    current_color: stypes.Rgba8,
+) -> f32x4 {
+    let gp = stypes.Affine2D.apply(inv_grad_xf, stypes.Vec2.new(px, py))
+
+    if !doc.gradients[grad_idx].is_radial {
+        let gx1 = doc.gradients[grad_idx].x1
+        let gy1 = doc.gradients[grad_idx].y1
+        let gx2 = doc.gradients[grad_idx].x2
+        let gy2 = doc.gradients[grad_idx].y2
+        let dx = gx2 - gx1
+        let dy = gy2 - gy1
+        let len2 = (dx * dx) + (dy * dy)
+        if len2 <= 1.0e-8f32 {
+            return eval_gradient_stops(in doc, in doc.gradients[grad_idx], 0.0f32, current_color)
+        }
+        let t = (((gp.x - gx1) * dx) + ((gp.y - gy1) * dy)) / len2
+        return eval_gradient_stops(in doc, in doc.gradients[grad_idx], t, current_color)
+    }
+
+    // Radial gradient with optional focal point (fx, fy).
+    let gcx = doc.gradients[grad_idx].cx
+    let gcy = doc.gradients[grad_idx].cy
+    let r = doc.gradients[grad_idx].r
+    if r <= 1.0e-6f32 {
+        return eval_gradient_stops(in doc, in doc.gradients[grad_idx], 1.0f32, current_color)
+    }
+    let fx = if doc.gradients[grad_idx].has_fx { doc.gradients[grad_idx].fx } else { gcx }
+    let fy = if doc.gradients[grad_idx].has_fy { doc.gradients[grad_idx].fy } else { gcy }
+    let fdx = fx - gcx
+    let fdy = fy - gcy
+    let fdist2 = (fdx * fdx) + (fdy * fdy)
+    if fdist2 <= 1.0e-8f32 {
+        let d = f32.sqrt(((gp.x - gcx) * (gp.x - gcx)) + ((gp.y - gcy) * (gp.y - gcy)))
+        return eval_gradient_stops(in doc, in doc.gradients[grad_idx], d / r, current_color)
+    }
+    // Focal point ray equation: |(fx + t*(px-fx)) - cx|^2 = (t*r)^2.
+    let rx = gp.x - fx
+    let ry = gp.y - fy
+    let a = ((rx * rx) + (ry * ry)) - (r * r)
+    let b = 2.0f32 * ((rx * fdx) + (ry * fdy))
+    let c = fdist2
+    var disc = (b * b) - (4.0f32 * a * c)
+    if disc < 0.0f32 { disc = 0.0f32 }
+    let sd = f32.sqrt(disc)
+    var t: f32 = 1.0f32
+    if abs_f32(a) > 1.0e-7f32 {
+        let s1 = ((0.0f32 - b) + sd) / (2.0f32 * a)
+        let s2 = ((0.0f32 - b) - sd) / (2.0f32 * a)
+        let s = if s1 > s2 { s1 } else { s2 }
+        if s > 1.0e-6f32 {
+            t = 1.0f32 / s
+        }
+    } else if abs_f32(b) > 1.0e-7f32 {
+        let s = (0.0f32 - c) / b
+        if s > 1.0e-6f32 {
+            t = 1.0f32 / s
+        }
+    }
+    eval_gradient_stops(in doc, in doc.gradients[grad_idx], t, current_color)
+}
+
+// --- SIMD Row Alpha Compositing (Porter-Duff SrcOver, 4 pixels per f32x4 + u8x16.store) ---
+
+fn pack_rgba_u32(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32.from(r) | (u32.from(g) << 8u32) | (u32.from(b) << 16u32) | (u32.from(a) << 24u32)
+}
+
+fn composite_solid_row_simd(
+    cov_row: view [f32],
+    clip_row: view [u8],
+    has_clip: bool,
+    src_color: f32x4,
+    inout dst_rgba: view mut [u8],
+    dst_row_off: usize,
+    x_start: usize,
+    x_end: usize,
+) {
+    let inv255 = f32x4.splat(1.0f32 / 255.0f32)
+    let c255 = f32x4.splat(255.0f32)
+    let c_half = f32x4.splat(0.5f32)
+    let c_one = f32x4.splat(1.0f32)
+    let c_zero = f32x4.splat(0.0f32)
+    let sr = f32x4.splat(src_color.x)
+    let sg = f32x4.splat(src_color.y)
+    let sb = f32x4.splat(src_color.z)
+    let sa_base = f32x4.splat(src_color.w)
+
+    var x = x_start
+    loop {
+        if (x +% 4usize) > x_end {
+            break
+        }
+        var cv = f32x4.load(cov_row, x)
+        if has_clip {
+            let cl = f32x4.new(
+                f32.from(clip_row[x]),
+                f32.from(clip_row[x +% 1usize]),
+                f32.from(clip_row[x +% 2usize]),
+                f32.from(clip_row[x +% 3usize]),
+            ) * inv255
+            cv = cv * cl
+        }
+        if (cv.x <= 1.0e-5f32) and (cv.y <= 1.0e-5f32) and (cv.z <= 1.0e-5f32) and (cv.w <= 1.0e-5f32) {
+            x = x +% 4usize
+            continue
+        }
+        let sa = cv * sa_base
+        let inv_sa = c_one - sa
+        let o0 = dst_row_off +% (x << 2usize)
+        let dr = f32x4.new(
+            f32.from(dst_rgba[o0]),
+            f32.from(dst_rgba[o0 +% 4usize]),
+            f32.from(dst_rgba[o0 +% 8usize]),
+            f32.from(dst_rgba[o0 +% 12usize]),
+        ) * inv255
+        let dg = f32x4.new(
+            f32.from(dst_rgba[o0 +% 1usize]),
+            f32.from(dst_rgba[o0 +% 5usize]),
+            f32.from(dst_rgba[o0 +% 9usize]),
+            f32.from(dst_rgba[o0 +% 13usize]),
+        ) * inv255
+        let db = f32x4.new(
+            f32.from(dst_rgba[o0 +% 2usize]),
+            f32.from(dst_rgba[o0 +% 6usize]),
+            f32.from(dst_rgba[o0 +% 10usize]),
+            f32.from(dst_rgba[o0 +% 14usize]),
+        ) * inv255
+        let da = f32x4.new(
+            f32.from(dst_rgba[o0 +% 3usize]),
+            f32.from(dst_rgba[o0 +% 7usize]),
+            f32.from(dst_rgba[o0 +% 11usize]),
+            f32.from(dst_rgba[o0 +% 15usize]),
+        ) * inv255
+
+        let da_rem = da * inv_sa
+        let out_a = sa + da_rem
+        let prem_r = vec.fma(dr, da_rem, sr * sa)
+        let prem_g = vec.fma(dg, da_rem, sg * sa)
+        let prem_b = vec.fma(db, da_rem, sb * sa)
+
+        let inv_oa = f32x4.new(
+            if out_a.x > 1.0e-6f32 { 255.0f32 / out_a.x } else { 0.0f32 },
+            if out_a.y > 1.0e-6f32 { 255.0f32 / out_a.y } else { 0.0f32 },
+            if out_a.z > 1.0e-6f32 { 255.0f32 / out_a.z } else { 0.0f32 },
+            if out_a.w > 1.0e-6f32 { 255.0f32 / out_a.w } else { 0.0f32 },
+        )
+        let or_ = vec.min(vec.max((prem_r * inv_oa) + c_half, c_zero), c255)
+        let og = vec.min(vec.max((prem_g * inv_oa) + c_half, c_zero), c255)
+        let ob = vec.min(vec.max((prem_b * inv_oa) + c_half, c_zero), c255)
+        let oa = vec.min(vec.max((out_a * c255) + c_half, c_zero), c255)
+
+        let p0 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.x)), u8.trunc(f32.to_i32_sat(og.x)), u8.trunc(f32.to_i32_sat(ob.x)), u8.trunc(f32.to_i32_sat(oa.x)))
+        let p1 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.y)), u8.trunc(f32.to_i32_sat(og.y)), u8.trunc(f32.to_i32_sat(ob.y)), u8.trunc(f32.to_i32_sat(oa.y)))
+        let p2 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.z)), u8.trunc(f32.to_i32_sat(og.z)), u8.trunc(f32.to_i32_sat(ob.z)), u8.trunc(f32.to_i32_sat(oa.z)))
+        let p3 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.w)), u8.trunc(f32.to_i32_sat(og.w)), u8.trunc(f32.to_i32_sat(ob.w)), u8.trunc(f32.to_i32_sat(oa.w)))
+        u8x16.store(inout dst_rgba, o0, bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+        x = x +% 4usize
+    }
+
+    // Scalar tail.
+    loop {
+        if x >= x_end {
+            break
+        }
+        var cov = cov_row[x]
+        if has_clip {
+            cov = cov * (f32.from(clip_row[x]) * (1.0f32 / 255.0f32))
+        }
+        if cov > 1.0e-5f32 {
+            let sa = cov * src_color.w
+            let inv_sa = 1.0f32 - sa
+            let o = dst_row_off +% (x << 2usize)
+            let dr = f32.from(dst_rgba[o]) * (1.0f32 / 255.0f32)
+            let dg = f32.from(dst_rgba[o +% 1usize]) * (1.0f32 / 255.0f32)
+            let db = f32.from(dst_rgba[o +% 2usize]) * (1.0f32 / 255.0f32)
+            let da = f32.from(dst_rgba[o +% 3usize]) * (1.0f32 / 255.0f32)
+            let da_rem = da * inv_sa
+            let out_a = sa + da_rem
+            if out_a > 1.0e-6f32 {
+                let sc = 255.0f32 / out_a
+                dst_rgba[o] = u8.trunc(f32.to_i32_sat(clamp01((((src_color.x * sa) + (dr * da_rem)) / out_a)) * 255.0f32 + 0.5f32))
+                dst_rgba[o +% 1usize] = u8.trunc(f32.to_i32_sat(clamp01((((src_color.y * sa) + (dg * da_rem)) / out_a)) * 255.0f32 + 0.5f32))
+                dst_rgba[o +% 2usize] = u8.trunc(f32.to_i32_sat(clamp01((((src_color.z * sa) + (db * da_rem)) / out_a)) * 255.0f32 + 0.5f32))
+                dst_rgba[o +% 3usize] = u8.trunc(f32.to_i32_sat((clamp01(out_a) * 255.0f32) + 0.5f32))
+                let _ = sc
+            }
+        }
+        x = x +% 1usize
+    }
+}
+
+// SIMD layer-over-layer SrcOver composite (for <g opacity="...">).
+fn composite_layer_simd(in src_layer: stypes.SvgImage, opacity: f32, inout dst: stypes.SvgImage) {
+    let n = usize.from(dst.width) * usize.from(dst.height)
+    let src = Vec.as_slice(src_layer.pixels)
+    var out = Vec.as_mut_slice(inout dst.pixels)
+    let inv255 = f32x4.splat(1.0f32 / 255.0f32)
+    let c255 = f32x4.splat(255.0f32)
+    let c_half = f32x4.splat(0.5f32)
+    let c_one = f32x4.splat(1.0f32)
+    let c_zero = f32x4.splat(0.0f32)
+    let v_op = f32x4.splat(opacity)
+
+    var i: usize = 0usize
+    loop {
+        if (i +% 4usize) > n {
+            break
+        }
+        let o0 = i << 2usize
+        let sa = f32x4.new(
+            f32.from(src[o0 +% 3usize]),
+            f32.from(src[o0 +% 7usize]),
+            f32.from(src[o0 +% 11usize]),
+            f32.from(src[o0 +% 15usize]),
+        ) * inv255 * v_op
+        if (sa.x <= 1.0e-5f32) and (sa.y <= 1.0e-5f32) and (sa.z <= 1.0e-5f32) and (sa.w <= 1.0e-5f32) {
+            i = i +% 4usize
+            continue
+        }
+        let sr = f32x4.new(f32.from(src[o0]), f32.from(src[o0 +% 4usize]), f32.from(src[o0 +% 8usize]), f32.from(src[o0 +% 12usize])) * inv255
+        let sg = f32x4.new(f32.from(src[o0 +% 1usize]), f32.from(src[o0 +% 5usize]), f32.from(src[o0 +% 9usize]), f32.from(src[o0 +% 13usize])) * inv255
+        let sb = f32x4.new(f32.from(src[o0 +% 2usize]), f32.from(src[o0 +% 6usize]), f32.from(src[o0 +% 10usize]), f32.from(src[o0 +% 14usize])) * inv255
+        let dr = f32x4.new(f32.from(out[o0]), f32.from(out[o0 +% 4usize]), f32.from(out[o0 +% 8usize]), f32.from(out[o0 +% 12usize])) * inv255
+        let dg = f32x4.new(f32.from(out[o0 +% 1usize]), f32.from(out[o0 +% 5usize]), f32.from(out[o0 +% 9usize]), f32.from(out[o0 +% 13usize])) * inv255
+        let db = f32x4.new(f32.from(out[o0 +% 2usize]), f32.from(out[o0 +% 6usize]), f32.from(out[o0 +% 10usize]), f32.from(out[o0 +% 14usize])) * inv255
+        let da = f32x4.new(f32.from(out[o0 +% 3usize]), f32.from(out[o0 +% 7usize]), f32.from(out[o0 +% 11usize]), f32.from(out[o0 +% 15usize])) * inv255
+
+        let da_rem = da * (c_one - sa)
+        let out_a = sa + da_rem
+        let inv_oa = f32x4.new(
+            if out_a.x > 1.0e-6f32 { 255.0f32 / out_a.x } else { 0.0f32 },
+            if out_a.y > 1.0e-6f32 { 255.0f32 / out_a.y } else { 0.0f32 },
+            if out_a.z > 1.0e-6f32 { 255.0f32 / out_a.z } else { 0.0f32 },
+            if out_a.w > 1.0e-6f32 { 255.0f32 / out_a.w } else { 0.0f32 },
+        )
+        let or_ = vec.min(vec.max((vec.fma(dr, da_rem, sr * sa) * inv_oa) + c_half, c_zero), c255)
+        let og = vec.min(vec.max((vec.fma(dg, da_rem, sg * sa) * inv_oa) + c_half, c_zero), c255)
+        let ob = vec.min(vec.max((vec.fma(db, da_rem, sb * sa) * inv_oa) + c_half, c_zero), c255)
+        let oa = vec.min(vec.max((out_a * c255) + c_half, c_zero), c255)
+        let p0 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.x)), u8.trunc(f32.to_i32_sat(og.x)), u8.trunc(f32.to_i32_sat(ob.x)), u8.trunc(f32.to_i32_sat(oa.x)))
+        let p1 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.y)), u8.trunc(f32.to_i32_sat(og.y)), u8.trunc(f32.to_i32_sat(ob.y)), u8.trunc(f32.to_i32_sat(oa.y)))
+        let p2 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.z)), u8.trunc(f32.to_i32_sat(og.z)), u8.trunc(f32.to_i32_sat(ob.z)), u8.trunc(f32.to_i32_sat(oa.z)))
+        let p3 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(or_.w)), u8.trunc(f32.to_i32_sat(og.w)), u8.trunc(f32.to_i32_sat(ob.w)), u8.trunc(f32.to_i32_sat(oa.w)))
+        u8x16.store(inout out, o0, bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+        i = i +% 4usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let o = i << 2usize
+        let sa = (f32.from(src[o +% 3usize]) * (1.0f32 / 255.0f32)) * opacity
+        if sa > 1.0e-5f32 {
+            let sr = f32.from(src[o]) * (1.0f32 / 255.0f32)
+            let sg = f32.from(src[o +% 1usize]) * (1.0f32 / 255.0f32)
+            let sb = f32.from(src[o +% 2usize]) * (1.0f32 / 255.0f32)
+            let dr = f32.from(out[o]) * (1.0f32 / 255.0f32)
+            let dg = f32.from(out[o +% 1usize]) * (1.0f32 / 255.0f32)
+            let db = f32.from(out[o +% 2usize]) * (1.0f32 / 255.0f32)
+            let da = f32.from(out[o +% 3usize]) * (1.0f32 / 255.0f32)
+            let da_rem = da * (1.0f32 - sa)
+            let out_a = sa + da_rem
+            if out_a > 1.0e-6f32 {
+                out[o] = u8.trunc(f32.to_i32_sat((clamp01(((sr * sa) + (dr * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                out[o +% 1usize] = u8.trunc(f32.to_i32_sat((clamp01(((sg * sa) + (dg * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                out[o +% 2usize] = u8.trunc(f32.to_i32_sat((clamp01(((sb * sa) + (db * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                out[o +% 3usize] = u8.trunc(f32.to_i32_sat((clamp01(out_a) * 255.0f32) + 0.5f32))
+            }
+        }
+        i = i +% 1usize
+    }
+}
+
+// --- Analytic Scanline Winding / Even-Odd Rasterizer with Vertical Supersampling ---
+
+fn sort_crossings(inout xs: view mut [Crossing]) {
+    let n = Slice.len(xs)
+    for i in 1usize..n {
+        let key = xs[i]
+        var j = i
+        loop {
+            if (j == 0usize) or (xs[j -% 1usize].x <= key.x) {
+                break
+            }
+            xs[j] = xs[j -% 1usize]
+            j = j -% 1usize
+        }
+        xs[j] = key
+    }
+}
+
+// Computes analytic coverage for one pixel row y across `supersample` vertical sub-scanlines.
+// Returns (x_start, x_end) active pixel range on row y.
+fn rasterize_row_coverage(
+    y: usize,
+    width: usize,
+    supersample: u32,
+    fill_rule: stypes.FillRule,
+    inout scratch: SvgRasterScratch,
+) -> (usize, usize) needs Alloc {
+    let ss: u32 = if supersample < 1u32 { 1u32 } else if supersample > 8u32 { 8u32 } else { supersample }
+    let inv_ss = 1.0f32 / f32.from(ss)
+    let yf = f32.from(y)
+    let wf = f32.from(width)
+    let en = Vec.len(scratch.edges)
+
+    var min_x = width
+    var max_x: usize = 0usize
+
+    for s in 0u32..ss {
+        let yc = yf + ((f32.from(s) + 0.5f32) * inv_ss)
+        Vec.clear(inout scratch.crossings)
+        for ei in 0usize..en {
+            let e = scratch.edges[ei]
+            if (yc >= e.y0) and (yc < e.y1) {
+                let x_hit = e.x0 + ((yc - e.y0) * e.inv_slope)
+                Vec.push(inout scratch.crossings, Crossing.{ x: x_hit, dir: e.dir })
+            }
+        }
+        let cn = Vec.len(scratch.crossings)
+        if cn < 2usize {
+            continue
+        }
+        {
+            var cslice = Vec.as_mut_slice(inout scratch.crossings)
+            sort_crossings(inout cslice)
+        }
+
+        var wind: i32 = 0
+        for ci in 0usize..(cn - 1usize) {
+            let cur_c = scratch.crossings[ci]
+            let nxt_c = scratch.crossings[ci +% 1usize]
+            wind = wind + cur_c.dir
+            let inside: bool = match fill_rule {
+                .NonZero => wind != 0,
+                .EvenOdd => (wind & 1) != 0,
+            }
+            if !inside {
+                continue
+            }
+            var xa = cur_c.x
+            var xb = nxt_c.x
+            if (xb <= 0.0f32) or (xa >= wf) {
+                continue
+            }
+            if xa < 0.0f32 { xa = 0.0f32 }
+            if xb > wf { xb = wf }
+            if xb <= xa {
+                continue
+            }
+            let ixa = usize.trunc(f32.to_i32_sat(math.floor_f32(xa)))
+            let ixb = usize.trunc(f32.to_i32_sat(math.floor_f32(xb)))
+            if ixa < min_x { min_x = ixa }
+            let end_x = if ixb < width { ixb +% 1usize } else { width }
+            if end_x > max_x { max_x = end_x }
+
+            if ixa == ixb {
+                if ixa < width {
+                    scratch.row_cov[ixa] = scratch.row_cov[ixa] + ((xb - xa) * inv_ss)
+                }
+            } else {
+                if ixa < width {
+                    let frac_l = (f32.from(ixa +% 1usize) - xa) * inv_ss
+                    scratch.row_cov[ixa] = scratch.row_cov[ixa] + frac_l
+                }
+                let mid_end = if ixb < width { ixb } else { width }
+                for mx in (ixa +% 1usize)..mid_end {
+                    scratch.row_cov[mx] = scratch.row_cov[mx] + inv_ss
+                }
+                if ixb < width {
+                    let frac_r = (xb - f32.from(ixb)) * inv_ss
+                    scratch.row_cov[ixb] = scratch.row_cov[ixb] + frac_r
+                }
+            }
+        }
+    }
+
+    if min_x >= max_x {
+        return (0usize, 0usize)
+    }
+    (min_x, max_x)
+}
+
+fn fill_edges_into_image(
+    in doc: dom.SvgDocument,
+    in paint: css.PaintSpec,
+    paint_alpha: f32,
+    fill_rule: stypes.FillRule,
+    shape_bounds: stypes.Rect,
+    shape_xf: stypes.Affine2D,
+    current_color: stypes.Rgba8,
+    supersample: u32,
+    clip_mask: view [u8],
+    has_clip: bool,
+    inout scratch: SvgRasterScratch,
+    inout img: stypes.SvgImage,
+) needs Alloc {
+    let en = Vec.len(scratch.edges)
+    if (en == 0usize) or (paint_alpha <= 1.0e-5f32) {
+        return
+    }
+    let w = usize.from(img.width)
+    let h = usize.from(img.height)
+    if Vec.len(scratch.row_cov) < w {
+        Vec.resize(inout scratch.row_cov, w, 0.0f32)
+    }
+
+    // Resolve paint server (solid color vs gradient).
+    var is_grad = false
+    var grad_idx: usize = 0usize
+    var inv_grad_xf = stypes.Affine2D.identity()
+    var solid_color = f32x4.splat(0.0f32)
+
+    match paint.kind {
+        .None => {
+            return
+        }
+        .Color => {
+            let c = stypes.Rgba8.to_f32x4(paint.color)
+            solid_color = f32x4.new(c.x, c.y, c.z, c.w * paint_alpha)
+        }
+        .CurrentColor => {
+            let c = stypes.Rgba8.to_f32x4(current_color)
+            solid_color = f32x4.new(c.x, c.y, c.z, c.w * paint_alpha)
+        }
+        .Url => {
+            match dom.SvgDocument.find_gradient_by_id(in doc, String.as_str(paint.url_id)) {
+                .Some(gi) => {
+                    grad_idx = usize.from(gi)
+                    let g_xf = doc.gradients[grad_idx].transform
+                    let g_units = doc.gradients[grad_idx].units
+                    var full_xf = stypes.Affine2D.mul(shape_xf, g_xf)
+                    match g_units {
+                        .ObjectBoundingBox => {
+                            let bb_xf = stypes.Affine2D.new(
+                                shape_bounds.width,
+                                0.0f32,
+                                0.0f32,
+                                shape_bounds.height,
+                                shape_bounds.x,
+                                shape_bounds.y,
+                            )
+                            full_xf = stypes.Affine2D.mul(stypes.Affine2D.mul(shape_xf, bb_xf), g_xf)
+                        }
+                        .UserSpaceOnUse => {}
+                    }
+                    match stypes.Affine2D.invert(full_xf) {
+                        .Some(inv) => {
+                            inv_grad_xf = inv
+                            is_grad = true
+                        }
+                        .None => {
+                            return
+                        }
+                    }
+                }
+                .None => {
+                    if !paint.has_fallback {
+                        return
+                    }
+                    let c = stypes.Rgba8.to_f32x4(paint.color)
+                    solid_color = f32x4.new(c.x, c.y, c.z, c.w * paint_alpha)
+                }
+            }
+        }
+    }
+
+    // Compute vertical edge bounding box to skip empty scanlines.
+    var min_yf = scratch.edges[0].y0
+    var max_yf = scratch.edges[0].y1
+    for i in 1usize..en {
+        let e = scratch.edges[i]
+        if e.y0 < min_yf { min_yf = e.y0 }
+        if e.y1 > max_yf { max_yf = e.y1 }
+    }
+    if (max_yf <= 0.0f32) or (min_yf >= f32.from(h)) {
+        return
+    }
+    let y0: usize = if min_yf <= 0.0f32 { 0usize } else { usize.trunc(f32.to_i32_sat(math.floor_f32(min_yf))) }
+    var y1: usize = usize.trunc(f32.to_i32_sat(math.ceil_f32(max_yf)))
+    if y1 > h { y1 = h }
+
+    var dst = Vec.as_mut_slice(inout img.pixels)
+
+    for y in y0..y1 {
+        let (x_start, x_end) = rasterize_row_coverage(y, w, supersample, fill_rule, inout scratch)
+        if x_start >= x_end {
+            continue
+        }
+        let dst_row_off = (y * w) << 2usize
+        let clip_row = if has_clip {
+            Slice.sub(clip_mask, y * w, (y +% 1usize) * w)
+        } else {
+            clip_mask
+        }
+
+        if !is_grad {
+            composite_solid_row_simd(Vec.as_slice(scratch.row_cov), clip_row, has_clip, solid_color, inout dst, dst_row_off, x_start, x_end)
+        } else {
+            // Gradient pixel row compositing.
+            let py = f32.from(y) + 0.5f32
+            for x in x_start..x_end {
+                var cov = scratch.row_cov[x]
+                if has_clip {
+                    cov = cov * (f32.from(clip_row[x]) * (1.0f32 / 255.0f32))
+                }
+                if cov > 1.0e-5f32 {
+                    let gc = sample_gradient(in doc, grad_idx, f32.from(x) + 0.5f32, py, inv_grad_xf, current_color)
+                    let sa = cov * (gc.w * paint_alpha)
+                    if sa > 1.0e-5f32 {
+                        let o = dst_row_off +% (x << 2usize)
+                        let dr = f32.from(dst[o]) * (1.0f32 / 255.0f32)
+                        let dg = f32.from(dst[o +% 1usize]) * (1.0f32 / 255.0f32)
+                        let db = f32.from(dst[o +% 2usize]) * (1.0f32 / 255.0f32)
+                        let da = f32.from(dst[o +% 3usize]) * (1.0f32 / 255.0f32)
+                        let da_rem = da * (1.0f32 - sa)
+                        let out_a = sa + da_rem
+                        if out_a > 1.0e-6f32 {
+                            dst[o] = u8.trunc(f32.to_i32_sat((clamp01(((gc.x * sa) + (dr * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                            dst[o +% 1usize] = u8.trunc(f32.to_i32_sat((clamp01(((gc.y * sa) + (dg * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                            dst[o +% 2usize] = u8.trunc(f32.to_i32_sat((clamp01(((gc.z * sa) + (db * da_rem)) / out_a) * 255.0f32) + 0.5f32))
+                            dst[o +% 3usize] = u8.trunc(f32.to_i32_sat((clamp01(out_a) * 255.0f32) + 0.5f32))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clear only the touched range of row_cov for the next scanline.
+        for x in x_start..x_end {
+            scratch.row_cov[x] = 0.0f32
+        }
+    }
+}
+
+// Rasterizes a <clipPath> node's shapes into a 1-channel coverage mask (width * height bytes).
+fn rasterize_clip_mask(
+    in doc: dom.SvgDocument,
+    clip_def_idx: usize,
+    xf: stypes.Affine2D,
+    width: u32,
+    height: u32,
+    supersample: u32,
+    in limits: serr.SvgLimits,
+    inout scratch: SvgRasterScratch,
+) -> Vec[u8] needs Alloc fails serr.SvgError {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    var mask = Vec.[u8].new()
+    Vec.resize(inout mask, w * h, 0u8)
+    var ms = Vec.as_mut_slice(inout mask)
+    if Vec.len(scratch.row_cov) < w {
+        Vec.resize(inout scratch.row_cov, w, 0.0f32)
+    }
+
+    let cnode = doc.clip_paths[clip_def_idx].node_idx
+    var child = doc.nodes[usize.from(cnode)].first_child
+    loop {
+        if child == stypes.NONE_IDX {
+            break
+        }
+        let ci = usize.from(child)
+        match doc.nodes[ci].kind {
+            .Shape => {
+                let pidx = doc.nodes[ci].path_idx
+                if pidx != stypes.NONE_IDX {
+                    let cxf = stypes.Affine2D.mul(xf, doc.nodes[ci].transform)
+                    flatten_path_subpaths(in doc.paths[usize.from(pidx)], cxf, 0.25f32, limits.max_path_segments * 4usize, inout scratch)?
+                    subpaths_to_fill_edges(inout scratch, limits.max_path_segments * 4usize)?
+                    if Vec.len(scratch.edges) > 0usize {
+                        for y in 0usize..h {
+                            let (xs, xe) = rasterize_row_coverage(y, w, supersample, stypes.FillRule.NonZero, inout scratch)
+                            let row_off = y * w
+                            for x in xs..xe {
+                                let v = u8.trunc(f32.to_i32_sat((clamp01(scratch.row_cov[x]) * 255.0f32) + 0.5f32))
+                                if v > ms[row_off +% x] {
+                                    ms[row_off +% x] = v
+                                }
+                                scratch.row_cov[x] = 0.0f32
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        child = doc.nodes[ci].next_sibling
+    }
+    move mask
+}
+
+fn render_node(
+    in doc: dom.SvgDocument,
+    node_idx: u32,
+    parent_xf: stypes.Affine2D,
+    in parent_style: css.Style,
+    in opts: stypes.RenderOptions,
+    use_depth: u32,
+    inout use_expansions: u32,
+    clip_mask: view [u8],
+    has_clip: bool,
+    inout scratch: SvgRasterScratch,
+    inout img: stypes.SvgImage,
+) needs Alloc fails serr.SvgError {
+    let idx = usize.from(node_idx)
+    if idx >= Vec.len(doc.nodes) {
+        return
+    }
+    match doc.nodes[idx].kind {
+        .Defs => {
+            return
+        }
+        .ClipPath => {
+            return
+        }
+        _ => {}
+    }
+
+    var style = css.Style.inherit_from(in parent_style)
+    dom.SvgDocument.apply_node_style(in doc, node_idx, inout style)
+    if style.display_none {
+        return
+    }
+    let xf = stypes.Affine2D.mul(parent_xf, doc.nodes[idx].transform)
+    let eff_cc = if style.has_color { style.color } else { opts.current_color }
+
+    // Resolve optional clip-path on this node.
+    var local_clip = Vec.[u8].new()
+    var use_local_clip = false
+    let cp_id = String.as_str(style.clip_path_id)
+    if Slice.len(cp_id) > 0usize {
+        match dom.SvgDocument.find_clip_path_by_id(in doc, cp_id) {
+            .Some(cp_idx) => {
+                local_clip = rasterize_clip_mask(in doc, usize.from(cp_idx), xf, img.width, img.height, opts.supersample, in opts.limits, inout scratch)?
+                if has_clip {
+                    var lms = Vec.as_mut_slice(inout local_clip)
+                    for i in 0usize..Slice.len(lms) {
+                        lms[i] = u8.trunc((u32.from(lms[i]) * u32.from(clip_mask[i])) / 255u32)
+                    }
+                }
+                use_local_clip = true
+            }
+            .None => {}
+        }
+    }
+    let active_clip = if use_local_clip { Vec.as_slice(local_clip) } else { clip_mask }
+    let active_has_clip = use_local_clip or has_clip
+
+    match doc.nodes[idx].kind {
+        .Group => {
+            let need_layer = (style.opacity < 0.999f32) and (style.opacity > 1.0e-5f32)
+            if style.opacity <= 1.0e-5f32 {
+                return
+            }
+            if need_layer {
+                var layer = stypes.SvgImage.new(img.width, img.height, in opts.limits)?
+                var ch = doc.nodes[idx].first_child
+                loop {
+                    if ch == stypes.NONE_IDX {
+                        break
+                    }
+                    render_node(in doc, ch, xf, in style, in opts, use_depth, inout use_expansions, active_clip, active_has_clip, inout scratch, inout layer)?
+                    ch = doc.nodes[usize.from(ch)].next_sibling
+                }
+                composite_layer_simd(in layer, style.opacity, inout img)
+            } else {
+                var ch = doc.nodes[idx].first_child
+                loop {
+                    if ch == stypes.NONE_IDX {
+                        break
+                    }
+                    render_node(in doc, ch, xf, in style, in opts, use_depth, inout use_expansions, active_clip, active_has_clip, inout scratch, inout img)?
+                    ch = doc.nodes[usize.from(ch)].next_sibling
+                }
+            }
+        }
+        .Use => {
+            if use_depth >= opts.limits.max_use_depth {
+                fail serr.SvgError.RecursionLimit
+            }
+            use_expansions = use_expansions + 1u32
+            if use_expansions > opts.limits.max_use_expansions {
+                fail serr.SvgError.LimitExceeded
+            }
+            let href = String.as_str(doc.nodes[idx].use_href)
+            let target = match dom.SvgDocument.find_node_by_id(in doc, href) {
+                .Some(t) => t,
+                .None => {
+                    return
+                }
+            }
+            // Reject direct or indirect <use> cycles (blocks billion-laughs bombs).
+            for ai in 0usize..Vec.len(scratch.active_uses) {
+                if scratch.active_uses[ai] == target {
+                    fail serr.SvgError.RecursionLimit
+                }
+            }
+            Vec.push(inout scratch.active_uses, target)
+            let uxf = stypes.Affine2D.mul(xf, stypes.Affine2D.translate(doc.nodes[idx].use_x, doc.nodes[idx].use_y))
+            // Allow rendering targets even if defined inside <defs>.
+            let tidx = usize.from(target)
+            match doc.nodes[tidx].kind {
+                .Defs => {}
+                .ClipPath => {}
+                _ => {
+                    render_node(in doc, target, uxf, in style, in opts, use_depth + 1u32, inout use_expansions, active_clip, active_has_clip, inout scratch, inout img) catch |e| {
+                        let _ = Vec.pop(inout scratch.active_uses)
+                        fail e
+                    }
+                    let _ = Vec.pop(inout scratch.active_uses)
+                    return
+                }
+            }
+            let _ = Vec.pop(inout scratch.active_uses)
+        }
+        .Shape => {
+            if style.visibility_hidden or (style.opacity <= 1.0e-5f32) {
+                return
+            }
+            let pidx = doc.nodes[idx].path_idx
+            if pidx == stypes.NONE_IDX {
+                return
+            }
+            let p_idx_u = usize.from(pidx)
+            let max_pts = opts.limits.max_path_segments * 4usize
+            let shape_bounds = pparse.PathData.bounds(in doc.paths[p_idx_u])
+            flatten_path_subpaths(in doc.paths[p_idx_u], xf, 0.25f32, max_pts, inout scratch)?
+
+            // 1. Fill pass.
+            let has_fill = match style.fill.kind {
+                .None => false,
+                _ => true,
+            }
+            if has_fill {
+                subpaths_to_fill_edges(inout scratch, max_pts)?
+                fill_edges_into_image(
+                    in doc,
+                    in style.fill,
+                    style.fill_opacity * style.opacity,
+                    style.fill_rule,
+                    shape_bounds,
+                    xf,
+                    eff_cc,
+                    opts.supersample,
+                    active_clip,
+                    active_has_clip,
+                    inout scratch,
+                    inout img,
+                )
+            }
+
+            // 2. Stroke pass.
+            let has_stroke = match style.stroke.kind {
+                .None => false,
+                _ => style.stroke_width > 0.0f32,
+            }
+            if has_stroke {
+                let xf_sc = stypes.Affine2D.avg_scale(xf)
+                subpaths_to_stroke_edges(in style, xf_sc, max_pts, inout scratch)?
+                fill_edges_into_image(
+                    in doc,
+                    in style.stroke,
+                    style.stroke_opacity * style.opacity,
+                    stypes.FillRule.NonZero,
+                    shape_bounds,
+                    xf,
+                    eff_cc,
+                    opts.supersample,
+                    active_clip,
+                    active_has_clip,
+                    inout scratch,
+                    inout img,
+                )
+            }
+        }
+        _ => {}
+    }
+}
+
+// Rasterizes an SvgDocument into an RGBA8 SvgImage using a reusable scratch workspace.
+pub fn render_svg_with_scratch(
+    in doc: dom.SvgDocument,
+    in opts: stypes.RenderOptions,
+    inout scratch: SvgRasterScratch,
+) -> stypes.SvgImage needs Alloc fails serr.SvgError {
+    let (nat_w, nat_h) = dom.SvgDocument.resolved_size(in doc)
+    let scale = if opts.scale > 0.0f32 { opts.scale } else { 1.0f32 }
+    let target_w: u32 = if opts.width > 0u32 {
+        opts.width
+    } else {
+        let fw = math.ceil_f32(nat_w * scale)
+        if fw < 1.0f32 { 1u32 } else { u32.trunc(f32.to_i32_sat(fw)) }
+    }
+    let target_h: u32 = if opts.height > 0u32 {
+        opts.height
+    } else {
+        let fh = math.ceil_f32(nat_h * scale)
+        if fh < 1.0f32 { 1u32 } else { u32.trunc(f32.to_i32_sat(fh)) }
+    }
+
+    var img = stypes.SvgImage.new(target_w, target_h, in opts.limits)?
+    let vp_xf = dom.SvgDocument.viewport_transform(in doc, f32.from(target_w), f32.from(target_h))
+    let root_style = css.Style.default_root()
+    Vec.clear(inout scratch.active_uses)
+    var use_expansions: u32 = 0u32
+    let empty_clip: Str = ""
+
+    render_node(
+        in doc,
+        doc.root_idx,
+        vp_xf,
+        in root_style,
+        in opts,
+        0u32,
+        inout use_expansions,
+        empty_clip,
+        false,
+        inout scratch,
+        inout img,
+    )?
+    move img
+}
+
+pub fn render_svg(in doc: dom.SvgDocument, in opts: stypes.RenderOptions) -> stypes.SvgImage needs Alloc fails serr.SvgError {
+    var scratch = SvgRasterScratch.new()
+    render_svg_with_scratch(in doc, in opts, inout scratch)?
+}

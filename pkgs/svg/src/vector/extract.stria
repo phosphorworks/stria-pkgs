@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// GPU-ready SVG vector curve extractor converting paths, primitives, and <use> instances
+// into quadratic Bezier segments ready for StrokeInst GPU curve rendering.
+
+module vector/extract
+
+import core/error as serr
+import core/types as stypes
+import dom/tree as dom
+import path/parser as pparse
+import style/css as css
+
+// Quadratic Bezier segment (or straight line when is_line == true), directly compatible with StrokeInst.
+@flat
+pub struct QuadBezierSeg {
+    p0: stypes.Vec2,
+    p1: stypes.Vec2,
+    p2: stypes.Vec2,
+    is_line: bool,
+}
+
+impl QuadBezierSeg {
+    pub fn line(p0: stypes.Vec2, p2: stypes.Vec2) -> QuadBezierSeg {
+        QuadBezierSeg.{
+            p0: p0,
+            p1: stypes.Vec2.new((p0.x + p2.x) * 0.5f32, (p0.y + p2.y) * 0.5f32),
+            p2: p2,
+            is_line: true,
+        }
+    }
+
+    pub fn quad(p0: stypes.Vec2, p1: stypes.Vec2, p2: stypes.Vec2) -> QuadBezierSeg {
+        QuadBezierSeg.{ p0: p0, p1: p1, p2: p2, is_line: false }
+    }
+}
+
+@flat
+pub struct ExtractedStroke {
+    seg_start: u32,
+    seg_len: u32,
+    width: f32,
+    color: stypes.Rgba8,
+    line_cap: stypes.LineCap,
+    dash_period: f32,
+    dash_duty: f32,
+}
+
+@flat
+pub struct ExtractedFill {
+    seg_start: u32,
+    seg_len: u32,
+    fill_rule: stypes.FillRule,
+    color: stypes.Rgba8,
+}
+
+pub struct VectorScene {
+    width: f32,
+    height: f32,
+    quads: Vec[QuadBezierSeg],
+    strokes: Vec[ExtractedStroke],
+    fills: Vec[ExtractedFill],
+}
+
+impl VectorScene {
+    pub fn empty(width: f32, height: f32) -> VectorScene needs Alloc {
+        VectorScene.{
+            width: width,
+            height: height,
+            quads: Vec.[QuadBezierSeg].new(),
+            strokes: Vec.[ExtractedStroke].new(),
+            fills: Vec.[ExtractedFill].new(),
+        }
+    }
+}
+
+fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 - v } else { v }
+}
+
+fn push_quad(inout quads: Vec[QuadBezierSeg], seg: QuadBezierSeg, max_segs: usize) needs Alloc fails serr.SvgError {
+    if Vec.len(quads) >= max_segs {
+        fail serr.SvgError.LimitExceeded
+    }
+    Vec.push(inout quads, seg)
+}
+
+// Adaptive cubic-to-quadratic Bezier approximation preserving C1 endpoints and error <= tol.
+fn cubic_to_quads(
+    p0: stypes.Vec2,
+    p1: stypes.Vec2,
+    p2: stypes.Vec2,
+    p3: stypes.Vec2,
+    tol: f32,
+    depth: u32,
+    max_segs: usize,
+    inout quads: Vec[QuadBezierSeg],
+) needs Alloc fails serr.SvgError {
+    // Error bound: |P0 - 3*P1 + 3*P2 - P3| / (6 * sqrt(3)) ~= dist * 0.096225.
+    let ex = ((p0.x - (3.0f32 * p1.x)) + (3.0f32 * p2.x)) - p3.x
+    let ey = ((p0.y - (3.0f32 * p1.y)) + (3.0f32 * p2.y)) - p3.y
+    let approx_err = f32.sqrt((ex * ex) + (ey * ey)) * 0.09622504f32
+    if (approx_err <= tol) or (depth >= 8u32) {
+        let qx = (((3.0f32 * (p1.x + p2.x)) - p0.x) - p3.x) * 0.25f32
+        let qy = (((3.0f32 * (p1.y + p2.y)) - p0.y) - p3.y) * 0.25f32
+        push_quad(inout quads, QuadBezierSeg.quad(p0, stypes.Vec2.new(qx, qy), p3), max_segs)?
+        return
+    }
+    let p01 = stypes.Vec2.new((p0.x + p1.x) * 0.5f32, (p0.y + p1.y) * 0.5f32)
+    let p12 = stypes.Vec2.new((p1.x + p2.x) * 0.5f32, (p1.y + p2.y) * 0.5f32)
+    let p23 = stypes.Vec2.new((p2.x + p3.x) * 0.5f32, (p2.y + p3.y) * 0.5f32)
+    let p012 = stypes.Vec2.new((p01.x + p12.x) * 0.5f32, (p01.y + p12.y) * 0.5f32)
+    let p123 = stypes.Vec2.new((p12.x + p23.x) * 0.5f32, (p12.y + p23.y) * 0.5f32)
+    let mid = stypes.Vec2.new((p012.x + p123.x) * 0.5f32, (p012.y + p123.y) * 0.5f32)
+    cubic_to_quads(p0, p01, p012, mid, tol, depth + 1u32, max_segs, inout quads)?
+    cubic_to_quads(mid, p123, p23, p3, tol, depth + 1u32, max_segs, inout quads)?
+}
+
+fn extract_path_quads(
+    in path: pparse.PathData,
+    xf: stypes.Affine2D,
+    tol: f32,
+    max_segs: usize,
+    inout quads: Vec[QuadBezierSeg],
+) -> (u32, u32) needs Alloc fails serr.SvgError {
+    let start = u32.trunc(Vec.len(quads))
+    let cmds = Vec.as_slice(path.cmds)
+    let n = Slice.len(cmds)
+    var cur = stypes.Vec2.zero()
+    var sub_start = stypes.Vec2.zero()
+    var has_cur = false
+
+    for i in 0usize..n {
+        let c = cmds[i]
+        match c.kind {
+            .MoveTo => {
+                cur = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                sub_start = cur
+                has_cur = true
+            }
+            .LineTo => {
+                if !has_cur { continue }
+                let p = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                push_quad(inout quads, QuadBezierSeg.line(cur, p), max_segs)?
+                cur = p
+            }
+            .QuadTo => {
+                if !has_cur { continue }
+                let p1 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x1, c.y1))
+                let p2 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                push_quad(inout quads, QuadBezierSeg.quad(cur, p1, p2), max_segs)?
+                cur = p2
+            }
+            .CubicTo => {
+                if !has_cur { continue }
+                let p1 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x1, c.y1))
+                let p2 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x2, c.y2))
+                let p3 = stypes.Affine2D.apply(xf, stypes.Vec2.new(c.x, c.y))
+                cubic_to_quads(cur, p1, p2, p3, tol, 0u32, max_segs, inout quads)?
+                cur = p3
+            }
+            .Close => {
+                if has_cur {
+                    if (abs_f32(cur.x - sub_start.x) > 1.0e-5f32) or (abs_f32(cur.y - sub_start.y) > 1.0e-5f32) {
+                        push_quad(inout quads, QuadBezierSeg.line(cur, sub_start), max_segs)?
+                    }
+                    cur = sub_start
+                }
+            }
+        }
+    }
+    let len = u32.trunc(Vec.len(quads)) - start
+    (start, len)
+}
+
+fn resolve_flat_color(in doc: dom.SvgDocument, in paint: css.PaintSpec, alpha_mul: f32, cc: stypes.Rgba8) -> Option[stypes.Rgba8] {
+    var base = stypes.Rgba8.transparent()
+    match paint.kind {
+        .None => {
+            return .None
+        }
+        .Color => {
+            base = paint.color
+        }
+        .CurrentColor => {
+            base = cc
+        }
+        .Url => {
+            match dom.SvgDocument.find_gradient_by_id(in doc, String.as_str(paint.url_id)) {
+                .Some(gi) => {
+                    let gi_u = usize.from(gi)
+                    if doc.gradients[gi_u].stop_len > 0u32 {
+                        let st0 = doc.stops[usize.from(doc.gradients[gi_u].stop_start)]
+                        let c0 = if st0.is_current_color { cc } else { st0.color }
+                        let a_f = (f32.from(c0.a) * st0.opacity) * alpha_mul
+                        let a_u = if a_f <= 0.0f32 { 0u8 } else if a_f >= 255.0f32 { 255u8 } else { u8.trunc(f32.to_i32_sat(a_f + 0.5f32)) }
+                        return .Some(stypes.Rgba8.new(c0.r, c0.g, c0.b, a_u))
+                    }
+                    return .None
+                }
+                .None => {
+                    if !paint.has_fallback {
+                        return .None
+                    }
+                    base = paint.color
+                }
+            }
+        }
+    }
+    let a_f = f32.from(base.a) * alpha_mul
+    let a_u = if a_f <= 0.0f32 { 0u8 } else if a_f >= 255.0f32 { 255u8 } else { u8.trunc(f32.to_i32_sat(a_f + 0.5f32)) }
+    .Some(stypes.Rgba8.new(base.r, base.g, base.b, a_u))
+}
+
+fn extract_node(
+    in doc: dom.SvgDocument,
+    node_idx: u32,
+    parent_xf: stypes.Affine2D,
+    in parent_style: css.Style,
+    parent_opacity: f32,
+    current_color: stypes.Rgba8,
+    tol: f32,
+    in limits: serr.SvgLimits,
+    use_depth: u32,
+    inout use_expansions: u32,
+    inout active_uses: Vec[u32],
+    inout scene: VectorScene,
+) needs Alloc fails serr.SvgError {
+    let idx = usize.from(node_idx)
+    if idx >= Vec.len(doc.nodes) {
+        return
+    }
+    match doc.nodes[idx].kind {
+        .Defs => { return }
+        .ClipPath => { return }
+        _ => {}
+    }
+
+    var style = css.Style.inherit_from(in parent_style)
+    dom.SvgDocument.apply_node_style(in doc, node_idx, inout style)
+    if style.display_none {
+        return
+    }
+    let xf = stypes.Affine2D.mul(parent_xf, doc.nodes[idx].transform)
+    let eff_opacity = parent_opacity * style.opacity
+    if eff_opacity <= 1.0e-5f32 {
+        return
+    }
+    let eff_cc = if style.has_color { style.color } else { current_color }
+
+    match doc.nodes[idx].kind {
+        .Group => {
+            var ch = doc.nodes[idx].first_child
+            loop {
+                if ch == stypes.NONE_IDX {
+                    break
+                }
+                extract_node(in doc, ch, xf, in style, eff_opacity, eff_cc, tol, in limits, use_depth, inout use_expansions, inout active_uses, inout scene)?
+                ch = doc.nodes[usize.from(ch)].next_sibling
+            }
+        }
+        .Use => {
+            if use_depth >= limits.max_use_depth {
+                fail serr.SvgError.RecursionLimit
+            }
+            use_expansions = use_expansions + 1u32
+            if use_expansions > limits.max_use_expansions {
+                fail serr.SvgError.LimitExceeded
+            }
+            let href = String.as_str(doc.nodes[idx].use_href)
+            let target = match dom.SvgDocument.find_node_by_id(in doc, href) {
+                .Some(t) => t,
+                .None => { return }
+            }
+            for ai in 0usize..Vec.len(active_uses) {
+                if active_uses[ai] == target {
+                    fail serr.SvgError.RecursionLimit
+                }
+            }
+            Vec.push(inout active_uses, target)
+            let uxf = stypes.Affine2D.mul(xf, stypes.Affine2D.translate(doc.nodes[idx].use_x, doc.nodes[idx].use_y))
+            let tidx = usize.from(target)
+            match doc.nodes[tidx].kind {
+                .Defs => {}
+                .ClipPath => {}
+                _ => {
+                    extract_node(in doc, target, uxf, in style, eff_opacity, eff_cc, tol, in limits, use_depth + 1u32, inout use_expansions, inout active_uses, inout scene) catch |e| {
+                        let _ = Vec.pop(inout active_uses)
+                        fail e
+                    }
+                    let _ = Vec.pop(inout active_uses)
+                    return
+                }
+            }
+            let _ = Vec.pop(inout active_uses)
+        }
+        .Shape => {
+            if style.visibility_hidden {
+                return
+            }
+            let pidx = doc.nodes[idx].path_idx
+            if pidx == stypes.NONE_IDX {
+                return
+            }
+            let fill_col = resolve_flat_color(in doc, in style.fill, style.fill_opacity * eff_opacity, eff_cc)
+            let stroke_col = if style.stroke_width > 0.0f32 {
+                resolve_flat_color(in doc, in style.stroke, style.stroke_opacity * eff_opacity, eff_cc)
+            } else {
+                .None
+            }
+            let need_emit = match fill_col {
+                .Some(_) => true,
+                .None => match stroke_col {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+            if !need_emit {
+                return
+            }
+
+            let (seg_start, seg_len) = extract_path_quads(
+                in doc.paths[usize.from(pidx)],
+                xf,
+                tol,
+                limits.max_path_segments * 4usize,
+                inout scene.quads,
+            )?
+            if seg_len == 0u32 {
+                return
+            }
+
+            match fill_col {
+                .Some(fc) => {
+                    Vec.push(inout scene.fills, ExtractedFill.{
+                        seg_start: seg_start,
+                        seg_len: seg_len,
+                        fill_rule: style.fill_rule,
+                        color: fc,
+                    })
+                }
+                .None => {}
+            }
+            match stroke_col {
+                .Some(sc) => {
+                    let scale = stypes.Affine2D.avg_scale(xf)
+                    var d_period: f32 = 0.0f32
+                    var d_duty: f32 = 0.5f32
+                    let dn = Vec.len(style.stroke_dasharray)
+                    if dn >= 2usize {
+                        let on_len = style.stroke_dasharray[0] * scale
+                        let off_len = style.stroke_dasharray[1] * scale
+                        d_period = on_len + off_len
+                        if d_period > 1.0e-5f32 {
+                            d_duty = on_len / d_period
+                        }
+                    } else if dn == 1usize {
+                        d_period = (style.stroke_dasharray[0] * scale) * 2.0f32
+                        d_duty = 0.5f32
+                    }
+                    Vec.push(inout scene.strokes, ExtractedStroke.{
+                        seg_start: seg_start,
+                        seg_len: seg_len,
+                        width: style.stroke_width * scale,
+                        color: sc,
+                        line_cap: style.stroke_linecap,
+                        dash_period: d_period,
+                        dash_duty: d_duty,
+                    })
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+// Extracts an SvgDocument into flat quadratic Bezier segments for GPU StrokeInst rendering.
+pub fn extract_vectors_with_options(
+    in doc: dom.SvgDocument,
+    in opts: stypes.RenderOptions,
+    tolerance: f32,
+) -> VectorScene needs Alloc fails serr.SvgError {
+    let (nat_w, nat_h) = dom.SvgDocument.resolved_size(in doc)
+    let scale = if opts.scale > 0.0f32 { opts.scale } else { 1.0f32 }
+    let w = if opts.width > 0u32 { f32.from(opts.width) } else { nat_w * scale }
+    let h = if opts.height > 0u32 { f32.from(opts.height) } else { nat_h * scale }
+    let tol = if tolerance > 1.0e-3f32 { tolerance } else { 0.25f32 }
+
+    var scene = VectorScene.empty(w, h)
+    let vp_xf = dom.SvgDocument.viewport_transform(in doc, w, h)
+    let root_style = css.Style.default_root()
+    var active_uses = Vec.[u32].with_capacity(16usize)
+    var use_expansions: u32 = 0u32
+
+    extract_node(
+        in doc,
+        doc.root_idx,
+        vp_xf,
+        in root_style,
+        1.0f32,
+        opts.current_color,
+        tol,
+        in opts.limits,
+        0u32,
+        inout use_expansions,
+        inout active_uses,
+        inout scene,
+    )?
+    move scene
+}
+
+pub fn extract_vectors(in doc: dom.SvgDocument, in opts: stypes.RenderOptions) -> VectorScene needs Alloc fails serr.SvgError {
+    extract_vectors_with_options(in doc, in opts, 0.25f32)?
+}

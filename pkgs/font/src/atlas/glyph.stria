@@ -10,11 +10,15 @@ import core/error as ferr
 import core/types as cty
 import outline/font as font_mod
 import raster/analytic as ana
+import raster/color as rcol
+import raster/lcd as lcd
 import raster/sdf as sdf
+import std/collections/hash_map as hash_map
 import std/collections/u64_map as u64_map
 import std/core as core
 import std/math as math
 import std/math/int as math_int
+import std/traits as traits
 
 @flat
 pub enum AtlasFormat {
@@ -29,6 +33,38 @@ impl AtlasFormat {
             .AnalyticR8 => 1usize,
             .SdfR8 => 1usize,
             .MsdfRgb8 => 3usize,
+        }
+    }
+}
+
+// Extended atlas pixel storage mode including LCD subpixel RGB/BGR and RGBA8 color emoji tiles.
+@flat
+pub enum AtlasStorageKind {
+    AnalyticR8,
+    SdfR8,
+    MsdfRgb8,
+    LcdRgb8,
+    LcdBgr8,
+    ColorRgba8,
+}
+
+impl AtlasStorageKind {
+    pub fn from_format(fmt: AtlasFormat) -> Self {
+        match fmt {
+            .AnalyticR8 => Self.AnalyticR8,
+            .SdfR8 => Self.SdfR8,
+            .MsdfRgb8 => Self.MsdfRgb8,
+        }
+    }
+
+    pub fn bytes_per_pixel(in self: Self) -> usize {
+        match self {
+            .AnalyticR8 => 1usize,
+            .SdfR8 => 1usize,
+            .MsdfRgb8 => 3usize,
+            .LcdRgb8 => 3usize,
+            .LcdBgr8 => 3usize,
+            .ColorRgba8 => 4usize,
         }
     }
 }
@@ -87,21 +123,75 @@ pub struct GlyphAtlasEntry {
     v1: f32,
 }
 
+@flat
+struct ColorCacheKey {
+    gid: u16,
+    size_tenths: u32,
+    palette_index: u16,
+    fg_rgba: u32,
+}
+
+impl traits.Eq for ColorCacheKey {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.gid == b.gid) and
+            (a.size_tenths == b.size_tenths) and
+            (a.palette_index == b.palette_index) and
+            (a.fg_rgba == b.fg_rgba)
+    }
+}
+
+impl traits.Hash for ColorCacheKey {
+    pub fn hash(in v: Self) -> u64 {
+        let lo = (u64.from(v.gid) << 48u64) | (u64.from(v.palette_index) << 32u64) | u64.from(v.size_tenths)
+        let hi = u64.from(v.fg_rgba) *% 0x9E37_79B9_7F4A_7C15u64
+        let mixed = lo ^ hi ^ (lo >> 29u64)
+        mixed *% 0xBF58_476D_1CE4_E5B9u64
+    }
+}
+
 pub struct FontAtlas {
     format: AtlasFormat,
+    storage: AtlasStorageKind,
     width: u32,
     height: u32,
     padding: u32,
     sdf_spread_px: f32,
+    lcd_filter: cty.LcdFilter,
     limits: ferr.FontLimits,
     packer: sky.SkylinePacker,
     pixels: Vec[u8],
     cache: u64_map.U64Map[GlyphAtlasEntry],
     cache_keys: Vec[u64],
+    color_cache: hash_map.HashMap[ColorCacheKey, GlyphAtlasEntry],
     scratch: ana.RasterScratch,
+    lcd_scratch: lcd.LcdScratch,
     sdf_scratch: sdf.SdfScratch,
     tmp_pixels: Vec[u8],
     dirty: DirtyRect,
+}
+
+// Quantizes horizontal pen position x into (integer_pixel_x, 2-bit subpixel bin 0..=3 for 0.0/0.25/0.50/0.75px).
+pub fn subpixel_bin_from_x(x: f32) -> (i32, u8) {
+    if !math.is_finite_f32(x) {
+        return (0, 0u8)
+    }
+    let shifted = x + 0.125f32
+    let base_f = math.floor_f32(shifted)
+    let frac = shifted - base_f
+    var bin = i32.trunc(math.floor_f32(frac * 4.0f32))
+    var px = i32.trunc(base_f)
+    if bin >= 4 {
+        bin = 0
+        px = px + 1
+    } else if bin < 0 {
+        bin = 0
+    }
+    (px, u8.trunc(bin) & 3u8)
+}
+
+// Returns the horizontal fractional offset in pixels for a 2-bit subpixel bin.
+pub fn subpixel_offset_for_bin(subpx_bucket: u8) -> f32 {
+    f32.from(subpx_bucket & 3u8) * 0.25f32
 }
 
 // Builds a unique 64-bit cache key from (glyph_id, size_tenths, subpx_bucket).
@@ -179,26 +269,109 @@ impl FontAtlas {
         sdf_spread_px: f32,
         in limits: ferr.FontLimits,
     ) -> Self needs Alloc fails ferr.FontError {
-        let bpp = AtlasFormat.bytes_per_pixel(in format)
+        let storage = AtlasStorageKind.from_format(format)
+        let bpp = AtlasStorageKind.bytes_per_pixel(in storage)
         let byte_len = ferr.FontLimits.validate_atlas(in limits, width, height, bpp)?
         var px = Vec.[u8].new()
         Vec.resize(inout px, byte_len, 0u8)
         Self.{
             format: format,
+            storage: storage,
             width: width,
             height: height,
             padding: padding,
             sdf_spread_px: sdf_spread_px,
+            lcd_filter: cty.LcdFilter.binomial(),
             limits: limits,
             packer: sky.SkylinePacker.new(width, height, padding),
             pixels: move px,
             cache: u64_map.U64Map.[GlyphAtlasEntry].with_capacity(256usize),
             cache_keys: Vec.[u64].with_capacity(256usize),
+            color_cache: hash_map.HashMap.[ColorCacheKey, GlyphAtlasEntry].new(),
             scratch: ana.RasterScratch.with_capacity(256usize, 4096usize),
+            lcd_scratch: lcd.LcdScratch.with_capacity(256usize, 12288usize),
             sdf_scratch: sdf.SdfScratch.with_capacity(64usize),
             tmp_pixels: Vec.[u8].with_capacity(4096usize),
             dirty: DirtyRect.clean(),
         }
+    }
+
+    // Creates an RGB8/BGR8 LCD subpixel glyph atlas with 4-bin horizontal phase caching and 5-tap FIR filter.
+    pub fn new_lcd(
+        width: u32,
+        height: u32,
+        order: cty.SubpixelOrder,
+        filter: cty.LcdFilter,
+        padding: u32,
+        in limits: ferr.FontLimits,
+    ) -> Self needs Alloc fails ferr.FontError {
+        let storage = match order {
+            .Rgb => AtlasStorageKind.LcdRgb8,
+            .Bgr => AtlasStorageKind.LcdBgr8,
+        }
+        let byte_len = ferr.FontLimits.validate_atlas(in limits, width, height, 3usize)?
+        var px = Vec.[u8].new()
+        Vec.resize(inout px, byte_len, 0u8)
+        Self.{
+            format: AtlasFormat.MsdfRgb8,
+            storage: storage,
+            width: width,
+            height: height,
+            padding: padding,
+            sdf_spread_px: 0.0f32,
+            lcd_filter: filter,
+            limits: limits,
+            packer: sky.SkylinePacker.new(width, height, padding),
+            pixels: move px,
+            cache: u64_map.U64Map.[GlyphAtlasEntry].with_capacity(256usize),
+            cache_keys: Vec.[u64].with_capacity(256usize),
+            color_cache: hash_map.HashMap.[ColorCacheKey, GlyphAtlasEntry].new(),
+            scratch: ana.RasterScratch.with_capacity(64usize, 1024usize),
+            lcd_scratch: lcd.LcdScratch.with_capacity(256usize, 12288usize),
+            sdf_scratch: sdf.SdfScratch.new(),
+            tmp_pixels: Vec.[u8].new(),
+            dirty: DirtyRect.clean(),
+        }
+    }
+
+    // Creates an RGBA8 color glyph atlas for COLR/CPAL and CBDT/CBLC emoji tiles.
+    pub fn new_color(
+        width: u32,
+        height: u32,
+        padding: u32,
+        in limits: ferr.FontLimits,
+    ) -> Self needs Alloc fails ferr.FontError {
+        let byte_len = ferr.FontLimits.validate_atlas(in limits, width, height, 4usize)?
+        var px = Vec.[u8].new()
+        Vec.resize(inout px, byte_len, 0u8)
+        Self.{
+            format: AtlasFormat.AnalyticR8,
+            storage: AtlasStorageKind.ColorRgba8,
+            width: width,
+            height: height,
+            padding: padding,
+            sdf_spread_px: 0.0f32,
+            lcd_filter: cty.LcdFilter.binomial(),
+            limits: limits,
+            packer: sky.SkylinePacker.new(width, height, padding),
+            pixels: move px,
+            cache: u64_map.U64Map.[GlyphAtlasEntry].new(),
+            cache_keys: Vec.[u64].new(),
+            color_cache: hash_map.HashMap.[ColorCacheKey, GlyphAtlasEntry].with_capacity(128usize),
+            scratch: ana.RasterScratch.with_capacity(256usize, 4096usize),
+            lcd_scratch: lcd.LcdScratch.new(),
+            sdf_scratch: sdf.SdfScratch.new(),
+            tmp_pixels: Vec.[u8].with_capacity(4096usize),
+            dirty: DirtyRect.clean(),
+        }
+    }
+
+    pub fn set_lcd_filter(inout self: Self, filter: cty.LcdFilter) {
+        self.lcd_filter = filter
+    }
+
+    pub fn storage_kind(in self: Self) -> AtlasStorageKind {
+        self.storage
     }
 
     pub fn width(in self: Self) -> u32 {
@@ -209,16 +382,17 @@ impl FontAtlas {
         self.height
     }
 
+    // Returns the legacy 3-variant AtlasFormat. Callers using LCD or color atlases must inspect storage_kind().
     pub fn format(in self: Self) -> AtlasFormat {
         self.format
     }
 
     pub fn bytes_per_pixel(in self: Self) -> usize {
-        AtlasFormat.bytes_per_pixel(in self.format)
+        AtlasStorageKind.bytes_per_pixel(in self.storage)
     }
 
     pub fn entry_count(in self: Self) -> usize {
-        u64_map.U64Map.len(in self.cache)
+        u64_map.U64Map.len(in self.cache) + hash_map.HashMap.len(in self.color_cache)
     }
 
     pub fn dirty_rect(in self: Self) -> DirtyRect {
@@ -234,6 +408,7 @@ impl FontAtlas {
     pub fn clear(inout self: Self) needs Alloc {
         u64_map.U64Map.clear(inout self.cache)
         Vec.clear(inout self.cache_keys)
+        hash_map.HashMap.clear(inout self.color_cache)
         sky.SkylinePacker.clear(inout self.packer)
         var s = Vec.as_mut_slice(inout self.pixels)
         Slice.fill(inout s, 0u8)
@@ -241,10 +416,13 @@ impl FontAtlas {
     }
 
     fn normalize_bucket(in self: Self, subpx_bucket: u8) -> u8 {
-        match self.format {
+        match self.storage {
             .AnalyticR8 => subpx_bucket & 3u8,
+            .LcdRgb8 => subpx_bucket & 3u8,
+            .LcdBgr8 => subpx_bucket & 3u8,
             .SdfR8 => 0u8,
             .MsdfRgb8 => 0u8,
+            .ColorRgba8 => 0u8,
         }
     }
 
@@ -254,12 +432,28 @@ impl FontAtlas {
         u64_map.U64Map.with_ref(in self.cache, key, |in e| e)
     }
 
+    pub fn lookup_color(
+        in self: Self,
+        gid: cty.GlyphId,
+        size_tenths: u32,
+        palette_index: u16,
+        foreground: cty.ColorRgba8,
+    ) -> Option[GlyphAtlasEntry] {
+        let ckey = ColorCacheKey.{
+            gid: gid.id,
+            size_tenths: size_tenths,
+            palette_index: palette_index,
+            fg_rgba: cty.ColorRgba8.to_u32(in foreground),
+        }
+        hash_map.HashMap.with_ref(in self.color_cache, in ckey, |in e| e)
+    }
+
     // Grows the backing pixel buffer to (new_w, new_h), preserving existing glyphs and updating all UV rects.
     pub fn grow(inout self: Self, new_w: u32, new_h: u32) needs Alloc fails ferr.FontError {
         if (new_w < self.width) or (new_h < self.height) {
             fail ferr.FontError.InvalidDimensions
         }
-        let bpp = AtlasFormat.bytes_per_pixel(in self.format)
+        let bpp = AtlasStorageKind.bytes_per_pixel(in self.storage)
         let new_bytes = ferr.FontLimits.validate_atlas(in self.limits, new_w, new_h, bpp)?
         var next_px = Vec.[u8].new()
         Vec.resize(inout next_px, new_bytes, 0u8)
@@ -289,6 +483,12 @@ impl FontAtlas {
                 0u8
             })
         }
+        hash_map.HashMap.each_mut(inout self.color_cache, |in _k, inout e| {
+            e.u0 = f32.from(e.x) * inv_w
+            e.v0 = f32.from(e.y) * inv_h
+            e.u1 = f32.from(e.x + e.width) * inv_w
+            e.v1 = f32.from(e.y + e.height) * inv_h
+        })
         self.dirty = DirtyRect.{ x: 0u32, y: 0u32, width: new_w, height: new_h, dirty: true }
     }
 
@@ -308,7 +508,7 @@ impl FontAtlas {
         }
 
         // Grow toward power-of-two bounds, clamping to max_atlas_dim (supports non-pow2 caps).
-        let bpp = AtlasFormat.bytes_per_pixel(in self.format)
+        let bpp = AtlasStorageKind.bytes_per_pixel(in self.storage)
         loop {
             var next_w64 = u64.from(self.width)
             var next_h64 = u64.from(self.height)
@@ -348,6 +548,12 @@ impl FontAtlas {
         px_size: f32,
         subpx_bucket: u8,
     ) -> GlyphAtlasEntry needs Alloc fails ferr.FontError {
+        match self.storage {
+            .ColorRgba8 => {
+                return Self.get_or_rasterize_color(inout self, in font, gid, px_size, 0u16, cty.ColorRgba8.white())?
+            },
+            _ => {},
+        }
         if (!math.is_finite_f32(px_size)) or (px_size <= 0.0f32) {
             fail ferr.FontError.InvalidDimensions
         }
@@ -363,10 +569,35 @@ impl FontAtlas {
         }
 
         let spread = self.sdf_spread_px
-        let metrics = match self.format {
+        let lcd_filt = self.lcd_filter
+        let metrics = match self.storage {
             .AnalyticR8 => {
-                let subpx_x = f32.from(bucket) * 0.25f32
+                let subpx_x = subpixel_offset_for_bin(bucket)
                 ana.rasterize_glyph_to_scratch(in font, gid, px_size, subpx_x, inout self.scratch)?
+            },
+            .LcdRgb8 => {
+                let subpx_x = subpixel_offset_for_bin(bucket)
+                lcd.rasterize_lcd_glyph_to_scratch(
+                    in font,
+                    gid,
+                    px_size,
+                    subpx_x,
+                    in lcd_filt,
+                    cty.SubpixelOrder.Rgb,
+                    inout self.lcd_scratch,
+                )?
+            },
+            .LcdBgr8 => {
+                let subpx_x = subpixel_offset_for_bin(bucket)
+                lcd.rasterize_lcd_glyph_to_scratch(
+                    in font,
+                    gid,
+                    px_size,
+                    subpx_x,
+                    in lcd_filt,
+                    cty.SubpixelOrder.Bgr,
+                    inout self.lcd_scratch,
+                )?
             },
             .SdfR8 => {
                 let (m, bmp) = sdf.rasterize_sdf_glyph_with_scratch(in font, gid, px_size, spread, inout self.sdf_scratch)?
@@ -376,6 +607,19 @@ impl FontAtlas {
             },
             .MsdfRgb8 => {
                 let (m, bmp) = sdf.rasterize_msdf_glyph_with_scratch(in font, gid, px_size, spread, inout self.sdf_scratch)?
+                var bmp_m = move bmp
+                self.tmp_pixels = core.replace(inout bmp_m.pixels, Vec.[u8].new())
+                m
+            },
+            .ColorRgba8 => {
+                let (m, bmp) = rcol.rasterize_color_glyph(
+                    in font,
+                    gid,
+                    px_size,
+                    0u16,
+                    cty.ColorRgba8.white(),
+                    inout self.scratch,
+                )?
                 var bmp_m = move bmp
                 self.tmp_pixels = core.replace(inout bmp_m.pixels, Vec.[u8].new())
                 m
@@ -400,15 +644,39 @@ impl FontAtlas {
         }
 
         let rect = Self.pack_or_grow(inout self, metrics.width, metrics.height)?
-        let bpp = AtlasFormat.bytes_per_pixel(in self.format)
+        let bpp = AtlasStorageKind.bytes_per_pixel(in self.storage)
         let atlas_stride = usize.from(self.width) * bpp
         let glyph_stride = usize.from(metrics.width) * bpp
         var dst_pixels = core.replace(inout self.pixels, Vec.[u8].new())
-        match self.format {
+        match self.storage {
             .AnalyticR8 => {
                 blit_glyph_rows(
                     inout dst_pixels,
                     in self.scratch.pixels,
+                    rect.x,
+                    rect.y,
+                    metrics.height,
+                    bpp,
+                    atlas_stride,
+                    glyph_stride,
+                )
+            },
+            .LcdRgb8 => {
+                blit_glyph_rows(
+                    inout dst_pixels,
+                    in self.lcd_scratch.pixels,
+                    rect.x,
+                    rect.y,
+                    metrics.height,
+                    bpp,
+                    atlas_stride,
+                    glyph_stride,
+                )
+            },
+            .LcdBgr8 => {
+                blit_glyph_rows(
+                    inout dst_pixels,
+                    in self.lcd_scratch.pixels,
                     rect.x,
                     rect.y,
                     metrics.height,
@@ -448,6 +716,108 @@ impl FontAtlas {
         }
         let _ = u64_map.U64Map.insert(inout self.cache, key, entry)
         Vec.push(inout self.cache_keys, key)
+        entry
+    }
+
+    // Convenience helper: quantizes pen_x into (pixel_x, 2-bit subpixel bin) and fetches or rasterizes.
+    pub fn get_or_rasterize_subpixel(
+        inout self: Self,
+        in font: font_mod.Font,
+        gid: cty.GlyphId,
+        px_size: f32,
+        pen_x: f32,
+    ) -> (i32, GlyphAtlasEntry) needs Alloc fails ferr.FontError {
+        let (px_x, bin) = subpixel_bin_from_x(pen_x)
+        let entry = Self.get_or_rasterize(inout self, in font, gid, px_size, bin)?
+        (px_x, entry)
+    }
+
+    // Fetches or rasterizes a color glyph (COLR/CPAL or CBDT/CBLC) with palette_index and foreground into a ColorRgba8 atlas.
+    pub fn get_or_rasterize_color(
+        inout self: Self,
+        in font: font_mod.Font,
+        gid: cty.GlyphId,
+        px_size: f32,
+        palette_index: u16,
+        foreground: cty.ColorRgba8,
+    ) -> GlyphAtlasEntry needs Alloc fails ferr.FontError {
+        match self.storage {
+            .ColorRgba8 => {},
+            _ => fail ferr.FontError.UnsupportedFormat,
+        }
+        if (!math.is_finite_f32(px_size)) or (px_size <= 0.0f32) {
+            fail ferr.FontError.InvalidDimensions
+        }
+        let size_tenths = size_to_tenths(px_size)
+        let ckey = ColorCacheKey.{
+            gid: gid.id,
+            size_tenths: size_tenths,
+            palette_index: palette_index,
+            fg_rgba: cty.ColorRgba8.to_u32(in foreground),
+        }
+        match hash_map.HashMap.with_ref(in self.color_cache, in ckey, |in e| e) {
+            .Some(entry) => {
+                return entry
+            },
+            .None => {},
+        }
+
+        let (metrics, bmp) = rcol.rasterize_color_glyph(
+            in font,
+            gid,
+            px_size,
+            palette_index,
+            foreground,
+            inout self.scratch,
+        )?
+        if (metrics.width == 0u32) or (metrics.height == 0u32) {
+            let empty_entry = GlyphAtlasEntry.{
+                metrics: metrics,
+                x: 0u32,
+                y: 0u32,
+                width: 0u32,
+                height: 0u32,
+                u0: 0.0f32,
+                v0: 0.0f32,
+                u1: 0.0f32,
+                v1: 0.0f32,
+            }
+            let _ = hash_map.HashMap.insert(inout self.color_cache, ckey, empty_entry)
+            return empty_entry
+        }
+
+        let rect = Self.pack_or_grow(inout self, metrics.width, metrics.height)?
+        let bpp = 4usize
+        let atlas_stride = usize.from(self.width) * bpp
+        let glyph_stride = usize.from(metrics.width) * bpp
+        var dst_pixels = core.replace(inout self.pixels, Vec.[u8].new())
+        blit_glyph_rows(
+            inout dst_pixels,
+            in bmp.pixels,
+            rect.x,
+            rect.y,
+            metrics.height,
+            bpp,
+            atlas_stride,
+            glyph_stride,
+        )
+        self.pixels = move dst_pixels
+        DirtyRect.union_rect(inout self.dirty, rect.x, rect.y, metrics.width, metrics.height)
+
+        let inv_w = 1.0f32 / f32.from(self.width)
+        let inv_h = 1.0f32 / f32.from(self.height)
+        let entry = GlyphAtlasEntry.{
+            metrics: metrics,
+            x: rect.x,
+            y: rect.y,
+            width: metrics.width,
+            height: metrics.height,
+            u0: f32.from(rect.x) * inv_w,
+            v0: f32.from(rect.y) * inv_h,
+            u1: f32.from(rect.x + metrics.width) * inv_w,
+            v1: f32.from(rect.y + metrics.height) * inv_h,
+        }
+        let _ = hash_map.HashMap.insert(inout self.color_cache, ckey, entry)
         entry
     }
 }

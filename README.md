@@ -17,7 +17,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_codecs` | `pkgs/codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
 | `stria_vulkan` | `pkgs/vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, Wayland/X11 WSI, DMA-BUF helpers, and headless rendering. |
 | `stria_audio` | `pkgs/audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
-| `stria_font` | `pkgs/font/` | Active | Provides pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parsing, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlases, and text layout. |
+| `stria_font` | `pkgs/font/` | Active | Provides pure-Stria OpenType parsing, GSUB/GPOS shaping, BiDi, line breaking, color emoji, variable fonts, font discovery, LCD/SDF/MSDF rasterizers, and rich text layout. |
 | `stria_bcn` | `pkgs/bcn/` | Active | Provides pure-Stria Khronos/D3D BC1 through BC7 texture block decoding (BC1 to BC5, BC6H UF16/SF16, BC7 modes 0 to 7), BC1/BC3/BC4/BC5 encoding, and pixel format conversion. |
 | `stria_lzma` | `pkgs/lzma/` | Active | Provides pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked compression and decompression. |
 | `stria_unity` | `pkgs/unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |

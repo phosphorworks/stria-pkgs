@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// OpenType complex text shaper combining cmap, GSUB, GPOS (Single/Pair/MarkToBase/MarkToMark), and legacy kern.
+
+module layout/shaper
+
+import core/types as cty
+import layout/bidi as bidi
+import outline/font as font_mod
+import sfnt/opentype as ot
+import std/text/utf8 as utf8
+
+const REPLACEMENT_CP: u32 = 0xFFFDu32
+
+// Controls which OpenType shaping features are active for a run.
+@flat
+pub struct ShapeOptions {
+    script_tag: u32,
+    is_rtl: bool,
+    enable_ligatures: bool,
+    enable_kerning: bool,
+    enable_marks: bool,
+    enable_calt: bool,
+}
+
+impl ShapeOptions {
+    pub fn default_ltr() -> Self {
+        Self.{
+            script_tag: ot.TAG_SCRIPT_LATN,
+            is_rtl: false,
+            enable_ligatures: true,
+            enable_kerning: true,
+            enable_marks: true,
+            enable_calt: true,
+        }
+    }
+
+    pub fn default_rtl(script_tag: u32) -> Self {
+        Self.{
+            script_tag: script_tag,
+            is_rtl: true,
+            enable_ligatures: true,
+            enable_kerning: true,
+            enable_marks: true,
+            enable_calt: true,
+        }
+    }
+}
+
+// One shaped glyph with scaled pixel metrics and original design-unit metrics.
+@flat
+pub struct ShapedGlyph {
+    glyph_id: cty.GlyphId,
+    codepoint: u32,
+    cluster: usize,
+    x_advance: f32,
+    y_advance: f32,
+    x_offset: f32,
+    y_offset: f32,
+    x_advance_units: i32,
+    x_offset_units: i32,
+    y_offset_units: i32,
+    is_rtl: bool,
+    attach_base: i32,
+}
+
+fn is_variation_selector(cp: u32) -> bool {
+    ((cp >= 0xFE00u32) and (cp <= 0xFE0Fu32)) or ((cp >= 0xE0100u32) and (cp <= 0xE01EFu32))
+}
+
+fn glyph_advance_units(in font: font_mod.Font, gid: u16) -> i32 {
+    let hm = font_mod.Font.h_metrics(in font, cty.GlyphId.new(gid)) catch |_| {
+        cty.HMetrics.{ advance_width: 0u16, left_side_bearing: 0i16 }
+    }
+    i32.from(hm.advance_width)
+}
+
+// Shapes a single UTF-8 run with a uniform Font, px_size, and ShapeOptions.
+// base_byte_offset is added to every glyph cluster offset so callers can map directly into parent text.
+pub fn shape_run_at(
+    in font: font_mod.Font,
+    text: Str,
+    base_byte_offset: usize,
+    px_size: f32,
+    in opts: ShapeOptions,
+) -> Vec[ShapedGlyph] needs Alloc {
+    let n = Slice.len(text)
+    if n == 0usize {
+        return Vec.[ShapedGlyph].new()
+    }
+
+    var items = Vec.[ot.GlyphItem].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b0 = text[pos]
+        var cp: u32 = REPLACEMENT_CP
+        var clen: usize = 1usize
+        if b0 < 0x80u8 {
+            cp = u32.from(b0)
+        } else {
+            let dec = utf8.decode_next(text, pos)
+            if dec.ok {
+                cp = dec.codepoint
+                clen = dec.len
+            }
+        }
+        let cluster = base_byte_offset + pos
+        pos = pos + clen
+
+        let eff_cp = if opts.is_rtl { bidi.bidi_mirror_codepoint(cp) } else { cp }
+
+        // Peek ahead for Unicode Variation Selector (Format 14 cmap) and always consume it.
+        var gid = cty.GlyphId.notdef()
+        var used_vs = false
+        if pos < n {
+            let nb0 = text[pos]
+            if nb0 >= 0x80u8 {
+                let ndec = utf8.decode_next(text, pos)
+                if ndec.ok and is_variation_selector(ndec.codepoint) {
+                    pos = pos + ndec.len
+                    match font_mod.Font.glyph_id_variation(in font, eff_cp, ndec.codepoint) {
+                        .Some(vg) => {
+                            gid = vg
+                            used_vs = true
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        if !used_vs {
+            gid = font_mod.Font.glyph_id(in font, eff_cp)
+        }
+
+        let adv = glyph_advance_units(in font, gid.id)
+        Vec.push(inout items, ot.GlyphItem.new(gid.id, cluster, cp, adv))
+    }
+
+    let font_data = font_mod.Font.data_slice(in font)
+    let gdef = font_mod.Font.gdef_table(in font)
+
+    // 1. Apply GSUB lookups (ccmp, rlig, liga, clig, calt).
+    match font_mod.Font.gsub_table(in font) {
+        .Some(gsub) => {
+            var gsub_tags = Vec.[u32].with_capacity(6usize)
+            Vec.push(inout gsub_tags, ot.TAG_FEAT_CCMP)
+            Vec.push(inout gsub_tags, ot.TAG_FEAT_RLIG)
+            if opts.enable_ligatures {
+                Vec.push(inout gsub_tags, ot.TAG_FEAT_LIGA)
+                Vec.push(inout gsub_tags, ot.TAG_FEAT_CLIG)
+            }
+            if opts.enable_calt {
+                Vec.push(inout gsub_tags, ot.TAG_FEAT_CALT)
+            }
+            ot.GsubTable.apply(in gsub, font_data, gdef, opts.script_tag, Vec.as_slice(gsub_tags), inout items)
+
+            // Refresh base advance widths after GSUB glyph substitutions/ligatures/expansions.
+            for i in 0usize..Vec.len(items) {
+                items[i].x_advance = glyph_advance_units(in font, items[i].glyph_id)
+            }
+        },
+        .None => {},
+    }
+
+    // 2. Apply GPOS lookups (kern, mark, mkmk) or fall back to legacy kern table.
+    match font_mod.Font.gpos_table(in font) {
+        .Some(gpos) => {
+            var gpos_tags = Vec.[u32].with_capacity(4usize)
+            if opts.enable_kerning {
+                Vec.push(inout gpos_tags, ot.TAG_FEAT_KERN)
+            }
+            if opts.enable_marks {
+                Vec.push(inout gpos_tags, ot.TAG_FEAT_MARK)
+                Vec.push(inout gpos_tags, ot.TAG_FEAT_MKMK)
+            }
+            if Vec.len(gpos_tags) > 0usize {
+                ot.GposTable.apply_with_dir(
+                    in gpos,
+                    font_data,
+                    gdef,
+                    opts.script_tag,
+                    Vec.as_slice(gpos_tags),
+                    opts.is_rtl,
+                    inout items,
+                )
+            }
+        },
+        .None => {
+            if opts.enable_kerning and (Vec.len(items) >= 2usize) {
+                let last_i = Vec.len(items) - 1usize
+                for i in 0usize..last_i {
+                    let k = font_mod.Font.kerning_units(
+                        in font,
+                        cty.GlyphId.new(items[i].glyph_id),
+                        cty.GlyphId.new(items[i + 1usize].glyph_id),
+                    )
+                    items[i].x_advance = items[i].x_advance + k
+                }
+            }
+        },
+    }
+
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let count = Vec.len(items)
+    var out = Vec.[ShapedGlyph].with_capacity(count)
+    for i in 0usize..count {
+        let it = items[i]
+        Vec.push(
+            inout out,
+            ShapedGlyph.{
+                glyph_id: cty.GlyphId.new(it.glyph_id),
+                codepoint: it.codepoint,
+                cluster: it.cluster,
+                x_advance: f32.from(it.x_advance) * scale,
+                y_advance: f32.from(it.y_advance) * scale,
+                x_offset: f32.from(it.x_offset) * scale,
+                y_offset: f32.from(it.y_offset) * scale,
+                x_advance_units: it.x_advance,
+                x_offset_units: it.x_offset,
+                y_offset_units: it.y_offset,
+                is_rtl: opts.is_rtl,
+                attach_base: it.attach_base,
+            },
+        )
+    }
+    move out
+}
+
+// Convenience wrapper shaping text starting at byte offset 0.
+pub fn shape_run(
+    in font: font_mod.Font,
+    text: Str,
+    px_size: f32,
+    in opts: ShapeOptions,
+) -> Vec[ShapedGlyph] needs Alloc {
+    shape_run_at(in font, text, 0usize, px_size, in opts)
+}

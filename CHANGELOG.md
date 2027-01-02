@@ -29,6 +29,10 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/codecs`: Pure-Stria Ogg RFC 3533 demuxer/muxer, Vorbis I decoder with O(N log N) FFT IMDCT, and FMOD FSB5 Vorbis packet rebuilder.
 - `pkgs/font`: Pure-Stria OpenType 1.9 (`glyf` and CFF Type 2) and TTC parser with `cmap`, `kern`, and `GPOS` kerning.
 - `pkgs/font`: Analytic, SDF, and MSDF glyph rasterizers, skyline glyph atlas packer, and UTF-8 text layout with wrapping, alignment, and caret hit testing.
+- `pkgs/font`: System `FontCatalog` discovery, Fontconfig XML alias parsing, CSS best-match resolution, and ordered `FallbackChain` lookup.
+- `pkgs/font`: OpenType `GSUB`/`GPOS`/`GDEF` complex shaping, SIMD-accelerated UAX #9 BiDi, and UAX #14 line breaking.
+- `pkgs/font`: `COLR`/`CPAL` and `CBDT`/`CBLC` color emoji decoding and `fvar`/`avar`/`gvar`/`HVAR` variable-font outline and metric interpolation.
+- `pkgs/font`: Rich multi-style text layout with ellipsis and selection geometry, 4-subpixel-bin atlases, and SIMD 5-tap LCD subpixel rasterization.
 - `pkgs/bcn`: Pure-Stria BC1 through BC7 block decoders (BC1 to BC5, BC6H UF16/SF16, BC7 modes 0 to 7), BC1/BC3/BC4/BC5 encoders, and pixel converters.
 - `pkgs/lzma`: Pure-Stria LZMA1 raw, `.lzma` Alone (exact-size and EOS streaming), and XZ LZMA2 chunked encoder and decoder verified against `liblzma`.
 - `pkgs/unity`: Pure-Stria UnityFS v6 to v8, `UnityRaw`, and `UnityWeb` bundle reader with lazy LZ4 and `pkgs/lzma` decompression.

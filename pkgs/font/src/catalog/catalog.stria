@@ -1,0 +1,1172 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// System font discovery, pure-Stria Fontconfig XML alias parsing, SoA FontCatalog, and FallbackChain.
+
+module catalog/catalog
+
+import core/error as ferr
+import core/types as cty
+import outline/font as font_mod
+import sfnt/container as sfnt
+import sfnt/tables as tbl
+import std/algo as algo
+import std/core as core
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/sys/dirs as sys_dirs
+
+// Slant classification for font matching.
+@flat
+pub enum FontSlant {
+    Regular,
+    Italic,
+    Oblique,
+}
+
+// One indexed font face descriptor returned by FontCatalog queries.
+pub struct FontEntry {
+    path: String,
+    face_index: u32,
+    family: String,
+    subfamily: String,
+    weight: u16,
+    width: u16,
+    slant: FontSlant,
+    is_monospace: bool,
+    is_color: bool,
+    is_variable: bool,
+}
+
+// Fontconfig alias rule mapping a family name to preferred replacement families.
+pub struct FontAlias {
+    family: String,
+    targets: Vec[String],
+}
+
+// Parsed Fontconfig XML directives (directories and family aliases).
+pub struct FontconfigConfig {
+    dirs: Vec[String],
+    aliases: Vec[FontAlias],
+}
+
+impl FontconfigConfig {
+    pub fn empty() -> Self {
+        Self.{
+            dirs: Vec.[String].new(),
+            aliases: Vec.[FontAlias].new(),
+        }
+    }
+}
+
+// ---- ASCII case-insensitive helpers ----
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 65u8) and (b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn eq_ignore_ascii_case(a: Str, b: Str) -> bool {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    if na != nb {
+        return false
+    }
+    for i in 0usize..na {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_ascii(s: Str) -> Str {
+    let n = Slice.len(s)
+    var lo: usize = 0usize
+    loop {
+        if lo >= n {
+            break
+        }
+        let b = s[lo]
+        if (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8) {
+            lo = lo + 1usize
+        } else {
+            break
+        }
+    }
+    var hi = n
+    loop {
+        if hi <= lo {
+            break
+        }
+        let b = s[hi - 1usize]
+        if (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8) {
+            hi = hi - 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(s, lo, hi)
+}
+
+fn append_unescaped_xml(inout out: Vec[u8], s: Str) needs Alloc {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if s[i] == 38u8 {
+            // '&'
+            if ((i + 5usize) <= n) and Str.eq(Slice.sub(s, i, i + 5usize), "&amp;") {
+                Vec.push(inout out, 38u8)
+                i = i + 5usize
+                continue
+            }
+            if ((i + 4usize) <= n) and Str.eq(Slice.sub(s, i, i + 4usize), "&lt;") {
+                Vec.push(inout out, 60u8)
+                i = i + 4usize
+                continue
+            }
+            if ((i + 4usize) <= n) and Str.eq(Slice.sub(s, i, i + 4usize), "&gt;") {
+                Vec.push(inout out, 62u8)
+                i = i + 4usize
+                continue
+            }
+            if ((i + 6usize) <= n) and Str.eq(Slice.sub(s, i, i + 6usize), "&quot;") {
+                Vec.push(inout out, 34u8)
+                i = i + 6usize
+                continue
+            }
+            if ((i + 6usize) <= n) and Str.eq(Slice.sub(s, i, i + 6usize), "&apos;") {
+                Vec.push(inout out, 39u8)
+                i = i + 6usize
+                continue
+            }
+        }
+        Vec.push(inout out, s[i])
+        i = i + 1usize
+    }
+}
+
+fn expand_tilde(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    if (n >= 1usize) and (raw[0usize] == 126u8) {
+        if (n == 1usize) or (raw[1usize] == 47u8) {
+            match sys_dirs.home_dir() {
+                .Some(home) => {
+                    var start: usize = 1usize
+                    loop {
+                        if (start >= n) or (raw[start] != 47u8) {
+                            break
+                        }
+                        start = start + 1usize
+                    }
+                    if start >= n {
+                        return move home
+                    }
+                    return fs_path.join(String.as_str(home), Slice.sub(raw, start, n))
+                },
+                .None => {},
+            }
+        }
+    }
+    String.from_str(raw)
+}
+
+fn resolve_dir_path(raw: Str, prefix_xdg: bool) -> String needs Alloc {
+    if prefix_xdg {
+        match sys_dirs.data_home() {
+            .Some(dh) => {
+                let n = Slice.len(raw)
+                var start: usize = 0usize
+                loop {
+                    if (start >= n) or (raw[start] != 47u8) {
+                        break
+                    }
+                    start = start + 1usize
+                }
+                if start >= n {
+                    return move dh
+                }
+                return fs_path.join(String.as_str(dh), Slice.sub(raw, start, n))
+            },
+            .None => {},
+        }
+    }
+    expand_tilde(raw)
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8)
+}
+
+fn extract_attr_value(inner: Str, attr_name: Str) -> Option[Str] {
+    let n = Slice.len(inner)
+    let an = Slice.len(attr_name)
+    if (an == 0usize) or (n < an) {
+        return Option.[Str].None
+    }
+    var pos: usize = 0usize
+    loop {
+        if (pos + an) > n {
+            break
+        }
+        if Str.eq(Slice.sub(inner, pos, pos + an), attr_name) {
+            let left_ok = (pos == 0usize) or is_ascii_ws(inner[pos - 1usize])
+            if left_ok {
+                var p = pos + an
+                loop {
+                    if (p >= n) or (!is_ascii_ws(inner[p])) {
+                        break
+                    }
+                    p = p + 1usize
+                }
+                if (p < n) and (inner[p] == 61u8) {
+                    p = p + 1usize
+                    loop {
+                        if (p >= n) or (!is_ascii_ws(inner[p])) {
+                            break
+                        }
+                        p = p + 1usize
+                    }
+                    if (p < n) and ((inner[p] == 34u8) or (inner[p] == 39u8)) {
+                        let quote = inner[p]
+                        let vstart = p + 1usize
+                        var vend = vstart
+                        loop {
+                            if (vend >= n) or (inner[vend] == quote) {
+                                break
+                            }
+                            vend = vend + 1usize
+                        }
+                        if vend < n {
+                            return Option.[Str].Some(Slice.sub(inner, vstart, vend))
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 1usize
+    }
+    Option.[Str].None
+}
+
+fn cmp_string(in a: String, in b: String) -> i32 {
+    let sa = String.as_str(a)
+    let sb = String.as_str(b)
+    let na = Slice.len(sa)
+    let nb = Slice.len(sb)
+    let lim = if na < nb { na } else { nb }
+    for i in 0usize..lim {
+        if sa[i] < sb[i] {
+            return -1
+        }
+        if sa[i] > sb[i] {
+            return 1
+        }
+    }
+    if na < nb {
+        -1
+    } else if na > nb {
+        1
+    } else {
+        0
+    }
+}
+
+fn find_substr(hay: Str, start: usize, needle: Str) -> Option[usize] {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if (nn == 0usize) or (start > hn) or (nn > (hn - start)) {
+        return Option.[usize].None
+    }
+    let lim = (hn - nn) + 1usize
+    for i in start..lim {
+        if Str.eq(Slice.sub(hay, i, i + nn), needle) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Extracts trimmed tag name from inside "<...>" (excluding '<', '>', attributes, and leading '/').
+fn extract_tag_name(inner: Str) -> (bool, bool, Str) {
+    let t = trim_ascii(inner)
+    let n = Slice.len(t)
+    if n == 0usize {
+        return (false, false, t)
+    }
+    var is_end = false
+    var start: usize = 0usize
+    if t[0usize] == 47u8 {
+        is_end = true
+        start = 1usize
+    }
+    var self_close = false
+    var end_lim = n
+    if (end_lim > start) and (t[end_lim - 1usize] == 47u8) {
+        self_close = true
+        end_lim = end_lim - 1usize
+    }
+    var name_end = start
+    loop {
+        if name_end >= end_lim {
+            break
+        }
+        let b = t[name_end]
+        if (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8) {
+            break
+        }
+        name_end = name_end + 1usize
+    }
+    (is_end, self_close, Slice.sub(t, start, name_end))
+}
+
+fn push_alias_target(inout aliases: Vec[FontAlias], fam: Str, target: Str) needs Alloc {
+    if (Slice.len(fam) == 0usize) or (Slice.len(target) == 0usize) {
+        return
+    }
+    for i in 0usize..Vec.len(aliases) {
+        if eq_ignore_ascii_case(String.as_str(aliases[i].family), fam) {
+            // Avoid duplicates.
+            for j in 0usize..Vec.len(aliases[i].targets) {
+                if eq_ignore_ascii_case(String.as_str(aliases[i].targets[j]), target) {
+                    return
+                }
+            }
+            Vec.push(inout aliases[i].targets, String.from_str(target))
+            return
+        }
+    }
+    var targets = Vec.[String].new()
+    Vec.push(inout targets, String.from_str(target))
+    Vec.push(
+        inout aliases,
+        FontAlias.{
+            family: String.from_str(fam),
+            targets: move targets,
+        },
+    )
+}
+
+// Pure-Stria Fontconfig XML parser extracting <dir>, <alias> (<family>/<prefer>/<accept>/<default>),
+// and <match> family test/edit rules.
+pub fn parse_fontconfig_xml(xml_text: Str) -> FontconfigConfig needs Alloc {
+    var cfg = FontconfigConfig.empty()
+    let n = Slice.len(xml_text)
+    var pos: usize = 0usize
+
+    var in_alias = false
+    var alias_section: u8 = 0u8 // 0=base family, 1=prefer, 2=accept, 3=default
+    var alias_family = String.new()
+    var alias_targets = Vec.[String].new()
+
+    var in_match = false
+    var in_test_family = false
+    var in_edit_family = false
+    var match_family = String.new()
+    var match_targets = Vec.[String].new()
+
+    var in_dir = false
+    var dir_prefix_xdg = false
+    var in_family_tag = false
+    var in_string_tag = false
+    var text_buf = Vec.[u8].new()
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let lt = match find_substr(xml_text, pos, "<") {
+            .Some(idx) => idx,
+            .None => {
+                break
+            },
+        }
+        if (in_dir or in_family_tag or in_string_tag) and (pos < lt) {
+            append_unescaped_xml(inout text_buf, Slice.sub(xml_text, pos, lt))
+        }
+        // Check comments <!-- ... --> and CDATA <![CDATA[ ... ]]>.
+        if ((lt + 4usize) <= n) and Str.eq(Slice.sub(xml_text, lt, lt + 4usize), "<!--") {
+            match find_substr(xml_text, lt + 4usize, "-->") {
+                .Some(end_c) => {
+                    pos = end_c + 3usize
+                    continue
+                },
+                .None => {
+                    break
+                },
+            }
+        }
+        if ((lt + 9usize) <= n) and Str.eq(Slice.sub(xml_text, lt, lt + 9usize), "<![CDATA[") {
+            match find_substr(xml_text, lt + 9usize, "]]>") {
+                .Some(end_cd) => {
+                    if in_dir or in_family_tag or in_string_tag {
+                        let raw_cd = Slice.sub(xml_text, lt + 9usize, end_cd)
+                        for ci in 0usize..Slice.len(raw_cd) {
+                            Vec.push(inout text_buf, raw_cd[ci])
+                        }
+                    }
+                    pos = end_cd + 3usize
+                    continue
+                },
+                .None => {
+                    break
+                },
+            }
+        }
+        let gt = match find_substr(xml_text, lt + 1usize, ">") {
+            .Some(idx) => idx,
+            .None => {
+                break
+            },
+        }
+        if ((lt + 1usize) < gt) and ((xml_text[lt + 1usize] == 63u8) or (xml_text[lt + 1usize] == 33u8)) {
+            pos = gt + 1usize
+            continue
+        }
+
+        let inner = Slice.sub(xml_text, lt + 1usize, gt)
+        let (is_end, self_close, tag) = extract_tag_name(inner)
+
+        if !is_end {
+            if Str.eq(tag, "dir") and (!self_close) {
+                in_dir = true
+                dir_prefix_xdg = match extract_attr_value(inner, "prefix") {
+                    .Some(pv) => Str.eq(pv, "xdg"),
+                    .None => false,
+                }
+                Vec.clear(inout text_buf)
+            } else if Str.eq(tag, "alias") and (!self_close) {
+                in_alias = true
+                alias_section = 0u8
+                String.clear(inout alias_family)
+                Vec.clear(inout alias_targets)
+            } else if in_alias and Str.eq(tag, "prefer") and (!self_close) {
+                alias_section = 1u8
+            } else if in_alias and Str.eq(tag, "accept") and (!self_close) {
+                alias_section = 2u8
+            } else if in_alias and Str.eq(tag, "default") and (!self_close) {
+                alias_section = 3u8
+            } else if in_alias and Str.eq(tag, "family") and (!self_close) {
+                in_family_tag = true
+                Vec.clear(inout text_buf)
+            } else if Str.eq(tag, "match") and (!self_close) {
+                in_match = true
+                in_test_family = false
+                in_edit_family = false
+                String.clear(inout match_family)
+                Vec.clear(inout match_targets)
+            } else if in_match and Str.eq(tag, "test") and (!self_close) {
+                let has_fam = match extract_attr_value(inner, "name") {
+                    .Some(v) => Str.eq(v, "family"),
+                    .None => false,
+                }
+                let cmp_ok = match extract_attr_value(inner, "compare") {
+                    .Some(v) => Str.eq(v, "eq"),
+                    .None => true,
+                }
+                in_test_family = has_fam and cmp_ok
+            } else if in_match and Str.eq(tag, "edit") and (!self_close) {
+                let has_fam = match extract_attr_value(inner, "name") {
+                    .Some(v) => Str.eq(v, "family"),
+                    .None => false,
+                }
+                in_edit_family = has_fam
+            } else if in_match and (in_test_family or in_edit_family) and Str.eq(tag, "string") and (!self_close) {
+                in_string_tag = true
+                Vec.clear(inout text_buf)
+            }
+        } else {
+            if in_dir and Str.eq(tag, "dir") {
+                let raw = trim_ascii(Vec.as_slice(text_buf))
+                if Slice.len(raw) > 0usize {
+                    let dir_s = resolve_dir_path(raw, dir_prefix_xdg)
+                    if String.len(dir_s) > 0usize {
+                        Vec.push(inout cfg.dirs, move dir_s)
+                    }
+                }
+                Vec.clear(inout text_buf)
+                in_dir = false
+                dir_prefix_xdg = false
+            } else if in_family_tag and Str.eq(tag, "family") {
+                let val_s = trim_ascii(Vec.as_slice(text_buf))
+                if Slice.len(val_s) > 0usize {
+                    let val = String.from_str(val_s)
+                    if alias_section == 0u8 {
+                        alias_family = move val
+                    } else {
+                        Vec.push(inout alias_targets, move val)
+                    }
+                }
+                Vec.clear(inout text_buf)
+                in_family_tag = false
+            } else if in_alias and (Str.eq(tag, "prefer") or Str.eq(tag, "accept") or Str.eq(tag, "default")) {
+                alias_section = 0u8
+            } else if in_alias and Str.eq(tag, "alias") {
+                if String.len(alias_family) > 0usize {
+                    let fam_s = String.as_str(alias_family)
+                    for k in 0usize..Vec.len(alias_targets) {
+                        push_alias_target(inout cfg.aliases, fam_s, String.as_str(alias_targets[k]))
+                    }
+                }
+                in_alias = false
+            } else if in_string_tag and Str.eq(tag, "string") {
+                let val_s = trim_ascii(Vec.as_slice(text_buf))
+                if Slice.len(val_s) > 0usize {
+                    let val = String.from_str(val_s)
+                    if in_test_family {
+                        match_family = move val
+                    } else if in_edit_family {
+                        Vec.push(inout match_targets, move val)
+                    }
+                }
+                Vec.clear(inout text_buf)
+                in_string_tag = false
+            } else if in_match and Str.eq(tag, "test") {
+                in_test_family = false
+            } else if in_match and Str.eq(tag, "edit") {
+                in_edit_family = false
+            } else if in_match and Str.eq(tag, "match") {
+                if String.len(match_family) > 0usize {
+                    let fam_s = String.as_str(match_family)
+                    for k in 0usize..Vec.len(match_targets) {
+                        push_alias_target(inout cfg.aliases, fam_s, String.as_str(match_targets[k]))
+                    }
+                }
+                in_match = false
+            }
+        }
+        pos = gt + 1usize
+    }
+
+    move cfg
+}
+
+// ---- SoA FontCatalog ----
+
+const MAX_CATALOG_FONT_BYTES: usize = 67108864usize
+const MAX_CATALOG_WALK_DEPTH: usize = 8usize
+
+pub struct FontCatalog {
+    // Structure-of-Arrays face metadata for cache-friendly best-match queries.
+    paths: Vec[String],
+    face_indices: Vec[u32],
+    families: Vec[String],
+    subfamilies: Vec[String],
+    weights: Vec[u16],
+    widths: Vec[u16],
+    slants: Vec[FontSlant],
+    monospaces: Vec[bool],
+    colors: Vec[bool],
+    variables: Vec[bool],
+    aliases: Vec[FontAlias],
+    limits: ferr.FontLimits,
+}
+
+fn is_font_extension(p: Str) -> bool {
+    match fs_path.extension(p) {
+        .Some(ext) => {
+            eq_ignore_ascii_case(ext, "ttf") or
+                eq_ignore_ascii_case(ext, "otf") or
+                eq_ignore_ascii_case(ext, "ttc") or
+                eq_ignore_ascii_case(ext, "otc")
+        },
+        .None => false,
+    }
+}
+
+fn infer_slant(in head: tbl.HeadTable, opt_os2: Option[tbl.Os2Table], opt_post: Option[tbl.PostMetrics]) -> FontSlant {
+    match opt_os2 {
+        .Some(o) => {
+            if tbl.Os2Table.is_oblique(in o) {
+                return FontSlant.Oblique
+            }
+            if tbl.Os2Table.is_italic(in o) {
+                return FontSlant.Italic
+            }
+        },
+        .None => {},
+    }
+    if (head.mac_style & 0x0002u16) != 0u16 {
+        return FontSlant.Italic
+    }
+    match opt_post {
+        .Some(p) => {
+            if p.italic_angle_fixed != 0 {
+                return FontSlant.Oblique
+            }
+        },
+        .None => {},
+    }
+    FontSlant.Regular
+}
+
+// CSS Fonts Level 4 weight matching distance penalty (lower is better).
+fn css_weight_penalty(candidate: u16, desired: u16) -> u32 {
+    if candidate == desired {
+        return 0u32
+    }
+    let c = i32.from(candidate)
+    let d = i32.from(desired)
+    let diff = if c >= d { c - d } else { d - c }
+    // Prefer lighter weights when desired < 400, heavier when desired > 500, and 400..=500 preference in middle.
+    if desired < 400u16 {
+        if candidate < desired {
+            u32.trunc(diff)
+        } else {
+            1000u32 + u32.trunc(diff)
+        }
+    } else if desired > 500u16 {
+        if candidate > desired {
+            u32.trunc(diff)
+        } else {
+            1000u32 + u32.trunc(diff)
+        }
+    } else {
+        // 400..=500: prefer [desired..=500], then < desired, then > 500.
+        if (candidate >= desired) and (candidate <= 500u16) {
+            u32.trunc(diff)
+        } else if candidate < desired {
+            200u32 + u32.trunc(diff)
+        } else {
+            1000u32 + u32.trunc(diff)
+        }
+    }
+}
+
+fn slant_penalty(candidate: FontSlant, want_italic: bool) -> u32 {
+    if want_italic {
+        match candidate {
+            .Italic => 0u32,
+            .Oblique => 50u32,
+            .Regular => 5000u32,
+        }
+    } else {
+        match candidate {
+            .Regular => 0u32,
+            .Oblique => 4000u32,
+            .Italic => 5000u32,
+        }
+    }
+}
+
+impl FontCatalog {
+    pub fn new() -> Self {
+        Self.{
+            paths: Vec.[String].new(),
+            face_indices: Vec.[u32].new(),
+            families: Vec.[String].new(),
+            subfamilies: Vec.[String].new(),
+            weights: Vec.[u16].new(),
+            widths: Vec.[u16].new(),
+            slants: Vec.[FontSlant].new(),
+            monospaces: Vec.[bool].new(),
+            colors: Vec.[bool].new(),
+            variables: Vec.[bool].new(),
+            aliases: Vec.[FontAlias].new(),
+            limits: ferr.FontLimits.default_limits(),
+        }
+    }
+
+    pub fn face_count(in self: Self) -> usize {
+        Vec.len(self.paths)
+    }
+
+    pub fn alias_count(in self: Self) -> usize {
+        Vec.len(self.aliases)
+    }
+
+    pub fn add_alias(inout self: Self, family: Str, target: Str) needs Alloc {
+        push_alias_target(inout self.aliases, family, target)
+    }
+
+    // Applies parsed Fontconfig XML rules (aliases and optionally scans declared directories).
+    pub fn apply_fontconfig_xml(inout self: Self, xml_text: Str, scan_dirs: bool) needs Alloc {
+        let cfg = parse_fontconfig_xml(xml_text)
+        for i in 0usize..Vec.len(cfg.aliases) {
+            let fam = String.as_str(cfg.aliases[i].family)
+            for j in 0usize..Vec.len(cfg.aliases[i].targets) {
+                push_alias_target(inout self.aliases, fam, String.as_str(cfg.aliases[i].targets[j]))
+            }
+        }
+        if scan_dirs {
+            for i in 0usize..Vec.len(cfg.dirs) {
+                let _ = Self.scan_directory(inout self, String.as_str(cfg.dirs[i]))
+            }
+        }
+    }
+
+    // Loads a Fontconfig XML file from disk if present.
+    pub fn load_fontconfig_file(inout self: Self, file_path: Str, scan_dirs: bool) -> bool needs Alloc {
+        let raw = fs_ops.read_file_bounded(file_path, 4194304usize) catch |_| {
+            return false
+        }
+        Self.apply_fontconfig_xml(inout self, Vec.as_slice(raw), scan_dirs)
+        true
+    }
+
+    // Indexes every SFNT face inside font_bytes under logical path label.
+    pub fn index_font_bytes(inout self: Self, path_label: Str, font_bytes: view [u8]) -> usize needs Alloc {
+        let count = sfnt.collection_face_count(font_bytes, in self.limits) catch |_| {
+            return 0usize
+        }
+        var added: usize = 0usize
+        for fi in 0u32..count {
+            let face = sfnt.FaceView.parse_index(font_bytes, fi, in self.limits) catch |_| {
+                continue
+            }
+            let head_s = sfnt.FaceView.require_table(in face, font_bytes, sfnt.TAG_HEAD) catch |_| {
+                continue
+            }
+            let head = tbl.parse_head(head_s) catch |_| {
+                continue
+            }
+            var opt_os2 = Option.[tbl.Os2Table].None
+            match sfnt.FaceView.table_slice(in face, font_bytes, sfnt.TAG_OS2) {
+                .Some(s) => {
+                    var ok_flag = true
+                    let parsed = tbl.parse_os2(s) catch |_| {
+                        ok_flag = false
+                        tbl.Os2Table.{
+                            version: 0u16,
+                            weight_class: 400u16,
+                            width_class: 5u16,
+                            fs_selection: 0u16,
+                            panose_family: 0u8,
+                            panose_proportion: 0u8,
+                            typo_ascender: 0i16,
+                            typo_descender: 0i16,
+                            typo_line_gap: 0i16,
+                            win_ascent: 0u16,
+                            win_descent: 0u16,
+                            x_height: 0i16,
+                            cap_height: 0i16,
+                            has_heights: false,
+                        }
+                    }
+                    if ok_flag {
+                        opt_os2 = Option.[tbl.Os2Table].Some(parsed)
+                    }
+                },
+                .None => {},
+            }
+            var opt_post = Option.[tbl.PostMetrics].None
+            match sfnt.FaceView.table_slice(in face, font_bytes, sfnt.TAG_POST) {
+                .Some(s) => {
+                    var ok_flag = true
+                    let parsed = tbl.parse_post_metrics(s) catch |_| {
+                        ok_flag = false
+                        tbl.PostMetrics.{
+                            underline_position: 0i16,
+                            underline_thickness: 0i16,
+                            is_fixed_pitch: false,
+                            italic_angle_fixed: 0,
+                        }
+                    }
+                    if ok_flag {
+                        opt_post = Option.[tbl.PostMetrics].Some(parsed)
+                    }
+                },
+                .None => {},
+            }
+            var names = match sfnt.FaceView.table_slice(in face, font_bytes, sfnt.TAG_NAME) {
+                .Some(s) => tbl.parse_font_names(s),
+                .None => tbl.FontNames.{
+                    family: String.new(),
+                    subfamily: String.new(),
+                    full_name: String.new(),
+                },
+            }
+            var weight: u16 = 400u16
+            var width: u16 = 5u16
+            var is_mono = false
+            match opt_os2 {
+                .Some(o) => {
+                    if o.weight_class > 0u16 {
+                        weight = o.weight_class
+                    }
+                    if o.width_class > 0u16 {
+                        width = o.width_class
+                    }
+                    if tbl.Os2Table.is_monospace_panose(in o) {
+                        is_mono = true
+                    }
+                },
+                .None => {},
+            }
+            match opt_post {
+                .Some(p) => {
+                    if p.is_fixed_pitch {
+                        is_mono = true
+                    }
+                },
+                .None => {},
+            }
+            let slant = infer_slant(in head, opt_os2, opt_post)
+            let is_color = (sfnt.FaceView.has_table(in face, sfnt.TAG_COLR) and sfnt.FaceView.has_table(in face, sfnt.TAG_CPAL)) or
+                (sfnt.FaceView.has_table(in face, sfnt.TAG_CBDT) and sfnt.FaceView.has_table(in face, sfnt.TAG_CBLC))
+            let is_var = sfnt.FaceView.has_table(in face, sfnt.TAG_FVAR)
+
+            Vec.push(inout self.paths, String.from_str(path_label))
+            Vec.push(inout self.face_indices, fi)
+            Vec.push(inout self.families, core.replace(inout names.family, String.new()))
+            Vec.push(inout self.subfamilies, core.replace(inout names.subfamily, String.new()))
+            Vec.push(inout self.weights, weight)
+            Vec.push(inout self.widths, width)
+            Vec.push(inout self.slants, slant)
+            Vec.push(inout self.monospaces, is_mono)
+            Vec.push(inout self.colors, is_color)
+            Vec.push(inout self.variables, is_var)
+            added = added + 1usize
+        }
+        added
+    }
+
+    // Indexes a single font file on disk by reading its SFNT headers.
+    pub fn index_font_file(inout self: Self, file_path: Str) -> usize needs Alloc {
+        let bytes = fs_ops.read_file_bounded(file_path, MAX_CATALOG_FONT_BYTES) catch |_| {
+            return 0usize
+        }
+        Self.index_font_bytes(inout self, file_path, Vec.as_slice(bytes))
+    }
+
+    // Loads sorted *.conf Fontconfig files inside dir_path if present.
+    pub fn load_fontconfig_dir(inout self: Self, dir_path: Str, scan_dirs: bool) -> usize needs Alloc {
+        var names = fs_ops.read_dir(dir_path) catch |_| {
+            return 0usize
+        }
+        var confs = Vec.[String].new()
+        for i in 0usize..Vec.len(names) {
+            let name_s = String.as_str(names[i])
+            let is_conf = match fs_path.extension(name_s) {
+                .Some(ext) => eq_ignore_ascii_case(ext, "conf"),
+                .None => false,
+            }
+            if is_conf {
+                Vec.push(inout confs, String.from_str(name_s))
+            }
+        }
+        algo.sort_vec_by(inout confs, cmp_string)
+        var loaded: usize = 0usize
+        for i in 0usize..Vec.len(confs) {
+            let full_path = fs_path.join(dir_path, String.as_str(confs[i]))
+            if Self.load_fontconfig_file(inout self, String.as_str(full_path), scan_dirs) {
+                loaded = loaded + 1usize
+            }
+        }
+        loaded
+    }
+
+    // Recursively scans dir_path for .ttf, .otf, .ttc, and .otc font files.
+    // Follows symlinks to regular font files, skips symlinked directories, and tolerates unreadable subdirectories.
+    pub fn scan_directory(inout self: Self, dir_path: Str) -> usize needs Alloc {
+        if !fs_ops.is_dir(dir_path) {
+            return 0usize
+        }
+        var stack_paths = Vec.[String].new()
+        var stack_depths = Vec.[usize].new()
+        Vec.push(inout stack_paths, String.from_str(dir_path))
+        Vec.push(inout stack_depths, 0usize)
+
+        var added: usize = 0usize
+        loop {
+            if Vec.len(stack_paths) == 0usize {
+                break
+            }
+            let cur_path = match Vec.pop(inout stack_paths) {
+                .Some(p) => move p,
+                .None => {
+                    break
+                },
+            }
+            let cur_depth = match Vec.pop(inout stack_depths) {
+                .Some(d) => d,
+                .None => 0usize,
+            }
+            let cur_s = String.as_str(cur_path)
+            var entries = fs_ops.read_dir(cur_s) catch |_| {
+                continue
+            }
+            algo.sort_vec_by(inout entries, cmp_string)
+            for i in 0usize..Vec.len(entries) {
+                let child = fs_path.join(cur_s, String.as_str(entries[i]))
+                let child_s = String.as_str(child)
+                let meta = fs_ops.lstat(child_s) catch |_| {
+                    continue
+                }
+                match meta.kind {
+                    .Directory => {
+                        if cur_depth < MAX_CATALOG_WALK_DEPTH {
+                            Vec.push(inout stack_paths, move child)
+                            Vec.push(inout stack_depths, cur_depth + 1usize)
+                        }
+                    },
+                    .Regular => {
+                        if is_font_extension(child_s) {
+                            added = added + Self.index_font_file(inout self, child_s)
+                        }
+                    },
+                    .Symlink => {
+                        if fs_ops.is_file(child_s) and is_font_extension(child_s) {
+                            added = added + Self.index_font_file(inout self, child_s)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        added
+    }
+
+    // Scans standard XDG and system font directories plus Fontconfig user/system configs.
+    pub fn scan_system_fonts(inout self: Self) -> usize needs Alloc {
+        var added: usize = 0usize
+
+        // Load system Fontconfig aliases on Linux and FreeBSD if present.
+        let _ = Self.load_fontconfig_file(inout self, "/etc/fonts/fonts.conf", false)
+        let _ = Self.load_fontconfig_file(inout self, "/etc/fonts/local.conf", false)
+        let _ = Self.load_fontconfig_dir(inout self, "/etc/fonts/conf.d", false)
+        let _ = Self.load_fontconfig_file(inout self, "/usr/local/etc/fonts/fonts.conf", false)
+        let _ = Self.load_fontconfig_file(inout self, "/usr/local/etc/fonts/local.conf", false)
+        let _ = Self.load_fontconfig_dir(inout self, "/usr/local/etc/fonts/conf.d", false)
+
+        match sys_dirs.config_home() {
+            .Some(cfg_home) => {
+                let ch = String.as_str(cfg_home)
+                let fc_user = fs_path.join(ch, "fontconfig/fonts.conf")
+                let _ = Self.load_fontconfig_file(inout self, String.as_str(fc_user), false)
+                let fc_user_d = fs_path.join(ch, "fontconfig/conf.d")
+                let _ = Self.load_fontconfig_dir(inout self, String.as_str(fc_user_d), false)
+            },
+            .None => {},
+        }
+
+        // Standard directories: $XDG_DATA_HOME/fonts (or ~/.local/share/fonts), /usr/share/fonts, /usr/local/share/fonts.
+        match sys_dirs.data_home() {
+            .Some(dh) => {
+                let d = fs_path.join(String.as_str(dh), "fonts")
+                added = added + Self.scan_directory(inout self, String.as_str(d))
+            },
+            .None => {},
+        }
+        added = added + Self.scan_directory(inout self, "/usr/share/fonts")
+        added = added + Self.scan_directory(inout self, "/usr/local/share/fonts")
+        added
+    }
+
+    pub fn entry_at(in self: Self, idx: usize) -> Option[FontEntry] needs Alloc {
+        if idx >= Vec.len(self.paths) {
+            return Option.[FontEntry].None
+        }
+        Option.[FontEntry].Some(FontEntry.{
+            path: String.from_str(String.as_str(self.paths[idx])),
+            face_index: self.face_indices[idx],
+            family: String.from_str(String.as_str(self.families[idx])),
+            subfamily: String.from_str(String.as_str(self.subfamilies[idx])),
+            weight: self.weights[idx],
+            width: self.widths[idx],
+            slant: self.slants[idx],
+            is_monospace: self.monospaces[idx],
+            is_color: self.colors[idx],
+            is_variable: self.variables[idx],
+        })
+    }
+
+    fn find_best_index_for_name(
+        in self: Self,
+        family_name: Str,
+        weight: u16,
+        italic: bool,
+        monospace: bool,
+    ) -> Option[usize] {
+        let count = Vec.len(self.paths)
+        var best_idx = Option.[usize].None
+        var best_score: u32 = 0xFFFF_FFFFu32
+        for i in 0usize..count {
+            if !eq_ignore_ascii_case(String.as_str(self.families[i]), family_name) {
+                continue
+            }
+            var score = css_weight_penalty(self.weights[i], weight)
+            score = score + slant_penalty(self.slants[i], italic)
+            if monospace and (!self.monospaces[i]) {
+                score = score + 20000u32
+            } else if (!monospace) and self.monospaces[i] {
+                score = score + 500u32
+            }
+            let w_diff = if self.widths[i] >= 5u16 { self.widths[i] - 5u16 } else { 5u16 - self.widths[i] }
+            score = score + (u32.from(w_diff) * 20u32)
+            if score < best_score {
+                best_score = score
+                best_idx = Option.[usize].Some(i)
+            }
+        }
+        best_idx
+    }
+
+    // Resolves the best-matching font face for (family, weight, italic, monospace),
+    // expanding Fontconfig aliases and falling back to monospace/proportional/color matches.
+    pub fn resolve_family(
+        in self: Self,
+        family: Str,
+        weight: u16,
+        italic: bool,
+        monospace: bool,
+    ) -> Option[FontEntry] needs Alloc {
+        // 1. Direct exact (case-insensitive) family match.
+        match Self.find_best_index_for_name(in self, family, weight, italic, monospace) {
+            .Some(idx) => {
+                return Self.entry_at(in self, idx)
+            },
+            .None => {},
+        }
+
+        // 2. Expand Fontconfig alias targets in priority order.
+        for a in 0usize..Vec.len(self.aliases) {
+            if eq_ignore_ascii_case(String.as_str(self.aliases[a].family), family) {
+                for t in 0usize..Vec.len(self.aliases[a].targets) {
+                    let target = String.as_str(self.aliases[a].targets[t])
+                    match Self.find_best_index_for_name(in self, target, weight, italic, monospace) {
+                        .Some(idx) => {
+                            return Self.entry_at(in self, idx)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+
+        // 3. Generic fallback by monospace or emoji/color request.
+        let want_emoji = eq_ignore_ascii_case(family, "emoji") or eq_ignore_ascii_case(family, "color-emoji")
+        let want_mono = monospace or eq_ignore_ascii_case(family, "monospace")
+        let count = Vec.len(self.paths)
+        var best_idx = Option.[usize].None
+        var best_score: u32 = 0xFFFF_FFFFu32
+        for i in 0usize..count {
+            if want_emoji and (!self.colors[i]) {
+                continue
+            }
+            if want_mono and (!self.monospaces[i]) {
+                continue
+            }
+            var score = css_weight_penalty(self.weights[i], weight) + slant_penalty(self.slants[i], italic)
+            if (!want_emoji) and self.colors[i] {
+                score = score + 50000u32
+            }
+            if score < best_score {
+                best_score = score
+                best_idx = Option.[usize].Some(i)
+            }
+        }
+        match best_idx {
+            .Some(idx) => Self.entry_at(in self, idx),
+            .None => Option.[FontEntry].None,
+        }
+    }
+
+    // Loads the Font for a resolved FontEntry from disk.
+    pub fn load_entry(in self: Self, in entry: FontEntry) -> font_mod.Font needs Alloc fails ferr.FontError {
+        let bytes = fs_ops.read_file_bounded(String.as_str(entry.path), MAX_CATALOG_FONT_BYTES) catch |_| {
+            fail ferr.FontError.IoError
+        }
+        font_mod.Font.from_collection_index(Vec.as_slice(bytes), entry.face_index, in self.limits)?
+    }
+
+    // Builds an ordered FallbackChain: primary -> Latin/UI -> CJK/symbols -> color emoji -> fallback.
+    pub fn build_fallback_chain(
+        in self: Self,
+        primary_family: Str,
+        weight: u16,
+        italic: bool,
+        monospace: bool,
+    ) -> FallbackChain needs Alloc {
+        var chain = FallbackChain.new()
+        var loaded_paths = Vec.[String].new()
+        var loaded_faces = Vec.[u32].new()
+
+        let candidates: [Str; 5] = [
+            primary_family,
+            if monospace { "monospace" } else { "sans-serif" },
+            "cjk",
+            "emoji",
+            "fallback",
+        ]
+        for c in 0usize..5usize {
+            match Self.resolve_family(in self, candidates[c], weight, italic, monospace and (c <= 1usize)) {
+                .Some(entry) => {
+                    // Deduplicate by (path, face_index).
+                    var dup = false
+                    for k in 0usize..Vec.len(loaded_paths) {
+                        if Str.eq(String.as_str(loaded_paths[k]), String.as_str(entry.path)) and
+                            (loaded_faces[k] == entry.face_index)
+                        {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        let loaded = Self.load_entry(in self, in entry) catch |_| {
+                            continue
+                        }
+                        Vec.push(inout loaded_paths, String.from_str(String.as_str(entry.path)))
+                        Vec.push(inout loaded_faces, entry.face_index)
+                        FallbackChain.push_font(inout chain, move loaded)
+                    }
+                },
+                .None => {},
+            }
+        }
+        move chain
+    }
+}
+
+// ---- Ordered FallbackChain ----
+
+pub struct FallbackChain {
+    fonts: Vec[font_mod.Font],
+}
+
+impl FallbackChain {
+    pub fn new() -> Self {
+        Self.{ fonts: Vec.[font_mod.Font].new() }
+    }
+
+    pub fn push_font(inout self: Self, move font: font_mod.Font) needs Alloc {
+        Vec.push(inout self.fonts, move font)
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.fonts)
+    }
+
+    pub fn is_empty(in self: Self) -> bool {
+        Vec.len(self.fonts) == 0usize
+    }
+
+    pub fn fonts_slice(in self: Self) -> view [font_mod.Font] {
+        Vec.as_slice(self.fonts)
+    }
+
+    // Resolves codepoint against the ordered chain, returning (font_index, GlyphId) of the first hit.
+    pub fn resolve_codepoint(in self: Self, codepoint: u32) -> Option[(usize, cty.GlyphId)] {
+        let count = Vec.len(self.fonts)
+        for i in 0usize..count {
+            match font_mod.Font.lookup_glyph_id(in self.fonts[i], codepoint) {
+                .Some(gid) => {
+                    if !cty.GlyphId.is_notdef(in gid) {
+                        return Option.[(usize, cty.GlyphId)].Some((i, gid))
+                    }
+                },
+                .None => {},
+            }
+        }
+        if count > 0usize {
+            return Option.[(usize, cty.GlyphId)].Some((0usize, cty.GlyphId.notdef()))
+        }
+        Option.[(usize, cty.GlyphId)].None
+    }
+}

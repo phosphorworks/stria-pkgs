@@ -1,0 +1,1196 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria Unicode Bidirectional Algorithm (UAX #9) with SIMD u8x16 ASCII fast path.
+
+module layout/bidi
+
+import std/text/utf8 as utf8
+
+const MAX_BIDI_DEPTH: usize = 125usize
+const REPLACEMENT_CP: u32 = 0xFFFDu32
+
+@flat
+pub enum BidiDirection {
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+// UAX #9 bidirectional character classes.
+@flat
+pub enum BidiClass {
+    L,
+    R,
+    AL,
+    EN,
+    ES,
+    ET,
+    AN,
+    CS,
+    NSM,
+    BN,
+    B,
+    S,
+    WS,
+    ON,
+    LRE,
+    RLE,
+    LRO,
+    RLO,
+    PDF,
+    LRI,
+    RLI,
+    FSI,
+    PDI,
+}
+
+// One contiguous logical or visual run with a uniform embedding level.
+@flat
+pub struct BidiRun {
+    char_start: usize,
+    char_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+    level: u8,
+}
+
+impl BidiRun {
+    pub fn is_rtl(in self: Self) -> bool {
+        (self.level & 1u8) != 0u8
+    }
+}
+
+// Resolved BiDi paragraph in SoA form.
+pub struct BidiParagraph {
+    base_level: u8,
+    is_ascii_ltr: bool,
+    codepoints: Vec[u32],
+    byte_starts: Vec[usize],
+    byte_ends: Vec[usize],
+    classes: Vec[BidiClass],
+    levels: Vec[u8],
+    runs: Vec[BidiRun],
+}
+
+// SIMD u8x16 check: returns true when every byte in text is pure ASCII (< 0x80).
+pub fn is_all_ascii_simd(text: Str) -> bool {
+    let n = Slice.len(text)
+    let lim16 = n & (~15usize)
+    let hi_mask = u8x16.splat(0x80u8)
+    var i: usize = 0usize
+    loop {
+        if i >= lim16 {
+            break
+        }
+        let v = u8x16.load(text, i)
+        let masked = bitcast.[u32x4](v & hi_mask)
+        if (masked.x | masked.y | masked.z | masked.w) != 0u32 {
+            return false
+        }
+        i = i +% 16usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        if (text[i] & 0x80u8) != 0u8 {
+            return false
+        }
+        i = i +% 1usize
+    }
+    true
+}
+
+// UAX #9 L4 mirrored glyph substitution for common paired punctuation in RTL runs.
+pub fn bidi_mirror_codepoint(cp: u32) -> u32 {
+    if cp == 0x0028u32 { return 0x0029u32 } // ( -> )
+    if cp == 0x0029u32 { return 0x0028u32 } // ) -> (
+    if cp == 0x003Cu32 { return 0x003Eu32 } // < -> >
+    if cp == 0x003Eu32 { return 0x003Cu32 } // > -> <
+    if cp == 0x005Bu32 { return 0x005Du32 } // [ -> ]
+    if cp == 0x005Du32 { return 0x005Bu32 } // ] -> [
+    if cp == 0x007Bu32 { return 0x007Du32 } // { -> }
+    if cp == 0x007Du32 { return 0x007Bu32 } // } -> {
+    if cp == 0x00ABu32 { return 0x00BBu32 } // « -> »
+    if cp == 0x00BBu32 { return 0x00ABu32 } // » -> «
+    if cp == 0x2039u32 { return 0x203Au32 } // ‹ -> ›
+    if cp == 0x203Au32 { return 0x2039u32 } // › -> ‹
+    if cp == 0x27E8u32 { return 0x27E9u32 } // ⟨ -> ⟩
+    if cp == 0x27E9u32 { return 0x27E8u32 } // ⟩ -> ⟨
+    if cp == 0x3008u32 { return 0x3009u32 }
+    if cp == 0x3009u32 { return 0x3008u32 }
+    if cp == 0x300Au32 { return 0x300Bu32 }
+    if cp == 0x300Bu32 { return 0x300Au32 }
+    cp
+}
+
+fn is_open_bracket(cp: u32) -> Option[u32] {
+    if cp == 0x0028u32 { return Option.[u32].Some(0x0029u32) }
+    if cp == 0x005Bu32 { return Option.[u32].Some(0x005Du32) }
+    if cp == 0x007Bu32 { return Option.[u32].Some(0x007Du32) }
+    if cp == 0x27E8u32 { return Option.[u32].Some(0x27E9u32) }
+    Option.[u32].None
+}
+
+fn is_close_bracket(cp: u32) -> bool {
+    (cp == 0x0029u32) or (cp == 0x005Du32) or (cp == 0x007Du32) or (cp == 0x27E9u32)
+}
+
+pub fn classify_bidi(cp: u32) -> BidiClass {
+    if cp < 0x80u32 {
+        if ((cp >= 65u32) and (cp <= 90u32)) or ((cp >= 97u32) and (cp <= 122u32)) {
+            return BidiClass.L
+        }
+        if (cp >= 48u32) and (cp <= 57u32) {
+            return BidiClass.EN
+        }
+        if (cp == 10u32) or (cp == 13u32) or (cp == 28u32) or (cp == 29u32) or (cp == 30u32) {
+            return BidiClass.B
+        }
+        if (cp == 9u32) or (cp == 11u32) or (cp == 31u32) {
+            return BidiClass.S
+        }
+        if (cp == 12u32) or (cp == 32u32) {
+            return BidiClass.WS
+        }
+        if (cp == 43u32) or (cp == 45u32) {
+            return BidiClass.ES
+        }
+        if (cp == 35u32) or (cp == 36u32) or (cp == 37u32) {
+            return BidiClass.ET
+        }
+        if (cp == 44u32) or (cp == 46u32) or (cp == 47u32) or (cp == 58u32) {
+            return BidiClass.CS
+        }
+        if (cp <= 8u32) or ((cp >= 14u32) and (cp <= 27u32)) or (cp == 127u32) {
+            return BidiClass.BN
+        }
+        return BidiClass.ON
+    }
+
+    // Explicit BiDi formatting controls.
+    if cp == 0x200Eu32 { return BidiClass.L } // LRM
+    if cp == 0x200Fu32 { return BidiClass.R } // RLM
+    if cp == 0x061Cu32 { return BidiClass.AL } // ALM
+    if cp == 0x202Au32 { return BidiClass.LRE }
+    if cp == 0x202Bu32 { return BidiClass.RLE }
+    if cp == 0x202Cu32 { return BidiClass.PDF }
+    if cp == 0x202Du32 { return BidiClass.LRO }
+    if cp == 0x202Eu32 { return BidiClass.RLO }
+    if cp == 0x2066u32 { return BidiClass.LRI }
+    if cp == 0x2067u32 { return BidiClass.RLI }
+    if cp == 0x2068u32 { return BidiClass.FSI }
+    if cp == 0x2069u32 { return BidiClass.PDI }
+    if (cp == 0x0085u32) or (cp == 0x2029u32) { return BidiClass.B }
+    if (cp == 0x00A0u32) or (cp == 0x202Fu32) { return BidiClass.CS }
+    if (cp == 0x1680u32) or ((cp >= 0x2000u32) and (cp <= 0x200Au32)) or (cp == 0x2028u32) or (cp == 0x205Fu32) or (cp == 0x3000u32) {
+        return BidiClass.WS
+    }
+    if (cp == 0x200Bu32) or (cp == 0x200Cu32) or (cp == 0x200Du32) or (cp == 0xFEFFu32) or (cp == 0x00ADu32) {
+        return BidiClass.BN
+    }
+
+    // Non-spacing combining marks (Latin/Greek/Cyrillic/Hebrew/Arabic diacritics).
+    if ((cp >= 0x0300u32) and (cp <= 0x036Fu32)) or
+        ((cp >= 0x0591u32) and (cp <= 0x05BDu32)) or
+        (cp == 0x05BFu32) or (cp == 0x05C1u32) or (cp == 0x05C2u32) or (cp == 0x05C4u32) or (cp == 0x05C5u32) or (cp == 0x05C7u32) or
+        ((cp >= 0x0610u32) and (cp <= 0x061Au32)) or
+        ((cp >= 0x064Bu32) and (cp <= 0x065Fu32)) or
+        (cp == 0x0670u32) or
+        ((cp >= 0x06D6u32) and (cp <= 0x06DCu32)) or
+        ((cp >= 0x06DFu32) and (cp <= 0x06E4u32)) or
+        ((cp >= 0x06E7u32) and (cp <= 0x06E8u32)) or
+        ((cp >= 0x06EAu32) and (cp <= 0x06EDu32)) or
+        ((cp >= 0xFE00u32) and (cp <= 0xFE0Fu32))
+    {
+        return BidiClass.NSM
+    }
+
+    // Hebrew (R).
+    if ((cp >= 0x0590u32) and (cp <= 0x05FFu32)) or ((cp >= 0xFB1Du32) and (cp <= 0xFB4Fu32)) {
+        return BidiClass.R
+    }
+
+    // Arabic-Indic digits (AN) and Extended Arabic-Indic digits (EN).
+    if (cp >= 0x0660u32) and (cp <= 0x0669u32) {
+        return BidiClass.AN
+    }
+    if (cp >= 0x06F0u32) and (cp <= 0x06F9u32) {
+        return BidiClass.EN
+    }
+
+    // Arabic, Syriac, Thaana, NKo, Arabic Presentation Forms (AL).
+    if ((cp >= 0x0600u32) and (cp <= 0x07BFu32)) or
+        ((cp >= 0x07C0u32) and (cp <= 0x08FFu32)) or
+        ((cp >= 0xFB50u32) and (cp <= 0xFDFFu32)) or
+        ((cp >= 0xFE70u32) and (cp <= 0xFEFFu32))
+    {
+        return BidiClass.AL
+    }
+
+    // Currency symbols (ET).
+    if ((cp >= 0x00A2u32) and (cp <= 0x00A5u32)) or (cp == 0x20ACu32) or ((cp >= 0x20A0u32) and (cp <= 0x20CFu32)) {
+        return BidiClass.ET
+    }
+
+    // General punctuation, symbols, emoji (ON).
+    if ((cp >= 0x2000u32) and (cp <= 0x27FFu32)) or
+        ((cp >= 0x2900u32) and (cp <= 0x2BFFu32)) or
+        ((cp >= 0x3001u32) and (cp <= 0x303Fu32)) or
+        ((cp >= 0x1F000u32) and (cp <= 0x1FAFFu32))
+    {
+        return BidiClass.ON
+    }
+
+    BidiClass.L
+}
+
+fn is_class(a: BidiClass, b: BidiClass) -> bool {
+    match a {
+        .L => match b { .L => true, _ => false },
+        .R => match b { .R => true, _ => false },
+        .AL => match b { .AL => true, _ => false },
+        .EN => match b { .EN => true, _ => false },
+        .ES => match b { .ES => true, _ => false },
+        .ET => match b { .ET => true, _ => false },
+        .AN => match b { .AN => true, _ => false },
+        .CS => match b { .CS => true, _ => false },
+        .NSM => match b { .NSM => true, _ => false },
+        .BN => match b { .BN => true, _ => false },
+        .B => match b { .B => true, _ => false },
+        .S => match b { .S => true, _ => false },
+        .WS => match b { .WS => true, _ => false },
+        .ON => match b { .ON => true, _ => false },
+        .LRE => match b { .LRE => true, _ => false },
+        .RLE => match b { .RLE => true, _ => false },
+        .LRO => match b { .LRO => true, _ => false },
+        .RLO => match b { .RLO => true, _ => false },
+        .PDF => match b { .PDF => true, _ => false },
+        .LRI => match b { .LRI => true, _ => false },
+        .RLI => match b { .RLI => true, _ => false },
+        .FSI => match b { .FSI => true, _ => false },
+        .PDI => match b { .PDI => true, _ => false },
+    }
+}
+
+fn is_neutral_or_isolate(c: BidiClass) -> bool {
+    match c {
+        .B => true,
+        .S => true,
+        .WS => true,
+        .ON => true,
+        .LRI => true,
+        .RLI => true,
+        .FSI => true,
+        .PDI => true,
+        _ => false,
+    }
+}
+
+fn is_explicit_fmt(c: BidiClass) -> bool {
+    match c {
+        .LRE => true,
+        .RLE => true,
+        .LRO => true,
+        .RLO => true,
+        .PDF => true,
+        .BN => true,
+        _ => false,
+    }
+}
+
+@flat
+struct StackEntry {
+    level: u8,
+    override_dir: u8, // 0=none, 1=L, 2=R
+    is_isolate: bool,
+}
+
+fn next_even_level(lvl: u8) -> u8 {
+    (lvl + 2u8) & (~1u8)
+}
+
+fn next_odd_level(lvl: u8) -> u8 {
+    (lvl + 1u8) | 1u8
+}
+
+// Determines paragraph base embedding level (P2/P3) from decoded classes.
+fn resolve_base_level(classes: view [BidiClass], base_dir: BidiDirection) -> u8 {
+    match base_dir {
+        .Ltr => {
+            return 0u8
+        },
+        .Rtl => {
+            return 1u8
+        },
+        .Auto => {},
+    }
+    var iso_depth: u32 = 0u32
+    for i in 0usize..Slice.len(classes) {
+        let c = classes[i]
+        match c {
+            .LRI => { iso_depth = iso_depth + 1u32 },
+            .RLI => { iso_depth = iso_depth + 1u32 },
+            .FSI => { iso_depth = iso_depth + 1u32 },
+            .PDI => {
+                if iso_depth > 0u32 {
+                    iso_depth = iso_depth - 1u32
+                }
+            },
+            .L => {
+                if iso_depth == 0u32 {
+                    return 0u8
+                }
+            },
+            .R => {
+                if iso_depth == 0u32 {
+                    return 1u8
+                }
+            },
+            .AL => {
+                if iso_depth == 0u32 {
+                    return 1u8
+                }
+            },
+            _ => {},
+        }
+    }
+    0u8
+}
+
+// Determines whether an FSI isolate resolves to RTL by scanning until its matching PDI or paragraph end.
+fn resolve_fsi_rtl(classes: view [BidiClass], start_idx: usize) -> bool {
+    let n = Slice.len(classes)
+    var iso_depth: u32 = 0u32
+    for i in start_idx..n {
+        let c = classes[i]
+        match c {
+            .LRI => { iso_depth = iso_depth + 1u32 },
+            .RLI => { iso_depth = iso_depth + 1u32 },
+            .FSI => { iso_depth = iso_depth + 1u32 },
+            .PDI => {
+                if iso_depth == 0u32 {
+                    return false
+                }
+                iso_depth = iso_depth - 1u32
+            },
+            .B => {
+                return false
+            },
+            .L => {
+                if iso_depth == 0u32 {
+                    return false
+                }
+            },
+            .R => {
+                if iso_depth == 0u32 {
+                    return true
+                }
+            },
+            .AL => {
+                if iso_depth == 0u32 {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+fn prev_non_bn(classes: view [BidiClass], run_start: usize, idx: usize) -> Option[usize] {
+    if idx <= run_start {
+        return Option.[usize].None
+    }
+    var p = idx
+    loop {
+        if p <= run_start {
+            return Option.[usize].None
+        }
+        p = p - 1usize
+        if !is_explicit_fmt(classes[p]) {
+            return Option.[usize].Some(p)
+        }
+    }
+}
+
+fn next_non_bn(classes: view [BidiClass], run_end: usize, idx: usize) -> Option[usize] {
+    var p = idx
+    loop {
+        if p >= run_end {
+            return Option.[usize].None
+        }
+        if !is_explicit_fmt(classes[p]) {
+            return Option.[usize].Some(p)
+        }
+        p = p + 1usize
+    }
+}
+
+@flat
+struct BracketStackItem {
+    open_idx: usize,
+    close_cp: u32,
+}
+
+@flat
+struct BracketPair {
+    open_idx: usize,
+    close_idx: usize,
+}
+
+fn is_l1_resettable(c: BidiClass) -> bool {
+    is_class(c, BidiClass.WS) or
+        is_class(c, BidiClass.LRI) or
+        is_class(c, BidiClass.RLI) or
+        is_class(c, BidiClass.FSI) or
+        is_class(c, BidiClass.PDI) or
+        is_explicit_fmt(c)
+}
+
+// Applies UAX #9 L1 level resets for mid-line S/B separators and trailing whitespace/isolates.
+pub fn apply_l1_levels(classes: view [BidiClass], base_level: u8, inout levels: view mut [u8]) {
+    let n = Slice.len(levels)
+    if (n == 0usize) or (Slice.len(classes) < n) {
+        return
+    }
+    for i in 0usize..n {
+        let c = classes[i]
+        if is_class(c, BidiClass.S) or is_class(c, BidiClass.B) {
+            levels[i] = base_level
+            var p = i
+            loop {
+                if p == 0usize {
+                    break
+                }
+                p = p - 1usize
+                if is_l1_resettable(classes[p]) {
+                    levels[p] = base_level
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    var k = n
+    loop {
+        if k == 0usize {
+            break
+        }
+        k = k - 1usize
+        let c = classes[k]
+        if is_l1_resettable(c) or is_class(c, BidiClass.S) or is_class(c, BidiClass.B) {
+            levels[k] = base_level
+        } else {
+            break
+        }
+    }
+}
+
+// Resolves UAX #9 BiDi embedding levels and logical runs for one paragraph.
+pub fn resolve_bidi(text: Str, base_dir: BidiDirection) -> BidiParagraph needs Alloc {
+    let text_len = Slice.len(text)
+    if text_len == 0usize {
+        return BidiParagraph.{
+            base_level: match base_dir { .Rtl => 1u8, _ => 0u8 },
+            is_ascii_ltr: true,
+            codepoints: Vec.[u32].new(),
+            byte_starts: Vec.[usize].new(),
+            byte_ends: Vec.[usize].new(),
+            classes: Vec.[BidiClass].new(),
+            levels: Vec.[u8].new(),
+            runs: Vec.[BidiRun].new(),
+        }
+    }
+
+    // SIMD u8x16 ASCII fast path when base direction is LTR or Auto!
+    let want_rtl = match base_dir {
+        .Rtl => true,
+        _ => false,
+    }
+    if (!want_rtl) and is_all_ascii_simd(text) {
+        var cps = Vec.[u32].with_capacity(text_len)
+        var bs = Vec.[usize].with_capacity(text_len)
+        var be = Vec.[usize].with_capacity(text_len)
+        var cls = Vec.[BidiClass].with_capacity(text_len)
+        var lvls = Vec.[u8].with_capacity(text_len)
+        for i in 0usize..text_len {
+            let cp = u32.from(text[i])
+            Vec.push(inout cps, cp)
+            Vec.push(inout bs, i)
+            Vec.push(inout be, i + 1usize)
+            Vec.push(inout cls, classify_bidi(cp))
+            Vec.push(inout lvls, 0u8)
+        }
+        var runs = Vec.[BidiRun].with_capacity(1usize)
+        Vec.push(
+            inout runs,
+            BidiRun.{
+                char_start: 0usize,
+                char_end: text_len,
+                byte_start: 0usize,
+                byte_end: text_len,
+                level: 0u8,
+            },
+        )
+        return BidiParagraph.{
+            base_level: 0u8,
+            is_ascii_ltr: true,
+            codepoints: move cps,
+            byte_starts: move bs,
+            byte_ends: move be,
+            classes: move cls,
+            levels: move lvls,
+            runs: move runs,
+        }
+    }
+
+    // Decode UTF-8 scalar values into SoA buffers.
+    var cps = Vec.[u32].with_capacity(text_len)
+    var bs = Vec.[usize].with_capacity(text_len)
+    var be = Vec.[usize].with_capacity(text_len)
+    var orig_cls = Vec.[BidiClass].with_capacity(text_len)
+    var pos: usize = 0usize
+    loop {
+        if pos >= text_len {
+            break
+        }
+        let b0 = text[pos]
+        var cp: u32 = REPLACEMENT_CP
+        var clen: usize = 1usize
+        if b0 < 0x80u8 {
+            cp = u32.from(b0)
+        } else {
+            let dec = utf8.decode_next(text, pos)
+            if dec.ok {
+                cp = dec.codepoint
+                clen = dec.len
+            }
+        }
+        Vec.push(inout cps, cp)
+        Vec.push(inout bs, pos)
+        Vec.push(inout be, pos + clen)
+        Vec.push(inout orig_cls, classify_bidi(cp))
+        pos = pos + clen
+    }
+
+    let n = Vec.len(cps)
+    let base_level = resolve_base_level(Vec.as_slice(orig_cls), base_dir)
+    var levels = Vec.[u8].new()
+    Vec.resize(inout levels, n, base_level)
+    var work_cls = Vec.[BidiClass].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout work_cls, orig_cls[i])
+    }
+
+    // X1–X8: Explicit embedding, override, and isolate stack.
+    var stack = Vec.[StackEntry].with_capacity(16usize)
+    Vec.push(inout stack, StackEntry.{ level: base_level, override_dir: 0u8, is_isolate: false })
+    var overflow_isolate: u32 = 0u32
+    var overflow_embed: u32 = 0u32
+    var valid_isolate: u32 = 0u32
+
+    for i in 0usize..n {
+        let top = stack[Vec.len(stack) - 1usize]
+        let c = orig_cls[i]
+        let is_iso_init = is_class(c, BidiClass.LRI) or is_class(c, BidiClass.RLI) or is_class(c, BidiClass.FSI)
+        let is_emb = is_class(c, BidiClass.LRE) or is_class(c, BidiClass.RLE) or is_class(c, BidiClass.LRO) or is_class(c, BidiClass.RLO)
+
+        if is_emb {
+            let want_odd = is_class(c, BidiClass.RLE) or is_class(c, BidiClass.RLO)
+            let next_lvl = if want_odd { next_odd_level(top.level) } else { next_even_level(top.level) }
+            levels[i] = top.level
+            work_cls[i] = BidiClass.BN
+            if (usize.from(next_lvl) <= MAX_BIDI_DEPTH) and (overflow_isolate == 0u32) and (overflow_embed == 0u32) {
+                let ov: u8 = if is_class(c, BidiClass.LRO) { 1u8 } else if is_class(c, BidiClass.RLO) { 2u8 } else { 0u8 }
+                Vec.push(inout stack, StackEntry.{ level: next_lvl, override_dir: ov, is_isolate: false })
+            } else if overflow_isolate == 0u32 {
+                overflow_embed = overflow_embed + 1u32
+            }
+        } else if is_iso_init {
+            levels[i] = top.level
+            if top.override_dir == 1u8 {
+                work_cls[i] = BidiClass.L
+            } else if top.override_dir == 2u8 {
+                work_cls[i] = BidiClass.R
+            }
+            let want_odd = if is_class(c, BidiClass.RLI) {
+                true
+            } else if is_class(c, BidiClass.LRI) {
+                false
+            } else {
+                // FSI: determine strong direction inside isolate up to matching PDI or paragraph end.
+                resolve_fsi_rtl(Vec.as_slice(orig_cls), i + 1usize)
+            }
+            let next_lvl = if want_odd { next_odd_level(top.level) } else { next_even_level(top.level) }
+            if (usize.from(next_lvl) <= MAX_BIDI_DEPTH) and (overflow_isolate == 0u32) and (overflow_embed == 0u32) {
+                valid_isolate = valid_isolate + 1u32
+                Vec.push(inout stack, StackEntry.{ level: next_lvl, override_dir: 0u8, is_isolate: true })
+            } else {
+                overflow_isolate = overflow_isolate + 1u32
+            }
+        } else if is_class(c, BidiClass.PDI) {
+            if overflow_isolate > 0u32 {
+                overflow_isolate = overflow_isolate - 1u32
+            } else if valid_isolate > 0u32 {
+                overflow_embed = 0u32
+                loop {
+                    if Vec.len(stack) <= 1usize {
+                        break
+                    }
+                    let popped = stack[Vec.len(stack) - 1usize]
+                    let _ = Vec.pop(inout stack)
+                    if popped.is_isolate {
+                        break
+                    }
+                }
+                valid_isolate = valid_isolate - 1u32
+            }
+            let cur_top = stack[Vec.len(stack) - 1usize]
+            levels[i] = cur_top.level
+            if cur_top.override_dir == 1u8 {
+                work_cls[i] = BidiClass.L
+            } else if cur_top.override_dir == 2u8 {
+                work_cls[i] = BidiClass.R
+            }
+        } else if is_class(c, BidiClass.PDF) {
+            levels[i] = top.level
+            work_cls[i] = BidiClass.BN
+            if overflow_isolate == 0u32 {
+                if overflow_embed > 0u32 {
+                    overflow_embed = overflow_embed - 1u32
+                } else if (!top.is_isolate) and (Vec.len(stack) >= 2usize) {
+                    let _ = Vec.pop(inout stack)
+                }
+            }
+        } else if is_class(c, BidiClass.B) {
+            levels[i] = base_level
+        } else {
+            levels[i] = top.level
+            if top.override_dir == 1u8 {
+                work_cls[i] = BidiClass.L
+            } else if top.override_dir == 2u8 {
+                work_cls[i] = BidiClass.R
+            }
+        }
+    }
+
+    // Resolve level runs (W1–W7, N0–N2, I1–I2) per maximal contiguous level run.
+    var run_start: usize = 0usize
+    loop {
+        if run_start >= n {
+            break
+        }
+        let cur_lvl = levels[run_start]
+        var run_end = run_start + 1usize
+        loop {
+            if (run_end >= n) or (levels[run_end] != cur_lvl) {
+                break
+            }
+            run_end = run_end + 1usize
+        }
+
+        let prev_lvl = if run_start > 0usize { levels[run_start - 1usize] } else { base_level }
+        let next_lvl = if run_end < n { levels[run_end] } else { base_level }
+        let sos_lvl = if cur_lvl > prev_lvl { cur_lvl } else { prev_lvl }
+        let eos_lvl = if cur_lvl > next_lvl { cur_lvl } else { next_lvl }
+        let sos = if (sos_lvl & 1u8) != 0u8 { BidiClass.R } else { BidiClass.L }
+        let eos = if (eos_lvl & 1u8) != 0u8 { BidiClass.R } else { BidiClass.L }
+
+        // W1: NSM takes previous type (or sos).
+        var prev_w1 = sos
+        for i in run_start..run_end {
+            if is_class(work_cls[i], BidiClass.NSM) {
+                if is_class(prev_w1, BidiClass.LRI) or is_class(prev_w1, BidiClass.RLI) or is_class(prev_w1, BidiClass.FSI) or is_class(prev_w1, BidiClass.PDI) {
+                    work_cls[i] = BidiClass.ON
+                } else {
+                    work_cls[i] = prev_w1
+                }
+            } else if !is_explicit_fmt(work_cls[i]) {
+                prev_w1 = work_cls[i]
+            }
+        }
+
+        // W2: EN following strong AL becomes AN.
+        var last_strong = sos
+        for i in run_start..run_end {
+            let c = work_cls[i]
+            if is_class(c, BidiClass.L) or is_class(c, BidiClass.R) or is_class(c, BidiClass.AL) {
+                last_strong = c
+            } else if is_class(c, BidiClass.EN) and is_class(last_strong, BidiClass.AL) {
+                work_cls[i] = BidiClass.AN
+            }
+        }
+
+        // W3: AL becomes R.
+        for i in run_start..run_end {
+            if is_class(work_cls[i], BidiClass.AL) {
+                work_cls[i] = BidiClass.R
+            }
+        }
+
+        // W4: Single ES between EN..EN becomes EN. Single CS between matching EN or AN becomes that type.
+        for i in (run_start + 1usize)..run_end {
+            let c = work_cls[i]
+            if (!is_class(c, BidiClass.ES)) and (!is_class(c, BidiClass.CS)) {
+                continue
+            }
+            let prev_i = match prev_non_bn(Vec.as_slice(work_cls), run_start, i) {
+                .Some(idx) => idx,
+                .None => {
+                    continue
+                },
+            }
+            let next_i = match next_non_bn(Vec.as_slice(work_cls), run_end, i + 1usize) {
+                .Some(idx) => idx,
+                .None => {
+                    continue
+                },
+            }
+            let prev_c = work_cls[prev_i]
+            let next_c = work_cls[next_i]
+            if is_class(c, BidiClass.ES) and is_class(prev_c, BidiClass.EN) and is_class(next_c, BidiClass.EN) {
+                work_cls[i] = BidiClass.EN
+            } else if is_class(c, BidiClass.CS) {
+                if is_class(prev_c, BidiClass.EN) and is_class(next_c, BidiClass.EN) {
+                    work_cls[i] = BidiClass.EN
+                } else if is_class(prev_c, BidiClass.AN) and is_class(next_c, BidiClass.AN) {
+                    work_cls[i] = BidiClass.AN
+                }
+            }
+        }
+
+        // W5: Sequence of ET (ignoring intervening BN) adjacent to EN becomes EN.
+        var w5_i = run_start
+        loop {
+            if w5_i >= run_end {
+                break
+            }
+            if !is_class(work_cls[w5_i], BidiClass.ET) {
+                w5_i = w5_i + 1usize
+                continue
+            }
+            var w5_j = w5_i
+            loop {
+                if w5_j >= run_end {
+                    break
+                }
+                if is_class(work_cls[w5_j], BidiClass.ET) or is_explicit_fmt(work_cls[w5_j]) {
+                    w5_j = w5_j + 1usize
+                } else {
+                    break
+                }
+            }
+            let left_en = match prev_non_bn(Vec.as_slice(work_cls), run_start, w5_i) {
+                .Some(pi) => is_class(work_cls[pi], BidiClass.EN),
+                .None => false,
+            }
+            let right_en = match next_non_bn(Vec.as_slice(work_cls), run_end, w5_j) {
+                .Some(ni) => is_class(work_cls[ni], BidiClass.EN),
+                .None => false,
+            }
+            if left_en or right_en {
+                for k in w5_i..w5_j {
+                    if is_class(work_cls[k], BidiClass.ET) {
+                        work_cls[k] = BidiClass.EN
+                    }
+                }
+            }
+            w5_i = w5_j
+        }
+
+        // W6: Remaining ES, ET, CS become ON.
+        for i in run_start..run_end {
+            let c = work_cls[i]
+            if is_class(c, BidiClass.ES) or is_class(c, BidiClass.ET) or is_class(c, BidiClass.CS) {
+                work_cls[i] = BidiClass.ON
+            }
+        }
+
+        // W7: EN following strong L becomes L.
+        var last_strong_w7 = sos
+        for i in run_start..run_end {
+            let c = work_cls[i]
+            if is_class(c, BidiClass.L) or is_class(c, BidiClass.R) {
+                last_strong_w7 = c
+            } else if is_class(c, BidiClass.EN) and is_class(last_strong_w7, BidiClass.L) {
+                work_cls[i] = BidiClass.L
+            }
+        }
+
+        // N0: Paired brackets resolution using UAX #9 BD16 63-entry stack in O(N).
+        let embed_dir = if (cur_lvl & 1u8) != 0u8 { BidiClass.R } else { BidiClass.L }
+        var bstack = Vec.[BracketStackItem].with_capacity(16usize)
+        var bpairs = Vec.[BracketPair].new()
+        for i in run_start..run_end {
+            if !is_class(work_cls[i], BidiClass.ON) {
+                continue
+            }
+            match is_open_bracket(cps[i]) {
+                .Some(want_close) => {
+                    if Vec.len(bstack) >= 63usize {
+                        break
+                    }
+                    Vec.push(inout bstack, BracketStackItem.{ open_idx: i, close_cp: want_close })
+                },
+                .None => {
+                    if is_close_bracket(cps[i]) {
+                        var si = Vec.len(bstack)
+                        loop {
+                            if si == 0usize {
+                                break
+                            }
+                            si = si - 1usize
+                            if bstack[si].close_cp == cps[i] {
+                                Vec.push(inout bpairs, BracketPair.{ open_idx: bstack[si].open_idx, close_idx: i })
+                                Vec.truncate(inout bstack, si)
+                                break
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        // Sort pairs by opening bracket index (BD16).
+        for pi in 1usize..Vec.len(bpairs) {
+            var pj = pi
+            loop {
+                if (pj == 0usize) or (bpairs[pj - 1usize].open_idx <= bpairs[pj].open_idx) {
+                    break
+                }
+                let tmp = bpairs[pj - 1usize]
+                bpairs[pj - 1usize] = bpairs[pj]
+                bpairs[pj] = tmp
+                pj = pj - 1usize
+            }
+        }
+        for pi in 0usize..Vec.len(bpairs) {
+            let oi = bpairs[pi].open_idx
+            let ci = bpairs[pi].close_idx
+            var has_embed = false
+            var has_opp = false
+            for k in (oi + 1usize)..ci {
+                let ck = work_cls[k]
+                let strong_k = if is_class(ck, BidiClass.EN) or is_class(ck, BidiClass.AN) {
+                    BidiClass.R
+                } else {
+                    ck
+                }
+                if is_class(strong_k, embed_dir) {
+                    has_embed = true
+                } else if is_class(strong_k, BidiClass.L) or is_class(strong_k, BidiClass.R) {
+                    has_opp = true
+                }
+            }
+            if has_embed {
+                work_cls[oi] = embed_dir
+                work_cls[ci] = embed_dir
+            } else if has_opp {
+                let opp = if is_class(embed_dir, BidiClass.L) { BidiClass.R } else { BidiClass.L }
+                var ctx_dir = sos
+                var p = oi
+                loop {
+                    if p <= run_start {
+                        break
+                    }
+                    p = p - 1usize
+                    let cp_c = work_cls[p]
+                    if is_class(cp_c, BidiClass.L) {
+                        ctx_dir = BidiClass.L
+                        break
+                    }
+                    if is_class(cp_c, BidiClass.R) or is_class(cp_c, BidiClass.EN) or is_class(cp_c, BidiClass.AN) {
+                        ctx_dir = BidiClass.R
+                        break
+                    }
+                }
+                let chosen = if is_class(ctx_dir, opp) { opp } else { embed_dir }
+                work_cls[oi] = chosen
+                work_cls[ci] = chosen
+            }
+        }
+
+        // N1 & N2: Resolve remaining neutrals/isolates skipping BN/explicit formatting controls.
+        var ni = run_start
+        loop {
+            if ni >= run_end {
+                break
+            }
+            if !is_neutral_or_isolate(work_cls[ni]) {
+                ni = ni + 1usize
+                continue
+            }
+            var nj = ni
+            loop {
+                if (nj >= run_end) or ((!is_neutral_or_isolate(work_cls[nj])) and (!is_explicit_fmt(work_cls[nj]))) {
+                    break
+                }
+                nj = nj + 1usize
+            }
+            let left_strong = match prev_non_bn(Vec.as_slice(work_cls), run_start, ni) {
+                .Some(pi) => {
+                    let lc = work_cls[pi]
+                    if is_class(lc, BidiClass.EN) or is_class(lc, BidiClass.AN) { BidiClass.R } else { lc }
+                },
+                .None => sos,
+            }
+            let right_strong = match next_non_bn(Vec.as_slice(work_cls), run_end, nj) {
+                .Some(qi) => {
+                    let rc = work_cls[qi]
+                    if is_class(rc, BidiClass.EN) or is_class(rc, BidiClass.AN) { BidiClass.R } else { rc }
+                },
+                .None => eos,
+            }
+            let resolved = if is_class(left_strong, right_strong) and
+                (is_class(left_strong, BidiClass.L) or is_class(left_strong, BidiClass.R))
+            {
+                left_strong
+            } else {
+                embed_dir
+            }
+            for k in ni..nj {
+                if is_neutral_or_isolate(work_cls[k]) {
+                    work_cls[k] = resolved
+                }
+            }
+            ni = nj
+        }
+
+        // I1 & I2: Implicit levels.
+        for i in run_start..run_end {
+            let c = work_cls[i]
+            if (cur_lvl & 1u8) == 0u8 {
+                if is_class(c, BidiClass.R) {
+                    levels[i] = cur_lvl + 1u8
+                } else if is_class(c, BidiClass.AN) or is_class(c, BidiClass.EN) {
+                    levels[i] = cur_lvl + 2u8
+                }
+            } else {
+                if is_class(c, BidiClass.L) or is_class(c, BidiClass.EN) or is_class(c, BidiClass.AN) {
+                    levels[i] = cur_lvl + 1u8
+                }
+            }
+        }
+
+        run_start = run_end
+    }
+
+    // Build contiguous logical BiDi runs.
+    var runs = Vec.[BidiRun].new()
+    var rs: usize = 0usize
+    loop {
+        if rs >= n {
+            break
+        }
+        let lvl = levels[rs]
+        var re = rs + 1usize
+        loop {
+            if (re >= n) or (levels[re] != lvl) {
+                break
+            }
+            re = re + 1usize
+        }
+        Vec.push(
+            inout runs,
+            BidiRun.{
+                char_start: rs,
+                char_end: re,
+                byte_start: bs[rs],
+                byte_end: be[re - 1usize],
+                level: lvl,
+            },
+        )
+        rs = re
+    }
+
+    BidiParagraph.{
+        base_level: base_level,
+        is_ascii_ltr: false,
+        codepoints: move cps,
+        byte_starts: move bs,
+        byte_ends: move be,
+        classes: move orig_cls,
+        levels: move levels,
+        runs: move runs,
+    }
+}
+
+// Reorders runs on a single wrapped line [char_start..char_end) into visual order (UAX #9 L1 + L2).
+pub fn reorder_line_runs(
+    in para: BidiParagraph,
+    char_start: usize,
+    char_end: usize,
+) -> Vec[BidiRun] needs Alloc {
+    var out = Vec.[BidiRun].new()
+    let total = Vec.len(para.levels)
+    if (char_start >= char_end) or (char_end > total) {
+        return move out
+    }
+    if para.is_ascii_ltr {
+        Vec.push(
+            inout out,
+            BidiRun.{
+                char_start: char_start,
+                char_end: char_end,
+                byte_start: para.byte_starts[char_start],
+                byte_end: para.byte_ends[char_end - 1usize],
+                level: 0u8,
+            },
+        )
+        return move out
+    }
+
+    // L1: Reset mid-line S/B separators and trailing whitespace/isolates to paragraph base_level.
+    let line_len = char_end - char_start
+    var line_lvls = Vec.[u8].with_capacity(line_len)
+    for i in char_start..char_end {
+        Vec.push(inout line_lvls, para.levels[i])
+    }
+    {
+        var lv_mut = Vec.as_mut_slice(inout line_lvls)
+        let cls_sub = Slice.sub(Vec.as_slice(para.classes), char_start, char_end)
+        apply_l1_levels(cls_sub, para.base_level, inout lv_mut)
+    }
+
+    // Group contiguous levels into runs.
+    var rs: usize = 0usize
+    var max_lvl: u8 = 0u8
+    var min_odd: u8 = 255u8
+    loop {
+        if rs >= line_len {
+            break
+        }
+        let lvl = line_lvls[rs]
+        if lvl > max_lvl {
+            max_lvl = lvl
+        }
+        if ((lvl & 1u8) != 0u8) and (lvl < min_odd) {
+            min_odd = lvl
+        }
+        var re = rs + 1usize
+        loop {
+            if (re >= line_len) or (line_lvls[re] != lvl) {
+                break
+            }
+            re = re + 1usize
+        }
+        Vec.push(
+            inout out,
+            BidiRun.{
+                char_start: char_start + rs,
+                char_end: char_start + re,
+                byte_start: para.byte_starts[char_start + rs],
+                byte_end: para.byte_ends[(char_start + re) - 1usize],
+                level: lvl,
+            },
+        )
+        rs = re
+    }
+
+    // L2: Reverse contiguous sequences of runs at >= level from max_lvl down to min_odd.
+    if (min_odd <= max_lvl) and (Vec.len(out) > 1usize) {
+        let rc = Vec.len(out)
+        var lvl = max_lvl
+        loop {
+            var i: usize = 0usize
+            loop {
+                if i >= rc {
+                    break
+                }
+                if out[i].level < lvl {
+                    i = i + 1usize
+                    continue
+                }
+                var j = i + 1usize
+                loop {
+                    if (j >= rc) or (out[j].level < lvl) {
+                        break
+                    }
+                    j = j + 1usize
+                }
+                // Reverse out[i..j].
+                var lo = i
+                var hi = j - 1usize
+                loop {
+                    if lo >= hi {
+                        break
+                    }
+                    let tmp = out[lo]
+                    out[lo] = out[hi]
+                    out[hi] = tmp
+                    lo = lo + 1usize
+                    hi = hi - 1usize
+                }
+                i = j
+            }
+            if lvl <= min_odd {
+                break
+            }
+            lvl = lvl - 1u8
+        }
+    }
+
+    move out
+}
+
+// Reorders any slice of items with parallel bidi levels in place according to UAX #9 L2.
+pub fn reorder_indices_by_levels(levels: view [u8], inout order: Vec[usize]) needs Alloc {
+    let n = Slice.len(levels)
+    Vec.clear(inout order)
+    if n == 0usize {
+        return
+    }
+    var max_lvl: u8 = 0u8
+    var min_odd: u8 = 255u8
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+        let l = levels[i]
+        if l > max_lvl {
+            max_lvl = l
+        }
+        if ((l & 1u8) != 0u8) and (l < min_odd) {
+            min_odd = l
+        }
+    }
+    if min_odd > max_lvl {
+        return
+    }
+    var lvl = max_lvl
+    loop {
+        var i: usize = 0usize
+        loop {
+            if i >= n {
+                break
+            }
+            if levels[order[i]] < lvl {
+                i = i + 1usize
+                continue
+            }
+            var j = i + 1usize
+            loop {
+                if (j >= n) or (levels[order[j]] < lvl) {
+                    break
+                }
+                j = j + 1usize
+            }
+            var lo = i
+            var hi = j - 1usize
+            loop {
+                if lo >= hi {
+                    break
+                }
+                let tmp = order[lo]
+                order[lo] = order[hi]
+                order[hi] = tmp
+                lo = lo + 1usize
+                hi = hi - 1usize
+            }
+            i = j
+        }
+        if lvl <= min_odd {
+            break
+        }
+        lvl = lvl - 1u8
+    }
+}

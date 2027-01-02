@@ -1,0 +1,787 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Color font table parsers: CPAL palettes, COLR v0 layered glyphs, and CBLC/CBDT embedded PNG strikes.
+
+module sfnt/color
+
+import core/error as ferr
+import core/types as cty
+import sfnt/container as sfnt
+import std/compress/deflate as deflate
+import std/encoding/bin as bin
+import std/math as math
+
+pub const PALETTE_FOREGROUND_INDEX: u16 = 0xFFFFu16
+
+// ---- CPAL ----
+
+@flat
+pub struct CpalTable {
+    table_offset: usize,
+    table_length: usize,
+    num_palette_entries: u16,
+    num_palettes: u16,
+    num_color_records: u16,
+    color_records_offset: usize,
+}
+
+pub fn parse_cpal(font_data: view [u8], in rec: sfnt.TableRecord) -> Option[CpalTable] {
+    if rec.length < 14usize {
+        return Option.[CpalTable].None
+    }
+    let cpal = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let version = bin.read_u16_be(cpal, 0usize)
+    if (version != 0u16) and (version != 1u16) {
+        return Option.[CpalTable].None
+    }
+    let num_entries = bin.read_u16_be(cpal, 2usize)
+    let num_palettes = bin.read_u16_be(cpal, 4usize)
+    let num_records = bin.read_u16_be(cpal, 6usize)
+    let color_off = usize.from(bin.read_u32_be(cpal, 8usize))
+    if (num_palettes == 0u16) or (num_entries == 0u16) or (num_records == 0u16) {
+        return Option.[CpalTable].None
+    }
+    let idx_end = 12usize + (usize.from(num_palettes) * 2usize)
+    if (idx_end > rec.length) or (color_off > rec.length) {
+        return Option.[CpalTable].None
+    }
+    if (usize.from(num_records) * 4usize) > (rec.length - color_off) {
+        return Option.[CpalTable].None
+    }
+    Option.[CpalTable].Some(CpalTable.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        num_palette_entries: num_entries,
+        num_palettes: num_palettes,
+        num_color_records: num_records,
+        color_records_offset: color_off,
+    })
+}
+
+impl CpalTable {
+    pub fn palette_count(in self: Self) -> u16 {
+        self.num_palettes
+    }
+
+    pub fn entry_count(in self: Self) -> u16 {
+        self.num_palette_entries
+    }
+
+    // Looks up RGBA8 color for (palette_index, entry_index). Entry 0xFFFF returns foreground.
+    pub fn lookup_color(
+        in self: Self,
+        font_data: view [u8],
+        palette_index: u16,
+        entry_index: u16,
+        foreground: cty.ColorRgba8,
+    ) -> cty.ColorRgba8 {
+        if entry_index == PALETTE_FOREGROUND_INDEX {
+            return foreground
+        }
+        let pal = if palette_index < self.num_palettes { palette_index } else { 0u16 }
+        if entry_index >= self.num_palette_entries {
+            return foreground
+        }
+        let cpal = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        let first_idx = usize.from(bin.read_u16_be(cpal, 12usize + (usize.from(pal) * 2usize)))
+        let rec_idx = first_idx + usize.from(entry_index)
+        if rec_idx >= usize.from(self.num_color_records) {
+            return foreground
+        }
+        let off = self.color_records_offset + (rec_idx * 4usize)
+        // OpenType CPAL stores BGRA bytes.
+        let b = cpal[off]
+        let g = cpal[off + 1usize]
+        let r = cpal[off + 2usize]
+        let a = cpal[off + 3usize]
+        cty.ColorRgba8.rgba(r, g, b, a)
+    }
+}
+
+// ---- COLR v0 ----
+
+@flat
+pub struct ColrLayer {
+    glyph_id: cty.GlyphId,
+    palette_index: u16,
+}
+
+@flat
+pub struct ColrTable {
+    table_offset: usize,
+    table_length: usize,
+    num_base_glyphs: usize,
+    base_glyphs_offset: usize,
+    layers_offset: usize,
+    num_layers: usize,
+}
+
+pub fn parse_colr(font_data: view [u8], in rec: sfnt.TableRecord) -> Option[ColrTable] {
+    if rec.length < 14usize {
+        return Option.[ColrTable].None
+    }
+    let colr = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let version = bin.read_u16_be(colr, 0usize)
+    if (version != 0u16) and (version != 1u16) {
+        return Option.[ColrTable].None
+    }
+    let num_base = usize.from(bin.read_u16_be(colr, 2usize))
+    let base_off = usize.from(bin.read_u32_be(colr, 4usize))
+    let layers_off = usize.from(bin.read_u32_be(colr, 8usize))
+    let num_layers = usize.from(bin.read_u16_be(colr, 12usize))
+    if (num_base == 0usize) or (num_layers == 0usize) {
+        return Option.[ColrTable].None
+    }
+    if (base_off > rec.length) or ((num_base * 6usize) > (rec.length - base_off)) {
+        return Option.[ColrTable].None
+    }
+    if (layers_off > rec.length) or ((num_layers * 4usize) > (rec.length - layers_off)) {
+        return Option.[ColrTable].None
+    }
+    Option.[ColrTable].Some(ColrTable.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        num_base_glyphs: num_base,
+        base_glyphs_offset: base_off,
+        layers_offset: layers_off,
+        num_layers: num_layers,
+    })
+}
+
+impl ColrTable {
+    // Returns (first_layer_index, layer_count) when gid has a COLR v0 color decomposition.
+    pub fn find_glyph_layers(in self: Self, font_data: view [u8], gid: cty.GlyphId) -> Option[(usize, usize)] {
+        let colr = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        var lo: usize = 0usize
+        var hi: usize = self.num_base_glyphs
+        loop {
+            if lo >= hi {
+                return Option.[(usize, usize)].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let off = self.base_glyphs_offset + (mid * 6usize)
+            let bg_id = bin.read_u16_be(colr, off)
+            if gid.id < bg_id {
+                hi = mid
+            } else if gid.id > bg_id {
+                lo = mid + 1usize
+            } else {
+                let first = usize.from(bin.read_u16_be(colr, off + 2usize))
+                let count = usize.from(bin.read_u16_be(colr, off + 4usize))
+                if (first > self.num_layers) or (count > (self.num_layers - first)) {
+                    return Option.[(usize, usize)].None
+                }
+                return Option.[(usize, usize)].Some((first, count))
+            }
+        }
+    }
+
+    pub fn layer_at(in self: Self, font_data: view [u8], layer_index: usize) -> Option[ColrLayer] {
+        if layer_index >= self.num_layers {
+            return Option.[ColrLayer].None
+        }
+        let colr = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        let off = self.layers_offset + (layer_index * 4usize)
+        Option.[ColrLayer].Some(ColrLayer.{
+            glyph_id: cty.GlyphId.new(bin.read_u16_be(colr, off)),
+            palette_index: bin.read_u16_be(colr, off + 2usize),
+        })
+    }
+}
+
+// ---- CBLC / CBDT Color Bitmap Strikes ----
+
+@flat
+pub struct ColorBitmapStrike {
+    ppem_x: u8,
+    ppem_y: u8,
+    start_glyph_index: u16,
+    end_glyph_index: u16,
+    index_subtable_array_offset: usize,
+    num_index_subtables: usize,
+}
+
+@flat
+pub struct ColorBitmapGlyph {
+    ppem_x: u8,
+    ppem_y: u8,
+    height: u8,
+    width: u8,
+    bearing_x: i8,
+    bearing_y: i8,
+    advance: u8,
+    png_offset: usize,
+    png_length: usize,
+}
+
+pub struct CbdtTable {
+    cblc_offset: usize,
+    cblc_length: usize,
+    cbdt_offset: usize,
+    cbdt_length: usize,
+    strikes: Vec[ColorBitmapStrike],
+}
+
+pub fn parse_cblc_cbdt(
+    font_data: view [u8],
+    in cblc_rec: sfnt.TableRecord,
+    in cbdt_rec: sfnt.TableRecord,
+) -> Option[CbdtTable] needs Alloc {
+    if (cblc_rec.length < 8usize) or (cbdt_rec.length < 4usize) {
+        return Option.[CbdtTable].None
+    }
+    let cblc = Slice.sub(font_data, cblc_rec.offset, cblc_rec.offset + cblc_rec.length)
+    let major = bin.read_u16_be(cblc, 0usize)
+    if (major != 2u16) and (major != 3u16) {
+        return Option.[CbdtTable].None
+    }
+    let num_sizes = usize.from(bin.read_u32_be(cblc, 4usize))
+    if (num_sizes == 0usize) or (num_sizes > ((cblc_rec.length - 8usize) / 48usize)) {
+        return Option.[CbdtTable].None
+    }
+    var strikes = Vec.[ColorBitmapStrike].with_capacity(num_sizes)
+    for i in 0usize..num_sizes {
+        let off = 8usize + (i * 48usize)
+        let arr_off = usize.from(bin.read_u32_be(cblc, off))
+        let num_sub = usize.from(bin.read_u32_be(cblc, off + 8usize))
+        let start_g = bin.read_u16_be(cblc, off + 40usize)
+        let end_g = bin.read_u16_be(cblc, off + 42usize)
+        let ppem_x = cblc[off + 44usize]
+        let ppem_y = cblc[off + 45usize]
+        if (arr_off < cblc_rec.length) and (num_sub > 0usize) and (ppem_x > 0u8) and (ppem_y > 0u8) {
+            Vec.push(
+                inout strikes,
+                ColorBitmapStrike.{
+                    ppem_x: ppem_x,
+                    ppem_y: ppem_y,
+                    start_glyph_index: start_g,
+                    end_glyph_index: end_g,
+                    index_subtable_array_offset: arr_off,
+                    num_index_subtables: num_sub,
+                },
+            )
+        }
+    }
+    if Vec.len(strikes) == 0usize {
+        return Option.[CbdtTable].None
+    }
+    Option.[CbdtTable].Some(CbdtTable.{
+        cblc_offset: cblc_rec.offset,
+        cblc_length: cblc_rec.length,
+        cbdt_offset: cbdt_rec.offset,
+        cbdt_length: cbdt_rec.length,
+        strikes: move strikes,
+    })
+}
+
+fn lookup_strike_glyph(
+    font_data: view [u8],
+    in tbl: CbdtTable,
+    in st: ColorBitmapStrike,
+    gid: u16,
+) -> Option[ColorBitmapGlyph] {
+    if (gid < st.start_glyph_index) or (gid > st.end_glyph_index) {
+        return Option.[ColorBitmapGlyph].None
+    }
+    let cblc = Slice.sub(font_data, tbl.cblc_offset, tbl.cblc_offset + tbl.cblc_length)
+    let cn = Slice.len(cblc)
+    let cn64 = u64.from(cn)
+    let cbdt = Slice.sub(font_data, tbl.cbdt_offset, tbl.cbdt_offset + tbl.cbdt_length)
+    let dn = Slice.len(cbdt)
+    let dn64 = u64.from(dn)
+
+    if st.num_index_subtables > ((cn - st.index_subtable_array_offset) / 8usize) {
+        return Option.[ColorBitmapGlyph].None
+    }
+    for i in 0usize..st.num_index_subtables {
+        let eo = st.index_subtable_array_offset + (i * 8usize)
+        let first_g = bin.read_u16_be(cblc, eo)
+        let last_g = bin.read_u16_be(cblc, eo + 2usize)
+        if (gid < first_g) or (gid > last_g) {
+            continue
+        }
+        let add_off64 = u64.from(bin.read_u32_be(cblc, eo + 4usize))
+        let sub_off64 = u64.from(st.index_subtable_array_offset) + add_off64
+        if (sub_off64 > cn64) or ((cn64 - sub_off64) < 8u64) {
+            continue
+        }
+        let sub_off = usize.trunc(sub_off64)
+        let idx_fmt = bin.read_u16_be(cblc, sub_off)
+        let img_fmt = bin.read_u16_be(cblc, sub_off + 2usize)
+        let img_base64 = u64.from(bin.read_u32_be(cblc, sub_off + 4usize))
+
+        var g_start64: u64 = 0u64
+        var g_end64: u64 = 0u64
+        var has_big_metrics = false
+        var big_h: u8 = 0u8
+        var big_w: u8 = 0u8
+        var big_bx: i8 = 0i8
+        var big_by: i8 = 0i8
+        var big_adv: u8 = 0u8
+
+        if idx_fmt == 1u16 {
+            let rel_idx64 = u64.from(gid - first_g)
+            let o1_64 = sub_off64 + 8u64 + (rel_idx64 * 4u64)
+            if (o1_64 > cn64) or ((cn64 - o1_64) < 8u64) {
+                continue
+            }
+            let o1 = usize.trunc(o1_64)
+            g_start64 = img_base64 + u64.from(bin.read_u32_be(cblc, o1))
+            g_end64 = img_base64 + u64.from(bin.read_u32_be(cblc, o1 + 4usize))
+        } else if idx_fmt == 2u16 {
+            if (cn64 - sub_off64) < 20u64 {
+                continue
+            }
+            let img_size64 = u64.from(bin.read_u32_be(cblc, sub_off + 8usize))
+            big_h = cblc[sub_off + 12usize]
+            big_w = cblc[sub_off + 13usize]
+            big_bx = bitcast.[i8](cblc[sub_off + 14usize])
+            big_by = bitcast.[i8](cblc[sub_off + 15usize])
+            big_adv = cblc[sub_off + 16usize]
+            has_big_metrics = true
+            let rel_idx64 = u64.from(gid - first_g)
+            let step64 = if (img_size64 > 0u64) and (rel_idx64 > (dn64 / img_size64)) {
+                continue
+            } else {
+                rel_idx64 * img_size64
+            }
+            g_start64 = img_base64 + step64
+            g_end64 = g_start64 + img_size64
+        } else if idx_fmt == 3u16 {
+            let rel_idx64 = u64.from(gid - first_g)
+            let o1_64 = sub_off64 + 8u64 + (rel_idx64 * 2u64)
+            if (o1_64 > cn64) or ((cn64 - o1_64) < 4u64) {
+                continue
+            }
+            let o1 = usize.trunc(o1_64)
+            g_start64 = img_base64 + u64.from(bin.read_u16_be(cblc, o1))
+            g_end64 = img_base64 + u64.from(bin.read_u16_be(cblc, o1 + 2usize))
+        } else if idx_fmt == 4u16 {
+            if (cn64 - sub_off64) < 12u64 {
+                continue
+            }
+            let num_g64 = u64.from(bin.read_u32_be(cblc, sub_off + 8usize))
+            if (num_g64 == 0u64) or ((num_g64 + 1u64) > ((cn64 - sub_off64 - 12u64) / 4u64)) {
+                continue
+            }
+            let num_g = usize.trunc(num_g64)
+            var lo: usize = 0usize
+            var hi: usize = num_g
+            var found_idx = Option.[usize].None
+            loop {
+                if lo >= hi {
+                    break
+                }
+                let mid = lo + ((hi - lo) >> 1usize)
+                let po = sub_off + 12usize + (mid * 4usize)
+                let pg = bin.read_u16_be(cblc, po)
+                if gid < pg {
+                    hi = mid
+                } else if gid > pg {
+                    lo = mid + 1usize
+                } else {
+                    found_idx = Option.[usize].Some(mid)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    let po = sub_off + 12usize + (idx * 4usize)
+                    g_start64 = img_base64 + u64.from(bin.read_u16_be(cblc, po + 2usize))
+                    g_end64 = img_base64 + u64.from(bin.read_u16_be(cblc, po + 6usize))
+                },
+                .None => {
+                    continue
+                },
+            }
+        } else {
+            continue
+        }
+
+        if (g_end64 <= g_start64) or (g_end64 > dn64) {
+            continue
+        }
+        let g_start = usize.trunc(g_start64)
+        let avail64 = g_end64 - g_start64
+
+        if img_fmt == 17u16 {
+            if avail64 < 9u64 {
+                continue
+            }
+            let h = cbdt[g_start]
+            let w = cbdt[g_start + 1usize]
+            let bx = bitcast.[i8](cbdt[g_start + 2usize])
+            let by = bitcast.[i8](cbdt[g_start + 3usize])
+            let adv = cbdt[g_start + 4usize]
+            let dlen64 = u64.from(bin.read_u32_be(cbdt, g_start + 5usize))
+            if dlen64 > (avail64 - 9u64) {
+                continue
+            }
+            return Option.[ColorBitmapGlyph].Some(ColorBitmapGlyph.{
+                ppem_x: st.ppem_x,
+                ppem_y: st.ppem_y,
+                height: h,
+                width: w,
+                bearing_x: bx,
+                bearing_y: by,
+                advance: adv,
+                png_offset: tbl.cbdt_offset + g_start + 9usize,
+                png_length: usize.trunc(dlen64),
+            })
+        }
+        if img_fmt == 18u16 {
+            if avail64 < 12u64 {
+                continue
+            }
+            let h = cbdt[g_start]
+            let w = cbdt[g_start + 1usize]
+            let bx = bitcast.[i8](cbdt[g_start + 2usize])
+            let by = bitcast.[i8](cbdt[g_start + 3usize])
+            let adv = cbdt[g_start + 4usize]
+            let dlen64 = u64.from(bin.read_u32_be(cbdt, g_start + 8usize))
+            if dlen64 > (avail64 - 12u64) {
+                continue
+            }
+            return Option.[ColorBitmapGlyph].Some(ColorBitmapGlyph.{
+                ppem_x: st.ppem_x,
+                ppem_y: st.ppem_y,
+                height: h,
+                width: w,
+                bearing_x: bx,
+                bearing_y: by,
+                advance: adv,
+                png_offset: tbl.cbdt_offset + g_start + 12usize,
+                png_length: usize.trunc(dlen64),
+            })
+        }
+        if (img_fmt == 19u16) and has_big_metrics {
+            if avail64 < 4u64 {
+                continue
+            }
+            let dlen64 = u64.from(bin.read_u32_be(cbdt, g_start))
+            if dlen64 > (avail64 - 4u64) {
+                continue
+            }
+            return Option.[ColorBitmapGlyph].Some(ColorBitmapGlyph.{
+                ppem_x: st.ppem_x,
+                ppem_y: st.ppem_y,
+                height: big_h,
+                width: big_w,
+                bearing_x: big_bx,
+                bearing_y: big_by,
+                advance: big_adv,
+                png_offset: tbl.cbdt_offset + g_start + 4usize,
+                png_length: usize.trunc(dlen64),
+            })
+        }
+    }
+    Option.[ColorBitmapGlyph].None
+}
+
+impl CbdtTable {
+    pub fn strike_count(in self: Self) -> usize {
+        Vec.len(self.strikes)
+    }
+
+    // Finds the best-matching strike bitmap for (gid, px_size).
+    pub fn find_glyph(in self: Self, font_data: view [u8], gid: cty.GlyphId, px_size: f32) -> Option[ColorBitmapGlyph] {
+        let count = Vec.len(self.strikes)
+        if count == 0usize {
+            return Option.[ColorBitmapGlyph].None
+        }
+        var best = Option.[ColorBitmapGlyph].None
+        var best_score: f32 = 1.0e30f32
+        var best_is_larger = false
+        for i in 0usize..count {
+            let st = self.strikes[i]
+            match lookup_strike_glyph(font_data, in self, in st, gid.id) {
+                .Some(g) => {
+                    let ppem = f32.from(st.ppem_y)
+                    let is_larger = ppem >= px_size
+                    let diff = math.abs_f32(ppem - px_size)
+                    let take = match best {
+                        .None => true,
+                        .Some(_) => {
+                            if is_larger and (!best_is_larger) {
+                                true
+                            } else if (!is_larger) and best_is_larger {
+                                false
+                            } else {
+                                diff < best_score
+                            }
+                        },
+                    }
+                    if take {
+                        best = Option.[ColorBitmapGlyph].Some(g)
+                        best_score = diff
+                        best_is_larger = is_larger
+                    }
+                },
+                .None => {},
+            }
+        }
+        best
+    }
+}
+
+// ---- Pure-Stria PNG Decoder for CBDT Embedded Color Emoji Bitmaps ----
+
+const PNG_SIG_0: u32 = 0x8950_4E47u32
+const PNG_SIG_1: u32 = 0x0D0A_1A0Au32
+const CHUNK_IHDR: u32 = 0x4948_4452u32
+const CHUNK_PLTE: u32 = 0x504C_5445u32
+const CHUNK_TRNS: u32 = 0x7452_4E53u32
+const CHUNK_IDAT: u32 = 0x4944_4154u32
+const CHUNK_IEND: u32 = 0x4945_4E44u32
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ia = i32.from(a)
+    let ib = i32.from(b)
+    let ic = i32.from(c)
+    let p = (ia + ib) - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if (pa <= pb) and (pa <= pc) {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn unfilter_scanline(
+    filter_type: u8,
+    raw_row: view [u8],
+    prev_row: view [u8],
+    has_prev: bool,
+    bpp_bytes: usize,
+    inout out_row: view mut [u8],
+) fails ferr.FontError {
+    let row_len = Slice.len(raw_row)
+    if filter_type == 0u8 {
+        Slice.copy_at(inout out_row, 0usize, raw_row, 0usize, row_len)
+        return
+    }
+    if filter_type == 1u8 {
+        for i in 0usize..row_len {
+            let left = if i >= bpp_bytes { out_row[i - bpp_bytes] } else { 0u8 }
+            out_row[i] = raw_row[i] +% left
+        }
+        return
+    }
+    if filter_type == 2u8 {
+        for i in 0usize..row_len {
+            let up = if has_prev { prev_row[i] } else { 0u8 }
+            out_row[i] = raw_row[i] +% up
+        }
+        return
+    }
+    if filter_type == 3u8 {
+        for i in 0usize..row_len {
+            let left = if i >= bpp_bytes { u32.from(out_row[i - bpp_bytes]) } else { 0u32 }
+            let up = if has_prev { u32.from(prev_row[i]) } else { 0u32 }
+            out_row[i] = raw_row[i] +% u8.trunc((left + up) >> 1u32)
+        }
+        return
+    }
+    if filter_type == 4u8 {
+        for i in 0usize..row_len {
+            let left = if i >= bpp_bytes { out_row[i - bpp_bytes] } else { 0u8 }
+            let up = if has_prev { prev_row[i] } else { 0u8 }
+            let up_left = if has_prev and (i >= bpp_bytes) { prev_row[i - bpp_bytes] } else { 0u8 }
+            out_row[i] = raw_row[i] +% paeth_predictor(left, up, up_left)
+        }
+        return
+    }
+    fail ferr.FontError.InvalidData
+}
+
+// Decodes an embedded PNG byte stream (color types 0, 2, 3, 4, and 6 at 8-bit or 16-bit non-interlaced) to RGBA8.
+pub fn decode_png_rgba8(
+    png_data: view [u8],
+    bearing_x: i32,
+    bearing_y: i32,
+    in limits: ferr.FontLimits,
+) -> cty.BitmapRgba8 needs Alloc fails ferr.FontError {
+    let n = Slice.len(png_data)
+    if n < 33usize {
+        fail ferr.FontError.InvalidData
+    }
+    if (bin.read_u32_be(png_data, 0usize) != PNG_SIG_0) or (bin.read_u32_be(png_data, 4usize) != PNG_SIG_1) {
+        fail ferr.FontError.InvalidSignature
+    }
+
+    var pos: usize = 8usize
+    var got_ihdr = false
+    var width: u32 = 0u32
+    var height: u32 = 0u32
+    var bit_depth: u8 = 0u8
+    var color_type: u8 = 0u8
+    var interlace: u8 = 0u8
+
+    var plte = Vec.[u8].new()
+    var trns = Vec.[u8].new()
+    var idat = Vec.[u8].new()
+
+    loop {
+        if (pos + 12usize) > n {
+            break
+        }
+        let clen = usize.from(bin.read_u32_be(png_data, pos))
+        let ctype = bin.read_u32_be(png_data, pos + 4usize)
+        let data_start = pos + 8usize
+        if clen > (n - data_start - 4usize) {
+            fail ferr.FontError.UnexpectedEof
+        }
+        let chunk = Slice.sub(png_data, data_start, data_start + clen)
+        pos = data_start + clen + 4usize
+
+        if ctype == CHUNK_IHDR {
+            if clen != 13usize {
+                fail ferr.FontError.InvalidHeader
+            }
+            width = bin.read_u32_be(chunk, 0usize)
+            height = bin.read_u32_be(chunk, 4usize)
+            bit_depth = chunk[8usize]
+            color_type = chunk[9usize]
+            let compression = chunk[10usize]
+            let filter_m = chunk[11usize]
+            interlace = chunk[12usize]
+            if (width == 0u32) or (height == 0u32) or (compression != 0u8) or (filter_m != 0u8) or (interlace != 0u8) {
+                fail ferr.FontError.UnsupportedFormat
+            }
+            got_ihdr = true
+        } else if ctype == CHUNK_PLTE {
+            Vec.clear(inout plte)
+            Vec.extend_from_slice(inout plte, chunk)
+        } else if ctype == CHUNK_TRNS {
+            Vec.clear(inout trns)
+            Vec.extend_from_slice(inout trns, chunk)
+        } else if ctype == CHUNK_IDAT {
+            if (Vec.len(idat) + clen) > limits.max_bitmap_bytes {
+                fail ferr.FontError.LimitExceeded
+            }
+            Vec.extend_from_slice(inout idat, chunk)
+        } else if ctype == CHUNK_IEND {
+            break
+        }
+    }
+
+    if (!got_ihdr) or (Vec.len(idat) == 0usize) {
+        fail ferr.FontError.InvalidData
+    }
+    if (bit_depth != 8u8) and (bit_depth != 16u8) {
+        fail ferr.FontError.UnsupportedFormat
+    }
+    let channels: usize = if color_type == 0u8 {
+        1usize
+    } else if color_type == 2u8 {
+        3usize
+    } else if color_type == 3u8 {
+        if bit_depth != 8u8 {
+            fail ferr.FontError.UnsupportedFormat
+        }
+        1usize
+    } else if color_type == 4u8 {
+        2usize
+    } else if color_type == 6u8 {
+        4usize
+    } else {
+        fail ferr.FontError.UnsupportedFormat
+    }
+
+    let _ = ferr.FontLimits.validate_bitmap(in limits, width, height, 4usize)?
+    let sample_bytes: usize = if bit_depth == 16u8 { 2usize } else { 1usize }
+    let bpp_bytes = channels * sample_bytes
+    let row_bytes = usize.from(width) * bpp_bytes
+    let raw_stride = row_bytes + 1usize
+    let expected_raw = raw_stride * usize.from(height)
+    if expected_raw > limits.max_bitmap_bytes {
+        fail ferr.FontError.LimitExceeded
+    }
+
+    let decompressed = deflate.zlib_decompress_limited(Vec.as_slice(idat), expected_raw + 64usize) catch |_| {
+        fail ferr.FontError.InvalidData
+    }
+    if Vec.len(decompressed) < expected_raw {
+        fail ferr.FontError.UnexpectedEof
+    }
+
+    var bmp = cty.BitmapRgba8.new(width, height, bearing_x, bearing_y, in limits)?
+    var cur_row = Vec.[u8].new()
+    var prev_row = Vec.[u8].new()
+    Vec.resize(inout cur_row, row_bytes, 0u8)
+    Vec.resize(inout prev_row, row_bytes, 0u8)
+
+    let raw_s = Vec.as_slice(decompressed)
+    let plte_s = Vec.as_slice(plte)
+    let trns_s = Vec.as_slice(trns)
+    var dst = Vec.as_mut_slice(inout bmp.pixels)
+    let w = usize.from(width)
+
+    for y in 0usize..usize.from(height) {
+        let f_off = y * raw_stride
+        let f_type = raw_s[f_off]
+        let src_row = Slice.sub(raw_s, f_off + 1usize, f_off + 1usize + row_bytes)
+        {
+            var cur_m = Vec.as_mut_slice(inout cur_row)
+            unfilter_scanline(f_type, src_row, Vec.as_slice(prev_row), y > 0usize, bpp_bytes, inout cur_m)?
+        }
+        let row_s = Vec.as_slice(cur_row)
+        let dst_row = y * w * 4usize
+
+        if (color_type == 6u8) and (bit_depth == 8u8) {
+            Slice.copy_at(inout dst, dst_row, row_s, 0usize, row_bytes)
+        } else {
+            for x in 0usize..w {
+                let d_off = dst_row + (x * 4usize)
+                let s_off = x * bpp_bytes
+                if color_type == 6u8 {
+                    dst[d_off] = row_s[s_off]
+                    dst[d_off + 1usize] = row_s[s_off + 2usize]
+                    dst[d_off + 2usize] = row_s[s_off + 4usize]
+                    dst[d_off + 3usize] = row_s[s_off + 6usize]
+                } else if color_type == 2u8 {
+                    let step = sample_bytes
+                    dst[d_off] = row_s[s_off]
+                    dst[d_off + 1usize] = row_s[s_off + step]
+                    dst[d_off + 2usize] = row_s[s_off + (step * 2usize)]
+                    dst[d_off + 3usize] = 255u8
+                } else if color_type == 0u8 {
+                    let g = row_s[s_off]
+                    dst[d_off] = g
+                    dst[d_off + 1usize] = g
+                    dst[d_off + 2usize] = g
+                    dst[d_off + 3usize] = 255u8
+                } else if color_type == 4u8 {
+                    let g = row_s[s_off]
+                    let a = row_s[s_off + sample_bytes]
+                    dst[d_off] = g
+                    dst[d_off + 1usize] = g
+                    dst[d_off + 2usize] = g
+                    dst[d_off + 3usize] = a
+                } else {
+                    // Indexed color (color_type == 3).
+                    let pi = usize.from(row_s[s_off])
+                    if ((pi * 3usize) + 3usize) <= Slice.len(plte_s) {
+                        dst[d_off] = plte_s[pi * 3usize]
+                        dst[d_off + 1usize] = plte_s[(pi * 3usize) + 1usize]
+                        dst[d_off + 2usize] = plte_s[(pi * 3usize) + 2usize]
+                    } else {
+                        dst[d_off] = 0u8
+                        dst[d_off + 1usize] = 0u8
+                        dst[d_off + 2usize] = 0u8
+                    }
+                    dst[d_off + 3usize] = if pi < Slice.len(trns_s) { trns_s[pi] } else { 255u8 }
+                }
+            }
+        }
+        var prev_m = Vec.as_mut_slice(inout prev_row)
+        Slice.copy_at(inout prev_m, 0usize, row_s, 0usize, row_bytes)
+    }
+
+    move bmp
+}

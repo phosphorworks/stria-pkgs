@@ -1,0 +1,1132 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Rich multi-style text layout with OpenType shaping, UAX #9 BiDi, UAX #14 wrapping,
+// multi-line ellipsis truncation, selection rectangles, and caret hit-testing.
+
+module layout/rich
+
+import core/types as cty
+import layout/bidi as bidi
+import layout/layout as base_layout
+import layout/linebreak as lb
+import layout/shaper as shaper
+import outline/font as font_mod
+import sfnt/opentype as ot
+import std/math as math
+import std/text/utf8 as utf8
+
+// One styled span covering [byte_start..byte_end) of a RichText buffer.
+@flat
+pub struct TextSpan {
+    byte_start: usize,
+    byte_end: usize,
+    font_index: usize,
+    px_size: f32,
+    weight: u16,
+    italic: bool,
+    color: cty.ColorRgba8,
+    has_bg_color: bool,
+    bg_color: cty.ColorRgba8,
+    underline: bool,
+    strikethrough: bool,
+    letter_spacing: f32,
+}
+
+impl TextSpan {
+    pub fn plain(byte_start: usize, byte_end: usize, font_index: usize, px_size: f32, color: cty.ColorRgba8) -> Self {
+        Self.{
+            byte_start: byte_start,
+            byte_end: byte_end,
+            font_index: font_index,
+            px_size: px_size,
+            weight: 400u16,
+            italic: false,
+            color: color,
+            has_bg_color: false,
+            bg_color: cty.ColorRgba8.transparent(),
+            underline: false,
+            strikethrough: false,
+            letter_spacing: 0.0f32,
+        }
+    }
+}
+
+// Multi-style text document holding UTF-8 text and ordered non-overlapping TextSpans.
+pub struct RichText {
+    text: String,
+    spans: Vec[TextSpan],
+    base_dir: bidi.BidiDirection,
+}
+
+impl RichText {
+    pub fn new() -> Self {
+        Self.{
+            text: String.new(),
+            spans: Vec.[TextSpan].new(),
+            base_dir: bidi.BidiDirection.Auto,
+        }
+    }
+
+    pub fn with_direction(base_dir: bidi.BidiDirection) -> Self {
+        Self.{
+            text: String.new(),
+            spans: Vec.[TextSpan].new(),
+            base_dir: base_dir,
+        }
+    }
+
+    pub fn push_span(
+        inout self: Self,
+        segment: Str,
+        font_index: usize,
+        px_size: f32,
+        color: cty.ColorRgba8,
+    ) needs Alloc {
+        let start = String.len(self.text)
+        String.push_str(inout self.text, segment)
+        let end = String.len(self.text)
+        if end > start {
+            Vec.push(inout self.spans, TextSpan.plain(start, end, font_index, px_size, color))
+        }
+    }
+
+    pub fn push_styled_span(
+        inout self: Self,
+        segment: Str,
+        font_index: usize,
+        px_size: f32,
+        weight: u16,
+        italic: bool,
+        color: cty.ColorRgba8,
+        has_bg_color: bool,
+        bg_color: cty.ColorRgba8,
+        underline: bool,
+        strikethrough: bool,
+        letter_spacing: f32,
+    ) needs Alloc {
+        let start = String.len(self.text)
+        String.push_str(inout self.text, segment)
+        let end = String.len(self.text)
+        if end > start {
+            Vec.push(
+                inout self.spans,
+                TextSpan.{
+                    byte_start: start,
+                    byte_end: end,
+                    font_index: font_index,
+                    px_size: px_size,
+                    weight: weight,
+                    italic: italic,
+                    color: color,
+                    has_bg_color: has_bg_color,
+                    bg_color: bg_color,
+                    underline: underline,
+                    strikethrough: strikethrough,
+                    letter_spacing: letter_spacing,
+                },
+            )
+        }
+    }
+
+    pub fn as_str(in self: Self) -> Str {
+        String.as_str(self.text)
+    }
+
+    pub fn span_count(in self: Self) -> usize {
+        Vec.len(self.spans)
+    }
+}
+
+@flat
+pub struct RichLayoutOptions {
+    max_width: f32,
+    max_lines: u32,
+    line_height_scale: f32,
+    align: base_layout.TextAlign,
+    ellipsis: bool,
+    enable_shaping: bool,
+    enable_bidi: bool,
+}
+
+impl RichLayoutOptions {
+    pub fn default_options() -> Self {
+        Self.{
+            max_width: 0.0f32,
+            max_lines: 0u32,
+            line_height_scale: 1.0f32,
+            align: base_layout.TextAlign.Left,
+            ellipsis: false,
+            enable_shaping: true,
+            enable_bidi: true,
+        }
+    }
+
+    pub fn wrapped_ellipsis(max_width: f32, max_lines: u32, align: base_layout.TextAlign) -> Self {
+        Self.{
+            max_width: max_width,
+            max_lines: max_lines,
+            line_height_scale: 1.0f32,
+            align: align,
+            ellipsis: true,
+            enable_shaping: true,
+            enable_bidi: true,
+        }
+    }
+}
+
+@flat
+pub struct SelectionRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    line_index: u32,
+}
+
+@flat
+pub struct HitTestResult {
+    byte_offset: usize,
+    trailing: bool,
+    line_index: u32,
+    is_inside: bool,
+}
+
+@flat
+pub struct RichGlyph {
+    glyph_id: cty.GlyphId,
+    font_index: usize,
+    span_index: usize,
+    codepoint: u32,
+    x: f32,
+    y: f32,
+    x_offset: f32,
+    y_offset: f32,
+    advance: f32,
+    px_size: f32,
+    line_index: u32,
+    byte_start: usize,
+    byte_end: usize,
+    bidi_level: u8,
+    is_rtl: bool,
+    is_color: bool,
+    color: cty.ColorRgba8,
+    underline: bool,
+    strikethrough: bool,
+}
+
+@flat
+pub struct RichLine {
+    line_index: u32,
+    baseline_y: f32,
+    top_y: f32,
+    bottom_y: f32,
+    ascent: f32,
+    descent: f32,
+    line_height: f32,
+    width: f32,
+    glyph_start: usize,
+    glyph_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+    truncated: bool,
+}
+
+pub struct RichLayout {
+    glyphs: Vec[RichGlyph],
+    lines: Vec[RichLine],
+    width: f32,
+    height: f32,
+    truncated: bool,
+}
+
+@flat
+struct LogicalGlyph {
+    glyph_id: cty.GlyphId,
+    font_index: usize,
+    span_index: usize,
+    codepoint: u32,
+    advance: f32,
+    x_offset: f32,
+    y_offset: f32,
+    px_size: f32,
+    ascent: f32,
+    descent: f32,
+    line_height: f32,
+    byte_start: usize,
+    byte_end: usize,
+    bidi_level: u8,
+    bidi_class: bidi.BidiClass,
+    is_color: bool,
+    is_whitespace: bool,
+    is_hard_break: bool,
+    color: cty.ColorRgba8,
+    underline: bool,
+    strikethrough: bool,
+}
+
+fn find_span_at(spans: view [TextSpan], byte_pos: usize) -> usize {
+    for i in 0usize..Slice.len(spans) {
+        if (byte_pos >= spans[i].byte_start) and (byte_pos < spans[i].byte_end) {
+            return i
+        }
+    }
+    if Slice.len(spans) > 0usize { Slice.len(spans) - 1usize } else { 0usize }
+}
+
+fn bidi_level_at_byte(in para: bidi.BidiParagraph, byte_pos: usize) -> u8 {
+    let n = Vec.len(para.byte_starts)
+    if n == 0usize {
+        return para.base_level
+    }
+    var lo: usize = 0usize
+    var hi = n
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) >> 1usize)
+        if byte_pos < para.byte_starts[mid] {
+            hi = mid
+        } else if byte_pos >= para.byte_ends[mid] {
+            lo = mid + 1usize
+        } else {
+            return para.levels[mid]
+        }
+    }
+    para.base_level
+}
+
+fn font_line_metrics(in font: font_mod.Font, px_size: f32, lh_scale: f32) -> (f32, f32, f32) {
+    let fm = font_mod.Font.metrics(in font)
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let asc = f32.from(fm.ascender) * scale
+    let desc = f32.from(fm.descender) * scale
+    let raw_lh = f32.from(cty.FontMetrics.line_height_units(in fm)) * scale
+    let lh = (if raw_lh > 0.0f32 { raw_lh } else { px_size }) * lh_scale
+    (asc, desc, lh)
+}
+
+// Infers the dominant OpenType script tag from the first strong script codepoint in segment.
+fn infer_script_tag(segment: Str) -> u32 {
+    let n = Slice.len(segment)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let b0 = segment[pos]
+        var cp: u32 = 0u32
+        var clen: usize = 1usize
+        if b0 < 0x80u8 {
+            cp = u32.from(b0)
+        } else {
+            let dec = utf8.decode_next(segment, pos)
+            if dec.ok {
+                cp = dec.codepoint
+                clen = dec.len
+            }
+        }
+        pos = pos + clen
+        if ((cp >= 0x0590u32) and (cp <= 0x05FFu32)) or ((cp >= 0xFB1Du32) and (cp <= 0xFB4Fu32)) {
+            return ot.TAG_SCRIPT_HEBR
+        }
+        if ((cp >= 0x0600u32) and (cp <= 0x06FFu32)) or
+            ((cp >= 0x0750u32) and (cp <= 0x077Fu32)) or
+            ((cp >= 0x08A0u32) and (cp <= 0x08FFu32)) or
+            ((cp >= 0xFB50u32) and (cp <= 0xFDFFu32)) or
+            ((cp >= 0xFE70u32) and (cp <= 0xFEFFu32))
+        {
+            return ot.TAG_SCRIPT_ARAB
+        }
+        if (cp >= 0x0370u32) and (cp <= 0x03FFu32) {
+            return ot.TAG_SCRIPT_GREK
+        }
+        if (cp >= 0x0400u32) and (cp <= 0x04FFu32) {
+            return ot.TAG_SCRIPT_CYRL
+        }
+        if ((cp >= 0x3040u32) and (cp <= 0x9FFFu32)) or ((cp >= 0xAC00u32) and (cp <= 0xD7AFu32)) {
+            return ot.TAG_SCRIPT_HANI
+        }
+        if ((cp >= 65u32) and (cp <= 90u32)) or ((cp >= 97u32) and (cp <= 122u32)) {
+            return ot.TAG_SCRIPT_LATN
+        }
+    }
+    ot.TAG_SCRIPT_LATN
+}
+
+// Appends ellipsis glyph(s) ("…" U+2026 if present in font, otherwise "...") with paragraph base bidi level.
+fn make_ellipsis_glyphs(
+    fonts: view [font_mod.Font],
+    in ref_g: LogicalGlyph,
+    base_bidi_level: u8,
+    byte_anchor: usize,
+    inout out: Vec[LogicalGlyph],
+) -> f32 needs Alloc {
+    Vec.clear(inout out)
+    let fi = if ref_g.font_index < Slice.len(fonts) { ref_g.font_index } else { 0usize }
+    let scale = font_mod.Font.scale_for_px(in fonts[fi], ref_g.px_size)
+    match font_mod.Font.lookup_glyph_id(in fonts[fi], 0x2026u32) {
+        .Some(eg) => {
+            if !cty.GlyphId.is_notdef(in eg) {
+                let hm = font_mod.Font.h_metrics(in fonts[fi], eg) catch |_| {
+                    cty.HMetrics.{ advance_width: 0u16, left_side_bearing: 0i16 }
+                }
+                let adv = f32.from(hm.advance_width) * scale
+                Vec.push(
+                    inout out,
+                    LogicalGlyph.{
+                        glyph_id: eg,
+                        font_index: fi,
+                        span_index: ref_g.span_index,
+                        codepoint: 0x2026u32,
+                        advance: adv,
+                        x_offset: 0.0f32,
+                        y_offset: 0.0f32,
+                        px_size: ref_g.px_size,
+                        ascent: ref_g.ascent,
+                        descent: ref_g.descent,
+                        line_height: ref_g.line_height,
+                        byte_start: byte_anchor,
+                        byte_end: byte_anchor,
+                        bidi_level: base_bidi_level,
+                        bidi_class: bidi.BidiClass.ON,
+                        is_color: false,
+                        is_whitespace: false,
+                        is_hard_break: false,
+                        color: ref_g.color,
+                        underline: ref_g.underline,
+                        strikethrough: ref_g.strikethrough,
+                    },
+                )
+                return adv
+            }
+        },
+        .None => {},
+    }
+
+    // Fallback to three '.' glyphs when U+2026 is not mapped in the font.
+    let dot_gid = font_mod.Font.glyph_id(in fonts[fi], 46u32)
+    let hm = font_mod.Font.h_metrics(in fonts[fi], dot_gid) catch |_| {
+        cty.HMetrics.{ advance_width: 0u16, left_side_bearing: 0i16 }
+    }
+    let dot_adv = if hm.advance_width > 0u16 { f32.from(hm.advance_width) * scale } else { ref_g.px_size * 0.25f32 }
+    for _ in 0usize..3usize {
+        Vec.push(
+            inout out,
+            LogicalGlyph.{
+                glyph_id: dot_gid,
+                font_index: fi,
+                span_index: ref_g.span_index,
+                codepoint: 46u32,
+                advance: dot_adv,
+                x_offset: 0.0f32,
+                y_offset: 0.0f32,
+                px_size: ref_g.px_size,
+                ascent: ref_g.ascent,
+                descent: ref_g.descent,
+                line_height: ref_g.line_height,
+                byte_start: byte_anchor,
+                byte_end: byte_anchor,
+                bidi_level: base_bidi_level,
+                bidi_class: bidi.BidiClass.ON,
+                is_color: false,
+                is_whitespace: false,
+                is_hard_break: false,
+                color: ref_g.color,
+                underline: ref_g.underline,
+                strikethrough: ref_g.strikethrough,
+            },
+        )
+    }
+    dot_adv * 3.0f32
+}
+
+// Lays out a multi-style RichText against fonts with shaping, BiDi, UAX #14 wrapping, and ellipsis.
+pub fn layout_rich_text(
+    fonts: view [font_mod.Font],
+    in rich: RichText,
+    in opts: RichLayoutOptions,
+) -> RichLayout needs Alloc {
+    let text = String.as_str(rich.text)
+    let text_len = Slice.len(text)
+    let font_count = Slice.len(fonts)
+    if (text_len == 0usize) or (font_count == 0usize) {
+        return RichLayout.{
+            glyphs: Vec.[RichGlyph].new(),
+            lines: Vec.[RichLine].new(),
+            width: 0.0f32,
+            height: 0.0f32,
+            truncated: false,
+        }
+    }
+
+    let max_width = if math.is_finite_f32(opts.max_width) and (opts.max_width > 0.0f32) {
+        opts.max_width
+    } else {
+        0.0f32
+    }
+    let lh_scale = if math.is_finite_f32(opts.line_height_scale) and (opts.line_height_scale > 0.0f32) {
+        opts.line_height_scale
+    } else {
+        1.0f32
+    }
+
+    // Build effective span list (default single span covering all text if rich.spans is empty).
+    var spans = Vec.[TextSpan].new()
+    if Vec.len(rich.spans) == 0usize {
+        Vec.push(inout spans, TextSpan.plain(0usize, text_len, 0usize, 16.0f32, cty.ColorRgba8.white()))
+    } else {
+        for i in 0usize..Vec.len(rich.spans) {
+            Vec.push(inout spans, rich.spans[i])
+        }
+    }
+    let spans_s = Vec.as_slice(spans)
+
+    // 1. Resolve BiDi paragraph and UAX #14 line break opportunities.
+    let bidi_para = if opts.enable_bidi {
+        bidi.resolve_bidi(text, rich.base_dir)
+    } else {
+        bidi.resolve_bidi(text, bidi.BidiDirection.Ltr)
+    }
+    let lb_ops = lb.find_line_breaks(text)
+    let lb_s = Vec.as_slice(lb_ops)
+
+    // 2. Split text into uniform (span_index, bidi_level, newline) segments and shape each segment.
+    var logical = Vec.[LogicalGlyph].with_capacity(text_len)
+    var seg_start: usize = 0usize
+    loop {
+        if seg_start >= text_len {
+            break
+        }
+        let b0 = text[seg_start]
+        if (b0 == 10u8) or (b0 == 13u8) {
+            let nl_len: usize = if (b0 == 13u8) and ((seg_start + 1usize) < text_len) and (text[seg_start + 1usize] == 10u8) {
+                2usize
+            } else {
+                1usize
+            }
+            let si = find_span_at(spans_s, seg_start)
+            let sp = spans_s[si]
+            let fi = if sp.font_index < font_count { sp.font_index } else { 0usize }
+            let (asc, desc, lh) = font_line_metrics(in fonts[fi], sp.px_size, lh_scale)
+            Vec.push(
+                inout logical,
+                LogicalGlyph.{
+                    glyph_id: cty.GlyphId.notdef(),
+                    font_index: fi,
+                    span_index: si,
+                    codepoint: 10u32,
+                    advance: 0.0f32,
+                    x_offset: 0.0f32,
+                    y_offset: 0.0f32,
+                    px_size: sp.px_size,
+                    ascent: asc,
+                    descent: desc,
+                    line_height: lh,
+                    byte_start: seg_start,
+                    byte_end: seg_start + nl_len,
+                    bidi_level: bidi_para.base_level,
+                    bidi_class: bidi.BidiClass.B,
+                    is_color: false,
+                    is_whitespace: true,
+                    is_hard_break: true,
+                    color: sp.color,
+                    underline: sp.underline,
+                    strikethrough: sp.strikethrough,
+                },
+            )
+            seg_start = seg_start + nl_len
+            continue
+        }
+
+        let si = find_span_at(spans_s, seg_start)
+        let sp = spans_s[si]
+        let lvl = if opts.enable_bidi { bidi_level_at_byte(in bidi_para, seg_start) } else { 0u8 }
+        var seg_end = seg_start + 1usize
+        let span_lim = if sp.byte_end <= text_len { sp.byte_end } else { text_len }
+        loop {
+            if seg_end >= span_lim {
+                break
+            }
+            let nb = text[seg_end]
+            if (nb == 10u8) or (nb == 13u8) {
+                break
+            }
+            // Only split on UTF-8 leading bytes.
+            if (nb & 0xC0u8) != 0x80u8 {
+                let nlvl = if opts.enable_bidi { bidi_level_at_byte(in bidi_para, seg_end) } else { 0u8 }
+                if nlvl != lvl {
+                    break
+                }
+            }
+            seg_end = seg_end + 1usize
+        }
+
+        let fi = if sp.font_index < font_count { sp.font_index } else { 0usize }
+        let (asc, desc, lh) = font_line_metrics(in fonts[fi], sp.px_size, lh_scale)
+        let is_rtl = (lvl & 1u8) != 0u8
+        let seg_slice = Slice.sub(text, seg_start, seg_end)
+        let s_opts = shaper.ShapeOptions.{
+            script_tag: infer_script_tag(seg_slice),
+            is_rtl: is_rtl,
+            enable_ligatures: opts.enable_shaping,
+            enable_kerning: opts.enable_shaping,
+            enable_marks: opts.enable_shaping,
+            enable_calt: opts.enable_shaping,
+        }
+        let shaped = shaper.shape_run_at(in fonts[fi], seg_slice, seg_start, sp.px_size, in s_opts)
+        let sc = Vec.len(shaped)
+        for k in 0usize..sc {
+            let sg = shaped[k]
+            let b_start = sg.cluster
+            // Scan forward for the first subsequent glyph with a strictly larger cluster (handles 1-to-N MultipleSubst).
+            var b_end = seg_end
+            for m in (k + 1usize)..sc {
+                if shaped[m].cluster > b_start {
+                    b_end = shaped[m].cluster
+                    break
+                }
+            }
+            let is_ws = (sg.codepoint == 32u32) or (sg.codepoint == 9u32)
+            let is_col = font_mod.Font.has_color_glyph(in fonts[fi], sg.glyph_id, sp.px_size)
+            let adv = sg.x_advance + sp.letter_spacing
+            Vec.push(
+                inout logical,
+                LogicalGlyph.{
+                    glyph_id: sg.glyph_id,
+                    font_index: fi,
+                    span_index: si,
+                    codepoint: sg.codepoint,
+                    advance: adv,
+                    x_offset: sg.x_offset,
+                    y_offset: sg.y_offset,
+                    px_size: sp.px_size,
+                    ascent: asc,
+                    descent: desc,
+                    line_height: lh,
+                    byte_start: b_start,
+                    byte_end: b_end,
+                    bidi_level: lvl,
+                    bidi_class: bidi.classify_bidi(sg.codepoint),
+                    is_color: is_col,
+                    is_whitespace: is_ws,
+                    is_hard_break: false,
+                    color: sp.color,
+                    underline: sp.underline,
+                    strikethrough: sp.strikethrough,
+                },
+            )
+        }
+        seg_start = seg_end
+    }
+
+    // 3. Wrap logical glyphs into line ranges using UAX #14 break opportunities.
+    var line_starts = Vec.[usize].new()
+    var line_ends = Vec.[usize].new()
+    var line_b_starts = Vec.[usize].new()
+    var line_b_ends = Vec.[usize].new()
+
+    let total_g = Vec.len(logical)
+    var cur_start: usize = 0usize
+    var cur_b_start: usize = 0usize
+    var cur_w: f32 = 0.0f32
+    var has_break = false
+    var last_break_g: usize = 0usize
+    var last_break_b: usize = 0usize
+    var gi: usize = 0usize
+
+    loop {
+        if gi >= total_g {
+            break
+        }
+        let g = logical[gi]
+        if g.is_hard_break {
+            Vec.push(inout line_starts, cur_start)
+            Vec.push(inout line_ends, gi)
+            Vec.push(inout line_b_starts, cur_b_start)
+            Vec.push(inout line_b_ends, g.byte_start)
+            gi = gi + 1usize
+            cur_start = gi
+            cur_b_start = g.byte_end
+            cur_w = 0.0f32
+            has_break = false
+            continue
+        }
+
+        // Record UAX #14 allowed break right before gi when gi > cur_start.
+        if gi > cur_start {
+            match lb.break_kind_at(lb_s, g.byte_start) {
+                .Some(_) => {
+                    has_break = true
+                    last_break_g = gi
+                    last_break_b = g.byte_start
+                },
+                .None => {},
+            }
+        }
+
+        // Wrap if adding this non-whitespace glyph exceeds max_width.
+        if (max_width > 0.0f32) and (!g.is_whitespace) and ((cur_w + g.advance) > max_width) and (gi > cur_start) {
+            if has_break and (last_break_g > cur_start) {
+                Vec.push(inout line_starts, cur_start)
+                Vec.push(inout line_ends, last_break_g)
+                Vec.push(inout line_b_starts, cur_b_start)
+                Vec.push(inout line_b_ends, last_break_b)
+                cur_start = last_break_g
+                cur_b_start = last_break_b
+                cur_w = 0.0f32
+                has_break = false
+                // Recompute width of carried glyphs [cur_start..gi).
+                for k in cur_start..gi {
+                    cur_w = cur_w + logical[k].advance
+                }
+                if ((cur_w + g.advance) > max_width) and (gi > cur_start) {
+                    Vec.push(inout line_starts, cur_start)
+                    Vec.push(inout line_ends, gi)
+                    Vec.push(inout line_b_starts, cur_b_start)
+                    Vec.push(inout line_b_ends, g.byte_start)
+                    cur_start = gi
+                    cur_b_start = g.byte_start
+                    cur_w = 0.0f32
+                }
+            } else {
+                Vec.push(inout line_starts, cur_start)
+                Vec.push(inout line_ends, gi)
+                Vec.push(inout line_b_starts, cur_b_start)
+                Vec.push(inout line_b_ends, g.byte_start)
+                cur_start = gi
+                cur_b_start = g.byte_start
+                cur_w = 0.0f32
+            }
+        }
+
+        cur_w = cur_w + g.advance
+        gi = gi + 1usize
+    }
+
+    // Commit final line.
+    Vec.push(inout line_starts, cur_start)
+    Vec.push(inout line_ends, total_g)
+    Vec.push(inout line_b_starts, cur_b_start)
+    Vec.push(inout line_b_ends, text_len)
+
+    // 4. Enforce max_lines & ellipsis truncation.
+    var num_lines = Vec.len(line_starts)
+    var was_truncated = false
+    if (opts.max_lines > 0u32) and (num_lines > usize.from(opts.max_lines)) {
+        num_lines = usize.from(opts.max_lines)
+        was_truncated = true
+    }
+
+    // 5. Emit visual lines with UAX #9 L2 BiDi reordering, ellipsis fitting, and alignment.
+    var out_glyphs = Vec.[RichGlyph].with_capacity(total_g + 4usize)
+    var out_lines = Vec.[RichLine].with_capacity(num_lines)
+    var cur_y: f32 = 0.0f32
+    var max_line_w: f32 = 0.0f32
+    var line_buf = Vec.[LogicalGlyph].new()
+    var ell_buf = Vec.[LogicalGlyph].new()
+    var line_lvls = Vec.[u8].new()
+    var line_classes = Vec.[bidi.BidiClass].new()
+    var vis_order = Vec.[usize].new()
+
+    for li in 0usize..num_lines {
+        let ls = line_starts[li]
+        let le = line_ends[li]
+        let is_last_truncated = was_truncated and ((li + 1usize) == num_lines)
+        var eff_line_b_end = line_b_ends[li]
+
+        Vec.clear(inout line_buf)
+        for k in ls..le {
+            if !logical[k].is_hard_break {
+                Vec.push(inout line_buf, logical[k])
+            }
+        }
+
+        // Trim trailing whitespace on soft-wrapped or truncated lines for clean width & ellipsis.
+        let is_wrapped = ((li + 1usize) < Vec.len(line_starts)) and
+            ((le < total_g) and (!logical[le].is_hard_break))
+        if is_wrapped or is_last_truncated {
+            loop {
+                let lb_len = Vec.len(line_buf)
+                if (lb_len == 0usize) or (!line_buf[lb_len - 1usize].is_whitespace) {
+                    break
+                }
+                let _ = Vec.pop(inout line_buf)
+            }
+        }
+
+        // Apply exact ellipsis truncation fitting max_width on the last line (even when line_buf is empty).
+        var line_trunc = false
+        if is_last_truncated and opts.ellipsis {
+            line_trunc = true
+            let ref_g = if Vec.len(line_buf) > 0usize {
+                line_buf[Vec.len(line_buf) - 1usize]
+            } else {
+                let si_f = find_span_at(spans_s, line_b_starts[li])
+                let sp_f = spans_s[si_f]
+                let fi_f = if sp_f.font_index < font_count { sp_f.font_index } else { 0usize }
+                let (a_f, d_f, lh_f) = font_line_metrics(in fonts[fi_f], sp_f.px_size, lh_scale)
+                LogicalGlyph.{
+                    glyph_id: cty.GlyphId.notdef(),
+                    font_index: fi_f,
+                    span_index: si_f,
+                    codepoint: 0x2026u32,
+                    advance: 0.0f32,
+                    x_offset: 0.0f32,
+                    y_offset: 0.0f32,
+                    px_size: sp_f.px_size,
+                    ascent: a_f,
+                    descent: d_f,
+                    line_height: lh_f,
+                    byte_start: line_b_starts[li],
+                    byte_end: line_b_starts[li],
+                    bidi_level: bidi_para.base_level,
+                    bidi_class: bidi.BidiClass.ON,
+                    is_color: false,
+                    is_whitespace: false,
+                    is_hard_break: false,
+                    color: sp_f.color,
+                    underline: sp_f.underline,
+                    strikethrough: sp_f.strikethrough,
+                }
+            }
+            let ell_w = make_ellipsis_glyphs(fonts, in ref_g, bidi_para.base_level, line_b_starts[li], inout ell_buf)
+            if max_width > 0.0f32 {
+                var sum_w: f32 = 0.0f32
+                for k in 0usize..Vec.len(line_buf) {
+                    sum_w = sum_w + line_buf[k].advance
+                }
+                loop {
+                    if ((sum_w + ell_w) <= (max_width + 0.001f32)) or (Vec.len(line_buf) == 0usize) {
+                        break
+                    }
+                    let popped = line_buf[Vec.len(line_buf) - 1usize]
+                    let _ = Vec.pop(inout line_buf)
+                    sum_w = sum_w - popped.advance
+                }
+                loop {
+                    let lb_len = Vec.len(line_buf)
+                    if (lb_len == 0usize) or (!line_buf[lb_len - 1usize].is_whitespace) {
+                        break
+                    }
+                    let _ = Vec.pop(inout line_buf)
+                }
+            }
+            let retained_end = if Vec.len(line_buf) > 0usize {
+                line_buf[Vec.len(line_buf) - 1usize].byte_end
+            } else {
+                line_b_starts[li]
+            }
+            eff_line_b_end = retained_end
+            for e in 0usize..Vec.len(ell_buf) {
+                var eg = ell_buf[e]
+                eg.byte_start = retained_end
+                eg.byte_end = retained_end
+                Vec.push(inout line_buf, eg)
+            }
+        }
+
+        // Compute line ascent/descent/line_height from glyphs on this line (or span 0 fallback).
+        var line_asc: f32 = 0.0f32
+        var line_desc: f32 = 0.0f32
+        var line_lh: f32 = 0.0f32
+        if Vec.len(line_buf) == 0usize {
+            let si0 = find_span_at(spans_s, line_b_starts[li])
+            let fi0 = if spans_s[si0].font_index < font_count { spans_s[si0].font_index } else { 0usize }
+            let (a0, d0, lh0) = font_line_metrics(in fonts[fi0], spans_s[si0].px_size, lh_scale)
+            line_asc = a0
+            line_desc = d0
+            line_lh = lh0
+        } else {
+            for k in 0usize..Vec.len(line_buf) {
+                let lg = line_buf[k]
+                if lg.ascent > line_asc {
+                    line_asc = lg.ascent
+                }
+                if lg.descent < line_desc {
+                    line_desc = lg.descent
+                }
+                if lg.line_height > line_lh {
+                    line_lh = lg.line_height
+                }
+            }
+        }
+
+        let top_y = cur_y
+        let baseline_y = top_y + line_asc
+        let bottom_y = top_y + line_lh
+        cur_y = bottom_y
+
+        // Apply UAX #9 L1 level resets before L2 visual reordering.
+        Vec.clear(inout line_lvls)
+        Vec.clear(inout line_classes)
+        for k in 0usize..Vec.len(line_buf) {
+            Vec.push(inout line_lvls, line_buf[k].bidi_level)
+            Vec.push(inout line_classes, line_buf[k].bidi_class)
+        }
+        if opts.enable_bidi and (Vec.len(line_lvls) > 0usize) {
+            var lv_mut = Vec.as_mut_slice(inout line_lvls)
+            bidi.apply_l1_levels(Vec.as_slice(line_classes), bidi_para.base_level, inout lv_mut)
+        }
+        bidi.reorder_indices_by_levels(Vec.as_slice(line_lvls), inout vis_order)
+
+        let g_start = Vec.len(out_glyphs)
+        var pen_x: f32 = 0.0f32
+        for vi in 0usize..Vec.len(vis_order) {
+            let orig_idx = vis_order[vi]
+            let lg = line_buf[orig_idx]
+            let eff_lvl = line_lvls[orig_idx]
+            Vec.push(
+                inout out_glyphs,
+                RichGlyph.{
+                    glyph_id: lg.glyph_id,
+                    font_index: lg.font_index,
+                    span_index: lg.span_index,
+                    codepoint: lg.codepoint,
+                    x: pen_x,
+                    y: baseline_y,
+                    x_offset: lg.x_offset,
+                    y_offset: lg.y_offset,
+                    advance: lg.advance,
+                    px_size: lg.px_size,
+                    line_index: u32.trunc(li),
+                    byte_start: lg.byte_start,
+                    byte_end: lg.byte_end,
+                    bidi_level: eff_lvl,
+                    is_rtl: (eff_lvl & 1u8) != 0u8,
+                    is_color: lg.is_color,
+                    color: lg.color,
+                    underline: lg.underline,
+                    strikethrough: lg.strikethrough,
+                },
+            )
+            pen_x = pen_x + lg.advance
+        }
+        let g_end = Vec.len(out_glyphs)
+
+        if pen_x > max_line_w {
+            max_line_w = pen_x
+        }
+        Vec.push(
+            inout out_lines,
+            RichLine.{
+                line_index: u32.trunc(li),
+                baseline_y: baseline_y,
+                top_y: top_y,
+                bottom_y: bottom_y,
+                ascent: line_asc,
+                descent: line_desc,
+                line_height: line_lh,
+                width: pen_x,
+                glyph_start: g_start,
+                glyph_end: g_end,
+                byte_start: line_b_starts[li],
+                byte_end: eff_line_b_end,
+                truncated: line_trunc,
+            },
+        )
+    }
+
+    // 6. Apply horizontal alignment per line.
+    let align_box = if max_width > 0.0f32 { max_width } else { max_line_w }
+    match opts.align {
+        .Left => {},
+        .Center => {
+            var gs = Vec.as_mut_slice(inout out_glyphs)
+            for li in 0usize..Vec.len(out_lines) {
+                let shift = (align_box - out_lines[li].width) * 0.5f32
+                if shift > 0.0f32 {
+                    for g in out_lines[li].glyph_start..out_lines[li].glyph_end {
+                        gs[g].x = gs[g].x + shift
+                    }
+                }
+            }
+        },
+        .Right => {
+            var gs = Vec.as_mut_slice(inout out_glyphs)
+            for li in 0usize..Vec.len(out_lines) {
+                let shift = align_box - out_lines[li].width
+                if shift > 0.0f32 {
+                    for g in out_lines[li].glyph_start..out_lines[li].glyph_end {
+                        gs[g].x = gs[g].x + shift
+                    }
+                }
+            }
+        },
+    }
+
+    RichLayout.{
+        glyphs: move out_glyphs,
+        lines: move out_lines,
+        width: max_line_w,
+        height: cur_y,
+        truncated: was_truncated,
+    }
+}
+
+impl RichLayout {
+    // Computes exact visual selection rectangles for byte range [byte_start..byte_end),
+    // handling multi-line spans, ligatures, and visually disjoint BiDi runs.
+    pub fn selection_rects(in self: Self, byte_start: usize, byte_end: usize) -> Vec[SelectionRect] needs Alloc {
+        var rects = Vec.[SelectionRect].new()
+        let lo = if byte_start <= byte_end { byte_start } else { byte_end }
+        let hi = if byte_start <= byte_end { byte_end } else { byte_start }
+        if lo == hi {
+            return move rects
+        }
+
+        for li in 0usize..Vec.len(self.lines) {
+            let line = self.lines[li]
+            var has_cur = false
+            var cur_x0: f32 = 0.0f32
+            var cur_x1: f32 = 0.0f32
+
+            for gi in line.glyph_start..line.glyph_end {
+                let g = self.glyphs[gi]
+                if g.byte_end <= g.byte_start {
+                    continue
+                }
+                let ov_lo = if lo > g.byte_start { lo } else { g.byte_start }
+                let ov_hi = if hi < g.byte_end { hi } else { g.byte_end }
+                if ov_lo >= ov_hi {
+                    if has_cur {
+                        Vec.push(
+                            inout rects,
+                            SelectionRect.{
+                                x: cur_x0,
+                                y: line.top_y,
+                                width: cur_x1 - cur_x0,
+                                height: line.line_height,
+                                line_index: line.line_index,
+                            },
+                        )
+                        has_cur = false
+                    }
+                    continue
+                }
+                // Proportional sub-rect for multi-byte/ligature clusters.
+                let span_b = f32.from(g.byte_end - g.byte_start)
+                let f0 = f32.from(ov_lo - g.byte_start) / span_b
+                let f1 = f32.from(ov_hi - g.byte_start) / span_b
+                let gx0 = if g.is_rtl { g.x + (g.advance * (1.0f32 - f1)) } else { g.x + (g.advance * f0) }
+                let gx1 = if g.is_rtl { g.x + (g.advance * (1.0f32 - f0)) } else { g.x + (g.advance * f1) }
+
+                if !has_cur {
+                    cur_x0 = gx0
+                    cur_x1 = gx1
+                    has_cur = true
+                } else if math.abs_f32(gx0 - cur_x1) <= 0.5f32 {
+                    if gx1 > cur_x1 {
+                        cur_x1 = gx1
+                    }
+                } else {
+                    Vec.push(
+                        inout rects,
+                        SelectionRect.{
+                            x: cur_x0,
+                            y: line.top_y,
+                            width: cur_x1 - cur_x0,
+                            height: line.line_height,
+                            line_index: line.line_index,
+                        },
+                    )
+                    cur_x0 = gx0
+                    cur_x1 = gx1
+                }
+            }
+
+            if has_cur {
+                Vec.push(
+                    inout rects,
+                    SelectionRect.{
+                        x: cur_x0,
+                        y: line.top_y,
+                        width: cur_x1 - cur_x0,
+                        height: line.line_height,
+                        line_index: line.line_index,
+                    },
+                )
+            }
+        }
+        move rects
+    }
+
+    // Hit-tests pointer coordinates (x, y), returning exact byte offset and trailing affinity (BiDi-aware).
+    pub fn hit_test(in self: Self, x: f32, y: f32) -> HitTestResult {
+        let line_count = Vec.len(self.lines)
+        if line_count == 0usize {
+            return HitTestResult.{ byte_offset: 0usize, trailing: false, line_index: 0u32, is_inside: false }
+        }
+
+        var target_li: usize = 0usize
+        var y_inside = false
+        if math.is_nan_f32(y) or (y < self.lines[0usize].top_y) {
+            target_li = 0usize
+        } else {
+            target_li = line_count - 1usize
+            for li in 0usize..line_count {
+                if (y >= self.lines[li].top_y) and (y < self.lines[li].bottom_y) {
+                    target_li = li
+                    y_inside = true
+                    break
+                }
+            }
+        }
+
+        let line = self.lines[target_li]
+        if (line.glyph_start >= line.glyph_end) or math.is_nan_f32(x) {
+            return HitTestResult.{
+                byte_offset: line.byte_start,
+                trailing: false,
+                line_index: line.line_index,
+                is_inside: false,
+            }
+        }
+
+        let first_g = self.glyphs[line.glyph_start]
+        if x < first_g.x {
+            let bo = if first_g.is_rtl { first_g.byte_end } else { first_g.byte_start }
+            return HitTestResult.{
+                byte_offset: bo,
+                trailing: first_g.is_rtl,
+                line_index: line.line_index,
+                is_inside: false,
+            }
+        }
+
+        for gi in line.glyph_start..line.glyph_end {
+            let g = self.glyphs[gi]
+            let gx1 = g.x + g.advance
+            if x <= gx1 {
+                let mid = g.x + (g.advance * 0.5f32)
+                let on_right = x >= mid
+                if g.is_rtl {
+                    let bo = if on_right { g.byte_start } else { g.byte_end }
+                    return HitTestResult.{
+                        byte_offset: bo,
+                        trailing: !on_right,
+                        line_index: line.line_index,
+                        is_inside: y_inside,
+                    }
+                }
+                let bo = if on_right { g.byte_end } else { g.byte_start }
+                return HitTestResult.{
+                    byte_offset: bo,
+                    trailing: on_right,
+                    line_index: line.line_index,
+                    is_inside: y_inside,
+                }
+            }
+        }
+
+        let last_g = self.glyphs[line.glyph_end - 1usize]
+        let bo = if last_g.is_rtl { last_g.byte_start } else { last_g.byte_end }
+        HitTestResult.{
+            byte_offset: bo,
+            trailing: !last_g.is_rtl,
+            line_index: line.line_index,
+            is_inside: false,
+        }
+    }
+}

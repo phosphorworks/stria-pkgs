@@ -1,0 +1,448 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Color glyph rasterizer supporting COLR v0 + CPAL layered outlines and CBDT/CBLC embedded PNG strikes.
+
+module raster/color
+
+import core/error as ferr
+import core/types as cty
+import outline/font as font_mod
+import raster/analytic as ana
+import sfnt/color as color_tbl
+import std/math as math
+
+const MAX_COLR_LAYERS: usize = 1024usize
+
+// Composites an R8 coverage buffer with color onto an RGBA8 destination canvas using SIMD f32x4 source-over.
+fn blend_layer_slice_rgba8(
+    inout dst_px: view mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_x0: i32,
+    dst_y0: i32,
+    src_s: view [u8],
+    layer_w: u32,
+    layer_h: u32,
+    layer_bearing_x: i32,
+    layer_bearing_y: i32,
+    color: cty.ColorRgba8,
+) {
+    if (layer_w == 0u32) or (layer_h == 0u32) or (color.a == 0u8) {
+        return
+    }
+    let layer_x0 = layer_bearing_x
+    let layer_y0 = -layer_bearing_y
+    let inv255 = 1.0f32 / 255.0f32
+    let src_rgb = f32x4.new(
+        f32.from(color.r) * inv255,
+        f32.from(color.g) * inv255,
+        f32.from(color.b) * inv255,
+        1.0f32,
+    )
+    let base_a = f32.from(color.a) * inv255
+    let c255 = f32x4.splat(255.0f32)
+    let half = f32x4.splat(0.5f32)
+    let zero = f32x4.splat(0.0f32)
+    let one = f32x4.splat(1.0f32)
+
+    let dw = usize.from(dst_w)
+    let dh = usize.from(dst_h)
+    let lw = usize.from(layer_w)
+    let lh = usize.from(layer_h)
+
+    for ly in 0usize..lh {
+        let gy = layer_y0 + i32.trunc(ly)
+        let dy_i = gy - dst_y0
+        if (dy_i < 0) or (usize.from(dy_i) >= dh) {
+            continue
+        }
+        let dy = usize.from(dy_i)
+        let l_row = ly * lw
+        let d_row = dy * dw
+        for lx in 0usize..lw {
+            let cov_u8 = src_s[l_row + lx]
+            if cov_u8 == 0u8 {
+                continue
+            }
+            let gx = layer_x0 + i32.trunc(lx)
+            let dx_i = gx - dst_x0
+            if (dx_i < 0) or (usize.from(dx_i) >= dw) {
+                continue
+            }
+            let sa = base_a * (f32.from(cov_u8) * inv255)
+            let d_off = (d_row + usize.from(dx_i)) * 4usize
+            let da = f32.from(dst_px[d_off + 3usize]) * inv255
+            let inv_sa = 1.0f32 - sa
+            let out_a = sa + (da * inv_sa)
+            if out_a <= 1.0e-6f32 {
+                continue
+            }
+            let dst_rgb = f32x4.new(
+                f32.from(dst_px[d_off]) * inv255,
+                f32.from(dst_px[d_off + 1usize]) * inv255,
+                f32.from(dst_px[d_off + 2usize]) * inv255,
+                da,
+            )
+            let num = (src_rgb * f32x4.splat(sa)) + (dst_rgb * f32x4.splat(da * inv_sa))
+            let out_rgb = vec.min(vec.max(num * f32x4.splat(1.0f32 / out_a), zero), one)
+            let q = (out_rgb * c255) + half
+            dst_px[d_off] = u8.trunc(i32.trunc(q.x))
+            dst_px[d_off + 1usize] = u8.trunc(i32.trunc(q.y))
+            dst_px[d_off + 2usize] = u8.trunc(i32.trunc(q.z))
+            let qa = i32.trunc((out_a * 255.0f32) + 0.5f32)
+            dst_px[d_off + 3usize] = u8.trunc(if qa > 255 { 255 } else if qa < 0 { 0 } else { qa })
+        }
+    }
+}
+
+fn load_premul_rgba(src_s: view [u8], off: usize) -> f32x4 {
+    let inv255 = 1.0f32 / 255.0f32
+    let a = f32.from(src_s[off + 3usize]) * inv255
+    f32x4.new(
+        f32.from(src_s[off]) * inv255 * a,
+        f32.from(src_s[off + 1usize]) * inv255 * a,
+        f32.from(src_s[off + 2usize]) * inv255 * a,
+        a,
+    )
+}
+
+// Bilinearly resamples an RGBA8 bitmap in premultiplied alpha space using f32x4 SIMD to avoid dark fringes.
+fn resample_rgba8_bilinear(
+    in src: cty.BitmapRgba8,
+    dst_w: u32,
+    dst_h: u32,
+    bearing_x: i32,
+    bearing_y: i32,
+    in limits: ferr.FontLimits,
+) -> cty.BitmapRgba8 needs Alloc fails ferr.FontError {
+    if (src.width == dst_w) and (src.height == dst_h) {
+        var copy_px = Vec.[u8].with_capacity(Vec.len(src.pixels))
+        Vec.extend_from_slice(inout copy_px, Vec.as_slice(src.pixels))
+        return cty.BitmapRgba8.{
+            width: dst_w,
+            height: dst_h,
+            bearing_x: bearing_x,
+            bearing_y: bearing_y,
+            pixels: move copy_px,
+        }
+    }
+    var dst = cty.BitmapRgba8.new(dst_w, dst_h, bearing_x, bearing_y, in limits)?
+    if (dst_w == 0u32) or (dst_h == 0u32) or (src.width == 0u32) or (src.height == 0u32) {
+        return move dst
+    }
+
+    let sw = usize.from(src.width)
+    let sh = usize.from(src.height)
+    let dw = usize.from(dst_w)
+    let dh = usize.from(dst_h)
+    let scale_x = f32.from(src.width) / f32.from(dst_w)
+    let scale_y = f32.from(src.height) / f32.from(dst_h)
+    let src_s = Vec.as_slice(src.pixels)
+    var dst_s = Vec.as_mut_slice(inout dst.pixels)
+    let half = f32x4.splat(0.5f32)
+    let zero = f32x4.splat(0.0f32)
+    let one = f32x4.splat(1.0f32)
+    let c255 = f32x4.splat(255.0f32)
+
+    for y in 0usize..dh {
+        let sy = ((f32.from(y) + 0.5f32) * scale_y) - 0.5f32
+        let sy_cl = if sy < 0.0f32 { 0.0f32 } else { sy }
+        var y0 = usize.trunc(math.floor_f32(sy_cl))
+        if y0 >= sh {
+            y0 = sh - 1usize
+        }
+        let y1 = if (y0 + 1usize) < sh { y0 + 1usize } else { y0 }
+        let fy = sy_cl - f32.from(y0)
+        let fy_v = f32x4.splat(fy)
+        let ofy_v = f32x4.splat(1.0f32 - fy)
+
+        for x in 0usize..dw {
+            let sx = ((f32.from(x) + 0.5f32) * scale_x) - 0.5f32
+            let sx_cl = if sx < 0.0f32 { 0.0f32 } else { sx }
+            var x0 = usize.trunc(math.floor_f32(sx_cl))
+            if x0 >= sw {
+                x0 = sw - 1usize
+            }
+            let x1 = if (x0 + 1usize) < sw { x0 + 1usize } else { x0 }
+            let fx = sx_cl - f32.from(x0)
+            let fx_v = f32x4.splat(fx)
+            let ofx_v = f32x4.splat(1.0f32 - fx)
+
+            let o00 = ((y0 * sw) + x0) * 4usize
+            let o10 = ((y0 * sw) + x1) * 4usize
+            let o01 = ((y1 * sw) + x0) * 4usize
+            let o11 = ((y1 * sw) + x1) * 4usize
+
+            let p00 = load_premul_rgba(src_s, o00)
+            let p10 = load_premul_rgba(src_s, o10)
+            let p01 = load_premul_rgba(src_s, o01)
+            let p11 = load_premul_rgba(src_s, o11)
+
+            let top = (p00 * ofx_v) + (p10 * fx_v)
+            let bot = (p01 * ofx_v) + (p11 * fx_v)
+            let premul = (top * ofy_v) + (bot * fy_v)
+            let out_a = premul.w
+            let doff = ((y * dw) + x) * 4usize
+            if out_a <= 1.0e-5f32 {
+                dst_s[doff] = 0u8
+                dst_s[doff + 1usize] = 0u8
+                dst_s[doff + 2usize] = 0u8
+                dst_s[doff + 3usize] = 0u8
+            } else {
+                let unpre = vec.min(vec.max(premul * f32x4.splat(1.0f32 / out_a), zero), one)
+                let q = (unpre * c255) + half
+                dst_s[doff] = u8.trunc(i32.trunc(q.x))
+                dst_s[doff + 1usize] = u8.trunc(i32.trunc(q.y))
+                dst_s[doff + 2usize] = u8.trunc(i32.trunc(q.z))
+                let cl_a = if out_a > 1.0f32 { 1.0f32 } else { out_a }
+                let qa = i32.trunc((cl_a * 255.0f32) + 0.5f32)
+                dst_s[doff + 3usize] = u8.trunc(if qa > 255 { 255 } else if qa < 0 { 0 } else { qa })
+            }
+        }
+    }
+    move dst
+}
+
+// Rasterizes a color glyph (COLR v0 + CPAL or CBDT/CBLC PNG strike) into an RGBA8 bitmap.
+// Falls back to tinting the standard monochrome outline with foreground when no color glyph exists.
+pub fn rasterize_color_glyph(
+    in font: font_mod.Font,
+    gid: cty.GlyphId,
+    px_size: f32,
+    palette_index: u16,
+    foreground: cty.ColorRgba8,
+    inout scratch: ana.RasterScratch,
+) -> (cty.GlyphMetrics, cty.BitmapRgba8) needs Alloc fails ferr.FontError {
+    if (!math.is_finite_f32(px_size)) or (px_size < 0.0f32) {
+        fail ferr.FontError.InvalidDimensions
+    }
+    let lim = font_mod.Font.limits(in font)
+    let scale = font_mod.Font.scale_for_px(in font, px_size)
+    let hm = font_mod.Font.h_metrics(in font, gid)?
+    let adv = f32.from(hm.advance_width) * scale
+    let lsb = f32.from(hm.left_side_bearing) * scale
+
+    if px_size == 0.0f32 {
+        return (
+            cty.GlyphMetrics.{
+                advance_width: 0.0f32,
+                left_side_bearing: 0.0f32,
+                width: 0u32,
+                height: 0u32,
+                bearing_x: 0,
+                bearing_y: 0,
+            },
+            cty.BitmapRgba8.empty(),
+        )
+    }
+
+    let font_data = font_mod.Font.data_slice(in font)
+
+    // 1. Try COLR v0 + CPAL layered vector glyph using a streaming 2-pass bounded composite.
+    match font_mod.Font.colr_table(in font) {
+        .Some(colr) => {
+            match font_mod.Font.cpal_table(in font) {
+                .Some(cpal) => {
+                    match color_tbl.ColrTable.find_glyph_layers(in colr, font_data, gid) {
+                        .Some((first_layer, layer_count)) => {
+                            if layer_count > MAX_COLR_LAYERS {
+                                fail ferr.FontError.LimitExceeded
+                            }
+                            if layer_count > 0usize {
+                                // Pass 1: Compute union bounding box in i64 across all layers without keeping layer bitmaps.
+                                var has_any = false
+                                var min_x64: i64 = 0i64
+                                var min_y64: i64 = 0i64
+                                var max_x64: i64 = 0i64
+                                var max_y64: i64 = 0i64
+
+                                for i in 0usize..layer_count {
+                                    let rec = match color_tbl.ColrTable.layer_at(in colr, font_data, first_layer + i) {
+                                        .Some(r) => r,
+                                        .None => {
+                                            continue
+                                        },
+                                    }
+                                    let lm = ana.rasterize_glyph_to_scratch(in font, rec.glyph_id, px_size, 0.0f32, inout scratch)?
+                                    if (lm.width > 0u32) and (lm.height > 0u32) {
+                                        let lx0 = i64.from(lm.bearing_x)
+                                        let ly0 = -i64.from(lm.bearing_y)
+                                        let lx1 = lx0 + i64.from(lm.width)
+                                        let ly1 = ly0 + i64.from(lm.height)
+                                        if !has_any {
+                                            min_x64 = lx0
+                                            min_y64 = ly0
+                                            max_x64 = lx1
+                                            max_y64 = ly1
+                                            has_any = true
+                                        } else {
+                                            if lx0 < min_x64 {
+                                                min_x64 = lx0
+                                            }
+                                            if ly0 < min_y64 {
+                                                min_y64 = ly0
+                                            }
+                                            if lx1 > max_x64 {
+                                                max_x64 = lx1
+                                            }
+                                            if ly1 > max_y64 {
+                                                max_y64 = ly1
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !has_any {
+                                    return (
+                                        cty.GlyphMetrics.{
+                                            advance_width: adv,
+                                            left_side_bearing: lsb,
+                                            width: 0u32,
+                                            height: 0u32,
+                                            bearing_x: 0,
+                                            bearing_y: 0,
+                                        },
+                                        cty.BitmapRgba8.empty(),
+                                    )
+                                }
+
+                                let span_w64 = max_x64 - min_x64
+                                let span_h64 = max_y64 - min_y64
+                                let max_d64 = i64.from(lim.max_atlas_dim)
+                                if (span_w64 <= 0i64) or (span_h64 <= 0i64) or (span_w64 > max_d64) or (span_h64 > max_d64) {
+                                    fail ferr.FontError.LimitExceeded
+                                }
+                                if (min_x64 < -2147483647i64) or (min_x64 > 2147483647i64) or
+                                    (min_y64 < -2147483647i64) or (min_y64 > 2147483647i64)
+                                {
+                                    fail ferr.FontError.LimitExceeded
+                                }
+
+                                let min_x = i32.trunc(min_x64)
+                                let min_y = i32.trunc(min_y64)
+                                let out_w = u32.trunc(span_w64)
+                                let out_h = u32.trunc(span_h64)
+                                var canvas = cty.BitmapRgba8.new(out_w, out_h, min_x, -min_y, in lim)?
+
+                                // Pass 2: Stream each layer through scratch and composite directly onto canvas.
+                                for i in 0usize..layer_count {
+                                    let rec = match color_tbl.ColrTable.layer_at(in colr, font_data, first_layer + i) {
+                                        .Some(r) => r,
+                                        .None => {
+                                            continue
+                                        },
+                                    }
+                                    let col = color_tbl.CpalTable.lookup_color(
+                                        in cpal,
+                                        font_data,
+                                        palette_index,
+                                        rec.palette_index,
+                                        foreground,
+                                    )
+                                    let lm = ana.rasterize_glyph_to_scratch(in font, rec.glyph_id, px_size, 0.0f32, inout scratch)?
+                                    var dst_m = Vec.as_mut_slice(inout canvas.pixels)
+                                    blend_layer_slice_rgba8(
+                                        inout dst_m,
+                                        out_w,
+                                        out_h,
+                                        min_x,
+                                        min_y,
+                                        Vec.as_slice(scratch.pixels),
+                                        lm.width,
+                                        lm.height,
+                                        lm.bearing_x,
+                                        lm.bearing_y,
+                                        col,
+                                    )
+                                }
+
+                                let metrics = cty.GlyphMetrics.{
+                                    advance_width: adv,
+                                    left_side_bearing: lsb,
+                                    width: out_w,
+                                    height: out_h,
+                                    bearing_x: min_x,
+                                    bearing_y: -min_y,
+                                }
+                                return (metrics, move canvas)
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    // 2. Try CBDT/CBLC embedded PNG bitmap strike with full bounds validation before float-to-int casts.
+    match font_mod.Font.find_cbdt_glyph(in font, gid, px_size) {
+        .Some(bg) => {
+            let png_slice = Slice.sub(font_data, bg.png_offset, bg.png_offset + bg.png_length)
+            let decoded = color_tbl.decode_png_rgba8(png_slice, i32.from(bg.bearing_x), i32.from(bg.bearing_y), in lim)?
+            let strike_ppem = f32.from(bg.ppem_y)
+            let ratio = if strike_ppem > 0.0f32 { px_size / strike_ppem } else { 1.0f32 }
+            if !math.is_finite_f32(ratio) {
+                fail ferr.FontError.LimitExceeded
+            }
+            let target_w_f = math.round_f32(f32.from(decoded.width) * ratio)
+            let target_h_f = math.round_f32(f32.from(decoded.height) * ratio)
+            let max_dim_f = f32.from(lim.max_atlas_dim)
+            if (!math.is_finite_f32(target_w_f)) or (!math.is_finite_f32(target_h_f)) or
+                (target_w_f > max_dim_f) or (target_h_f > max_dim_f)
+            {
+                fail ferr.FontError.LimitExceeded
+            }
+            let bx_f = math.round_f32(f32.from(bg.bearing_x) * ratio)
+            let by_f = math.round_f32(f32.from(bg.bearing_y) * ratio)
+            if (!math.is_finite_f32(bx_f)) or (!math.is_finite_f32(by_f)) or
+                (bx_f < -2147483647.0f32) or (bx_f > 2147483647.0f32) or
+                (by_f < -2147483647.0f32) or (by_f > 2147483647.0f32)
+            {
+                fail ferr.FontError.LimitExceeded
+            }
+            let target_w = if target_w_f >= 1.0f32 { u32.trunc(target_w_f) } else { 1u32 }
+            let target_h = if target_h_f >= 1.0f32 { u32.trunc(target_h_f) } else { 1u32 }
+            let bx = i32.trunc(bx_f)
+            let by = i32.trunc(by_f)
+            let scaled_adv = if bg.advance > 0u8 { f32.from(bg.advance) * ratio } else { adv }
+            let final_bmp = resample_rgba8_bilinear(in decoded, target_w, target_h, bx, by, in lim)?
+            let metrics = cty.GlyphMetrics.{
+                advance_width: scaled_adv,
+                left_side_bearing: f32.from(bx),
+                width: final_bmp.width,
+                height: final_bmp.height,
+                bearing_x: bx,
+                bearing_y: by,
+            }
+            return (metrics, move final_bmp)
+        },
+        .None => {},
+    }
+
+    // 3. Fallback: tint monochrome analytic glyph with foreground color.
+    let m = ana.rasterize_glyph_to_scratch(in font, gid, px_size, 0.0f32, inout scratch)?
+    if (m.width == 0u32) or (m.height == 0u32) {
+        return (m, cty.BitmapRgba8.empty())
+    }
+    var out = cty.BitmapRgba8.new(m.width, m.height, m.bearing_x, m.bearing_y, in lim)?
+    {
+        var dst_m = Vec.as_mut_slice(inout out.pixels)
+        blend_layer_slice_rgba8(
+            inout dst_m,
+            m.width,
+            m.height,
+            m.bearing_x,
+            -m.bearing_y,
+            Vec.as_slice(scratch.pixels),
+            m.width,
+            m.height,
+            m.bearing_x,
+            m.bearing_y,
+            foreground,
+        )
+    }
+    (m, move out)
+}

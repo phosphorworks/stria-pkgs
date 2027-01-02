@@ -266,10 +266,7 @@ impl Transport {
             }
             Vec.push(inout tr.out_fds, duped)
         }
-        let nbytes = Slice.len(bytes)
-        for i in 0usize..nbytes {
-            Vec.push(inout tr.out_bytes, bytes[i])
-        }
+        Vec.extend_from_slice(inout tr.out_bytes, bytes)
     }
 
     pub fn enqueue_writer(inout tr: Transport, in w: wc.MsgWriter) needs Alloc fails TransportError {
@@ -393,10 +390,7 @@ impl Transport {
             fail TransportError.PeerClosed
         }
 
-        let rv = Slice.as_view(rbuf.bytes)
-        for i in 0usize..got {
-            Vec.push(inout tr.in_bytes, rv[i])
-        }
+        Vec.extend_from_slice(inout tr.in_bytes, Slice.sub(Slice.as_view(rbuf.bytes), 0usize, got))
         got
     }
 
@@ -468,8 +462,8 @@ impl Transport {
         let pay_len = wc.MsgHeader.payload_len(in hdr)
         var payload = Vec.[u8].with_capacity(pay_len)
         let pay_start = tr.in_pos + wt.HEADER_SIZE
-        for i in 0usize..pay_len {
-            Vec.push(inout payload, tr.in_bytes[pay_start + i])
+        if pay_len > 0usize {
+            Vec.extend_from_slice(inout payload, Slice.sub(Vec.as_slice(tr.in_bytes), pay_start, pay_start + pay_len))
         }
         tr.in_pos = tr.in_pos + msg_size
 
@@ -477,13 +471,12 @@ impl Transport {
             Vec.clear(inout tr.in_bytes)
             tr.in_pos = 0usize
         } else if tr.in_pos >= COMPACT_THRESHOLD {
-            let rem = Vec.len(tr.in_bytes) - tr.in_pos
-            for i in 0usize..rem {
-                tr.in_bytes[i] = tr.in_bytes[tr.in_pos + i]
-            }
-            for _ in 0usize..tr.in_pos {
-                let _ = Vec.pop(inout tr.in_bytes)
-            }
+            let start_pos = tr.in_pos
+            let total_len = Vec.len(tr.in_bytes)
+            let rem = total_len - start_pos
+            var in_mut = Vec.as_mut_slice(inout tr.in_bytes)
+            Slice.copy_within(inout in_mut, start_pos, total_len, 0usize)
+            Vec.truncate(inout tr.in_bytes, rem)
             tr.in_pos = 0usize
         }
 
@@ -679,4 +672,132 @@ test "net transport poll_and_read preserves final message before PeerClosed" {
         .Some(m) => (m.object_id == 1u32) and (m.opcode == 0u16),
         .None => false,
     })
+}
+
+test "net transport framing compaction exact boundary partial and multi-message" {
+    let (c0, s0) = Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = move c0
+    var server = move s0
+    defer Transport.close(inout client)
+    defer Transport.close(inout server)
+
+    // 1. Exact COMPACT_THRESHOLD boundary (8192 bytes = 64 messages of 128 bytes each)
+    // followed by a partial message (first 20 bytes of a 64-byte message), then the remaining 44 bytes.
+    var w = wc.MsgWriter.new()
+    var body116 = Vec.[u8].with_capacity(116usize)
+    for b in 0usize..116usize {
+        Vec.push(inout body116, u8.trunc((b + 3usize) & 0xFFusize))
+    }
+    for i in 0u32..64u32 {
+        let st = wc.MsgWriter.begin(inout w, 100u32 + i, u16.trunc(i & 7u32))
+        wc.MsgWriter.put_array(inout w, Vec.as_slice(body116))
+        wc.MsgWriter.finish(inout w, st, 100u32 + i, u16.trunc(i & 7u32)) catch |_| {
+            assert(false)
+        }
+    }
+    // 64 * (8 + 4 + 116) = 64 * 128 = 8192 bytes exact.
+    assert(wc.MsgWriter.byte_len(in w) == COMPACT_THRESHOLD)
+
+    // Build message #64 (64 bytes total: 8 hdr + 4 len + 52 bytes) and split it at byte 20.
+    var tail_w = wc.MsgWriter.new()
+    let st_tail = wc.MsgWriter.begin(inout tail_w, 777u32, 5u16)
+    var body52 = Vec.[u8].with_capacity(52usize)
+    for b in 0usize..52usize {
+        Vec.push(inout body52, u8.trunc(0xA0usize + b))
+    }
+    wc.MsgWriter.put_array(inout tail_w, Vec.as_slice(body52))
+    wc.MsgWriter.finish(inout tail_w, st_tail, 777u32, 5u16) catch |_| {
+        assert(false)
+    }
+    let tail_raw = wc.MsgWriter.as_bytes(in tail_w)
+    assert(Slice.len(tail_raw) == 64usize)
+
+    // Enqueue 8192 bytes + first 20 bytes of tail message so popping message #63 hits
+    // tr.in_pos == COMPACT_THRESHOLD with 20 trailing bytes remaining!
+    let empty_fds = Vec.[i32].new()
+    Transport.enqueue(inout client, wc.MsgWriter.as_bytes(in w), Vec.as_slice(empty_fds)) catch |_| {
+        assert(false)
+    }
+    Transport.enqueue(inout client, Slice.sub(tail_raw, 0usize, 20usize), Vec.as_slice(empty_fds)) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    loop {
+        if Transport.pending_in_bytes(in server) >= (COMPACT_THRESHOLD + 20usize) {
+            break
+        }
+        let _ = Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    }
+
+    for i in 0u32..64u32 {
+        match Transport.pop_message(inout server) catch |_| .None {
+            .Some(m) => {
+                assert((m.object_id == (100u32 + i)) and (m.opcode == u16.trunc(i & 7u32)))
+                assert(Vec.len(m.payload) == 120usize)
+                assert((m.payload[4usize] == 3u8) and (m.payload[119usize] == 118u8))
+            }
+            .None => assert(false),
+        }
+    }
+    // Compaction must have reset in_pos to 0 and kept exactly the 20 partial bytes intact.
+    assert(server.in_pos == 0usize)
+    assert(Transport.pending_in_bytes(in server) == 20usize)
+    assert(match Transport.pop_message(inout server) catch |_| .None {
+        .None => true,
+        .Some(_) => false,
+    })
+
+    // Now send remaining 44 bytes plus 2 more complete messages (multi-message after compaction).
+    Transport.enqueue(inout client, Slice.sub(tail_raw, 20usize, 64usize), Vec.as_slice(empty_fds)) catch |_| {
+        assert(false)
+    }
+    var extra_w = wc.MsgWriter.new()
+    for k in 0u32..2u32 {
+        let sk = wc.MsgWriter.begin(inout extra_w, 800u32 + k, 9u16)
+        wc.MsgWriter.put_u32(inout extra_w, 0xCAFE_0000u32 + k)
+        wc.MsgWriter.finish(inout extra_w, sk, 800u32 + k, 9u16) catch |_| {
+            assert(false)
+        }
+    }
+    Transport.enqueue_writer(inout client, in extra_w) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    loop {
+        if Transport.pending_in_bytes(in server) >= (64usize + 24usize) {
+            break
+        }
+        let _ = Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    }
+
+    match Transport.pop_message(inout server) catch |_| .None {
+        .Some(m) => {
+            assert((m.object_id == 777u32) and (m.opcode == 5u16))
+            var r = wc.MsgReader.new(Vec.as_slice(m.payload))
+            let arr = wc.MsgReader.get_array(inout r) catch |_| Vec.[u8].new()
+            assert(Vec.len(arr) == 52usize)
+            assert((arr[0usize] == 0xA0u8) and (arr[51usize] == u8.trunc(0xA0usize + 51usize)))
+        }
+        .None => assert(false),
+    }
+    for k in 0u32..2u32 {
+        match Transport.pop_message(inout server) catch |_| .None {
+            .Some(m) => {
+                assert((m.object_id == (800u32 + k)) and (m.opcode == 9u16))
+                var r = wc.MsgReader.new(Vec.as_slice(m.payload))
+                assert((wc.MsgReader.get_u32(inout r) catch |_| 0u32) == (0xCAFE_0000u32 + k))
+            }
+            .None => assert(false),
+        }
+    }
+    assert(Transport.pending_in_bytes(in server) == 0usize)
 }

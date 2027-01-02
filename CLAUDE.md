@@ -45,12 +45,13 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `pkgs/unity/` | Pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `pkgs/lzma` and `pkgs/bcn` |
 | `pkgs/platform/` | Pure-Stria SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing layer over `pkgs/wayland`, `pkgs/x11`, `pkgs/vulkan`, and `pkgs/audio` (`STRIA_VIDEO_DRIVER` supported) |
 | `pkgs/2d/` | Pure-Stria zero-GC 2D sprite, shape, curve, atlas, BMFont, SDF/MSDF text, and multi-frame Vulkan rendering library |
-| `pkgs/ui/` | Pure-Stria zero-FFI UI core engine (`stria_ui`) with four-phase SoA frames, signal graph, layout, virtual lists, analytical springs, input, themes, and accessibility |
+| `pkgs/ui/` | Pure-Stria zero-FFI UI engine (`stria_ui`) with SoA frames, layout, springs, input, themes, accessibility, `ShaderEffect`, SPIR-V cache, DMA-BUF leases, and audio FFT |
 | `pkgs/ui_inspect/` | Pure-Stria headless UI calipers (`stria_ui_inspect`) with `FakeShell`, `OutlineText`, deterministic `Tape` replay, 18-rule layout linter, and draw audits |
 | `pkgs/dbus/` | Pure-Stria zero-FFI D-Bus v0.43 wire protocol, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, match rules, XML introspection, and client/service connection |
 | `pkgs/ui_dsl/` | Pure-Stria `.sui` declarative UI compiler, AOT code generator, register VM, reactive DAG, hot-reloader, SPIR-V validator, formatter, linter, and LSP server |
 | `pkgs/ui_kit/` | Pure-Stria zero-FFI widget kit (`stria_ui_kit`) with 184 symbolic vector icons, controls, range inputs, text and `SecretSink` password fields, overlays, virtualized views, and desktop settings widgets |
 | `pkgs/ui_storybook/` | Pure-Stria UI storybook (`stria_ui_storybook`) with 456 widget and `.sui` stories, interactive gallery shell, inline 18-rule lint overlay inspector, CLI tour runner, and offscreen PNG capture |
+| `pkgs/ui_runtime/` | Pure-Stria full-stack UI runtime bridge (`stria_ui_runtime`) connecting `stria_ui`, `stria_2d`, `stria_vulkan`, `stria_platform`, `stria_font`, `stria_svg`, `stria_codecs`, `stria_dbus`, and `stria_ui_dsl` |
 | `examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
 | `examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
 | `examples/hello_platform/` | Standalone native ELF64 rotating-triangle example built on `pkgs/platform` |
@@ -87,6 +88,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_dsl
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_kit
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_storybook
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_runtime
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

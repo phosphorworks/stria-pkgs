@@ -1,0 +1,520 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Multi-pass ShaderEffect descriptors, std140/64-byte aligned uniforms, and texture bindings.
+
+module media/shader_effect
+
+import core/color as color
+import core/geom as geom
+import media/dmabuf as dmabuf
+import std/encoding/bin as bin
+import std/math as math
+import std/traits as traits
+
+pub const MAX_SHADER_PASSES: usize = 4usize
+pub const MAX_PASS_BINDINGS: usize = 4usize
+pub const SHADER_EFFECT_UNIFORMS_BYTES: usize = 256usize
+
+@flat
+pub enum ShaderEffectError : u8 {
+    InvalidPassCount,
+    InvalidResolutionScale,
+    InvalidBindingCount,
+    FeedbackLoop,
+    MissingSourceCapture,
+    MissingPingPongTarget,
+    PreviousPassUnavailable,
+}
+
+impl traits.Eq for ShaderEffectError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        shader_error_code(a) == shader_error_code(b)
+    }
+}
+
+fn shader_error_code(e: ShaderEffectError) -> u8 {
+    match e {
+        .InvalidPassCount => 1u8,
+        .InvalidResolutionScale => 2u8,
+        .InvalidBindingCount => 3u8,
+        .FeedbackLoop => 4u8,
+        .MissingSourceCapture => 5u8,
+        .MissingPingPongTarget => 6u8,
+        .PreviousPassUnavailable => 7u8,
+    }
+}
+
+// 256-byte UBO block aligned to std140 vec4 and 64-byte cache-line boundaries.
+// Layout:
+//   [0..16]    i_resolution (w, h, 1/w, 1/h)
+//   [16..32]   i_time, i_time_delta, i_frame, i_dpr
+//   [32..48]   i_mouse (x, y, click_x, click_y)
+//   [48..64]   i_pixel_units (logical_w, logical_h, 1/logical_w, 1/logical_h)
+//   [64..128]  palette (4 x RGBA4 theme palette stops)
+//   [128..192] zone_rects (4 x normalized/pixel zone rects)
+//   [192..256] custom (16 x custom f32 uniform slots packed as 4 x vec4)
+@flat @repr(C) @align(64)
+pub struct ShaderEffectUniforms {
+    i_resolution: f32x4,
+    i_time: f32,
+    i_time_delta: f32,
+    i_frame: u32,
+    i_dpr: f32,
+    i_mouse: f32x4,
+    i_pixel_units: f32x4,
+    palette: [f32; 16],
+    zone_rects: [f32; 16],
+    custom: [f32; 16],
+}
+
+static_assert(size_of.[ShaderEffectUniforms]() == 256usize)
+static_assert(align_of.[ShaderEffectUniforms]() == 64usize)
+
+@flat
+pub struct ShaderEffectUniformBytes {
+    bytes: [u8; 256],
+}
+
+impl ShaderEffectUniforms {
+    @no_drop_alloc
+    pub fn zero() -> Self {
+        var u = Self.{ ..zeroed }
+        u.i_resolution = f32x4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        u.i_dpr = 1.0f32
+        u.i_pixel_units = f32x4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        u
+    }
+
+    @no_drop_alloc
+    pub fn for_viewport(width: f32, height: f32, dpr: f32, time_sec: f32, dt_sec: f32, frame: u32) -> Self {
+        let w = if math.is_finite_f32(width) and (width > 1.0f32) {
+            math.min_f32(width, 65536.0f32)
+        } else {
+            1.0f32
+        }
+        let h = if math.is_finite_f32(height) and (height > 1.0f32) {
+            math.min_f32(height, 65536.0f32)
+        } else {
+            1.0f32
+        }
+        let s = if math.is_finite_f32(dpr) and (dpr > 0.25f32) {
+            math.min_f32(dpr, 16.0f32)
+        } else {
+            1.0f32
+        }
+        let pw = w * s
+        let ph = h * s
+        var u = Self.zero()
+        u.i_resolution = f32x4.new(pw, ph, 1.0f32 / pw, 1.0f32 / ph)
+        u.i_time = if math.is_finite_f32(time_sec) { time_sec } else { 0.0f32 }
+        u.i_time_delta = if math.is_finite_f32(dt_sec) and (dt_sec >= 0.0f32) { dt_sec } else { 0.0f32 }
+        u.i_frame = frame
+        u.i_dpr = s
+        u.i_pixel_units = f32x4.new(w, h, 1.0f32 / w, 1.0f32 / h)
+        u
+    }
+
+    @no_drop_alloc
+    pub fn set_mouse(inout self: Self, x: f32, y: f32, click_x: f32, click_y: f32) {
+        self.i_mouse = f32x4.new(
+            geom.finite_f32(x),
+            geom.finite_f32(y),
+            geom.finite_f32(click_x),
+            geom.finite_f32(click_y),
+        )
+    }
+
+    @no_drop_alloc
+    pub fn set_palette_stop(inout self: Self, stop_idx: usize, col: color.Color) {
+        if stop_idx >= 4usize {
+            return
+        }
+        let base = stop_idx * 4usize
+        self.palette[base] = geom.finite_f32(col.rgba.x)
+        self.palette[base + 1usize] = geom.finite_f32(col.rgba.y)
+        self.palette[base + 2usize] = geom.finite_f32(col.rgba.z)
+        self.palette[base + 3usize] = geom.finite_f32(col.rgba.w)
+    }
+
+    @no_drop_alloc
+    pub fn set_zone_rect(inout self: Self, zone_idx: usize, rect: geom.Rect) {
+        if zone_idx >= 4usize {
+            return
+        }
+        let base = zone_idx * 4usize
+        self.zone_rects[base] = geom.finite_f32(rect.x)
+        self.zone_rects[base + 1usize] = geom.finite_f32(rect.y)
+        self.zone_rects[base + 2usize] = geom.nonneg_f32(rect.w)
+        self.zone_rects[base + 3usize] = geom.nonneg_f32(rect.h)
+    }
+
+    @no_drop_alloc
+    pub fn set_custom(inout self: Self, slot: usize, value: f32) {
+        if slot >= 16usize {
+            return
+        }
+        self.custom[slot] = geom.finite_f32(value)
+    }
+
+    // Packs uniforms into a contiguous 256-byte little-endian std140 UBO buffer without heap allocation.
+    @no_drop_alloc
+    pub fn pack_bytes(in self: Self, inout out: ShaderEffectUniformBytes) {
+        var dst = Slice.as_mut(inout out.bytes)
+        u8x16.store(inout dst, 0usize, bitcast.[u8x16](self.i_resolution))
+        bin.write_f32_le(inout dst, 16usize, self.i_time)
+        bin.write_f32_le(inout dst, 20usize, self.i_time_delta)
+        bin.write_u32_le(inout dst, 24usize, self.i_frame)
+        bin.write_f32_le(inout dst, 28usize, self.i_dpr)
+        u8x16.store(inout dst, 32usize, bitcast.[u8x16](self.i_mouse))
+        u8x16.store(inout dst, 48usize, bitcast.[u8x16](self.i_pixel_units))
+        for i in 0usize..16usize {
+            bin.write_f32_le(inout dst, 64usize + (i * 4usize), self.palette[i])
+            bin.write_f32_le(inout dst, 128usize + (i * 4usize), self.zone_rects[i])
+            bin.write_f32_le(inout dst, 192usize + (i * 4usize), self.custom[i])
+        }
+    }
+}
+
+// Source of a shader pass's SPIR-V bytecode.
+@flat
+pub enum SpirvSourceKind : u8 {
+    AotSpirv,
+    RuntimeSpirv,
+}
+
+impl traits.Eq for SpirvSourceKind {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match (a, b) {
+            (.AotSpirv, .AotSpirv) => true,
+            (.RuntimeSpirv, .RuntimeSpirv) => true,
+            _ => false,
+        }
+    }
+}
+
+// Named texture or buffer binding consumed by a shader pass.
+@flat
+pub enum TextureBinding {
+    SolidFallback,
+    SourceSubtree,
+    PreviousPass,
+    PingPongPrev,
+    ExternalImage(dmabuf.ExternalImageId),
+    AudioSpectrum,
+}
+
+impl TextureBinding {
+    @no_drop_alloc
+    pub fn kind_code(b: Self) -> u8 {
+        match b {
+            .SolidFallback => 0u8,
+            .SourceSubtree => 1u8,
+            .PreviousPass => 2u8,
+            .PingPongPrev => 3u8,
+            .ExternalImage(_) => 4u8,
+            .AudioSpectrum => 5u8,
+        }
+    }
+}
+
+impl traits.Eq for TextureBinding {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match (a, b) {
+            (.SolidFallback, .SolidFallback) => true,
+            (.SourceSubtree, .SourceSubtree) => true,
+            (.PreviousPass, .PreviousPass) => true,
+            (.PingPongPrev, .PingPongPrev) => true,
+            (.ExternalImage(x), .ExternalImage(y)) => x == y,
+            (.AudioSpectrum, .AudioSpectrum) => true,
+            _ => false,
+        }
+    }
+}
+
+// Computes a stable 64-bit FNV-1a hash for named uniform or sampler bindings.
+@no_drop_alloc
+pub fn hash_binding_name(name: Str) -> u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let n = Slice.len(name)
+    for i in 0usize..n {
+        h = (h ^ u64.from(name[i])) *% 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+// Specification of one sub-pass inside a multi-pass ShaderEffect.
+@flat
+pub struct ShaderPassSpec {
+    shader_hash: u64,
+    source_kind: SpirvSourceKind,
+    ping_pong: bool,
+    resolution_scale: f32,
+    binding_count: u8,
+    bindings: [TextureBinding; 4],
+    binding_names: [u64; 4],
+    clear_target: bool,
+}
+
+impl ShaderPassSpec {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        let fb = TextureBinding.SolidFallback
+        Self.{
+            shader_hash: 0u64,
+            source_kind: SpirvSourceKind.AotSpirv,
+            ping_pong: false,
+            resolution_scale: 1.0f32,
+            binding_count: 0u8,
+            bindings: [fb, fb, fb, fb],
+            binding_names: [0u64, 0u64, 0u64, 0u64],
+            clear_target: true,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(shader_hash: u64, source_kind: SpirvSourceKind) -> Self {
+        var p = Self.empty()
+        p.shader_hash = shader_hash
+        p.source_kind = source_kind
+        p
+    }
+
+    @no_drop_alloc
+    pub fn with_ping_pong(p: Self, enabled: bool) -> Self {
+        var out = p
+        out.ping_pong = enabled
+        out
+    }
+
+    @no_drop_alloc
+    pub fn with_resolution_scale(p: Self, scale: f32) -> Self {
+        var out = p
+        out.resolution_scale = scale
+        out
+    }
+
+    @no_drop_alloc
+    pub fn with_binding(p: Self, name: Str, binding: TextureBinding) -> Self {
+        var out = p
+        let idx = usize.from(out.binding_count)
+        if idx < MAX_PASS_BINDINGS {
+            out.bindings[idx] = binding
+            out.binding_names[idx] = hash_binding_name(name)
+            out.binding_count = out.binding_count + 1u8
+        }
+        out
+    }
+}
+
+// Declarative multi-pass custom shader effect descriptor (1 to 4 sub-passes).
+@flat
+pub struct ShaderEffectDesc {
+    effect_id: u64,
+    pass_count: u8,
+    passes: [ShaderPassSpec; 4],
+    capture_source: bool,
+    hide_source: bool,
+    ping_pong: bool,
+    uniforms: ShaderEffectUniforms,
+}
+
+impl ShaderEffectDesc {
+    @no_drop_alloc
+    pub fn single_pass(effect_id: u64, pass0: ShaderPassSpec) -> Self {
+        let e = ShaderPassSpec.empty()
+        Self.{
+            effect_id: effect_id,
+            pass_count: 1u8,
+            passes: [pass0, e, e, e],
+            capture_source: false,
+            hide_source: false,
+            ping_pong: pass0.ping_pong,
+            uniforms: ShaderEffectUniforms.zero(),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn empty(effect_id: u64) -> Self {
+        let e = ShaderPassSpec.empty()
+        Self.{
+            effect_id: effect_id,
+            pass_count: 0u8,
+            passes: [e, e, e, e],
+            capture_source: false,
+            hide_source: false,
+            ping_pong: false,
+            uniforms: ShaderEffectUniforms.zero(),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn add_pass(d: Self, pass: ShaderPassSpec) -> Self {
+        var out = d
+        let idx = usize.from(out.pass_count)
+        if idx < MAX_SHADER_PASSES {
+            out.passes[idx] = pass
+            out.pass_count = out.pass_count + 1u8
+            if pass.ping_pong {
+                out.ping_pong = true
+            }
+        }
+        out
+    }
+
+    @no_drop_alloc
+    pub fn with_capture_source(d: Self, capture_source: bool, hide_source: bool) -> Self {
+        var out = d
+        out.capture_source = capture_source
+        out.hide_source = capture_source and hide_source
+        out
+    }
+
+    @no_drop_alloc
+    pub fn with_ping_pong(d: Self, ping_pong: bool) -> Self {
+        var out = d
+        out.ping_pong = ping_pong
+        out
+    }
+
+    @no_drop_alloc
+    pub fn with_uniforms(d: Self, uniforms: ShaderEffectUniforms) -> Self {
+        var out = d
+        out.uniforms = uniforms
+        out
+    }
+
+    // Validates pass count, resolution scales, capture flags, and feedback-loop invariants.
+    pub fn validate(in desc: Self) fails ShaderEffectError {
+        if (desc.pass_count == 0u8) or (usize.from(desc.pass_count) > MAX_SHADER_PASSES) {
+            fail ShaderEffectError.InvalidPassCount
+        }
+        if desc.hide_source and (!desc.capture_source) {
+            fail ShaderEffectError.MissingSourceCapture
+        }
+        let n = usize.from(desc.pass_count)
+        for pi in 0usize..n {
+            let pass = desc.passes[pi]
+            if pass.ping_pong and (!desc.ping_pong) {
+                fail ShaderEffectError.MissingPingPongTarget
+            }
+            if (!math.is_finite_f32(pass.resolution_scale)) or (pass.resolution_scale <= 0.0f32) or (pass.resolution_scale > 2.0f32) {
+                fail ShaderEffectError.InvalidResolutionScale
+            }
+            if usize.from(pass.binding_count) > MAX_PASS_BINDINGS {
+                fail ShaderEffectError.InvalidBindingCount
+            }
+            let bn = usize.from(pass.binding_count)
+            for bi in 0usize..bn {
+                // Reject duplicate non-zero binding slot names within one pass.
+                if pass.binding_names[bi] != 0u64 {
+                    for bj in (bi + 1usize)..bn {
+                        if pass.binding_names[bj] == pass.binding_names[bi] {
+                            fail ShaderEffectError.FeedbackLoop
+                        }
+                    }
+                }
+                match pass.bindings[bi] {
+                    .SourceSubtree => {
+                        if !desc.capture_source {
+                            fail ShaderEffectError.MissingSourceCapture
+                        }
+                    }
+                    .PreviousPass => {
+                        if pi == 0usize {
+                            fail ShaderEffectError.PreviousPassUnavailable
+                        }
+                    }
+                    .PingPongPrev => {
+                        if !desc.ping_pong {
+                            fail ShaderEffectError.MissingPingPongTarget
+                        }
+                        if !pass.ping_pong {
+                            fail ShaderEffectError.FeedbackLoop
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+test "shader effect uniforms std140 packing and multi-pass validation" {
+    var u = ShaderEffectUniforms.for_viewport(1280.0f32, 720.0f32, 2.0f32, 1.5f32, 0.016f32, 90u32)
+    ShaderEffectUniforms.set_mouse(inout u, 100.0f32, 200.0f32, 50.0f32, 60.0f32)
+    ShaderEffectUniforms.set_palette_stop(inout u, 0usize, color.Color.from_linear(0.25f32, 0.5f32, 0.75f32, 1.0f32))
+    ShaderEffectUniforms.set_zone_rect(inout u, 1usize, geom.Rect.new(0.1f32, 0.2f32, 0.3f32, 0.4f32))
+    ShaderEffectUniforms.set_custom(inout u, 15usize, 42.0f32)
+
+    var packed = ShaderEffectUniformBytes.{ ..zeroed }
+    ShaderEffectUniforms.pack_bytes(in u, inout packed)
+    let raw = Slice.as_view(packed.bytes)
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 0usize), 2560.0f32, 0.001f32))
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 16usize), 1.5f32, 0.001f32))
+    assert(bin.read_u32_le(raw, 24usize) == 90u32)
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 28usize), 2.0f32, 0.001f32))
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 64usize), 0.25f32, 0.001f32))
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 144usize), 0.1f32, 0.001f32))
+    assert(math.approx_eq_f32(bin.read_f32_le(raw, 252usize), 42.0f32, 0.001f32))
+
+    // Valid 2-pass effect with source capture, ping-pong feedback, and audio spectrum.
+    let p0 = ShaderPassSpec.new(0x1111u64, SpirvSourceKind.AotSpirv)
+    |> ShaderPassSpec.with_binding("source", TextureBinding.SourceSubtree)
+    |> ShaderPassSpec.with_binding("prev_fb", TextureBinding.PingPongPrev)
+    |> ShaderPassSpec.with_ping_pong(true)
+    let p1 = ShaderPassSpec.new(0x2222u64, SpirvSourceKind.RuntimeSpirv)
+    |> ShaderPassSpec.with_binding("prev", TextureBinding.PreviousPass)
+    |> ShaderPassSpec.with_binding("audio", TextureBinding.AudioSpectrum)
+    let desc = ShaderEffectDesc.single_pass(7u64, p0)
+    |> ShaderEffectDesc.add_pass(p1)
+    |> ShaderEffectDesc.with_capture_source(true, true)
+    |> ShaderEffectDesc.with_uniforms(u)
+    ShaderEffectDesc.validate(in desc) catch |_| {
+        assert(false)
+    }
+
+    // Pass 0 cannot read PreviousPass.
+    let bad_prev = ShaderEffectDesc.single_pass(
+        8u64,
+        ShaderPassSpec.new(0x3333u64, SpirvSourceKind.RuntimeSpirv)
+        |> ShaderPassSpec.with_binding("prev", TextureBinding.PreviousPass),
+    )
+    var saw_prev_err = false
+    ShaderEffectDesc.validate(in bad_prev) catch |e| {
+        saw_prev_err = e == ShaderEffectError.PreviousPassUnavailable
+    }
+    assert(saw_prev_err)
+
+    // Reading SourceSubtree without capture_source fails cleanly.
+    let bad_src = ShaderEffectDesc.single_pass(
+        9u64,
+        ShaderPassSpec.new(0x4444u64, SpirvSourceKind.RuntimeSpirv)
+        |> ShaderPassSpec.with_binding("src", TextureBinding.SourceSubtree),
+    )
+    var saw_src_err = false
+    ShaderEffectDesc.validate(in bad_src) catch |e| {
+        saw_src_err = e == ShaderEffectError.MissingSourceCapture
+    }
+    assert(saw_src_err)
+
+    // Reading PingPongPrev without pass.ping_pong fails with FeedbackLoop.
+    let fb_pass = ShaderPassSpec.new(0x5555u64, SpirvSourceKind.RuntimeSpirv)
+    |> ShaderPassSpec.with_binding("fb", TextureBinding.PingPongPrev)
+    let bad_fb = ShaderEffectDesc.single_pass(10u64, fb_pass)
+    |> ShaderEffectDesc.with_ping_pong(true)
+    var saw_fb_err = false
+    ShaderEffectDesc.validate(in bad_fb) catch |e| {
+        saw_fb_err = e == ShaderEffectError.FeedbackLoop
+    }
+    assert(saw_fb_err)
+
+    // Enabling pass.ping_pong without desc.ping_pong fails with MissingPingPongTarget.
+    var bad_pp = ShaderEffectDesc.single_pass(11u64, p0)
+    bad_pp.ping_pong = false
+    var saw_pp_err = false
+    ShaderEffectDesc.validate(in bad_pp) catch |e| {
+        saw_pp_err = e == ShaderEffectError.MissingPingPongTarget
+    }
+    assert(saw_pp_err)
+}

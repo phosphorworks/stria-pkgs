@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-warm-alloc radix-2 Cooley-Tukey FFT audio spectrum feed with SIMD butterflies and double buffering.
+
+module media/audio_spectrum
+
+import std/math as math
+import std/mem as mem
+
+pub const FFT_SIZE: usize = 256usize
+pub const FFT_HALF: usize = 128usize
+pub const PCM_RING_SIZE: usize = 512usize
+pub const PCM_RING_MASK: usize = 511usize
+pub const SPECTRUM_BANDS: usize = 64usize
+pub const SPECTRUM_TEXTURE_ROW_BYTES: usize = 256usize
+
+const PI_F32: f32 = 3.14159265358979323846f32
+const TAU_F32: f32 = 6.28318530717958647692f32
+
+@flat
+pub struct SpectrumConfig {
+    sample_rate_hz: f32,
+    min_db: f32,
+    max_db: f32,
+    attack_rate: f32,
+    release_rate: f32,
+    peak_decay_per_sec: f32,
+}
+
+impl SpectrumConfig {
+    @no_drop_alloc
+    pub fn default_config() -> Self {
+        Self.{
+            sample_rate_hz: 48000.0f32,
+            min_db: -72.0f32,
+            max_db: 0.0f32,
+            attack_rate: 30.0f32,
+            release_rate: 8.0f32,
+            peak_decay_per_sec: 0.45f32,
+        }
+    }
+}
+
+@flat
+pub struct SpectrumUniforms {
+    bands: [f32; 64],
+}
+
+@flat
+pub struct SpectrumTextureRow {
+    bytes: [u8; 256],
+}
+
+@flat
+struct PcmWindow256 {
+    samples: [f32; 256],
+}
+
+// Inline double-buffered ring-buffered FFT spectrum feed with zero heap allocations.
+@flat
+pub struct AudioSpectrumFeed {
+    config: SpectrumConfig,
+    // Fixed-size PCM ring buffer.
+    ring: [f32; 512],
+    write_head: usize,
+    samples_pushed: u64,
+    // Precomputed FFT lookup tables (computed once at construction).
+    hann: [f32; 256],
+    bit_rev: [u16; 256],
+    twiddle_cos: [f32; 128],
+    twiddle_sin: [f32; 128],
+    // Scratch FFT complex buffers (inline, zero heap allocation).
+    re: [f32; 256],
+    im: [f32; 256],
+    // Logarithmic band bin ranges [start_bin, end_bin) in 1..=FFT_HALF.
+    band_bin_start: [u16; 64],
+    band_bin_end: [u16; 64],
+    // Smoothed band values and peak-hold states.
+    smooth: [f32; 64],
+    peak: [f32; 64],
+    // Double-buffered published snapshots.
+    pub_bands: [[f32; 64]; 2],
+    pub_peaks: [[f32; 64]; 2],
+    pub_delta: [[f32; 64]; 2],
+    active_buf: usize,
+    generation: u64,
+}
+
+@no_drop_alloc
+fn reverse_bits_8(v: usize) -> u16 {
+    var x = v
+    var r: usize = 0usize
+    for _ in 0usize..8usize {
+        r = (r << 1usize) | (x & 1usize)
+        x = x >> 1usize
+    }
+    u16.trunc(r)
+}
+
+@no_drop_alloc
+fn clamp_01(v: f32) -> f32 {
+    if math.is_nan_f32(v) or (v <= 0.0f32) {
+        return 0.0f32
+    }
+    if v >= 1.0f32 {
+        return 1.0f32
+    }
+    v
+}
+
+@no_drop_alloc
+fn sanitize_config(raw: SpectrumConfig) -> SpectrumConfig {
+    let def = SpectrumConfig.default_config()
+    let sample_rate_hz = if math.is_finite_f32(raw.sample_rate_hz) and (raw.sample_rate_hz > 0.0f32) {
+        math.clamp_f32(raw.sample_rate_hz, 8000.0f32, 384000.0f32)
+    } else {
+        def.sample_rate_hz
+    }
+    let min_db = if math.is_finite_f32(raw.min_db) {
+        math.clamp_f32(raw.min_db, -144.0f32, 24.0f32)
+    } else {
+        def.min_db
+    }
+    var max_db = if math.is_finite_f32(raw.max_db) {
+        math.clamp_f32(raw.max_db, -143.0f32, 48.0f32)
+    } else {
+        def.max_db
+    }
+    if max_db <= (min_db + 1.0f32) {
+        max_db = min_db + 1.0f32
+    }
+    let attack_rate = if math.is_finite_f32(raw.attack_rate) and (raw.attack_rate >= 0.0f32) {
+        math.clamp_f32(raw.attack_rate, 0.0f32, 200.0f32)
+    } else {
+        def.attack_rate
+    }
+    let release_rate = if math.is_finite_f32(raw.release_rate) and (raw.release_rate >= 0.0f32) {
+        math.clamp_f32(raw.release_rate, 0.0f32, 200.0f32)
+    } else {
+        def.release_rate
+    }
+    let peak_decay_per_sec = if math.is_finite_f32(raw.peak_decay_per_sec) and (raw.peak_decay_per_sec >= 0.0f32) {
+        math.clamp_f32(raw.peak_decay_per_sec, 0.0f32, 10.0f32)
+    } else {
+        def.peak_decay_per_sec
+    }
+    SpectrumConfig.{
+        sample_rate_hz: sample_rate_hz,
+        min_db: min_db,
+        max_db: max_db,
+        attack_rate: attack_rate,
+        release_rate: release_rate,
+        peak_decay_per_sec: peak_decay_per_sec,
+    }
+}
+
+@no_drop_alloc
+fn float_to_u8_unorm(v: f32) -> u8 {
+    let c = clamp_01(v)
+    let scaled = (c * 255.0f32) + 0.5f32
+    if scaled <= 0.0f32 {
+        0u8
+    } else if scaled >= 255.0f32 {
+        255u8
+    } else {
+        u8.trunc(f32.to_i32_sat(scaled))
+    }
+}
+
+impl AudioSpectrumFeed {
+    @no_drop_alloc
+    pub fn new(config: SpectrumConfig) -> Self {
+        var feed = Self.{ ..zeroed }
+        feed.config = sanitize_config(config)
+        let n_minus_1 = f32.from(FFT_SIZE - 1usize)
+        for i in 0usize..FFT_SIZE {
+            let phase = (TAU_F32 * f32.from(i)) / n_minus_1
+            feed.hann[i] = 0.5f32 * (1.0f32 - math.cos_f32(phase))
+            feed.bit_rev[i] = reverse_bits_8(i)
+        }
+        for k in 0usize..FFT_HALF {
+            let angle = -(TAU_F32 * f32.from(k)) / f32.from(FFT_SIZE)
+            feed.twiddle_cos[k] = math.cos_f32(angle)
+            feed.twiddle_sin[k] = math.sin_f32(angle)
+        }
+        // Build monotonic logarithmic bin mapping over positive bins 1..=128 into 64 bands.
+        let min_bin = 1.0
+        let max_bin = f64.from(FFT_HALF + 1usize)
+        let ratio = max_bin / min_bin
+        for b in 0usize..SPECTRUM_BANDS {
+            let t0 = f64.from(b) / f64.from(SPECTRUM_BANDS)
+            let t1 = f64.from(b + 1usize) / f64.from(SPECTRUM_BANDS)
+            var s = usize.trunc(f64.to_i64_sat(math.floor(min_bin * math.pow(ratio, t0))))
+            var e = usize.trunc(f64.to_i64_sat(math.ceil(min_bin * math.pow(ratio, t1))))
+            if s < 1usize {
+                s = 1usize
+            }
+            if s > FFT_HALF {
+                s = FFT_HALF
+            }
+            if e <= s {
+                e = s + 1usize
+            }
+            if e > (FFT_HALF + 1usize) {
+                e = FFT_HALF + 1usize
+            }
+            feed.band_bin_start[b] = u16.trunc(s)
+            feed.band_bin_end[b] = u16.trunc(e)
+        }
+        feed
+    }
+
+    @no_drop_alloc
+    pub fn default_feed() -> Self {
+        Self.new(SpectrumConfig.default_config())
+    }
+
+    @no_drop_alloc
+    pub fn generation(in self: Self) -> u64 {
+        self.generation
+    }
+
+    // Appends mono PCM samples into the fixed-size ring buffer without heap allocations.
+    @no_drop_alloc
+    pub fn push_pcm_samples(inout self: Self, samples: view [f32]) -> usize {
+        let n = Slice.len(samples)
+        var head = self.write_head
+        for i in 0usize..n {
+            let s = samples[i]
+            self.ring[head] = if math.is_finite_f32(s) {
+                math.clamp_f32(s, -16.0f32, 16.0f32)
+            } else {
+                0.0f32
+            }
+            head = (head + 1usize) & PCM_RING_MASK
+        }
+        self.write_head = head
+        self.samples_pushed = self.samples_pushed +% u64.from(n)
+        n
+    }
+
+    // Computes Hann-windowed radix-2 Cooley-Tukey FFT with SIMD butterflies and publishes to the back buffer.
+    @no_drop_alloc
+    pub fn publish(inout self: Self, dt_sec: f32) {
+        let dt = if math.is_finite_f32(dt_sec) and (dt_sec > 0.0f32) {
+            math.min_f32(dt_sec, 0.25f32)
+        } else {
+            1.0f32 / 60.0f32
+        }
+
+        // 1. Copy latest 256 samples from ring into bit-reversed order with Hann window.
+        let start = (self.write_head + PCM_RING_SIZE - FFT_SIZE) & PCM_RING_MASK
+        for i in 0usize..FFT_SIZE {
+            let src_idx = (start + i) & PCM_RING_MASK
+            let rev = usize.from(self.bit_rev[i])
+            self.re[rev] = self.ring[src_idx] * self.hann[i]
+            self.im[rev] = 0.0f32
+        }
+
+        // 2. Iterative radix-2 Cooley-Tukey FFT (8 stages for N=256).
+        var half: usize = 1usize
+        loop {
+            if half >= FFT_SIZE {
+                break
+            }
+            let step = half * 2usize
+            let tw_stride = FFT_SIZE / step
+            var base: usize = 0usize
+            loop {
+                if base >= FFT_SIZE {
+                    break
+                }
+                if half >= 4usize {
+                    // 4-wide f32x4 SIMD butterfly loop.
+                    var k: usize = 0usize
+                    loop {
+                        if k >= half {
+                            break
+                        }
+                        let i0 = base + k
+                        let j0 = i0 + half
+                        let t0 = k * tw_stride
+                        let t1 = (k + 1usize) * tw_stride
+                        let t2 = (k + 2usize) * tw_stride
+                        let t3 = (k + 3usize) * tw_stride
+                        let wr = f32x4.new(self.twiddle_cos[t0], self.twiddle_cos[t1], self.twiddle_cos[t2], self.twiddle_cos[t3])
+                        let wi = f32x4.new(self.twiddle_sin[t0], self.twiddle_sin[t1], self.twiddle_sin[t2], self.twiddle_sin[t3])
+                        let ur = f32x4.load(Slice.as_view(self.re), i0)
+                        let ui = f32x4.load(Slice.as_view(self.im), i0)
+                        let vr = f32x4.load(Slice.as_view(self.re), j0)
+                        let vi = f32x4.load(Slice.as_view(self.im), j0)
+                        let tr = (vr * wr) - (vi * wi)
+                        let ti = (vr * wi) + (vi * wr)
+                        let out_ur = ur + tr
+                        let out_ui = ui + ti
+                        let out_vr = ur - tr
+                        let out_vi = ui - ti
+                        var re_mut = Slice.as_mut(inout self.re)
+                        var im_mut = Slice.as_mut(inout self.im)
+                        f32x4.store(inout re_mut, i0, out_ur)
+                        f32x4.store(inout im_mut, i0, out_ui)
+                        f32x4.store(inout re_mut, j0, out_vr)
+                        f32x4.store(inout im_mut, j0, out_vi)
+                        k = k + 4usize
+                    }
+                } else {
+                    for k in 0usize..half {
+                        let i0 = base + k
+                        let j0 = i0 + half
+                        let tw = k * tw_stride
+                        let wr = self.twiddle_cos[tw]
+                        let wi = self.twiddle_sin[tw]
+                        let ur = self.re[i0]
+                        let ui = self.im[i0]
+                        let vr = self.re[j0]
+                        let vi = self.im[j0]
+                        let tr = (vr * wr) - (vi * wi)
+                        let ti = (vr * wi) + (vi * wr)
+                        self.re[i0] = ur + tr
+                        self.im[i0] = ui + ti
+                        self.re[j0] = ur - tr
+                        self.im[j0] = ui - ti
+                    }
+                }
+                base = base + step
+            }
+            half = step
+        }
+
+        // 3. Map positive FFT magnitudes to 64 logarithmic bands with dB clamping, smoothing, and peak decay.
+        let next_buf = 1usize - self.active_buf
+        let inv_norm = 2.0f32 / f32.from(FFT_SIZE)
+        let db_span = math.max_f32(self.config.max_db - self.config.min_db, 1.0f32)
+        let atk = clamp_01(1.0f32 - math.exp_f32(-(self.config.attack_rate * dt)))
+        let rel = clamp_01(1.0f32 - math.exp_f32(-(self.config.release_rate * dt)))
+        let peak_drop = self.config.peak_decay_per_sec * dt
+
+        for b in 0usize..SPECTRUM_BANDS {
+            let s = usize.from(self.band_bin_start[b])
+            let e = usize.from(self.band_bin_end[b])
+            var max_mag: f32 = 0.0f32
+            for bin_i in s..e {
+                let rr = self.re[bin_i]
+                let ii = self.im[bin_i]
+                // Compensate Hann coherent gain (0.5) by multiplying normalized magnitude by 2.
+                let mag = math.sqrt_f32((rr * rr) + (ii * ii)) * inv_norm * 2.0f32
+                if mag > max_mag {
+                    max_mag = mag
+                }
+            }
+            let db = if max_mag <= 1.0e-7f32 {
+                self.config.min_db
+            } else {
+                20.0f32 * math.log10_f32(max_mag)
+            }
+            let norm = clamp_01((db - self.config.min_db) / db_span)
+
+            let prev = self.smooth[b]
+            let coeff = if norm >= prev { atk } else { rel }
+            let sm = clamp_01(prev + ((norm - prev) * coeff))
+            let delta = clamp_01(sm - prev)
+            self.smooth[b] = sm
+
+            var pk = clamp_01(self.peak[b] - peak_drop)
+            if sm > pk {
+                pk = sm
+            }
+            self.peak[b] = pk
+
+            self.pub_bands[next_buf][b] = sm
+            self.pub_peaks[next_buf][b] = pk
+            self.pub_delta[next_buf][b] = delta
+        }
+
+        self.active_buf = next_buf
+        self.generation = self.generation +% 1u64
+    }
+
+    // Copies the active 64-band spectrum into a flat [f32; 64] uniform buffer with zero allocations.
+    @no_drop_alloc
+    pub fn snapshot_uniforms(in self: Self, inout out: [f32; 64]) {
+        let buf = self.active_buf
+        for i in 0usize..SPECTRUM_BANDS {
+            out[i] = self.pub_bands[buf][i]
+        }
+    }
+
+    // Packs the active 64-band spectrum into a 256-byte RGBA8 iAudioSpectrum texture row with zero allocations.
+    // Channels: R = smoothed magnitude, G = peak hold, B = rising energy delta, A = 255.
+    @no_drop_alloc
+    pub fn snapshot_texture_row(in self: Self, inout out: [u8; 256]) {
+        let buf = self.active_buf
+        for i in 0usize..SPECTRUM_BANDS {
+            let o = i * 4usize
+            out[o] = float_to_u8_unorm(self.pub_bands[buf][i])
+            out[o + 1usize] = float_to_u8_unorm(self.pub_peaks[buf][i])
+            out[o + 2usize] = float_to_u8_unorm(self.pub_delta[buf][i])
+            out[o + 3usize] = 255u8
+        }
+    }
+
+    // Returns the index of the logarithmic band with the highest published energy.
+    @no_drop_alloc
+    pub fn dominant_band(in self: Self) -> usize {
+        let buf = self.active_buf
+        var best_idx: usize = 0usize
+        var best_val: f32 = -1.0f32
+        for i in 0usize..SPECTRUM_BANDS {
+            if self.pub_bands[buf][i] > best_val {
+                best_val = self.pub_bands[buf][i]
+                best_idx = i
+            }
+        }
+        best_idx
+    }
+}
+
+test "audio spectrum fft detects pure sine frequency and uses zero warm heap allocations" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 256usize)
+    with Alloc = ta {
+        var feed = AudioSpectrumFeed.default_feed()
+
+        // Generate a pure sine wave at bin k = 16 (3000 Hz at 48 kHz / 256 FFT).
+        var sine_lo = PcmWindow256.{ ..zeroed }
+        for i in 0usize..256usize {
+            let angle = (TAU_F32 * 16.0f32 * f32.from(i)) / 256.0f32
+            sine_lo.samples[i] = math.sin_f32(angle)
+        }
+        let pushed = AudioSpectrumFeed.push_pcm_samples(inout feed, Slice.as_view(sine_lo.samples))
+        assert(pushed == 256usize)
+        for _ in 0usize..12usize {
+            AudioSpectrumFeed.publish(inout feed, 1.0f32 / 60.0f32)
+        }
+        let dom_lo = AudioSpectrumFeed.dominant_band(feed)
+
+        var uniforms = SpectrumUniforms.{ ..zeroed }
+        AudioSpectrumFeed.snapshot_uniforms(feed, inout uniforms.bands)
+        assert(uniforms.bands[dom_lo] > 0.75f32)
+
+        var tex_row = SpectrumTextureRow.{ ..zeroed }
+        AudioSpectrumFeed.snapshot_texture_row(feed, inout tex_row.bytes)
+        assert(tex_row.bytes[dom_lo * 4usize] > 180u8)
+        assert(tex_row.bytes[(dom_lo * 4usize) + 1usize] >= tex_row.bytes[dom_lo * 4usize])
+        assert(tex_row.bytes[(dom_lo * 4usize) + 3usize] == 255u8)
+
+        // Generate a higher-frequency pure sine wave at bin k = 64 (12000 Hz) and verify dominant band moves up.
+        var sine_hi = PcmWindow256.{ ..zeroed }
+        for i in 0usize..256usize {
+            let angle = (TAU_F32 * 64.0f32 * f32.from(i)) / 256.0f32
+            sine_hi.samples[i] = math.sin_f32(angle)
+        }
+        let _ = AudioSpectrumFeed.push_pcm_samples(inout feed, Slice.as_view(sine_hi.samples))
+        for _ in 0usize..25usize {
+            AudioSpectrumFeed.publish(inout feed, 1.0f32 / 60.0f32)
+        }
+        let dom_hi = AudioSpectrumFeed.dominant_band(feed)
+        assert(dom_hi > dom_lo)
+        AudioSpectrumFeed.snapshot_uniforms(feed, inout uniforms.bands)
+        assert(uniforms.bands[dom_hi] > 0.75f32)
+
+        // Silence decays smoothed level while peak holds above smoothed level.
+        AudioSpectrumFeed.snapshot_texture_row(feed, inout tex_row.bytes)
+        let before_r = tex_row.bytes[dom_hi * 4usize]
+        let zeros = PcmWindow256.{ ..zeroed }
+        let _ = AudioSpectrumFeed.push_pcm_samples(inout feed, Slice.as_view(zeros.samples))
+        AudioSpectrumFeed.publish(inout feed, 0.05f32)
+        AudioSpectrumFeed.snapshot_texture_row(feed, inout tex_row.bytes)
+        let after_r = tex_row.bytes[dom_hi * 4usize]
+        assert(after_r < before_r)
+        assert(tex_row.bytes[(dom_hi * 4usize) + 1usize] >= after_r)
+    }
+    // Verify strictly 0 heap allocations across the entire FFT + publish + snapshot lifecycle.
+    assert(mem.TestingAllocator.stats(in ta).alloc_count == 0usize)
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+}
+
+test "audio spectrum sanitizes bad config, extreme pcm values, and nyquist bin" {
+    let nan_val = 0.0f32 / 0.0f32
+    let pos_inf = 1.0f32 / 0.0f32
+    let neg_inf = -1.0f32 / 0.0f32
+    assert(clamp_01(nan_val) == 0.0f32)
+    assert(clamp_01(neg_inf) == 0.0f32)
+    assert(clamp_01(pos_inf) == 1.0f32)
+
+    let bad_cfg = SpectrumConfig.{
+        sample_rate_hz: nan_val,
+        min_db: 12.0f32,
+        max_db: -20.0f32,
+        attack_rate: -5.0f32,
+        release_rate: pos_inf,
+        peak_decay_per_sec: -3.0f32,
+    }
+    var feed = AudioSpectrumFeed.new(bad_cfg)
+    assert(feed.config.max_db > feed.config.min_db)
+    assert(feed.config.peak_decay_per_sec >= 0.0f32)
+    assert(feed.band_bin_end[SPECTRUM_BANDS - 1usize] == u16.trunc(FFT_HALF + 1usize))
+
+    // Push NaN, +/-Inf, and huge finite PCM values (1e30) without overflow or NaN output.
+    var wild = PcmWindow256.{ ..zeroed }
+    for i in 0usize..256usize {
+        if (i & 3usize) == 0usize {
+            wild.samples[i] = nan_val
+        } else if (i & 3usize) == 1usize {
+            wild.samples[i] = pos_inf
+        } else if (i & 3usize) == 2usize {
+            wild.samples[i] = neg_inf
+        } else {
+            wild.samples[i] = 1.0e30f32
+        }
+    }
+    let _ = AudioSpectrumFeed.push_pcm_samples(inout feed, Slice.as_view(wild.samples))
+    AudioSpectrumFeed.publish(inout feed, 1.0f32 / 60.0f32)
+    var out = SpectrumUniforms.{ ..zeroed }
+    AudioSpectrumFeed.snapshot_uniforms(feed, inout out.bands)
+    for b in 0usize..SPECTRUM_BANDS {
+        assert(math.is_finite_f32(out.bands[b]))
+        assert((out.bands[b] >= 0.0f32) and (out.bands[b] <= 1.0f32))
+    }
+
+    // Alternating +1 / -1 waveform excites the Nyquist bin (bin 128) in the highest band.
+    var nyq_feed = AudioSpectrumFeed.default_feed()
+    var nyq = PcmWindow256.{ ..zeroed }
+    for i in 0usize..256usize {
+        nyq.samples[i] = if (i & 1usize) == 0usize { 1.0f32 } else { -1.0f32 }
+    }
+    let _ = AudioSpectrumFeed.push_pcm_samples(inout nyq_feed, Slice.as_view(nyq.samples))
+    for _ in 0usize..8usize {
+        AudioSpectrumFeed.publish(inout nyq_feed, 1.0f32 / 60.0f32)
+    }
+    AudioSpectrumFeed.snapshot_uniforms(nyq_feed, inout out.bands)
+    assert(out.bands[SPECTRUM_BANDS - 1usize] > 0.5f32)
+}

@@ -24,12 +24,13 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_unity` | `pkgs/unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |
 | `stria_platform` | `pkgs/platform/` | Active | Provides an SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing shell over `stria_wayland`, `stria_x11`, `stria_vulkan`, and `stria_audio`. |
 | `stria_2d` | `pkgs/2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
-| `stria_ui` | `pkgs/ui/` | Active | Provides a pure-Stria zero-FFI UI core engine with four-phase SoA frames, signal graph, four-sweep layout, virtual lists, springs, input, themes, and accessibility. |
+| `stria_ui` | `pkgs/ui/` | Active | Provides a pure-Stria zero-FFI UI core engine with four-phase SoA frames, layout, springs, themes, accessibility, multi-pass `ShaderEffect`, SPIR-V cache, DMA-BUF leases, and FFT audio spectrum. |
 | `stria_ui_inspect` | `pkgs/ui_inspect/` | Active | Provides headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, an 18-rule layout linter, and `DrawList` frame audits. |
 | `stria_dbus` | `pkgs/dbus/` | Active | Provides a pure-Stria zero-FFI D-Bus v0.43 wire codec, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, XML introspection, and client/service connection. |
 | `stria_ui_dsl` | `pkgs/ui_dsl/` | Active | Provides a pure-Stria `.sui` compiler, AOT code generator, bytecode VM, reactive DAG, hot-reloader, formatter, static linter, and LSP server. |
 | `stria_ui_kit` | `pkgs/ui_kit/` | Active | Provides a pure-Stria zero-FFI widget kit with 184 symbolic vector icons, controls, text and `SecretSink` password inputs, overlays, virtualized views, and desktop widgets. |
 | `stria_ui_storybook` | `pkgs/ui_storybook/` | Active | Provides a 456-story widget and `.sui` catalog, interactive gallery shell with inline lint overlay, headless CLI tour runner, and offscreen PNG capture. |
+| `stria_ui_runtime` | `pkgs/ui_runtime/` | Active | Provides the full-stack UI runtime bridge connecting `stria_ui`, `stria_2d`, `stria_vulkan`, `stria_platform`, `stria_font`, `stria_svg`, `stria_codecs`, `stria_dbus`, and `stria_ui_dsl`. |
 
 ## Build
 
@@ -92,10 +93,11 @@ dbus = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-co
 stria_ui_dsl = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_dsl" }
 stria_ui_kit = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_kit" }
 stria_ui_storybook = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_storybook" }
+stria_ui_runtime = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_runtime" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 
-Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, `stria_2d`, or `stria_ui_storybook` also declare `allow_ffi_deps` (for
+Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, `stria_2d`, `stria_ui_storybook`, or `stria_ui_runtime` also declare `allow_ffi_deps` (for
 example `["vulkan", "audio"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch
 modules (`libvulkan.so.1`, `libpipewire-0.3.so.0`, and ALSA `ioctl` pointers).
 

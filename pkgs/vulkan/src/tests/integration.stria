@@ -20,9 +20,11 @@ import pipeline/shader as shader_mod
 import raw/constants as raw_const
 import raw/enums as raw_en
 import raw/structs as raw_st
+import resources/allocator as alloc_mod
 import resources/buffer as buf_mod
 import resources/image as img_mod
 import std/encoding/bin as bin
+import std/mem as mem
 import wsi/surface as surf_mod
 
 // ---- Real Stria @compute shader ----
@@ -73,6 +75,41 @@ fn tri_vert(@builtin(vertex_index) vid: u32) -> TriVertOut {
 @fragment
 fn tri_frag(@location(0) color: f32x4) -> f32x4 {
     return color
+}
+
+// ---- Dual-source blending (@index(0) and @index(1)) LCD subpixel shader ----
+struct DualSrcVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+}
+
+struct DualSrcFragOut {
+    @location(0) @index(0)
+    color0: f32x4,
+    @location(0) @index(1)
+    color1: f32x4,
+}
+
+@vertex
+fn dual_src_vert(@builtin(vertex_index) vid: u32) -> DualSrcVertOut {
+    let pos = if vid == 0u32 {
+        f32x2.new(-1.0f32, -1.0f32)
+    } else if vid == 1u32 {
+        f32x2.new(3.0f32, -1.0f32)
+    } else {
+        f32x2.new(-1.0f32, 3.0f32)
+    }
+    DualSrcVertOut.{ clip_pos: f32x4.new(pos.x, pos.y, 0.0f32, 1.0f32) }
+}
+
+@fragment
+fn dual_src_frag() -> DualSrcFragOut {
+    // Foreground white (1,1,1,1) with RGB subpixel coverage mask (0.25, 0.5, 0.75, 0.75).
+    // Blended over black (0,0,0,1) with SRC1_COLOR / ONE_MINUS_SRC1_COLOR -> (64, 128, 191, 255).
+    DualSrcFragOut.{
+        color0: f32x4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        color1: f32x4.new(0.25f32, 0.5f32, 0.75f32, 0.75f32),
+    }
 }
 
 fn is_channel_near(actual: u8, expected: u8, tol: u8) -> bool {
@@ -554,4 +591,493 @@ test "vulkan real GPU lifecycle compute shader dispatch and graphics dynamic ren
     assert(is_channel_near(pixels[center_off + 1usize], 255u8, 1u8))
     assert(is_channel_near(pixels[center_off + 2usize], 128u8, 2u8))
     assert(is_channel_near(pixels[center_off + 3usize], 255u8, 1u8))
+}
+
+test "vulkan GPU sub-allocator stress test dual-source blend stencil MSAA and ping-pong targets" {
+    var probe_loader = disp_mod.VulkanLoader.open() catch |_| {
+        io.println("SKIP: libvulkan.so.1 not available on host")
+        return
+    }
+    disp_mod.VulkanLoader.close(inout probe_loader)
+
+    let icfg = inst_mod.InstanceConfig.default("stria_vk_suballoc_test")
+    var inst = inst_mod.Instance.create(in icfg) catch |_| {
+        io.println("SKIP: Vulkan ICD unavailable on host")
+        return
+    }
+    defer inst_mod.Instance.destroy(inout inst)
+
+    let (pdev, _pinfo) = phys_mod.PhysicalDevice.pick_best(in inst) catch |_| {
+        io.println("SKIP: no suitable Vulkan physical device")
+        return
+    }
+    let dcfg = dev_mod.DeviceConfig.default()
+    var dev = dev_mod.Device.create(in inst, pdev, in dcfg) catch |e| {
+        log_vk_err(move e)
+        assert(false)
+        return
+    }
+    defer dev_mod.Device.destroy(inout dev)
+
+    // 1. Sub-allocator GPU stress test: 200 buffers + 64 images must share <= 16 VkDeviceMemory chunks.
+    var ta = mem.TestingAllocator.with_capacity(1048576usize, 2048usize)
+    with Alloc = ta {
+        var gpu_alloc = alloc_mod.GpuAllocator.create(alloc_mod.GpuAllocatorConfig.compact())
+        var bufs = Vec.[alloc_mod.SubBuffer].with_capacity(204usize)
+        for i in 0usize..200usize {
+            let sz: u64 = if (i % 3usize) == 0usize {
+                256u64
+            } else if (i % 3usize) == 1usize {
+                1024u64
+            } else {
+                4096u64
+            }
+            let b = alloc_mod.GpuAllocator.create_buffer(inout gpu_alloc, in dev, buf_mod.BufferDesc.host_storage(sz)) catch |e| {
+                log_vk_err(move e)
+                assert(false)
+                alloc_mod.SubBuffer.empty()
+            }
+            // Write a unique tag into each persistently mapped sub-buffer to verify zero overlap.
+            let tag = u32.trunc(i) *% 0x0101_0101u32
+            let pat: [u8; 4] = [
+                u8.trunc(tag & 0xFFu32),
+                u8.trunc((tag >> 8u32) & 0xFFu32),
+                u8.trunc((tag >> 16u32) & 0xFFu32),
+                u8.trunc((tag >> 24u32) & 0xFFu32),
+            ]
+            alloc_mod.SubBuffer.upload_bytes(in b, 0u64, Slice.as_view(pat)) catch |_| { assert(false) }
+            Vec.push(inout bufs, b)
+        }
+        // Also allocate 4 medium block-tier buffers (> 256 KiB).
+        for _ in 0usize..4usize {
+            let b = alloc_mod.GpuAllocator.create_buffer(inout gpu_alloc, in dev, buf_mod.BufferDesc.host_storage(512u64 * 1024u64)) catch |e| {
+                log_vk_err(move e)
+                assert(false)
+                alloc_mod.SubBuffer.empty()
+            }
+            Vec.push(inout bufs, b)
+        }
+        // Allocate 64 optimal-tiling 64x64 RGBA8 images.
+        var imgs = Vec.[alloc_mod.SubImage].with_capacity(64usize)
+        let img_usage = raw_en.VK_IMAGE_USAGE_SAMPLED_BIT | raw_en.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        for _ in 0usize..64usize {
+            let im = alloc_mod.GpuAllocator.create_image(
+                inout gpu_alloc,
+                in dev,
+                img_mod.ImageDesc.color_2d(64u32, 64u32, raw_en.VK_FORMAT_R8G8B8A8_UNORM, img_usage),
+            ) catch |e| {
+                log_vk_err(move e)
+                assert(false)
+                alloc_mod.SubImage.empty()
+            }
+            Vec.push(inout imgs, im)
+        }
+
+        let st_peak = alloc_mod.GpuAllocator.stats(in gpu_alloc)
+        assert(st_peak.live_suballocs == 268u64)
+        // 268 GPU resources must pack into far fewer underlying VkDeviceMemory allocations!
+        assert(st_peak.vk_alloc_count <= 16u64)
+        assert(st_peak.slab_allocs >= 200u64)
+        assert(st_peak.block_allocs >= 4u64)
+
+        // Verify all 200 sub-buffers retained their independent unique tags with zero aliasing.
+        for i in 0usize..200usize {
+            let rb = alloc_mod.SubBuffer.readback_bytes(in bufs[i], 0u64, 4usize) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            let expected = u8.trunc(i & 0xFFusize)
+            assert((rb[0usize] == expected) and (rb[1usize] == expected) and (rb[2usize] == expected) and (rb[3usize] == expected))
+        }
+
+        // Ping-pong offscreen targets backed by sub-allocator.
+        var pp = target_mod.PingPongTargets.create(inout gpu_alloc, in dev, 64u32, 64u32, raw_en.VK_FORMAT_R8G8B8A8_UNORM) catch |e| {
+            log_vk_err(move e)
+            assert(false)
+            return
+        }
+        assert(pp.front_is_a)
+        target_mod.PingPongTargets.swap(inout pp)
+        assert(!pp.front_is_a)
+        target_mod.PingPongTargets.destroy(inout pp, inout gpu_alloc, in dev)
+
+        // Free everything cleanly.
+        for i in 0usize..Vec.len(imgs) {
+            alloc_mod.GpuAllocator.destroy_image(inout gpu_alloc, in dev, inout imgs[i])
+        }
+        for i in 0usize..Vec.len(bufs) {
+            alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout bufs[i])
+        }
+        assert(alloc_mod.GpuAllocator.stats(in gpu_alloc).live_suballocs == 0u64)
+
+        // Tier 3 ALLOC_KIND_DEDICATED allocation (> 2 MiB compact threshold) + double-free rejection.
+        var ded_buf = alloc_mod.GpuAllocator.create_buffer(
+            inout gpu_alloc,
+            in dev,
+            buf_mod.BufferDesc.host_storage(3u64 * 1024u64 * 1024u64),
+        ) catch |e| {
+            log_vk_err(move e)
+            assert(false)
+            alloc_mod.SubBuffer.empty()
+        }
+        assert(alloc_mod.GpuAllocator.stats(in gpu_alloc).dedicated_allocs >= 1u64)
+        var stale_ded_copy = ded_buf.allocation
+        alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout ded_buf)
+        let live_after_ded = alloc_mod.GpuAllocator.stats(in gpu_alloc).live_suballocs
+        // Re-freeing a stale @flat copy of a dedicated allocation must be rejected cleanly.
+        assert(!alloc_mod.GpuAllocator.free(inout gpu_alloc, in dev, inout stale_ded_copy))
+        assert(alloc_mod.GpuAllocator.stats(in gpu_alloc).live_suballocs == live_after_ded)
+
+        // SubBuffer upload_bytes / readback_bytes OOB and DEVICE_LOCAL error paths.
+        var small_host = alloc_mod.GpuAllocator.create_buffer(
+            inout gpu_alloc,
+            in dev,
+            buf_mod.BufferDesc.host_storage(64u64),
+        ) catch |_| {
+            assert(false)
+            alloc_mod.SubBuffer.empty()
+        }
+        let eight_bytes: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        var saw_up_oob = false
+        alloc_mod.SubBuffer.upload_bytes(in small_host, 60u64, Slice.as_view(eight_bytes)) catch |e| {
+            match e {
+                .OutOfRange => { saw_up_oob = true }
+                _ => {}
+            }
+        }
+        assert(saw_up_oob)
+        var saw_rb_oob = false
+        let _ = alloc_mod.SubBuffer.readback_bytes(in small_host, 60u64, 8usize) catch |e| {
+            match e {
+                .OutOfRange => { saw_rb_oob = true }
+                _ => {}
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_rb_oob)
+        alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout small_host)
+
+        // DEVICE_LOCAL buffer must reject CPU upload_bytes / readback_bytes with MemoryMapFailed.
+        let dev_local_desc = buf_mod.BufferDesc.{
+            size: 256u64,
+            usage: raw_en.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | raw_en.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            memory_properties: raw_en.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        }
+        var dev_buf = alloc_mod.GpuAllocator.create_buffer(inout gpu_alloc, in dev, dev_local_desc) catch |_| {
+            assert(false)
+            alloc_mod.SubBuffer.empty()
+        }
+        if !dev_buf.allocation.mappable {
+            var saw_map_up = false
+            alloc_mod.SubBuffer.upload_bytes(in dev_buf, 0u64, Slice.as_view(eight_bytes)) catch |e| {
+                match e {
+                    .MemoryMapFailed => { saw_map_up = true }
+                    _ => {}
+                }
+            }
+            assert(saw_map_up)
+            var saw_map_rb = false
+            let _ = alloc_mod.SubBuffer.readback_bytes(in dev_buf, 0u64, 4usize) catch |e| {
+                match e {
+                    .MemoryMapFailed => { saw_map_rb = true }
+                    _ => {}
+                }
+                Vec.[u8].new()
+            }
+            assert(saw_map_rb)
+        }
+        alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout dev_buf)
+
+        // peers > 0 empty-chunk reclaim: 256 KiB slab chunks hold min 4 slots (1 MiB),
+        // so 5 x 256 KiB slabs spawn 2 chunks; freeing the 5th empties chunk 1 while chunk 0 stays alive.
+        var peer_slabs = Vec.[alloc_mod.SubBuffer].with_capacity(5usize)
+        for _ in 0usize..5usize {
+            let sb = alloc_mod.GpuAllocator.create_buffer(inout gpu_alloc, in dev, buf_mod.BufferDesc.host_storage(256u64 * 1024u64)) catch |_| {
+                assert(false)
+                alloc_mod.SubBuffer.empty()
+            }
+            Vec.push(inout peer_slabs, sb)
+        }
+        let blocks_with_peer = alloc_mod.GpuAllocator.stats(in gpu_alloc).vk_active_blocks
+        alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout peer_slabs[4usize])
+        let blocks_after_reclaim = alloc_mod.GpuAllocator.stats(in gpu_alloc).vk_active_blocks
+        assert(blocks_after_reclaim < blocks_with_peer)
+        for i in 0usize..4usize {
+            alloc_mod.GpuAllocator.destroy_buffer(inout gpu_alloc, in dev, inout peer_slabs[i])
+        }
+
+        alloc_mod.GpuAllocator.destroy(inout gpu_alloc, in dev)
+        assert(alloc_mod.GpuAllocator.stats(in gpu_alloc).vk_active_blocks == 0u64)
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+
+    // 2. Dual-source blending (@index(0) & @index(1)), Stencil, and MSAA pipeline creation + live render.
+    if !dev.dynamic_rendering_enabled {
+        return
+    }
+    var cmd_pool = pool_mod.CommandPool.create(in dev, dev.graphics_queue.family_index, true) catch |_| {
+        assert(false)
+        return
+    }
+    defer pool_mod.CommandPool.destroy(inout cmd_pool, in dev)
+
+    let empty_sets = Vec.[u64].new()
+    let empty_push = Vec.[pipe_mod.PushConstantRange].new()
+    var pl = pipe_mod.PipelineLayout.create(in dev, Vec.as_slice(empty_sets), Vec.as_slice(empty_push)) catch |_| {
+        assert(false)
+        return
+    }
+    defer pipe_mod.PipelineLayout.destroy(inout pl, in dev)
+
+    // Verify stencil + MSAA 4x graphics pipeline creation succeeds on the driver.
+    var v_tri = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(tri_vert)) catch |_| {
+        assert(false)
+        return
+    }
+    defer shader_mod.ShaderModule.destroy(inout v_tri, in dev)
+    var f_tri = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(tri_frag)) catch |_| {
+        assert(false)
+        return
+    }
+    defer shader_mod.ShaderModule.destroy(inout f_tri, in dev)
+
+    var msaa_stencil_desc = pipe_mod.GraphicsPipelineDesc.default(raw_en.VK_FORMAT_R8G8B8A8_UNORM)
+    msaa_stencil_desc.sample_count = raw_en.VK_SAMPLE_COUNT_4_BIT
+    msaa_stencil_desc.depth_format = raw_en.VK_FORMAT_D32_SFLOAT_S8_UINT
+    msaa_stencil_desc.stencil_format = raw_en.VK_FORMAT_D32_SFLOAT_S8_UINT
+    msaa_stencil_desc.stencil_test = true
+    msaa_stencil_desc.stencil_front = pipe_mod.StencilOpDesc.replace_always(1u32)
+    msaa_stencil_desc.stencil_back = pipe_mod.StencilOpDesc.equal_keep(1u32)
+    var msaa_pipe = pipe_mod.GraphicsPipeline.create(in dev, in pl, in v_tri, in f_tri, in msaa_stencil_desc) catch |e| {
+        log_vk_err(move e)
+        assert(false)
+        return
+    }
+    defer pipe_mod.GraphicsPipeline.destroy(inout msaa_pipe, in dev)
+
+    // Exercise Image.create_with_samples, ImageViewDesc.stencil_2d & depth_stencil_2d,
+    // DepthStencilAttachmentDesc, and RecordingCmd.begin_rendering_ex on a live 4x MSAA pass.
+    var msaa_col = img_mod.Image.create_with_samples(
+        in dev,
+        img_mod.ImageDesc.color_2d(
+            32u32,
+            32u32,
+            raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+            raw_en.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        ),
+        raw_en.VK_SAMPLE_COUNT_4_BIT,
+    ) catch |e| {
+        log_vk_err(move e)
+        assert(false)
+        return
+    }
+    defer img_mod.Image.destroy(inout msaa_col, in dev)
+    var msaa_col_v = img_mod.ImageView.create(in dev, msaa_col.handle, img_mod.ImageViewDesc.color_2d(raw_en.VK_FORMAT_R8G8B8A8_UNORM)) catch |_| {
+        assert(false)
+        return
+    }
+    defer img_mod.ImageView.destroy(inout msaa_col_v, in dev)
+
+    var msaa_ds = img_mod.Image.create_with_samples(
+        in dev,
+        img_mod.ImageDesc.depth_2d(32u32, 32u32, raw_en.VK_FORMAT_D32_SFLOAT_S8_UINT),
+        raw_en.VK_SAMPLE_COUNT_4_BIT,
+    ) catch |e| {
+        log_vk_err(move e)
+        assert(false)
+        return
+    }
+    defer img_mod.Image.destroy(inout msaa_ds, in dev)
+    var ds_full_v = img_mod.ImageView.create(in dev, msaa_ds.handle, img_mod.ImageViewDesc.depth_stencil_2d(raw_en.VK_FORMAT_D32_SFLOAT_S8_UINT)) catch |_| {
+        assert(false)
+        return
+    }
+    defer img_mod.ImageView.destroy(inout ds_full_v, in dev)
+    var ds_st_v = img_mod.ImageView.create(in dev, msaa_ds.handle, img_mod.ImageViewDesc.stencil_2d(raw_en.VK_FORMAT_D32_SFLOAT_S8_UINT)) catch |_| {
+        assert(false)
+        return
+    }
+    defer img_mod.ImageView.destroy(inout ds_st_v, in dev)
+
+    var msaa_cmd = pool_mod.CommandPool.allocate_primary(in cmd_pool, in dev) catch |_| {
+        assert(false)
+        return
+    }
+    defer pool_mod.CommandBuffer.free(inout msaa_cmd, in dev)
+    let mrec = rec_mod.begin_recording(in dev, in msaa_cmd, true) catch |_| {
+        assert(false)
+        return
+    }
+    let b_mc = rec_mod.ImageBarrierDesc.color_transition(
+        msaa_col.handle,
+        raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        raw_en.VK_PIPELINE_STAGE_2_NONE,
+        raw_en.VK_ACCESS_2_NONE,
+        raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    )
+    let b_mds = rec_mod.ImageBarrierDesc.{
+        image: msaa_ds.handle,
+        old_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        new_layout: raw_en.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        src_stage: raw_en.VK_PIPELINE_STAGE_2_NONE,
+        src_access: raw_en.VK_ACCESS_2_NONE,
+        dst_stage: raw_en.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        dst_access: raw_en.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        aspect_mask: raw_en.VK_IMAGE_ASPECT_DEPTH_BIT | raw_en.VK_IMAGE_ASPECT_STENCIL_BIT,
+        base_mip_level: 0u32,
+        level_count: 1u32,
+        base_array_layer: 0u32,
+        layer_count: 1u32,
+    }
+    rec_mod.RecordingCmd.image_barrier(in mrec, b_mc) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    rec_mod.RecordingCmd.image_barrier(in mrec, b_mds) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    let matts: [rec_mod.ColorAttachmentDesc; 1] = [
+        rec_mod.ColorAttachmentDesc.clear(in msaa_col_v, 0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    ]
+    let d_att = rec_mod.DepthStencilAttachmentDesc.clear(ds_full_v.handle, 1.0f32, 0u32)
+    let s_att = rec_mod.DepthStencilAttachmentDesc.clear(ds_full_v.handle, 1.0f32, 0u32)
+    assert(ds_st_v.handle != 0u64)
+    rec_mod.RecordingCmd.begin_rendering_ex(in mrec, 32u32, 32u32, Slice.as_view(matts), true, d_att, true, s_att) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    rec_mod.RecordingCmd.bind_graphics_pipeline(in mrec, in msaa_pipe)
+    rec_mod.RecordingCmd.set_viewport(in mrec, 0.0f32, 0.0f32, 32.0f32, 32.0f32) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    rec_mod.RecordingCmd.set_scissor(in mrec, 0, 0, 32u32, 32u32) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    rec_mod.RecordingCmd.draw(in mrec, 3u32, 1u32, 0u32, 0u32)
+    rec_mod.RecordingCmd.end_rendering(in mrec) catch |_| {
+        rec_mod.discard_recording(move mrec)
+        assert(false)
+        return
+    }
+    rec_mod.end_recording(move mrec) catch |_| {
+        assert(false)
+        return
+    }
+    rec_mod.submit_and_wait(in dev, dev.graphics_queue, in msaa_cmd) catch |_| {
+        assert(false)
+        return
+    }
+
+    // Verify live dual-source blend pixel output when device supports dualSrcBlend.
+    if dev.dual_src_blend_enabled {
+        var v_ds = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(dual_src_vert)) catch |_| {
+            assert(false)
+            return
+        }
+        defer shader_mod.ShaderModule.destroy(inout v_ds, in dev)
+        var f_ds = shader_mod.ShaderModule.from_spirv(in dev, Shader.spirv(dual_src_frag)) catch |_| {
+            assert(false)
+            return
+        }
+        defer shader_mod.ShaderModule.destroy(inout f_ds, in dev)
+
+        var ds_desc = pipe_mod.GraphicsPipelineDesc.default(raw_en.VK_FORMAT_R8G8B8A8_UNORM)
+        ds_desc.blend_mode = pipe_mod.BlendMode.DualSourceAlpha
+        var ds_pipe = pipe_mod.GraphicsPipeline.create(in dev, in pl, in v_ds, in f_ds, in ds_desc) catch |e| {
+            log_vk_err(move e)
+            assert(false)
+            return
+        }
+        defer pipe_mod.GraphicsPipeline.destroy(inout ds_pipe, in dev)
+
+        var tgt = target_mod.OffscreenTarget.create_rgba8(in dev, 32u32, 32u32) catch |_| {
+            assert(false)
+            return
+        }
+        defer target_mod.OffscreenTarget.destroy(inout tgt, in dev)
+
+        var cmd = pool_mod.CommandPool.allocate_primary(in cmd_pool, in dev) catch |_| {
+            assert(false)
+            return
+        }
+        defer pool_mod.CommandBuffer.free(inout cmd, in dev)
+
+        let rec = rec_mod.begin_recording(in dev, in cmd, true) catch |_| {
+            assert(false)
+            return
+        }
+        let b_col = rec_mod.ImageBarrierDesc.color_transition(
+            tgt.image.handle,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            raw_en.VK_PIPELINE_STAGE_2_NONE,
+            raw_en.VK_ACCESS_2_NONE,
+            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        )
+        rec_mod.RecordingCmd.image_barrier(in rec, b_col) catch |_| {
+            rec_mod.discard_recording(move rec)
+            assert(false)
+            return
+        }
+        let atts: [rec_mod.ColorAttachmentDesc; 1] = [
+            rec_mod.ColorAttachmentDesc.clear(in tgt.view_h, 0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        ]
+        rec_mod.RecordingCmd.begin_rendering(in rec, 32u32, 32u32, Slice.as_view(atts)) catch |_| {
+            rec_mod.discard_recording(move rec)
+            assert(false)
+            return
+        }
+        rec_mod.RecordingCmd.bind_graphics_pipeline(in rec, in ds_pipe)
+        rec_mod.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, 32.0f32, 32.0f32) catch |_| {
+            rec_mod.discard_recording(move rec)
+            assert(false)
+            return
+        }
+        rec_mod.RecordingCmd.set_scissor(in rec, 0, 0, 32u32, 32u32) catch |_| {
+            rec_mod.discard_recording(move rec)
+            assert(false)
+            return
+        }
+        rec_mod.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+        rec_mod.RecordingCmd.end_rendering(in rec) catch |_| {
+            rec_mod.discard_recording(move rec)
+            assert(false)
+            return
+        }
+        rec_mod.end_recording(move rec) catch |_| {
+            assert(false)
+            return
+        }
+        rec_mod.submit_and_wait(in dev, dev.graphics_queue, in cmd) catch |_| {
+            assert(false)
+            return
+        }
+        let px = target_mod.OffscreenTarget.readback_rgba(
+            inout tgt,
+            in dev,
+            in cmd_pool,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        // Dual-source blend: white (1,1,1) * mask (0.25, 0.5, 0.75) + black * (1 - mask) = (64, 128, 191).
+        let mid = ((16usize * 32usize) + 16usize) * 4usize
+        assert(is_channel_near(px[mid + 0usize], 64u8, 2u8))
+        assert(is_channel_near(px[mid + 1usize], 128u8, 2u8))
+        assert(is_channel_near(px[mid + 2usize], 191u8, 2u8))
+    }
 }

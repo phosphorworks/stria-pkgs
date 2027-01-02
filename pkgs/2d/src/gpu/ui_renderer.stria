@@ -1,0 +1,1806 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria zero-FFI Vulkan UI SDF & Glass GPU Renderer:
+// - 80B QuadInst SSBO instanced rendering (rounded/squircle rects, crisp borders,
+//   Wallace analytical shadows, linear/radial/conic gradients + IGN dithering,
+//   Liquid Glass backdrop refraction & rim highlights, textured & glyph quads)
+// - Dual-source LCD subpixel glyph pipeline (@index(0|1) + BlendMode.DualSourceAlpha)
+// - 64B StrokeInst SSBO instanced analytical SDF curves (lines, quadratic Beziers, arcs)
+// - CSG 4-corner rounded ClipRect SSBO table
+// - Dual-pass Kawase half-resolution pyramid backdrop blur between Base and Overlay layers
+// - Offscreen opacity layer pass rendering and premultiplied compositing
+// - Backed by stria-vulkan's slab/free-list GpuAllocator (zero per-upload vkMapMemory)
+
+module gpu/ui_renderer
+
+import batch/ui_encoder as enc_mod
+import core/error as rerr
+import core/math as m2
+import core/types as ct
+import core/ui_types as uit
+import platform/app/platform as papp
+import platform/gpu/pass as ppass
+import shaders/ui_sdf as sh_ui
+import std/core as core
+import std/math/int as math_int
+import vulkan/commands/pool as vk_pool
+import vulkan/commands/recorder as vk_rec
+import vulkan/device/device as vk_dev
+import vulkan/headless/target as vk_headless
+import vulkan/pipeline/descriptor as vk_desc
+import vulkan/pipeline/pipeline as vk_pipe
+import vulkan/pipeline/shader as vk_sh
+import vulkan/raw/enums as raw_en
+import vulkan/raw/handles as raw_h
+import vulkan/resources/allocator as vk_alloc
+import vulkan/resources/buffer as vk_buf
+import vulkan/resources/image as vk_img
+import vulkan/resources/sampler as vk_samp
+
+const UI_RING_SLOTS: usize = 5usize // 4 swapchain slots + 1 synchronous offscreen slot
+const INITIAL_QUAD_BYTES: u64 = 65536u64 // 819 quads
+const INITIAL_STROKE_BYTES: u64 = 32768u64 // 512 strokes
+const INITIAL_CLIP_BYTES: u64 = 16384u64 // 512 clips
+const INITIAL_UI_DESC_SETS: u32 = 256u32
+const MAX_UI_TEXTURES: usize = 2048usize
+
+fn next_pow2_min(v: u64, floor_v: u64) -> u64 {
+    let req = if v < floor_v { floor_v } else { v }
+    let lim: u64 = 1u64 << 30u64
+    if req >= lim {
+        return req
+    }
+    match math_int.next_power_of_two_u64(req) {
+        .Some(p) => if p < req { req } else { p },
+        .None => req,
+    }
+}
+
+fn bump_gen(g: u32) -> u32 {
+    let nxt = g +% 1u32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+struct UiRingSlot {
+    ubo_buf: vk_alloc.SubBuffer,
+    quad_ssbo: vk_alloc.SubBuffer,
+    stroke_ssbo: vk_alloc.SubBuffer,
+    clip_ssbo: vk_alloc.SubBuffer,
+    desc_pool: vk_desc.DescriptorPool,
+    desc_pool_cap: u32,
+}
+
+fn create_ui_desc_pool(in dev: vk_dev.Device, max_sets: u32) -> vk_desc.DescriptorPool needs Alloc fails rerr.Render2dError {
+    let sizes: [vk_desc.DescriptorPoolSizeDesc; 3] = [
+        vk_desc.DescriptorPoolSizeDesc.{
+            descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: max_sets,
+        },
+        vk_desc.DescriptorPoolSizeDesc.{
+            descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: max_sets * 2u32,
+        },
+        vk_desc.DescriptorPoolSizeDesc.{
+            descriptor_type: raw_en.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: max_sets * 2u32,
+        },
+    ]
+    let p = vk_desc.DescriptorPool.create(in dev, max_sets, Slice.as_view(sizes), false) catch |ve| {
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    move p
+}
+
+fn create_ui_ring_slot(
+    inout alloc: vk_alloc.GpuAllocator,
+    in dev: vk_dev.Device,
+) -> UiRingSlot needs Alloc fails rerr.Render2dError {
+    var ubo = vk_alloc.GpuAllocator.create_buffer(inout alloc, in dev, vk_buf.BufferDesc.host_uniform(256u64)) catch |ve| {
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    var qbuf = vk_alloc.GpuAllocator.create_buffer(inout alloc, in dev, vk_buf.BufferDesc.host_storage(INITIAL_QUAD_BYTES)) catch |ve| {
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout ubo)
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    var sbuf = vk_alloc.GpuAllocator.create_buffer(inout alloc, in dev, vk_buf.BufferDesc.host_storage(INITIAL_STROKE_BYTES)) catch |ve| {
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout qbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout ubo)
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    var cbuf = vk_alloc.GpuAllocator.create_buffer(inout alloc, in dev, vk_buf.BufferDesc.host_storage(INITIAL_CLIP_BYTES)) catch |ve| {
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout sbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout qbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout ubo)
+        fail rerr.Render2dError.from_vk(move ve)
+    }
+    let dpool = create_ui_desc_pool(in dev, INITIAL_UI_DESC_SETS) catch |e| {
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout cbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout sbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout qbuf)
+        vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout ubo)
+        fail move e
+    }
+    UiRingSlot.{
+        ubo_buf: ubo,
+        quad_ssbo: qbuf,
+        stroke_ssbo: sbuf,
+        clip_ssbo: cbuf,
+        desc_pool: move dpool,
+        desc_pool_cap: INITIAL_UI_DESC_SETS,
+    }
+}
+
+fn destroy_ui_ring_slot(inout slot: UiRingSlot, inout alloc: vk_alloc.GpuAllocator, in dev: vk_dev.Device) needs Alloc {
+    vk_desc.DescriptorPool.destroy(inout slot.desc_pool, in dev)
+    vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout slot.clip_ssbo)
+    vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout slot.stroke_ssbo)
+    vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout slot.quad_ssbo)
+    vk_alloc.GpuAllocator.destroy_buffer(inout alloc, in dev, inout slot.ubo_buf)
+    slot.desc_pool_cap = 0u32
+}
+
+@flat
+struct SavedRtLayouts {
+    blur_src_view: raw_h.VkImageView,
+    blur_src_layout: i32,
+    opacity_rt_view: raw_h.VkImageView,
+    opacity_layout: i32,
+    chain_layouts: [i32; 6],
+    chain_len: usize,
+}
+
+struct UiTextureSlot {
+    alive: bool,
+    generation: u32,
+    image: vk_alloc.SubImage,
+    view_h: vk_img.ImageView,
+    sampler: vk_samp.GpuSampler,
+    width: u32,
+    height: u32,
+    format: i32,
+}
+
+fn empty_ui_tex_slot(gen: u32) -> UiTextureSlot {
+    UiTextureSlot.{
+        alive: false,
+        generation: gen,
+        image: vk_alloc.SubImage.empty(),
+        view_h: vk_img.ImageView.{ handle: 0u64, format: 0 },
+        sampler: vk_samp.GpuSampler.{ handle: 0u64 },
+        width: 0u32,
+        height: 0u32,
+        format: 0,
+    }
+}
+
+fn destroy_ui_tex_slot(inout slot: UiTextureSlot, inout alloc: vk_alloc.GpuAllocator, in dev: vk_dev.Device) needs Alloc {
+    vk_samp.GpuSampler.destroy(inout slot.sampler, in dev)
+    vk_img.ImageView.destroy(inout slot.view_h, in dev)
+    vk_alloc.GpuAllocator.destroy_image(inout alloc, in dev, inout slot.image)
+    slot.alive = false
+    slot.width = 0u32
+    slot.height = 0u32
+}
+
+pub struct UiSdfRenderer {
+    color_format: i32,
+    has_dual_src_blend: bool,
+    allocator: vk_alloc.GpuAllocator,
+
+    // Descriptor & pipeline layouts.
+    quad_dsl: vk_desc.DescriptorSetLayout,
+    quad_pipe_layout: vk_pipe.PipelineLayout,
+    stroke_dsl: vk_desc.DescriptorSetLayout,
+    stroke_pipe_layout: vk_pipe.PipelineLayout,
+    filter_dsl: vk_desc.DescriptorSetLayout,
+    filter_pipe_layout: vk_pipe.PipelineLayout,
+
+    // Graphics pipelines.
+    quad_pipeline: vk_pipe.GraphicsPipeline,
+    glyph_dual_pipeline: vk_pipe.GraphicsPipeline,
+    stroke_pipeline: vk_pipe.GraphicsPipeline,
+    kawase_down_pipeline: vk_pipe.GraphicsPipeline,
+    kawase_up_pipeline: vk_pipe.GraphicsPipeline,
+    opacity_blit_pipeline: vk_pipe.GraphicsPipeline,
+
+    // Shared linear clamp sampler for Kawase blur, backdrop, and opacity blit.
+    linear_sampler: vk_samp.GpuSampler,
+
+    // Multi-frame-in-flight ring slots (sub-allocated SSBOs + descriptor pools).
+    ring: Vec[UiRingSlot],
+
+    // Sub-allocated texture pool (slot 0 invalid, slot 1 built-in 1x1 white fallback).
+    textures: Vec[UiTextureSlot],
+    free_tex_indices: Vec[u32],
+    white_texture: ct.TextureHandle,
+
+    // Lazily sized Dual-Kawase backdrop blur pyramid & offscreen opacity layer target.
+    blur_src: Option[vk_headless.RenderTargetImage],
+    blur_src_view: raw_h.VkImageView,
+    blur_chain: Vec[vk_headless.RenderTargetImage],
+    blur_w: u32,
+    blur_h: u32,
+    blur_levels: u32,
+    opacity_rt: Option[vk_headless.RenderTargetImage],
+    opacity_rt_view: raw_h.VkImageView,
+    opacity_w: u32,
+    opacity_h: u32,
+
+    // Reusable CPU SIMD staging scratch buffers (zero warm-frame heap allocs).
+    ubo_bytes: sh_ui.UiUniformsBytes,
+    quad_staging: Vec[u8],
+    stroke_staging: Vec[u8],
+    clip_staging: Vec[u8],
+    time_sec: f32,
+}
+
+impl UiSdfRenderer {
+    pub fn create(
+        in dev: vk_dev.Device,
+        in upload_pool: vk_pool.CommandPool,
+        color_format: i32,
+    ) -> UiSdfRenderer needs Alloc fails rerr.Render2dError {
+        // 1. Descriptor set layouts.
+        let quad_bindings: [vk_desc.DescriptorBindingDesc; 5] = [
+            vk_desc.DescriptorBindingDesc.uniform_buffer(0u32, raw_en.VK_SHADER_STAGE_ALL_GRAPHICS),
+            vk_desc.DescriptorBindingDesc.storage_buffer(1u32, raw_en.VK_SHADER_STAGE_ALL_GRAPHICS),
+            vk_desc.DescriptorBindingDesc.storage_buffer(2u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+            vk_desc.DescriptorBindingDesc.combined_image_sampler(3u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+            vk_desc.DescriptorBindingDesc.combined_image_sampler(4u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+        ]
+        var quad_dsl = vk_desc.DescriptorSetLayout.create(in dev, Slice.as_view(quad_bindings)) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let empty_pc = Vec.[vk_pipe.PushConstantRange].new()
+        var quad_pl = vk_pipe.PipelineLayout.create_single_set(in dev, in quad_dsl, Vec.as_slice(empty_pc)) catch |ve| {
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        let stroke_bindings: [vk_desc.DescriptorBindingDesc; 3] = [
+            vk_desc.DescriptorBindingDesc.uniform_buffer(0u32, raw_en.VK_SHADER_STAGE_ALL_GRAPHICS),
+            vk_desc.DescriptorBindingDesc.storage_buffer(1u32, raw_en.VK_SHADER_STAGE_ALL_GRAPHICS),
+            vk_desc.DescriptorBindingDesc.storage_buffer(2u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+        ]
+        var stroke_dsl = vk_desc.DescriptorSetLayout.create(in dev, Slice.as_view(stroke_bindings)) catch |ve| {
+            vk_pipe.PipelineLayout.destroy(inout quad_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var stroke_pl = vk_pipe.PipelineLayout.create_single_set(in dev, in stroke_dsl, Vec.as_slice(empty_pc)) catch |ve| {
+            vk_desc.DescriptorSetLayout.destroy(inout stroke_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout quad_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        let filter_bindings: [vk_desc.DescriptorBindingDesc; 1] = [
+            vk_desc.DescriptorBindingDesc.combined_image_sampler(0u32, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT),
+        ]
+        var filter_dsl = vk_desc.DescriptorSetLayout.create(in dev, Slice.as_view(filter_bindings)) catch |ve| {
+            vk_pipe.PipelineLayout.destroy(inout stroke_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout stroke_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout quad_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let filter_pc: [vk_pipe.PushConstantRange; 1] = [
+            vk_pipe.PushConstantRange.{
+                stage_flags: raw_en.VK_SHADER_STAGE_FRAGMENT_BIT,
+                offset: 0u32,
+                size: 16u32,
+            },
+        ]
+        var filter_pl = vk_pipe.PipelineLayout.create_single_set(in dev, in filter_dsl, Slice.as_view(filter_pc)) catch |ve| {
+            vk_desc.DescriptorSetLayout.destroy(inout filter_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout stroke_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout stroke_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout quad_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        let lin_samp = vk_samp.GpuSampler.create(in dev, vk_samp.SamplerDesc.linear_clamp()) catch |ve| {
+            vk_pipe.PipelineLayout.destroy(inout filter_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout filter_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout stroke_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout stroke_dsl, in dev)
+            vk_pipe.PipelineLayout.destroy(inout quad_pl, in dev)
+            vk_desc.DescriptorSetLayout.destroy(inout quad_dsl, in dev)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var ren = UiSdfRenderer.{
+            color_format: color_format,
+            has_dual_src_blend: dev.dual_src_blend_enabled,
+            allocator: vk_alloc.GpuAllocator.create(vk_alloc.GpuAllocatorConfig.compact()),
+            quad_dsl: move quad_dsl,
+            quad_pipe_layout: move quad_pl,
+            stroke_dsl: move stroke_dsl,
+            stroke_pipe_layout: move stroke_pl,
+            filter_dsl: move filter_dsl,
+            filter_pipe_layout: move filter_pl,
+            quad_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            glyph_dual_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            stroke_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            kawase_down_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            kawase_up_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            opacity_blit_pipeline: vk_pipe.GraphicsPipeline.{ handle: 0u64 },
+            linear_sampler: move lin_samp,
+            ring: Vec.[UiRingSlot].with_capacity(UI_RING_SLOTS),
+            textures: Vec.[UiTextureSlot].with_capacity(16usize),
+            free_tex_indices: Vec.[u32].new(),
+            white_texture: ct.TextureHandle.invalid(),
+            blur_src: .None,
+            blur_src_view: 0u64,
+            blur_chain: Vec.[vk_headless.RenderTargetImage].new(),
+            blur_w: 0u32,
+            blur_h: 0u32,
+            blur_levels: 0u32,
+            opacity_rt: .None,
+            opacity_rt_view: 0u64,
+            opacity_w: 0u32,
+            opacity_h: 0u32,
+            ubo_bytes: sh_ui.UiUniformsBytes.{ ..zeroed },
+            quad_staging: Vec.[u8].with_capacity(usize.trunc(INITIAL_QUAD_BYTES)),
+            stroke_staging: Vec.[u8].with_capacity(usize.trunc(INITIAL_STROKE_BYTES)),
+            clip_staging: Vec.[u8].with_capacity(usize.trunc(INITIAL_CLIP_BYTES)),
+            time_sec: 0.0f32,
+        }
+
+        // 2. Compile SPIR-V shader modules and graphics pipelines (destroy temp shader modules right after).
+        UiSdfRenderer.build_pipelines(inout ren, in dev) catch |e| {
+            UiSdfRenderer.destroy(inout ren, in dev)
+            fail move e
+        }
+
+        // 3. Allocate ring slots via GpuAllocator.
+        for _ in 0usize..UI_RING_SLOTS {
+            let slot = create_ui_ring_slot(inout ren.allocator, in dev) catch |e| {
+                UiSdfRenderer.destroy(inout ren, in dev)
+                fail move e
+            }
+            Vec.push(inout ren.ring, move slot)
+        }
+
+        // 4. Reserve texture slot 0 as invalid and upload built-in 1x1 white fallback texture.
+        Vec.push(inout ren.textures, empty_ui_tex_slot(0u32))
+        let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+        let wt = UiSdfRenderer.create_texture_rgba8(
+            inout ren,
+            in dev,
+            in upload_pool,
+            1u32,
+            1u32,
+            Slice.as_view(white_px),
+            vk_samp.SamplerDesc.nearest_clamp(),
+        ) catch |e| {
+            UiSdfRenderer.destroy(inout ren, in dev)
+            fail move e
+        }
+        ren.white_texture = wt
+        move ren
+    }
+
+    fn build_pipelines(inout self: UiSdfRenderer, in dev: vk_dev.Device) needs Alloc fails rerr.Render2dError {
+        var sv_q = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_vert_ui_quad()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sv_q, in dev)
+
+        var sf_q = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_ui_quad()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sf_q, in dev)
+
+        var q_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+        q_desc.blend_mode = vk_pipe.BlendMode.PremultipliedAlpha
+        self.quad_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.quad_pipe_layout, in sv_q, in sf_q, in q_desc) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        if self.has_dual_src_blend {
+            var sf_ds = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_ui_glyph_dual_src()) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            defer vk_sh.ShaderModule.destroy(inout sf_ds, in dev)
+            var ds_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+            ds_desc.blend_mode = vk_pipe.BlendMode.DualSourceAlpha
+            self.glyph_dual_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.quad_pipe_layout, in sv_q, in sf_ds, in ds_desc) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+        }
+
+        var sv_s = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_vert_ui_stroke()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sv_s, in dev)
+        var sf_s = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_ui_stroke()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sf_s, in dev)
+        var s_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+        s_desc.blend_mode = vk_pipe.BlendMode.PremultipliedAlpha
+        self.stroke_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.stroke_pipe_layout, in sv_s, in sf_s, in s_desc) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var sv_fs = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_vert_ui_fullscreen()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sv_fs, in dev)
+
+        var sf_kd = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_kawase_down()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sf_kd, in dev)
+        let kd_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+        self.kawase_down_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.filter_pipe_layout, in sv_fs, in sf_kd, in kd_desc) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var sf_ku = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_kawase_up()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sf_ku, in dev)
+        let ku_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+        self.kawase_up_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.filter_pipe_layout, in sv_fs, in sf_ku, in ku_desc) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var sf_op = vk_sh.ShaderModule.from_spirv(in dev, sh_ui.spirv_frag_opacity_blit()) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_sh.ShaderModule.destroy(inout sf_op, in dev)
+        var op_desc = vk_pipe.GraphicsPipelineDesc.default(self.color_format)
+        op_desc.blend_mode = vk_pipe.BlendMode.PremultipliedAlpha
+        self.opacity_blit_pipeline = vk_pipe.GraphicsPipeline.create(in dev, in self.filter_pipe_layout, in sv_fs, in sf_op, in op_desc) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+    }
+
+    @no_drop_alloc
+    pub fn allocator_stats(in self: UiSdfRenderer) -> vk_alloc.GpuAllocatorStats {
+        vk_alloc.GpuAllocator.stats(in self.allocator)
+    }
+
+    @no_drop_alloc
+    pub fn has_dual_source_blending(in self: UiSdfRenderer) -> bool {
+        self.has_dual_src_blend
+    }
+
+    @no_drop_alloc
+    pub fn set_dual_source_blending(inout self: UiSdfRenderer, enabled: bool) {
+        self.has_dual_src_blend = enabled and (self.glyph_dual_pipeline.handle != 0u64)
+    }
+
+    @no_drop_alloc
+    pub fn set_time(inout self: UiSdfRenderer, time_sec: f32) {
+        self.time_sec = m2.sanitize_f32(time_sec, 0.0f32)
+    }
+
+    // ---- Sub-allocated Texture Pool ----
+
+    fn create_texture_internal(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in upload_pool: vk_pool.CommandPool,
+        width: u32,
+        height: u32,
+        format: i32,
+        bpp: u64,
+        pixels: view [u8],
+        sampler_desc: vk_samp.SamplerDesc,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        if (width == 0u32) or (height == 0u32) {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        let byte_len = u64.from(width) * u64.from(height) * bpp
+        if u64.from(Slice.len(pixels)) < byte_len {
+            fail rerr.Render2dError.InvalidDimension
+        }
+        let usage = raw_en.VK_IMAGE_USAGE_SAMPLED_BIT | raw_en.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        var img = vk_alloc.GpuAllocator.create_image(
+            inout self.allocator,
+            in dev,
+            vk_img.ImageDesc.color_2d(width, height, format, usage),
+        ) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var iv = vk_img.ImageView.create(in dev, img.handle, vk_img.ImageViewDesc.color_2d(format)) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        var samp = vk_samp.GpuSampler.create(in dev, sampler_desc) catch |ve| {
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        // Upload pixels via sub-allocated staging buffer.
+        var staging = vk_alloc.GpuAllocator.create_buffer(inout self.allocator, in dev, vk_buf.BufferDesc.host_staging(byte_len)) catch |ve| {
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_alloc.SubBuffer.upload_bytes(in staging, 0u64, Slice.sub(pixels, 0usize, usize.trunc(byte_len))) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        var cmd = vk_pool.CommandPool.allocate_primary(in upload_pool, in dev) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_pool.CommandBuffer.free(inout cmd, in dev)
+
+        let rec = vk_rec.begin_recording(in dev, in cmd, true) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let b_dst = vk_rec.ImageBarrierDesc.color_transition(
+            img.handle,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            raw_en.VK_PIPELINE_STAGE_2_NONE,
+            raw_en.VK_ACCESS_2_NONE,
+            raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, b_dst) catch |ve| {
+            vk_rec.discard_recording(move rec)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.RecordingCmd.copy_buffer_to_image_raw(
+            in rec,
+            staging.handle,
+            img.handle,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            width,
+            height,
+            0u32,
+        ) catch |ve| {
+            vk_rec.discard_recording(move rec)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let b_sh = vk_rec.ImageBarrierDesc.color_transition(
+            img.handle,
+            raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            raw_en.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            raw_en.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            raw_en.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, b_sh) catch |ve| {
+            vk_rec.discard_recording(move rec)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.end_recording(move rec) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.submit_and_wait(in dev, dev.graphics_queue, in cmd) catch |ve| {
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+            vk_samp.GpuSampler.destroy(inout samp, in dev)
+            vk_img.ImageView.destroy(inout iv, in dev)
+            vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout staging)
+
+        var slot_idx: usize = 0usize
+        match Vec.pop(inout self.free_tex_indices) {
+            .Some(reused) => { slot_idx = usize.from(reused) }
+            .None => {
+                if Vec.len(self.textures) >= MAX_UI_TEXTURES {
+                    vk_samp.GpuSampler.destroy(inout samp, in dev)
+                    vk_img.ImageView.destroy(inout iv, in dev)
+                    vk_alloc.GpuAllocator.destroy_image(inout self.allocator, in dev, inout img)
+                    fail rerr.Render2dError.PoolFull
+                }
+                slot_idx = Vec.len(self.textures)
+                Vec.push(inout self.textures, empty_ui_tex_slot(1u32))
+            }
+        }
+        let gen = if self.textures[slot_idx].generation == 0u32 { 1u32 } else { self.textures[slot_idx].generation }
+        self.textures[slot_idx].alive = true
+        self.textures[slot_idx].generation = gen
+        self.textures[slot_idx].image = img
+        self.textures[slot_idx].view_h = move iv
+        self.textures[slot_idx].sampler = move samp
+        self.textures[slot_idx].width = width
+        self.textures[slot_idx].height = height
+        self.textures[slot_idx].format = format
+        ct.TextureHandle.{ index: u32.trunc(slot_idx), generation: gen }
+    }
+
+    pub fn create_texture_rgba8(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in upload_pool: vk_pool.CommandPool,
+        width: u32,
+        height: u32,
+        pixels: view [u8],
+        sampler_desc: vk_samp.SamplerDesc,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        UiSdfRenderer.create_texture_internal(
+            inout self,
+            in dev,
+            in upload_pool,
+            width,
+            height,
+            raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+            4u64,
+            pixels,
+            sampler_desc,
+        )?
+    }
+
+    pub fn create_texture_r8(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in upload_pool: vk_pool.CommandPool,
+        width: u32,
+        height: u32,
+        pixels: view [u8],
+        sampler_desc: vk_samp.SamplerDesc,
+    ) -> ct.TextureHandle needs Alloc fails rerr.Render2dError {
+        UiSdfRenderer.create_texture_internal(
+            inout self,
+            in dev,
+            in upload_pool,
+            width,
+            height,
+            raw_en.VK_FORMAT_R8_UNORM,
+            1u64,
+            pixels,
+            sampler_desc,
+        )?
+    }
+
+    fn resolve_tex_slot(in self: UiSdfRenderer, h: ct.TextureHandle) -> usize {
+        if ct.TextureHandle.is_valid(h) {
+            let idx = usize.from(h.index)
+            if (idx < Vec.len(self.textures)) and self.textures[idx].alive and (self.textures[idx].generation == h.generation) {
+                return idx
+            }
+        }
+        usize.from(self.white_texture.index)
+    }
+
+    pub fn destroy_texture(inout self: UiSdfRenderer, in dev: vk_dev.Device, h: ct.TextureHandle) needs Alloc {
+        if ct.TextureHandle.eq(h, self.white_texture) or (!ct.TextureHandle.is_valid(h)) {
+            return
+        }
+        let idx = usize.from(h.index)
+        if (idx >= Vec.len(self.textures)) or (!self.textures[idx].alive) or (self.textures[idx].generation != h.generation) {
+            return
+        }
+        let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+        let next_gen = bump_gen(self.textures[idx].generation)
+        var slot = core.replace(inout self.textures[idx], empty_ui_tex_slot(next_gen))
+        destroy_ui_tex_slot(inout slot, inout self.allocator, in dev)
+        Vec.push(inout self.free_tex_indices, u32.trunc(idx))
+    }
+
+    // ---- Lazy Blur Pyramid & Opacity Target Management ----
+
+    fn ensure_blur_pyramid(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        w: u32,
+        h: u32,
+        levels: u32,
+    ) needs Alloc fails rerr.Render2dError {
+        let eff_levels = if levels == 0u32 { 1u32 } else if levels > 6u32 { 6u32 } else { levels }
+        if (self.blur_src_view != 0u64) and (self.blur_w == w) and (self.blur_h == h) and (self.blur_levels == eff_levels) {
+            return
+        }
+        let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+        UiSdfRenderer.destroy_blur_targets(inout self, in dev)
+
+        let fmt = self.color_format
+        let src_rt = vk_headless.RenderTargetImage.create(inout self.allocator, in dev, w, h, fmt) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        self.blur_src_view = src_rt.view_h.handle
+        self.blur_src = .Some(move src_rt)
+
+        var lw = w
+        var lh = h
+        for _ in 0u32..eff_levels {
+            lw = if (lw >> 1u32) > 1u32 { lw >> 1u32 } else { 1u32 }
+            lh = if (lh >> 1u32) > 1u32 { lh >> 1u32 } else { 1u32 }
+            let lvl = vk_headless.RenderTargetImage.create(inout self.allocator, in dev, lw, lh, fmt) catch |ve| {
+                UiSdfRenderer.destroy_blur_targets(inout self, in dev)
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            Vec.push(inout self.blur_chain, move lvl)
+        }
+        self.blur_w = w
+        self.blur_h = h
+        self.blur_levels = eff_levels
+    }
+
+    fn destroy_blur_targets(inout self: UiSdfRenderer, in dev: vk_dev.Device) needs Alloc {
+        var chain = core.replace(inout self.blur_chain, Vec.[vk_headless.RenderTargetImage].new())
+        for i in 0usize..Vec.len(chain) {
+            vk_headless.RenderTargetImage.destroy(inout chain[i], inout self.allocator, in dev)
+        }
+        Vec.clear(inout chain)
+        self.blur_chain = move chain
+        let old_src = core.replace(inout self.blur_src, Option.[vk_headless.RenderTargetImage].None)
+        match move old_src {
+            .Some(s_in) => {
+                var s = move s_in
+                vk_headless.RenderTargetImage.destroy(inout s, inout self.allocator, in dev)
+            }
+            .None => {}
+        }
+        self.blur_src_view = 0u64
+        self.blur_w = 0u32
+        self.blur_h = 0u32
+        self.blur_levels = 0u32
+    }
+
+    fn ensure_opacity_rt(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        w: u32,
+        h: u32,
+    ) needs Alloc fails rerr.Render2dError {
+        if (self.opacity_rt_view != 0u64) and (self.opacity_w == w) and (self.opacity_h == h) {
+            return
+        }
+        let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+        let old = core.replace(inout self.opacity_rt, Option.[vk_headless.RenderTargetImage].None)
+        match move old {
+            .Some(o_in) => {
+                var o = move o_in
+                vk_headless.RenderTargetImage.destroy(inout o, inout self.allocator, in dev)
+            }
+            .None => {}
+        }
+        self.opacity_rt_view = 0u64
+        let fmt = self.color_format
+        let fresh = vk_headless.RenderTargetImage.create(inout self.allocator, in dev, w, h, fmt) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        self.opacity_rt_view = fresh.view_h.handle
+        self.opacity_rt = .Some(move fresh)
+        self.opacity_w = w
+        self.opacity_h = h
+    }
+
+    // ---- Prepare & Upload Frame SSBOs (SIMD 16-byte packing, persistently mapped) ----
+
+    fn prepare_slot(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        slot_idx: usize,
+        in enc: enc_mod.UiFrameEncoder,
+        target_w: u32,
+        target_h: u32,
+        dpi_scale: f32,
+    ) needs Alloc fails rerr.Render2dError {
+        let eff_scale = m2.max_f32(m2.sanitize_f32(dpi_scale, 1.0f32), 0.25f32)
+        let logical_w = f32.from(target_w) / eff_scale
+        let logical_h = f32.from(target_h) / eff_scale
+        let t_now = self.time_sec
+        sh_ui.pack_ui_uniforms(inout self.ubo_bytes, logical_w, logical_h, eff_scale, t_now)
+        let ub = self.ubo_bytes
+        vk_alloc.SubBuffer.upload_bytes(in self.ring[slot_idx].ubo_buf, 0u64, Slice.as_view(ub.bytes)) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        let quads = enc_mod.UiFrameEncoder.quads_slice(in enc)
+        let strokes = enc_mod.UiFrameEncoder.strokes_slice(in enc)
+        let clips = enc_mod.UiFrameEncoder.clips_slice(in enc)
+
+        let q_bytes = u64.from(Slice.len(quads)) * u64.from(uit.QUAD_INST_BYTES)
+        let s_bytes = u64.from(Slice.len(strokes)) * u64.from(uit.STROKE_INST_BYTES)
+        let c_bytes = u64.from(Slice.len(clips)) * u64.from(uit.CLIP_RECT_BYTES)
+
+        if q_bytes > self.ring[slot_idx].quad_ssbo.size {
+            let new_sz = next_pow2_min(q_bytes, INITIAL_QUAD_BYTES)
+            let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+            let fresh = vk_alloc.GpuAllocator.create_buffer(inout self.allocator, in dev, vk_buf.BufferDesc.host_storage(new_sz)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            var old_q = core.replace(inout self.ring[slot_idx].quad_ssbo, fresh)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout old_q)
+        }
+        if s_bytes > self.ring[slot_idx].stroke_ssbo.size {
+            let new_sz = next_pow2_min(s_bytes, INITIAL_STROKE_BYTES)
+            let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+            let fresh = vk_alloc.GpuAllocator.create_buffer(inout self.allocator, in dev, vk_buf.BufferDesc.host_storage(new_sz)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            var old_s = core.replace(inout self.ring[slot_idx].stroke_ssbo, fresh)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout old_s)
+        }
+        if c_bytes > self.ring[slot_idx].clip_ssbo.size {
+            let new_sz = next_pow2_min(c_bytes, INITIAL_CLIP_BYTES)
+            let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+            let fresh = vk_alloc.GpuAllocator.create_buffer(inout self.allocator, in dev, vk_buf.BufferDesc.host_storage(new_sz)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            var old_c = core.replace(inout self.ring[slot_idx].clip_ssbo, fresh)
+            vk_alloc.GpuAllocator.destroy_buffer(inout self.allocator, in dev, inout old_c)
+        }
+
+        if q_bytes > 0u64 {
+            Vec.resize(inout self.quad_staging, usize.trunc(q_bytes), 0u8)
+            var qm = Vec.as_mut_slice(inout self.quad_staging)
+            let _ = uit.pack_quad_insts_simd(quads, inout qm)
+            vk_alloc.SubBuffer.upload_bytes(in self.ring[slot_idx].quad_ssbo, 0u64, Vec.as_slice(self.quad_staging)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+        }
+        if s_bytes > 0u64 {
+            Vec.resize(inout self.stroke_staging, usize.trunc(s_bytes), 0u8)
+            var sm = Vec.as_mut_slice(inout self.stroke_staging)
+            let _ = uit.pack_stroke_insts_simd(strokes, inout sm)
+            vk_alloc.SubBuffer.upload_bytes(in self.ring[slot_idx].stroke_ssbo, 0u64, Vec.as_slice(self.stroke_staging)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+        }
+        if c_bytes > 0u64 {
+            Vec.resize(inout self.clip_staging, usize.trunc(c_bytes), 0u8)
+            var cm = Vec.as_mut_slice(inout self.clip_staging)
+            let _ = uit.pack_clip_rects_simd(clips, inout cm)
+            vk_alloc.SubBuffer.upload_bytes(in self.ring[slot_idx].clip_ssbo, 0u64, Vec.as_slice(self.clip_staging)) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+        }
+
+        if enc.needs_backdrop_blur {
+            UiSdfRenderer.ensure_blur_pyramid(inout self, in dev, target_w, target_h, enc.backdrop_blur_passes)?
+        }
+        if Vec.len(enc.opacity_layers) > 0usize {
+            UiSdfRenderer.ensure_opacity_rt(inout self, in dev, target_w, target_h)?
+        }
+
+        // Ensure descriptor pool capacity for all runs + blur passes + opacity layers.
+        let est_sets = u32.trunc(Vec.len(enc.runs) + Vec.len(enc.opacity_runs) + (Vec.len(enc.opacity_layers) * 2usize) + 24usize)
+        if est_sets > self.ring[slot_idx].desc_pool_cap {
+            let new_cap = u32.trunc(next_pow2_min(u64.from(est_sets), u64.from(INITIAL_UI_DESC_SETS)))
+            let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+            let fresh_pool = create_ui_desc_pool(in dev, new_cap)?
+            vk_desc.DescriptorPool.destroy(inout self.ring[slot_idx].desc_pool, in dev)
+            self.ring[slot_idx].desc_pool = move fresh_pool
+            self.ring[slot_idx].desc_pool_cap = new_cap
+        }
+        vk_desc.DescriptorPool.reset(in self.ring[slot_idx].desc_pool, in dev) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+    }
+
+    fn alloc_quad_set(
+        in self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        slot_idx: usize,
+        tex_handle: ct.TextureHandle,
+        backdrop_view: raw_h.VkImageView,
+    ) -> vk_desc.DescriptorSet fails rerr.Render2dError {
+        let ds = vk_desc.DescriptorPool.allocate(in self.ring[slot_idx].desc_pool, in dev, in self.quad_dsl) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_desc.DescriptorSet.write_uniform_buffer_raw(
+            ds,
+            in dev,
+            0u32,
+            self.ring[slot_idx].ubo_buf.handle,
+            0u64,
+            u64.from(sh_ui.UI_UNIFORMS_BYTES),
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        vk_desc.DescriptorSet.write_storage_buffer_raw(
+            ds,
+            in dev,
+            1u32,
+            self.ring[slot_idx].quad_ssbo.handle,
+            0u64,
+            0u64,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        vk_desc.DescriptorSet.write_storage_buffer_raw(
+            ds,
+            in dev,
+            2u32,
+            self.ring[slot_idx].clip_ssbo.handle,
+            0u64,
+            0u64,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        let ti = UiSdfRenderer.resolve_tex_slot(in self, tex_handle)
+        vk_desc.DescriptorSet.write_combined_image_sampler_raw(
+            ds,
+            in dev,
+            3u32,
+            self.textures[ti].view_h.handle,
+            self.textures[ti].sampler.handle,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        let white_idx = usize.from(self.white_texture.index)
+        let eff_bg_view = if backdrop_view != 0u64 { backdrop_view } else { self.textures[white_idx].view_h.handle }
+        vk_desc.DescriptorSet.write_combined_image_sampler_raw(
+            ds,
+            in dev,
+            4u32,
+            eff_bg_view,
+            self.linear_sampler.handle,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        ds
+    }
+
+    fn alloc_stroke_set(
+        in self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        slot_idx: usize,
+    ) -> vk_desc.DescriptorSet fails rerr.Render2dError {
+        let ds = vk_desc.DescriptorPool.allocate(in self.ring[slot_idx].desc_pool, in dev, in self.stroke_dsl) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_desc.DescriptorSet.write_uniform_buffer_raw(
+            ds,
+            in dev,
+            0u32,
+            self.ring[slot_idx].ubo_buf.handle,
+            0u64,
+            u64.from(sh_ui.UI_UNIFORMS_BYTES),
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        vk_desc.DescriptorSet.write_storage_buffer_raw(
+            ds,
+            in dev,
+            1u32,
+            self.ring[slot_idx].stroke_ssbo.handle,
+            0u64,
+            0u64,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        vk_desc.DescriptorSet.write_storage_buffer_raw(
+            ds,
+            in dev,
+            2u32,
+            self.ring[slot_idx].clip_ssbo.handle,
+            0u64,
+            0u64,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        ds
+    }
+
+    fn alloc_filter_set(
+        in self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        slot_idx: usize,
+        src_view: raw_h.VkImageView,
+    ) -> vk_desc.DescriptorSet fails rerr.Render2dError {
+        let ds = vk_desc.DescriptorPool.allocate(in self.ring[slot_idx].desc_pool, in dev, in self.filter_dsl) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_desc.DescriptorSet.write_combined_image_sampler_raw(
+            ds,
+            in dev,
+            0u32,
+            src_view,
+            self.linear_sampler.handle,
+            raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        ) catch |ve| { fail rerr.Render2dError.from_vk(move ve) }
+        ds
+    }
+
+    // Records Dual-Pass Kawase backdrop blur (downsample chain + upsample chain -> blur_src).
+    fn record_kawase_blur(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in rec: vk_rec.RecordingCmd,
+        slot_idx: usize,
+        color_image: raw_h.VkImage,
+        target_w: u32,
+        target_h: u32,
+        offset: f32,
+    ) needs Alloc fails rerr.Render2dError {
+        let levels = Vec.len(self.blur_chain)
+        if levels == 0usize {
+            return
+        }
+        let src_opt = core.replace(inout self.blur_src, Option.[vk_headless.RenderTargetImage].None)
+        match move src_opt {
+            .Some(bs_in) => {
+                var bs = move bs_in
+                // 1. Copy color_image -> blur_src.
+                let b_to_src = vk_rec.ImageBarrierDesc.color_transition(
+                    color_image,
+                    raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
+                )
+                vk_rec.RecordingCmd.image_barrier(in rec, b_to_src) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_headless.RenderTargetImage.transition(inout bs, in rec, raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.copy_image_raw(
+                    in rec,
+                    color_image,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    bs.image.handle,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    target_w,
+                    target_h,
+                ) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_headless.RenderTargetImage.transition(inout bs, in rec, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+
+                // 2. Kawase Downsample chain: blur_src -> blur_chain[0] -> ... -> blur_chain[levels - 1].
+                var prev_view = bs.view_h.handle
+                var prev_w = bs.width
+                var prev_h = bs.height
+                for i in 0usize..levels {
+                    vk_headless.RenderTargetImage.transition(inout self.blur_chain[i], in rec, raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) catch |ve| {
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    let dw = self.blur_chain[i].width
+                    let dh = self.blur_chain[i].height
+                    let att: [vk_rec.ColorAttachmentDesc; 1] = [
+                        vk_rec.ColorAttachmentDesc.{
+                            view_handle: self.blur_chain[i].view_h.handle,
+                            layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            load_op: raw_en.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                            store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                            clear_r: 0.0f32,
+                            clear_g: 0.0f32,
+                            clear_b: 0.0f32,
+                            clear_a: 1.0f32,
+                        },
+                    ]
+                    vk_rec.RecordingCmd.begin_rendering(in rec, dw, dh, Slice.as_view(att)) catch |ve| {
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.kawase_down_pipeline)
+                    vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(dw), f32.from(dh)) catch |ve| {
+                        let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, dw, dh) catch |ve| {
+                        let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    let ds = UiSdfRenderer.alloc_filter_set(in self, in dev, slot_idx, prev_view) catch |e| {
+                        let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                        self.blur_src = .Some(move bs)
+                        fail move e
+                    }
+                    vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.filter_pipe_layout, 0u32, ds) catch |ve| {
+                        let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    let pc = sh_ui.pack_kawase_push(1.0f32 / f32.from(prev_w), 1.0f32 / f32.from(prev_h), offset, 1.0f32)
+                    vk_rec.RecordingCmd.push_constants_bytes(in rec, in self.filter_pipe_layout, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT, 0u32, Slice.as_view(pc)) catch |ve| {
+                        let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    vk_rec.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+                    vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    vk_headless.RenderTargetImage.transition(inout self.blur_chain[i], in rec, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |ve| {
+                        self.blur_src = .Some(move bs)
+                        fail rerr.Render2dError.from_vk(move ve)
+                    }
+                    prev_view = self.blur_chain[i].view_h.handle
+                    prev_w = dw
+                    prev_h = dh
+                }
+
+                // 3. Kawase Upsample chain: blur_chain[levels-1] -> ... -> blur_chain[0] -> blur_src.
+                if levels > 1usize {
+                    var i = levels - 1usize
+                    loop {
+                        if i == 0usize {
+                            break
+                        }
+                        let dst_i = i - 1usize
+                        vk_headless.RenderTargetImage.transition(inout self.blur_chain[dst_i], in rec, raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) catch |ve| {
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let sw = self.blur_chain[i].width
+                        let sh = self.blur_chain[i].height
+                        let dw = self.blur_chain[dst_i].width
+                        let dh = self.blur_chain[dst_i].height
+                        let att: [vk_rec.ColorAttachmentDesc; 1] = [
+                            vk_rec.ColorAttachmentDesc.{
+                                view_handle: self.blur_chain[dst_i].view_h.handle,
+                                layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                load_op: raw_en.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                                clear_r: 0.0f32,
+                                clear_g: 0.0f32,
+                                clear_b: 0.0f32,
+                                clear_a: 1.0f32,
+                            },
+                        ]
+                        vk_rec.RecordingCmd.begin_rendering(in rec, dw, dh, Slice.as_view(att)) catch |ve| {
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.kawase_up_pipeline)
+                        vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(dw), f32.from(dh)) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, dw, dh) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let ds = UiSdfRenderer.alloc_filter_set(in self, in dev, slot_idx, self.blur_chain[i].view_h.handle) catch |e| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.blur_src = .Some(move bs)
+                            fail move e
+                        }
+                        vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.filter_pipe_layout, 0u32, ds) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let pc = sh_ui.pack_kawase_push(1.0f32 / f32.from(sw), 1.0f32 / f32.from(sh), offset, 1.0f32)
+                        vk_rec.RecordingCmd.push_constants_bytes(in rec, in self.filter_pipe_layout, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT, 0u32, Slice.as_view(pc)) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+                        vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_headless.RenderTargetImage.transition(inout self.blur_chain[dst_i], in rec, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |ve| {
+                            self.blur_src = .Some(move bs)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        i = i - 1usize
+                    }
+                }
+
+                // Final upsample blur_chain[0] -> blur_src (full resolution).
+                vk_headless.RenderTargetImage.transition(inout bs, in rec, raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                let att_fin: [vk_rec.ColorAttachmentDesc; 1] = [
+                    vk_rec.ColorAttachmentDesc.{
+                        view_handle: bs.view_h.handle,
+                        layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        load_op: raw_en.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                        store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                        clear_r: 0.0f32,
+                        clear_g: 0.0f32,
+                        clear_b: 0.0f32,
+                        clear_a: 1.0f32,
+                    },
+                ]
+                vk_rec.RecordingCmd.begin_rendering(in rec, bs.width, bs.height, Slice.as_view(att_fin)) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.kawase_up_pipeline)
+                vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(bs.width), f32.from(bs.height)) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, bs.width, bs.height) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                let ds_fin = UiSdfRenderer.alloc_filter_set(in self, in dev, slot_idx, self.blur_chain[0usize].view_h.handle) catch |e| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    self.blur_src = .Some(move bs)
+                    fail move e
+                }
+                vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.filter_pipe_layout, 0u32, ds_fin) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                let pc_fin = sh_ui.pack_kawase_push(
+                    1.0f32 / f32.from(self.blur_chain[0usize].width),
+                    1.0f32 / f32.from(self.blur_chain[0usize].height),
+                    offset,
+                    1.0f32,
+                )
+                vk_rec.RecordingCmd.push_constants_bytes(in rec, in self.filter_pipe_layout, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT, 0u32, Slice.as_view(pc_fin)) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+                vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_headless.RenderTargetImage.transition(inout bs, in rec, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |ve| {
+                    self.blur_src = .Some(move bs)
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                self.blur_src = .Some(move bs)
+
+                // Restore color_image back to COLOR_ATTACHMENT_OPTIMAL.
+                let b_back = vk_rec.ImageBarrierDesc.color_transition(
+                    color_image,
+                    raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    raw_en.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    raw_en.VK_ACCESS_2_TRANSFER_READ_BIT,
+                    raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                )
+                vk_rec.RecordingCmd.image_barrier(in rec, b_back) catch |ve| {
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    fn emit_simple_run(
+        in self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in rec: vk_rec.RecordingCmd,
+        slot_idx: usize,
+        run: enc_mod.UiDrawRun,
+        backdrop_view: raw_h.VkImageView,
+    ) fails rerr.Render2dError {
+        if run.instance_count == 0u32 {
+            return
+        }
+        if run.kind == enc_mod.UI_RUN_QUAD {
+            let ds = UiSdfRenderer.alloc_quad_set(in self, in dev, slot_idx, run.texture, backdrop_view)?
+            vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.quad_pipeline)
+            vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.quad_pipe_layout, 0u32, ds) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            vk_rec.RecordingCmd.draw(in rec, 6u32, run.instance_count, 0u32, run.first_instance)
+        } else if run.kind == enc_mod.UI_RUN_STROKE {
+            let ds = UiSdfRenderer.alloc_stroke_set(in self, in dev, slot_idx)?
+            vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.stroke_pipeline)
+            vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.stroke_pipe_layout, 0u32, ds) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            vk_rec.RecordingCmd.draw(in rec, 6u32, run.instance_count, 0u32, run.first_instance)
+        } else if run.kind == enc_mod.UI_RUN_GLYPH_DUAL {
+            let ds = UiSdfRenderer.alloc_quad_set(in self, in dev, slot_idx, run.texture, backdrop_view)?
+            if self.has_dual_src_blend and (self.glyph_dual_pipeline.handle != 0u64) {
+                vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.glyph_dual_pipeline)
+            } else {
+                vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.quad_pipeline)
+            }
+            vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.quad_pipe_layout, 0u32, ds) catch |ve| {
+                fail rerr.Render2dError.from_vk(move ve)
+            }
+            vk_rec.RecordingCmd.draw(in rec, 6u32, run.instance_count, 0u32, run.first_instance)
+        }
+    }
+
+    fn current_backdrop_view(in self: UiSdfRenderer) -> raw_h.VkImageView {
+        self.blur_src_view
+    }
+
+    fn snapshot_rt_layouts(inout self: UiSdfRenderer) -> SavedRtLayouts {
+        var bs_lay = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+        let bs_opt = core.replace(inout self.blur_src, Option.[vk_headless.RenderTargetImage].None)
+        match move bs_opt {
+            .Some(bs) => {
+                bs_lay = bs.current_layout
+                self.blur_src = .Some(move bs)
+            }
+            .None => {}
+        }
+        var op_lay = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+        let op_opt = core.replace(inout self.opacity_rt, Option.[vk_headless.RenderTargetImage].None)
+        match move op_opt {
+            .Some(op) => {
+                op_lay = op.current_layout
+                self.opacity_rt = .Some(move op)
+            }
+            .None => {}
+        }
+        var cl: [i32; 6] = [
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        ]
+        let n = Vec.len(self.blur_chain)
+        let lim = if n < 6usize { n } else { 6usize }
+        for i in 0usize..lim {
+            cl[i] = self.blur_chain[i].current_layout
+        }
+        SavedRtLayouts.{
+            blur_src_view: self.blur_src_view,
+            blur_src_layout: bs_lay,
+            opacity_rt_view: self.opacity_rt_view,
+            opacity_layout: op_lay,
+            chain_layouts: cl,
+            chain_len: lim,
+        }
+    }
+
+    fn restore_rt_layouts(inout self: UiSdfRenderer, saved: SavedRtLayouts) {
+        let same_blur = (self.blur_src_view != 0u64) and (self.blur_src_view == saved.blur_src_view)
+        let bs_opt = core.replace(inout self.blur_src, Option.[vk_headless.RenderTargetImage].None)
+        match move bs_opt {
+            .Some(bs_in) => {
+                var bs = move bs_in
+                bs.current_layout = if same_blur { saved.blur_src_layout } else { raw_en.VK_IMAGE_LAYOUT_UNDEFINED }
+                self.blur_src = .Some(move bs)
+            }
+            .None => {}
+        }
+        let n = Vec.len(self.blur_chain)
+        for i in 0usize..n {
+            if same_blur and (i < saved.chain_len) {
+                self.blur_chain[i].current_layout = saved.chain_layouts[i]
+            } else {
+                self.blur_chain[i].current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+            }
+        }
+        let same_op = (self.opacity_rt_view != 0u64) and (self.opacity_rt_view == saved.opacity_rt_view)
+        let op_opt = core.replace(inout self.opacity_rt, Option.[vk_headless.RenderTargetImage].None)
+        match move op_opt {
+            .Some(op_in) => {
+                var op = move op_in
+                op.current_layout = if same_op { saved.opacity_layout } else { raw_en.VK_IMAGE_LAYOUT_UNDEFINED }
+                self.opacity_rt = .Some(move op)
+            }
+            .None => {}
+        }
+    }
+
+    // Records all compiled runs (including Dual-Kawase blur and opacity layers) into an open RecordingCmd.
+    // Expects color_image to already be in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL.
+    pub fn record_frame(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in rec: vk_rec.RecordingCmd,
+        slot_idx: usize,
+        color_image: raw_h.VkImage,
+        color_view: raw_h.VkImageView,
+        target_w: u32,
+        target_h: u32,
+        in enc: enc_mod.UiFrameEncoder,
+        dpi_scale: f32,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+        UiSdfRenderer.prepare_slot(inout self, in dev, slot_idx, in enc, target_w, target_h, dpi_scale)?
+        let saved = UiSdfRenderer.snapshot_rt_layouts(inout self)
+        UiSdfRenderer.record_frame_passes(
+            inout self,
+            in dev,
+            in rec,
+            slot_idx,
+            color_image,
+            color_view,
+            target_w,
+            target_h,
+            in enc,
+            clear_color,
+        ) catch |e| {
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail move e
+        }
+    }
+
+    fn record_frame_passes(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in rec: vk_rec.RecordingCmd,
+        slot_idx: usize,
+        color_image: raw_h.VkImage,
+        color_view: raw_h.VkImageView,
+        target_w: u32,
+        target_h: u32,
+        in enc: enc_mod.UiFrameEncoder,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+
+        let att_clear: [vk_rec.ColorAttachmentDesc; 1] = [
+            vk_rec.ColorAttachmentDesc.{
+                view_handle: color_view,
+                layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                load_op: raw_en.VK_ATTACHMENT_LOAD_OP_CLEAR,
+                store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                clear_r: clear_color.r,
+                clear_g: clear_color.g,
+                clear_b: clear_color.b,
+                clear_a: clear_color.a,
+            },
+        ]
+        vk_rec.RecordingCmd.begin_rendering(in rec, target_w, target_h, Slice.as_view(att_clear)) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(target_w), f32.from(target_h)) catch |ve| {
+            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, target_w, target_h) catch |ve| {
+            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+
+        let runs = enc_mod.UiFrameEncoder.runs_slice(in enc)
+        let op_layers = enc_mod.UiFrameEncoder.opacity_layers_slice(in enc)
+        let op_runs = enc_mod.UiFrameEncoder.opacity_runs_slice(in enc)
+        var backdrop_ready = false
+
+        for ri in 0usize..Slice.len(runs) {
+            let r = runs[ri]
+            if r.kind == enc_mod.UI_RUN_BLUR_BACKDROP {
+                vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                UiSdfRenderer.record_kawase_blur(
+                    inout self,
+                    in dev,
+                    in rec,
+                    slot_idx,
+                    color_image,
+                    target_w,
+                    target_h,
+                    enc.backdrop_blur_offset,
+                )?
+                backdrop_ready = true
+                let att_load: [vk_rec.ColorAttachmentDesc; 1] = [
+                    vk_rec.ColorAttachmentDesc.{
+                        view_handle: color_view,
+                        layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        load_op: raw_en.VK_ATTACHMENT_LOAD_OP_LOAD,
+                        store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                        clear_r: 0.0f32,
+                        clear_g: 0.0f32,
+                        clear_b: 0.0f32,
+                        clear_a: 1.0f32,
+                    },
+                ]
+                vk_rec.RecordingCmd.begin_rendering(in rec, target_w, target_h, Slice.as_view(att_load)) catch |ve| {
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(target_w), f32.from(target_h)) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, target_w, target_h) catch |ve| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+            } else if r.kind == enc_mod.UI_RUN_OPACITY_LAYER {
+                let ol = op_layers[usize.from(r.opacity_layer_index)]
+                vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                    fail rerr.Render2dError.from_vk(move ve)
+                }
+                let bg_view = if backdrop_ready { UiSdfRenderer.current_backdrop_view(in self) } else { 0u64 }
+                let op_opt = core.replace(inout self.opacity_rt, Option.[vk_headless.RenderTargetImage].None)
+                match move op_opt {
+                    .Some(ort_in) => {
+                        var ort = move ort_in
+                        vk_headless.RenderTargetImage.transition(inout ort, in rec, raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) catch |ve| {
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let att_op: [vk_rec.ColorAttachmentDesc; 1] = [
+                            vk_rec.ColorAttachmentDesc.{
+                                view_handle: ort.view_h.handle,
+                                layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                load_op: raw_en.VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                                clear_r: 0.0f32,
+                                clear_g: 0.0f32,
+                                clear_b: 0.0f32,
+                                clear_a: 0.0f32,
+                            },
+                        ]
+                        vk_rec.RecordingCmd.begin_rendering(in rec, target_w, target_h, Slice.as_view(att_op)) catch |ve| {
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(target_w), f32.from(target_h)) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, target_w, target_h) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let rs = usize.from(ol.run_start)
+                        let re = rs + usize.from(ol.run_count)
+                        for oi in rs..re {
+                            UiSdfRenderer.emit_simple_run(in self, in dev, in rec, slot_idx, op_runs[oi], bg_view) catch |e| {
+                                let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                                self.opacity_rt = .Some(move ort)
+                                fail move e
+                            }
+                        }
+                        vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_headless.RenderTargetImage.transition(inout ort, in rec, raw_en.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) catch |ve| {
+                            self.opacity_rt = .Some(move ort)
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let ort_view = ort.view_h.handle
+                        self.opacity_rt = .Some(move ort)
+
+                        // Synchronize prior color attachment writes before resuming main target with LOAD_OP_LOAD.
+                        let b_resume = vk_rec.ImageBarrierDesc.color_transition(
+                            color_image,
+                            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        )
+                        vk_rec.RecordingCmd.image_barrier(in rec, b_resume) catch |ve| {
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+
+                        // Composite offscreen opacity layer onto main target with ol.opacity.
+                        let att_load: [vk_rec.ColorAttachmentDesc; 1] = [
+                            vk_rec.ColorAttachmentDesc.{
+                                view_handle: color_view,
+                                layout: raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                load_op: raw_en.VK_ATTACHMENT_LOAD_OP_LOAD,
+                                store_op: raw_en.VK_ATTACHMENT_STORE_OP_STORE,
+                                clear_r: 0.0f32,
+                                clear_g: 0.0f32,
+                                clear_b: 0.0f32,
+                                clear_a: 1.0f32,
+                            },
+                        ]
+                        vk_rec.RecordingCmd.begin_rendering(in rec, target_w, target_h, Slice.as_view(att_load)) catch |ve| {
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.set_viewport(in rec, 0.0f32, 0.0f32, f32.from(target_w), f32.from(target_h)) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.set_scissor(in rec, 0, 0, target_w, target_h) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let ds_op = UiSdfRenderer.alloc_filter_set(in self, in dev, slot_idx, ort_view) catch |e| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            fail move e
+                        }
+                        vk_rec.RecordingCmd.bind_graphics_pipeline(in rec, in self.opacity_blit_pipeline)
+                        vk_rec.RecordingCmd.bind_descriptor_set(in rec, raw_en.VK_PIPELINE_BIND_POINT_GRAPHICS, in self.filter_pipe_layout, 0u32, ds_op) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        let pc_op = sh_ui.pack_kawase_push(0.0f32, 0.0f32, 0.0f32, ol.opacity)
+                        vk_rec.RecordingCmd.push_constants_bytes(in rec, in self.filter_pipe_layout, raw_en.VK_SHADER_STAGE_FRAGMENT_BIT, 0u32, Slice.as_view(pc_op)) catch |ve| {
+                            let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                            fail rerr.Render2dError.from_vk(move ve)
+                        }
+                        vk_rec.RecordingCmd.draw(in rec, 3u32, 1u32, 0u32, 0u32)
+                    }
+                    .None => {}
+                }
+            } else {
+                let bg_view = if backdrop_ready { UiSdfRenderer.current_backdrop_view(in self) } else { 0u64 }
+                UiSdfRenderer.emit_simple_run(in self, in dev, in rec, slot_idx, r, bg_view) catch |e| {
+                    let _ = vk_rec.RecordingCmd.end_rendering(in rec) catch |_| {}
+                    fail move e
+                }
+            }
+        }
+
+        vk_rec.RecordingCmd.end_rendering(in rec) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+    }
+
+    // Convenience: renders a compiled UiFrameEncoder synchronously to an OffscreenTarget and leaves it in COLOR_ATTACHMENT_OPTIMAL.
+    pub fn render_to_offscreen(
+        inout self: UiSdfRenderer,
+        in dev: vk_dev.Device,
+        in cmd_pool: vk_pool.CommandPool,
+        in target: vk_headless.OffscreenTarget,
+        in enc: enc_mod.UiFrameEncoder,
+        dpi_scale: f32,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+        var cmd = vk_pool.CommandPool.allocate_primary(in cmd_pool, in dev) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        defer vk_pool.CommandBuffer.free(inout cmd, in dev)
+
+        let rec = vk_rec.begin_recording(in dev, in cmd, true) catch |ve| {
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let b_col = vk_rec.ImageBarrierDesc.color_transition(
+            target.image.handle,
+            raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            raw_en.VK_PIPELINE_STAGE_2_NONE,
+            raw_en.VK_ACCESS_2_NONE,
+            raw_en.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            raw_en.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        )
+        vk_rec.RecordingCmd.image_barrier(in rec, b_col) catch |ve| {
+            vk_rec.discard_recording(move rec)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        let saved = UiSdfRenderer.snapshot_rt_layouts(inout self)
+        UiSdfRenderer.record_frame(
+            inout self,
+            in dev,
+            in rec,
+            UI_RING_SLOTS - 1usize,
+            target.image.handle,
+            target.view_h.handle,
+            target.width,
+            target.height,
+            in enc,
+            dpi_scale,
+            clear_color,
+        ) catch |e| {
+            vk_rec.discard_recording(move rec)
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail move e
+        }
+        vk_rec.end_recording(move rec) catch |ve| {
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+        vk_rec.submit_and_wait(in dev, dev.graphics_queue, in cmd) catch |ve| {
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail rerr.Render2dError.from_vk(move ve)
+        }
+    }
+
+    // Convenience: renders a compiled UiFrameEncoder into a platform swapchain FrameContext (error-safe).
+    pub fn render_to_swapchain(
+        inout self: UiSdfRenderer,
+        inout plat: papp.Platform,
+        move frame: papp.FrameContext,
+        in enc: enc_mod.UiFrameEncoder,
+        dpi_scale: f32,
+        clear_color: m2.Color,
+    ) needs Alloc fails rerr.Render2dError {
+        let (sc_target, cmd) = papp.FrameContext.into_parts(move frame)
+        let tw = sc_target.width
+        let th = sc_target.height
+        let slot_idx = usize.from(sc_target.slot_index) % (UI_RING_SLOTS - 1usize)
+        let color_image = sc_target.image
+        let color_view = sc_target.view_h
+        let saved = UiSdfRenderer.snapshot_rt_layouts(inout self)
+
+        ppass.GpuCommandBuffer.transition_raw_image(
+            in cmd,
+            color_image,
+            sc_target.current_layout,
+            raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ) catch |pe| {
+            ppass.GpuCommandBuffer.discard(move cmd)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+        UiSdfRenderer.record_frame(
+            inout self,
+            in plat.gpu.vk_device,
+            in cmd.rec,
+            slot_idx,
+            color_image,
+            color_view,
+            tw,
+            th,
+            in enc,
+            dpi_scale,
+            clear_color,
+        ) catch |e| {
+            ppass.GpuCommandBuffer.discard(move cmd)
+            papp.Platform.cancel_aborted_target(inout plat, sc_target)
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail move e
+        }
+        var updated_target = sc_target
+        updated_target.current_layout = raw_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        papp.Platform.submit_frame(inout plat, papp.FrameContext.from_parts(updated_target, move cmd)) catch |pe| {
+            UiSdfRenderer.restore_rt_layouts(inout self, saved)
+            fail rerr.Render2dError.from_platform(pe)
+        }
+    }
+
+    pub fn destroy(inout self: UiSdfRenderer, in dev: vk_dev.Device) needs Alloc {
+        let _ = vk_dev.Device.wait_idle(in dev) catch |_| {}
+        UiSdfRenderer.destroy_blur_targets(inout self, in dev)
+        let old_op = core.replace(inout self.opacity_rt, Option.[vk_headless.RenderTargetImage].None)
+        match move old_op {
+            .Some(o_in) => {
+                var o = move o_in
+                vk_headless.RenderTargetImage.destroy(inout o, inout self.allocator, in dev)
+            }
+            .None => {}
+        }
+        self.opacity_rt_view = 0u64
+        var texs = core.replace(inout self.textures, Vec.[UiTextureSlot].new())
+        for i in 0usize..Vec.len(texs) {
+            if texs[i].alive {
+                destroy_ui_tex_slot(inout texs[i], inout self.allocator, in dev)
+            }
+        }
+        Vec.clear(inout self.free_tex_indices)
+        var ring = core.replace(inout self.ring, Vec.[UiRingSlot].new())
+        for i in 0usize..Vec.len(ring) {
+            destroy_ui_ring_slot(inout ring[i], inout self.allocator, in dev)
+        }
+
+        vk_samp.GpuSampler.destroy(inout self.linear_sampler, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.opacity_blit_pipeline, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.kawase_up_pipeline, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.kawase_down_pipeline, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.stroke_pipeline, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.glyph_dual_pipeline, in dev)
+        vk_pipe.GraphicsPipeline.destroy(inout self.quad_pipeline, in dev)
+        vk_pipe.PipelineLayout.destroy(inout self.filter_pipe_layout, in dev)
+        vk_desc.DescriptorSetLayout.destroy(inout self.filter_dsl, in dev)
+        vk_pipe.PipelineLayout.destroy(inout self.stroke_pipe_layout, in dev)
+        vk_desc.DescriptorSetLayout.destroy(inout self.stroke_dsl, in dev)
+        vk_pipe.PipelineLayout.destroy(inout self.quad_pipe_layout, in dev)
+        vk_desc.DescriptorSetLayout.destroy(inout self.quad_dsl, in dev)
+        vk_alloc.GpuAllocator.destroy(inout self.allocator, in dev)
+    }
+}

@@ -17,6 +17,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/wayland`: Pure-Stria XKB v1 keymap parser and Linux `evdev` gamepad manager with `inotify` hotplug and rumble.
 - `examples/hello_window`: Standalone native ELF64 Wayland smoke-test example.
 - `pkgs/vulkan`: Pure-Stria Vulkan 1.2/1.3 dynamic `libvulkan.so.1` loader, `CFn` dispatch tables, layered GPU runtime, WSI/DMA-BUF export helpers, and headless offscreen rendering.
+- `pkgs/vulkan`: Three-tier `GpuAllocator` (slab, coalescing free-list, and dedicated fallback), dual-source blending, stencil and MSAA graphics pipelines, and `RenderTargetImage` and `PingPongTargets` helpers.
 - `pkgs/vulkan`: Pure-Stria Khronos `vk.xml` registry scanner (`pkgs/vulkan/tools/scanner`) built on `pkgs/xml`, with `--check` drift detection.
 - `examples/hello_vulkan`: Standalone native ELF64 Wayland and Vulkan rotating-triangle example with zero-copy DMA-BUF presentation and `wl_shm` fallback.
 - `pkgs/audio`: Lock-free `@no_drop_alloc` real-time PCM mixer over `SpscRing` with 128 voices, Hermite resampling, spatial DSP, phase-locked stems, and master limiter.
@@ -34,6 +35,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/2d`: Pure-Stria NaN-safe 2D math, 48-byte `Vertex2D`, `Camera2D`, TexturePacker JSON atlases, AngelCode BMFont parsers, and skyline `DynamicAtlas`.
 - `pkgs/2d`: Zero-GC SoA `Batch2D` with transform and scissor stacks, frustum culling, stable sorting, and Analytic, SDF, MSDF, BMFont, and fallback text.
 - `pkgs/2d`: Multi-frame Vulkan `Renderer2D` with five blend modes including `Multiply`, offscreen targets, screen grab, custom materials, and `examples/hello_2d`.
+- `pkgs/2d`: Native UI SDF and glass renderer with `QuadInst`, `StrokeInst`, `ClipRect`, `UiFrameEncoder`, `UiSdfRenderer`, dual-pass Kawase backdrop blur, and offscreen opacity layers.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

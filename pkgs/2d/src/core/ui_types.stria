@@ -1,0 +1,814 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Compact GPU-aligned SDF UI primitive ABI types, IEEE-754 half-float packing,
+// and SIMD-accelerated 16-byte serialization for stria-2d:
+// - 80-byte @flat @layout(std430) QuadInst (rounded/squircle rects, borders,
+//   Wallace analytical shadows, linear/radial/conic gradients, glass, textured/glyph quads)
+// - 64-byte @flat @layout(std430) StrokeInst (line, quadratic Bezier, circular arc)
+// - 32-byte @flat @layout(std430) ClipRect (CSG 4-corner rounded clip table entry)
+
+module core/ui_types
+
+import core/math as m2
+import std/encoding/bin as bin
+
+// ---- Quad kinds (bits 0..3 of QuadInst.meta.x) ----
+pub const QUAD_KIND_SOLID: u32 = 0u32
+pub const QUAD_KIND_GRAD_LINEAR: u32 = 1u32
+pub const QUAD_KIND_GRAD_RADIAL: u32 = 2u32
+pub const QUAD_KIND_GRAD_CONIC: u32 = 3u32
+pub const QUAD_KIND_SHADOW: u32 = 4u32
+pub const QUAD_KIND_GLASS: u32 = 5u32
+pub const QUAD_KIND_TEXTURED: u32 = 6u32
+pub const QUAD_KIND_GLYPH_ALPHA: u32 = 7u32
+pub const QUAD_KIND_GLYPH_DUAL_SRC: u32 = 8u32
+pub const QUAD_KIND_MASK: u32 = 0x0Fu32
+
+// ---- Quad feature flags (bits 4..15 of QuadInst.meta.x) ----
+pub const QUAD_FLAG_SQUIRCLE: u32 = 1u32 << 4u32
+pub const QUAD_FLAG_GLASS_RIM: u32 = 1u32 << 5u32
+pub const QUAD_FLAG_DITHER_IGN: u32 = 1u32 << 6u32
+pub const QUAD_FLAG_SHARP_FAST: u32 = 1u32 << 7u32
+pub const QUAD_FLAG_HAS_BORDER: u32 = 1u32 << 8u32
+pub const QUAD_FLAG_LINEAR_SPACE: u32 = 1u32 << 9u32
+
+// ---- Layer & band bit layout (bits 16..24 of flags) ----
+pub const UI_LAYER_BASE: u32 = 0u32
+pub const UI_LAYER_OVERLAY: u32 = 1u32
+pub const UI_BAND_SHIFT: u32 = 16u32
+pub const UI_BAND_MASK: u32 = 0xFFu32
+pub const UI_LAYER_SHIFT: u32 = 24u32
+pub const UI_MAX_CLIPS: usize = 16384usize
+
+// ---- Stroke kinds & caps (StrokeInst.meta.z) ----
+pub const STROKE_KIND_LINE: u32 = 0u32
+pub const STROKE_KIND_QUAD_BEZIER: u32 = 1u32
+pub const STROKE_KIND_ARC: u32 = 2u32
+pub const STROKE_KIND_MASK: u32 = 0x07u32
+
+pub const STROKE_CAP_ROUND: u32 = 0u32
+pub const STROKE_CAP_BUTT: u32 = 1u32
+pub const STROKE_CAP_SQUARE: u32 = 2u32
+pub const STROKE_CAP_SHIFT: u32 = 3u32
+pub const STROKE_CAP_MASK: u32 = 0x03u32
+pub const STROKE_FLAG_DASHED: u32 = 1u32 << 5u32
+pub const STROKE_FLAG_WINDOW: u32 = 1u32 << 6u32
+
+// ---- IEEE-754 binary16 (half-float) CPU pack/unpack matching SPIR-V packHalf2x16 ----
+
+@no_drop_alloc
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = bitcast.[u32](v)
+    let sign = (bits >> 16u32) & 0x8000u32
+    let exp = (bits >> 23u32) & 0xFFu32
+    let mant = bits & 0x007F_FFFFu32
+
+    // NaN or Inf -> clamp to finite half max or 0 for NaN so GPU shaders never see NaN.
+    if exp == 0xFFu32 {
+        if mant != 0u32 {
+            return 0u16
+        }
+        return u16.trunc(sign | 0x7BFFu32)
+    }
+
+    let unbiased = i32.trunc(exp) - 127
+    if unbiased > 15 {
+        // Clamp overflow to max finite f16 (65504.0).
+        return u16.trunc(sign | 0x7BFFu32)
+    }
+    if unbiased < -24 {
+        return u16.trunc(sign)
+    }
+    if unbiased < -14 {
+        // Subnormal f16.
+        let shift = u32.trunc(-14 - unbiased)
+        let full_m = mant | 0x0080_0000u32
+        let sub_m = full_m >> (shift + 13u32)
+        return u16.trunc(sign | (sub_m & 0x03FFu32))
+    }
+
+    let h_exp = u32.trunc(unbiased + 15) << 10u32
+    // Round to nearest even.
+    let round_bit = (mant >> 12u32) & 1u32
+    let sticky = if (mant & 0x0FFFu32) != 0u32 { 1u32 } else { 0u32 }
+    let lsb = (mant >> 13u32) & 1u32
+    let inc = if (round_bit != 0u32) and ((sticky != 0u32) or (lsb != 0u32)) { 1u32 } else { 0u32 }
+    let h_mant = (mant >> 13u32) +% inc
+    if h_mant >= 0x0400u32 {
+        let next_exp = u32.trunc(unbiased + 16)
+        if next_exp >= 31u32 {
+            return u16.trunc(sign | 0x7BFFu32)
+        }
+        return u16.trunc(sign | (next_exp << 10u32))
+    }
+    u16.trunc(sign | h_exp | h_mant)
+}
+
+@no_drop_alloc
+pub fn f16_to_f32(h: u16) -> f32 {
+    let bits = u32.from(h)
+    let sign = (bits & 0x8000u32) << 16u32
+    let exp = (bits >> 10u32) & 0x1Fu32
+    let mant = bits & 0x03FFu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return bitcast.[f32](sign)
+        }
+        // Subnormal f16.
+        var m = mant
+        var e: i32 = -14
+        loop {
+            if (m & 0x0400u32) != 0u32 {
+                break
+            }
+            m = m << 1u32
+            e = e - 1
+        }
+        m = m & 0x03FFu32
+        let f_exp = u32.trunc(e + 127) << 23u32
+        return bitcast.[f32](sign | f_exp | (m << 13u32))
+    }
+    if exp == 31u32 {
+        return bitcast.[f32](sign | 0x7F80_0000u32 | (mant << 13u32))
+    }
+    let f_exp = (exp + 112u32) << 23u32
+    bitcast.[f32](sign | f_exp | (mant << 13u32))
+}
+
+@no_drop_alloc
+pub fn pack_half2x16(lo: f32, hi: f32) -> u32 {
+    u32.from(f32_to_f16(lo)) | (u32.from(f32_to_f16(hi)) << 16u32)
+}
+
+@no_drop_alloc
+pub fn pack_color_half(c: m2.Color) -> (u32, u32) {
+    (pack_half2x16(c.r, c.g), pack_half2x16(c.b, c.a))
+}
+
+@no_drop_alloc
+pub fn pack_color_f32x4_half(c: f32x4) -> (u32, u32) {
+    (pack_half2x16(c.x, c.y), pack_half2x16(c.z, c.w))
+}
+
+// ---- Per-corner radii helper ----
+
+@flat
+pub struct CornerRadii {
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+}
+
+impl CornerRadii {
+    @no_drop_alloc
+    pub fn zero() -> CornerRadii {
+        CornerRadii.{ tl: 0.0f32, tr: 0.0f32, br: 0.0f32, bl: 0.0f32 }
+    }
+
+    @no_drop_alloc
+    pub fn uniform(r: f32) -> CornerRadii {
+        let s = m2.max_f32(m2.sanitize_f32(r, 0.0f32), 0.0f32)
+        CornerRadii.{ tl: s, tr: s, br: s, bl: s }
+    }
+
+    @no_drop_alloc
+    pub fn new(tl: f32, tr: f32, br: f32, bl: f32) -> CornerRadii {
+        CornerRadii.{
+            tl: m2.max_f32(m2.sanitize_f32(tl, 0.0f32), 0.0f32),
+            tr: m2.max_f32(m2.sanitize_f32(tr, 0.0f32), 0.0f32),
+            br: m2.max_f32(m2.sanitize_f32(br, 0.0f32), 0.0f32),
+            bl: m2.max_f32(m2.sanitize_f32(bl, 0.0f32), 0.0f32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn max_radius(r: CornerRadii) -> f32 {
+        m2.max_f32(m2.max_f32(r.tl, r.tr), m2.max_f32(r.br, r.bl))
+    }
+
+    @no_drop_alloc
+    pub fn is_sharp(r: CornerRadii) -> bool {
+        CornerRadii.max_radius(r) <= 0.01f32
+    }
+
+    @no_drop_alloc
+    pub fn to_f32x4(r: CornerRadii) -> f32x4 {
+        f32x4.new(r.tl, r.tr, r.br, r.bl)
+    }
+
+    @no_drop_alloc
+    pub fn pack_half(r: CornerRadii) -> (u32, u32) {
+        (pack_half2x16(r.tl, r.tr), pack_half2x16(r.br, r.bl))
+    }
+}
+
+// ---- 80-byte @flat @layout(std430) QuadInst ----
+// Exact 5 x 16-byte SIMD-aligned GPU SSBO instance record.
+@flat @layout(std430)
+pub struct QuadInst {
+    bounds: f32x4,        // (x, y, w, h) in logical pixels
+    colors: u32x4,        // (color0_rg, color0_ba, color1_rg, color1_ba) as half2x16
+    border_radii: u32x4,  // (border_rg, border_ba, radii_tl_tr, radii_br_bl) as half2x16
+    params: f32x4,        // kind-specific: UV (u0,v0,uw,vh) | shadow (sigma,dx,dy,spread) | grad (p0..p3) | glass (refract,rim_str,rim_ang,blur_mix)
+    meta: u32x4,          // (flags, clip_index, border_and_extra [half2x16], tex_and_user)
+}
+
+static_assert(size_of.[QuadInst]() == 80usize)
+static_assert(align_of.[QuadInst]() == 16usize)
+
+pub const QUAD_INST_BYTES: usize = 80usize
+
+impl QuadInst {
+    @no_drop_alloc
+    pub fn solid(rect: m2.Rect, color: m2.Color, radii: CornerRadii) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let sharp_flag = if CornerRadii.is_sharp(radii) { QUAD_FLAG_SHARP_FAST } else { 0u32 }
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, c0_rg, c0_ba),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.splat(0.0f32),
+            meta: u32x4.new(QUAD_KIND_SOLID | sharp_flag, 0u32, 0u32, 0u32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn squircle(rect: m2.Rect, color: m2.Color, radii: CornerRadii) -> QuadInst {
+        var q = QuadInst.solid(rect, color, radii)
+        q.meta.x = (q.meta.x & (~QUAD_FLAG_SHARP_FAST)) | QUAD_FLAG_SQUIRCLE
+        q
+    }
+
+    @no_drop_alloc
+    pub fn with_border(q_in: QuadInst, border_width: f32, border_color: m2.Color) -> QuadInst {
+        var q = q_in
+        let bw = m2.max_f32(m2.sanitize_f32(border_width, 0.0f32), 0.0f32)
+        if bw > 0.0f32 {
+            let (brg, bba) = pack_color_half(border_color)
+            q.border_radii.x = brg
+            q.border_radii.y = bba
+            let extra_hi = q.meta.z & 0xFFFF_0000u32
+            q.meta.z = u32.from(f32_to_f16(bw)) | extra_hi
+            q.meta.x = q.meta.x | QUAD_FLAG_HAS_BORDER
+        }
+        q
+    }
+
+    @no_drop_alloc
+    pub fn with_clip(q_in: QuadInst, clip_index: u32) -> QuadInst {
+        var q = q_in
+        q.meta.y = clip_index
+        q
+    }
+
+    @no_drop_alloc
+    pub fn with_dither(q_in: QuadInst, enabled: bool) -> QuadInst {
+        var q = q_in
+        if enabled {
+            q.meta.x = q.meta.x | QUAD_FLAG_DITHER_IGN
+        } else {
+            q.meta.x = q.meta.x & (~QUAD_FLAG_DITHER_IGN)
+        }
+        q
+    }
+
+    @no_drop_alloc
+    pub fn with_squircle(q_in: QuadInst, enabled: bool) -> QuadInst {
+        var q = q_in
+        if enabled {
+            q.meta.x = (q.meta.x & (~QUAD_FLAG_SHARP_FAST)) | QUAD_FLAG_SQUIRCLE
+        } else {
+            q.meta.x = q.meta.x & (~QUAD_FLAG_SQUIRCLE)
+        }
+        q
+    }
+
+    // 2-stop linear gradient (angle_rad = 0 -> left-to-right, pi/2 -> top-to-bottom) with IGN dithering enabled.
+    @no_drop_alloc
+    pub fn gradient_linear(
+        rect: m2.Rect,
+        color0: m2.Color,
+        color1: m2.Color,
+        angle_rad: f32,
+        radii: CornerRadii,
+    ) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color0)
+        let (c1_rg, c1_ba) = pack_color_half(color1)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let ang = m2.sanitize_f32(angle_rad, 0.0f32)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, c1_rg, c1_ba),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(ang, 0.0f32, 1.0f32, 0.0f32),
+            meta: u32x4.new(QUAD_KIND_GRAD_LINEAR | QUAD_FLAG_DITHER_IGN, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // 2-stop radial gradient centered at normalized (cx, cy) with normalized radii (rx, ry).
+    @no_drop_alloc
+    pub fn gradient_radial(
+        rect: m2.Rect,
+        color0: m2.Color,
+        color1: m2.Color,
+        center_norm_x: f32,
+        center_norm_y: f32,
+        radius_norm_x: f32,
+        radius_norm_y: f32,
+        radii: CornerRadii,
+    ) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color0)
+        let (c1_rg, c1_ba) = pack_color_half(color1)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let cx = m2.sanitize_f32(center_norm_x, 0.5f32)
+        let cy = m2.sanitize_f32(center_norm_y, 0.5f32)
+        let rx = m2.max_f32(m2.sanitize_f32(radius_norm_x, 0.5f32), 1.0e-4f32)
+        let ry = m2.max_f32(m2.sanitize_f32(radius_norm_y, 0.5f32), 1.0e-4f32)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, c1_rg, c1_ba),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(cx, cy, rx, ry),
+            meta: u32x4.new(QUAD_KIND_GRAD_RADIAL | QUAD_FLAG_DITHER_IGN, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // 2-stop conic gradient centered at normalized (cx, cy) starting at start_angle_rad.
+    @no_drop_alloc
+    pub fn gradient_conic(
+        rect: m2.Rect,
+        color0: m2.Color,
+        color1: m2.Color,
+        center_norm_x: f32,
+        center_norm_y: f32,
+        start_angle_rad: f32,
+        radii: CornerRadii,
+    ) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color0)
+        let (c1_rg, c1_ba) = pack_color_half(color1)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let cx = m2.sanitize_f32(center_norm_x, 0.5f32)
+        let cy = m2.sanitize_f32(center_norm_y, 0.5f32)
+        let ang = m2.sanitize_f32(start_angle_rad, 0.0f32)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, c1_rg, c1_ba),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(cx, cy, ang, 0.0f32),
+            meta: u32x4.new(QUAD_KIND_GRAD_CONIC | QUAD_FLAG_DITHER_IGN, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // Wallace analytical Gaussian rounded-rect drop shadow (zero blur pass required).
+    // sigma is the Gaussian standard deviation in logical pixels.
+    @no_drop_alloc
+    pub fn shadow(
+        rect: m2.Rect,
+        color: m2.Color,
+        radii: CornerRadii,
+        sigma: f32,
+        offset_x: f32,
+        offset_y: f32,
+        spread: f32,
+    ) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let s = m2.max_f32(m2.sanitize_f32(sigma, 1.0f32), 0.25f32)
+        let dx = m2.sanitize_f32(offset_x, 0.0f32)
+        let dy = m2.sanitize_f32(offset_y, 0.0f32)
+        let sp = m2.sanitize_f32(spread, 0.0f32)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, 0u32, 0u32),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(s, dx, dy, sp),
+            meta: u32x4.new(QUAD_KIND_SHADOW | QUAD_FLAG_DITHER_IGN, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // Liquid Glass translucent surface sampling blurred backdrop with optional rim specular lighting.
+    @no_drop_alloc
+    pub fn glass(
+        rect: m2.Rect,
+        tint_color: m2.Color,
+        rim_color: m2.Color,
+        radii: CornerRadii,
+        refraction_px: f32,
+        rim_strength: f32,
+        rim_angle_rad: f32,
+        blur_mix: f32,
+    ) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(tint_color)
+        let (r_rg, r_ba) = pack_color_half(rim_color)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let refr = m2.clamp_f32(m2.sanitize_f32(refraction_px, 0.0f32), 0.0f32, 32.0f32)
+        let rstr = m2.clamp_f32(m2.sanitize_f32(rim_strength, 0.65f32), 0.0f32, 4.0f32)
+        let rang = m2.sanitize_f32(rim_angle_rad, -0.785398f32) // top-left default
+        let bmix = m2.clamp01_f32(m2.sanitize_f32(blur_mix, 1.0f32))
+        let rim_flag = if rstr > 0.001f32 { QUAD_FLAG_GLASS_RIM } else { 0u32 }
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, r_rg, r_ba),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(refr, rstr, rang, bmix),
+            meta: u32x4.new(
+                QUAD_KIND_GLASS | rim_flag | QUAD_FLAG_DITHER_IGN | QUAD_FLAG_SQUIRCLE,
+                0u32,
+                pack_half2x16(0.0f32, rstr),
+                0u32,
+            ),
+        }
+    }
+
+    // Textured quad clipped by optional rounded/squircle SDF corners.
+    @no_drop_alloc
+    pub fn textured(rect: m2.Rect, uv_rect: m2.Rect, tint: m2.Color, radii: CornerRadii) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(tint)
+        let (r_tltr, r_brbl) = CornerRadii.pack_half(radii)
+        let sharp_flag = if CornerRadii.is_sharp(radii) { QUAD_FLAG_SHARP_FAST } else { 0u32 }
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, 0u32, 0u32),
+            border_radii: u32x4.new(0u32, 0u32, r_tltr, r_brbl),
+            params: f32x4.new(uv_rect.x, uv_rect.y, uv_rect.w, uv_rect.h),
+            meta: u32x4.new(QUAD_KIND_TEXTURED | sharp_flag, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // Analytic R8 glyph quad.
+    @no_drop_alloc
+    pub fn glyph_alpha(rect: m2.Rect, uv_rect: m2.Rect, color: m2.Color) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, 0u32, 0u32),
+            border_radii: u32x4.splat(0u32),
+            params: f32x4.new(uv_rect.x, uv_rect.y, uv_rect.w, uv_rect.h),
+            meta: u32x4.new(QUAD_KIND_GLYPH_ALPHA | QUAD_FLAG_SHARP_FAST, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // Dual-source LCD subpixel glyph quad (paired with BlendMode.DualSourceAlpha and RGB coverage atlas).
+    @no_drop_alloc
+    pub fn glyph_dual_src(rect: m2.Rect, uv_rect: m2.Rect, color: m2.Color) -> QuadInst {
+        let nr = m2.Rect.normalized(rect)
+        let (c0_rg, c0_ba) = pack_color_half(color)
+        QuadInst.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            colors: u32x4.new(c0_rg, c0_ba, 0u32, 0u32),
+            border_radii: u32x4.splat(0u32),
+            params: f32x4.new(uv_rect.x, uv_rect.y, uv_rect.w, uv_rect.h),
+            meta: u32x4.new(QUAD_KIND_GLYPH_DUAL_SRC | QUAD_FLAG_SHARP_FAST, 0u32, 0u32, 0u32),
+        }
+    }
+
+    // Computes conservative screen-space AABB for banded overlap sorting (expands for shadows).
+    @no_drop_alloc
+    pub fn visual_bounds(in q: QuadInst) -> f32x4 {
+        let x0 = q.bounds.x
+        let y0 = q.bounds.y
+        let x1 = x0 + q.bounds.z
+        let y1 = y0 + q.bounds.w
+        if (q.meta.x & QUAD_KIND_MASK) == QUAD_KIND_SHADOW {
+            let pad = (q.params.x * 3.2f32) + m2.max_f32(q.params.w, 0.0f32) + 2.0f32
+            let dx = q.params.y
+            let dy = q.params.z
+            return f32x4.new(
+                (x0 + dx) - pad,
+                (y0 + dy) - pad,
+                (x1 + dx) + pad,
+                (y1 + dy) + pad,
+            )
+        }
+        f32x4.new(x0 - 1.0f32, y0 - 1.0f32, x1 + 1.0f32, y1 + 1.0f32)
+    }
+}
+
+// ---- 64-byte @flat @layout(std430) StrokeInst ----
+// Single GPU instance per anti-aliased line segment, quadratic Bezier curve, or circular arc.
+@flat @layout(std430)
+pub struct StrokeInst {
+    geom0: f32x4, // Line/Bezier: (p0.x, p0.y, p1.x, p1.y) | Arc: (cx, cy, radius, start_angle)
+    geom1: f32x4, // Line: (0, 0, s0, s1) | Bezier: (p2.x, p2.y, s0, s1) | Arc: (sweep_angle, 0, s0, s1)
+    style: f32x4, // (width, feather, dash_period, dash_duty)
+    meta: u32x4,  // (color_rg, color_ba, flags, clip_index)
+}
+
+static_assert(size_of.[StrokeInst]() == 64usize)
+static_assert(align_of.[StrokeInst]() == 16usize)
+
+pub const STROKE_INST_BYTES: usize = 64usize
+
+impl StrokeInst {
+    @no_drop_alloc
+    pub fn line(p0: m2.Vec2, p1: m2.Vec2, width: f32, color: m2.Color, cap_style: u32) -> StrokeInst {
+        let (crg, cba) = pack_color_half(color)
+        let w = m2.max_f32(m2.sanitize_f32(width, 1.0f32), 0.25f32)
+        let flags = STROKE_KIND_LINE | ((cap_style & STROKE_CAP_MASK) << STROKE_CAP_SHIFT)
+        StrokeInst.{
+            geom0: f32x4.new(m2.sanitize_f32(p0.x, 0.0f32), m2.sanitize_f32(p0.y, 0.0f32), m2.sanitize_f32(p1.x, 0.0f32), m2.sanitize_f32(p1.y, 0.0f32)),
+            geom1: f32x4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            style: f32x4.new(w, 0.0f32, 0.0f32, 0.5f32),
+            meta: u32x4.new(crg, cba, flags, 0u32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn quad_bezier(p0: m2.Vec2, p1: m2.Vec2, p2: m2.Vec2, width: f32, color: m2.Color, cap_style: u32) -> StrokeInst {
+        let (crg, cba) = pack_color_half(color)
+        let w = m2.max_f32(m2.sanitize_f32(width, 1.0f32), 0.25f32)
+        let flags = STROKE_KIND_QUAD_BEZIER | ((cap_style & STROKE_CAP_MASK) << STROKE_CAP_SHIFT)
+        StrokeInst.{
+            geom0: f32x4.new(m2.sanitize_f32(p0.x, 0.0f32), m2.sanitize_f32(p0.y, 0.0f32), m2.sanitize_f32(p1.x, 0.0f32), m2.sanitize_f32(p1.y, 0.0f32)),
+            geom1: f32x4.new(m2.sanitize_f32(p2.x, 0.0f32), m2.sanitize_f32(p2.y, 0.0f32), 0.0f32, 1.0f32),
+            style: f32x4.new(w, 0.0f32, 0.0f32, 0.5f32),
+            meta: u32x4.new(crg, cba, flags, 0u32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn arc(
+        center: m2.Vec2,
+        radius: f32,
+        start_angle_rad: f32,
+        sweep_angle_rad: f32,
+        width: f32,
+        color: m2.Color,
+        cap_style: u32,
+    ) -> StrokeInst {
+        let (crg, cba) = pack_color_half(color)
+        let r = m2.max_f32(m2.sanitize_f32(radius, 1.0f32), 0.5f32)
+        let w = m2.max_f32(m2.sanitize_f32(width, 1.0f32), 0.25f32)
+        let flags = STROKE_KIND_ARC | ((cap_style & STROKE_CAP_MASK) << STROKE_CAP_SHIFT)
+        StrokeInst.{
+            geom0: f32x4.new(
+                m2.sanitize_f32(center.x, 0.0f32),
+                m2.sanitize_f32(center.y, 0.0f32),
+                r,
+                m2.sanitize_f32(start_angle_rad, 0.0f32),
+            ),
+            geom1: f32x4.new(m2.sanitize_f32(sweep_angle_rad, 0.0f32), 0.0f32, 0.0f32, 1.0f32),
+            style: f32x4.new(w, 0.0f32, 0.0f32, 0.5f32),
+            meta: u32x4.new(crg, cba, flags, 0u32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn with_dash(s_in: StrokeInst, period_px: f32, duty: f32) -> StrokeInst {
+        var s = s_in
+        let per = m2.max_f32(m2.sanitize_f32(period_px, 0.0f32), 0.0f32)
+        if per > 0.5f32 {
+            s.style.z = per
+            s.style.w = m2.clamp01_f32(m2.sanitize_f32(duty, 0.5f32))
+            s.meta.z = s.meta.z | STROKE_FLAG_DASHED
+        }
+        s
+    }
+
+    @no_drop_alloc
+    pub fn with_window(s_in: StrokeInst, s0: f32, s1: f32, feather: f32) -> StrokeInst {
+        var s = s_in
+        s.geom1.z = m2.clamp01_f32(m2.sanitize_f32(s0, 0.0f32))
+        s.geom1.w = m2.clamp01_f32(m2.sanitize_f32(s1, 1.0f32))
+        s.style.y = m2.max_f32(m2.sanitize_f32(feather, 0.0f32), 0.0f32)
+        s.meta.z = s.meta.z | STROKE_FLAG_WINDOW
+        s
+    }
+
+    @no_drop_alloc
+    pub fn with_clip(s_in: StrokeInst, clip_index: u32) -> StrokeInst {
+        var s = s_in
+        s.meta.w = clip_index
+        s
+    }
+
+    @no_drop_alloc
+    pub fn visual_bounds(in s: StrokeInst) -> f32x4 {
+        let cap_style = (s.meta.z >> STROKE_CAP_SHIFT) & STROKE_CAP_MASK
+        let cap_scale = if cap_style == STROKE_CAP_SQUARE { 1.4142136f32 } else { 1.0f32 }
+        let pad = (s.style.x * 0.5f32 * cap_scale) + s.style.y + 2.0f32
+        let kind = s.meta.z & STROKE_KIND_MASK
+        if kind == STROKE_KIND_ARC {
+            let cx = s.geom0.x
+            let cy = s.geom0.y
+            let r = s.geom0.z + pad
+            return f32x4.new(cx - r, cy - r, cx + r, cy + r)
+        }
+        if kind == STROKE_KIND_QUAD_BEZIER {
+            let min_x = m2.min_f32(m2.min_f32(s.geom0.x, s.geom0.z), s.geom1.x) - pad
+            let min_y = m2.min_f32(m2.min_f32(s.geom0.y, s.geom0.w), s.geom1.y) - pad
+            let max_x = m2.max_f32(m2.max_f32(s.geom0.x, s.geom0.z), s.geom1.x) + pad
+            let max_y = m2.max_f32(m2.max_f32(s.geom0.y, s.geom0.w), s.geom1.y) + pad
+            return f32x4.new(min_x, min_y, max_x, max_y)
+        }
+        let min_x = m2.min_f32(s.geom0.x, s.geom0.z) - pad
+        let min_y = m2.min_f32(s.geom0.y, s.geom0.w) - pad
+        let max_x = m2.max_f32(s.geom0.x, s.geom0.z) + pad
+        let max_y = m2.max_f32(s.geom0.y, s.geom0.w) + pad
+        f32x4.new(min_x, min_y, max_x, max_y)
+    }
+}
+
+// ---- 32-byte @flat @layout(std430) ClipRect ----
+// CSG 4-corner rounded clip entry referenced by clip_index from QuadInst / StrokeInst.
+@flat @layout(std430)
+pub struct ClipRect {
+    bounds: f32x4, // (x, y, w, h)
+    radii: f32x4,  // (r_tl, r_tr, r_br, r_bl)
+}
+
+static_assert(size_of.[ClipRect]() == 32usize)
+static_assert(align_of.[ClipRect]() == 16usize)
+
+pub const CLIP_RECT_BYTES: usize = 32usize
+
+impl ClipRect {
+    @no_drop_alloc
+    pub fn unclipped() -> ClipRect {
+        ClipRect.{
+            bounds: f32x4.new(-1.0e7f32, -1.0e7f32, 2.0e7f32, 2.0e7f32),
+            radii: f32x4.splat(0.0f32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn sharp(rect: m2.Rect) -> ClipRect {
+        let nr = m2.Rect.normalized(rect)
+        ClipRect.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            radii: f32x4.splat(0.0f32),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn rounded(rect: m2.Rect, radii: CornerRadii) -> ClipRect {
+        let nr = m2.Rect.normalized(rect)
+        ClipRect.{
+            bounds: f32x4.new(nr.x, nr.y, nr.w, nr.h),
+            radii: CornerRadii.to_f32x4(radii),
+        }
+    }
+
+    @no_drop_alloc
+    pub fn eq_bits(a: ClipRect, b: ClipRect) -> bool {
+        (bitcast.[u32](a.bounds.x) == bitcast.[u32](b.bounds.x)) and
+            (bitcast.[u32](a.bounds.y) == bitcast.[u32](b.bounds.y)) and
+            (bitcast.[u32](a.bounds.z) == bitcast.[u32](b.bounds.z)) and
+            (bitcast.[u32](a.bounds.w) == bitcast.[u32](b.bounds.w)) and
+            (bitcast.[u32](a.radii.x) == bitcast.[u32](b.radii.x)) and
+            (bitcast.[u32](a.radii.y) == bitcast.[u32](b.radii.y)) and
+            (bitcast.[u32](a.radii.z) == bitcast.[u32](b.radii.z)) and
+            (bitcast.[u32](a.radii.w) == bitcast.[u32](b.radii.w))
+    }
+}
+
+// ---- SIMD 16-byte serialization into GPU staging byte slices (zero scalar byte loops) ----
+
+@no_drop_alloc
+pub fn pack_quad_insts_simd(src: view [QuadInst], inout dst: view mut [u8]) -> usize {
+    let n = Slice.len(src)
+    let needed = n * QUAD_INST_BYTES
+    if Slice.len(dst) < needed {
+        return 0usize
+    }
+    var off: usize = 0usize
+    for i in 0usize..n {
+        let q = src[i]
+        u8x16.store(inout dst, off, bitcast.[u8x16](q.bounds))
+        u8x16.store(inout dst, off +% 16usize, bitcast.[u8x16](q.colors))
+        u8x16.store(inout dst, off +% 32usize, bitcast.[u8x16](q.border_radii))
+        u8x16.store(inout dst, off +% 48usize, bitcast.[u8x16](q.params))
+        u8x16.store(inout dst, off +% 64usize, bitcast.[u8x16](q.meta))
+        off = off +% QUAD_INST_BYTES
+    }
+    needed
+}
+
+@no_drop_alloc
+pub fn pack_stroke_insts_simd(src: view [StrokeInst], inout dst: view mut [u8]) -> usize {
+    let n = Slice.len(src)
+    let needed = n * STROKE_INST_BYTES
+    if Slice.len(dst) < needed {
+        return 0usize
+    }
+    var off: usize = 0usize
+    for i in 0usize..n {
+        let s = src[i]
+        u8x16.store(inout dst, off, bitcast.[u8x16](s.geom0))
+        u8x16.store(inout dst, off +% 16usize, bitcast.[u8x16](s.geom1))
+        u8x16.store(inout dst, off +% 32usize, bitcast.[u8x16](s.style))
+        u8x16.store(inout dst, off +% 48usize, bitcast.[u8x16](s.meta))
+        off = off +% STROKE_INST_BYTES
+    }
+    needed
+}
+
+@no_drop_alloc
+pub fn pack_clip_rects_simd(src: view [ClipRect], inout dst: view mut [u8]) -> usize {
+    let n = Slice.len(src)
+    let needed = n * CLIP_RECT_BYTES
+    if Slice.len(dst) < needed {
+        return 0usize
+    }
+    var off: usize = 0usize
+    for i in 0usize..n {
+        let c = src[i]
+        u8x16.store(inout dst, off, bitcast.[u8x16](c.bounds))
+        u8x16.store(inout dst, off +% 16usize, bitcast.[u8x16](c.radii))
+        off = off +% CLIP_RECT_BYTES
+    }
+    needed
+}
+
+// ---- SIMD 2D AABB overlap helper (min_x, min_y, max_x, max_y packed as f32x4) ----
+
+@no_drop_alloc
+pub fn aabb_overlaps_simd(a: f32x4, b: f32x4) -> bool {
+    // a = (ax0, ay0, ax1, ay1), b = (bx0, by0, bx1, by1)
+    // Overlap iff ax0 < bx1 && ay0 < by1 && bx0 < ax1 && by0 < ay1
+    let lhs = f32x4.new(a.x, a.y, b.x, b.y)
+    let rhs = f32x4.new(b.z, b.w, a.z, a.w)
+    let lt = lhs < rhs
+    lt.x and lt.y and lt.z and lt.w
+}
+
+@no_drop_alloc
+pub fn aabb_union_simd(a: f32x4, b: f32x4) -> f32x4 {
+    f32x4.new(
+        m2.min_f32(a.x, b.x),
+        m2.min_f32(a.y, b.y),
+        m2.max_f32(a.z, b.z),
+        m2.max_f32(a.w, b.w),
+    )
+}
+
+test "ui_types exact GPU struct sizes half-float roundtrip and SIMD packing" {
+    assert(size_of.[QuadInst]() == 80usize)
+    assert(align_of.[QuadInst]() == 16usize)
+    assert(size_of.[StrokeInst]() == 64usize)
+    assert(align_of.[StrokeInst]() == 16usize)
+    assert(size_of.[ClipRect]() == 32usize)
+    assert(align_of.[ClipRect]() == 16usize)
+
+    // Half-float roundtrips.
+    let vals: [f32; 7] = [0.0f32, 1.0f32, -1.0f32, 0.5f32, 12.5f32, 256.0f32, 0.0009765625f32]
+    for i in 0usize..7usize {
+        let h = f32_to_f16(vals[i])
+        let back = f16_to_f32(h)
+        assert(m2.abs_f32(back - vals[i]) < 1.0e-3f32)
+    }
+    // NaN sanitizes to 0, +Inf clamps to max finite f16 (65504.0).
+    assert(f32_to_f16(0.0f32 / 0.0f32) == 0u16)
+    assert(m2.abs_f32(f16_to_f32(f32_to_f16(1.0e20f32)) - 65504.0f32) < 1.0f32)
+
+    // SIMD packing matches exact byte offsets.
+    let q = QuadInst.solid(m2.Rect.new(10.0f32, 20.0f32, 100.0f32, 50.0f32), m2.Color.red(), CornerRadii.uniform(8.0f32))
+    |> QuadInst.with_border(2.0f32, m2.Color.white())
+    |> QuadInst.with_clip(3u32)
+    let qs: [QuadInst; 1] = [q]
+    var qbuf = Vec.[u8].with_capacity(80usize)
+    Vec.resize(inout qbuf, 80usize, 0u8)
+    var qm = Vec.as_mut_slice(inout qbuf)
+    assert(pack_quad_insts_simd(Slice.as_view(qs), inout qm) == 80usize)
+    let qv = Vec.as_slice(qbuf)
+    assert(m2.abs_f32(bin.read_f32_le(qv, 0usize) - 10.0f32) < 1.0e-5f32)
+    assert(m2.abs_f32(bin.read_f32_le(qv, 12usize) - 50.0f32) < 1.0e-5f32)
+    assert(bin.read_u32_le(qv, 68usize) == 3u32)
+
+    let s = StrokeInst.quad_bezier(
+        m2.Vec2.new(0.0f32, 0.0f32),
+        m2.Vec2.new(50.0f32, 100.0f32),
+        m2.Vec2.new(100.0f32, 0.0f32),
+        4.0f32,
+        m2.Color.blue(),
+        STROKE_CAP_ROUND,
+    )
+    let ss: [StrokeInst; 1] = [s]
+    var sbuf = Vec.[u8].with_capacity(64usize)
+    Vec.resize(inout sbuf, 64usize, 0u8)
+    var sm = Vec.as_mut_slice(inout sbuf)
+    assert(pack_stroke_insts_simd(Slice.as_view(ss), inout sm) == 64usize)
+    assert(m2.abs_f32(bin.read_f32_le(Vec.as_slice(sbuf), 32usize) - 4.0f32) < 1.0e-5f32)
+
+    let c = ClipRect.rounded(m2.Rect.new(5.0f32, 6.0f32, 40.0f32, 30.0f32), CornerRadii.new(2.0f32, 4.0f32, 6.0f32, 8.0f32))
+    let cs: [ClipRect; 1] = [c]
+    var cbuf = Vec.[u8].with_capacity(32usize)
+    Vec.resize(inout cbuf, 32usize, 0u8)
+    var cm = Vec.as_mut_slice(inout cbuf)
+    assert(pack_clip_rects_simd(Slice.as_view(cs), inout cm) == 32usize)
+    assert(m2.abs_f32(bin.read_f32_le(Vec.as_slice(cbuf), 28usize) - 8.0f32) < 1.0e-5f32)
+
+    assert(aabb_overlaps_simd(f32x4.new(0.0f32, 0.0f32, 10.0f32, 10.0f32), f32x4.new(5.0f32, 5.0f32, 15.0f32, 15.0f32)))
+    assert(!aabb_overlaps_simd(f32x4.new(0.0f32, 0.0f32, 10.0f32, 10.0f32), f32x4.new(10.0f32, 0.0f32, 20.0f32, 10.0f32)))
+}

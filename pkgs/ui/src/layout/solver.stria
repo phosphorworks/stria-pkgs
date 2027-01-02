@@ -1,0 +1,1679 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module layout/solver
+
+import core/geom as geom
+import core/style as style
+import layout/slab as slab
+import layout/text_measure as tm
+import std/math as math
+
+// Reusable scratch buffers so warm-frame layout performs zero heap allocations.
+pub struct LayoutScratch {
+    children: Vec[u32],
+    sizes: Vec[f64],
+    mins: Vec[f64],
+    maxs: Vec[f64],
+    weights: Vec[f64],
+    frozen: Vec[bool],
+    track_sizes: Vec[f64],
+    track_offsets: Vec[f64],
+    grid_col: Vec[u16],
+    grid_row: Vec[u16],
+    grid_occ: Vec[u8],
+    line_start: Vec[usize],
+    line_end: Vec[usize],
+    line_w: Vec[f32],
+    line_h: Vec[f32],
+}
+
+impl LayoutScratch {
+    pub fn empty() -> Self {
+        Self.{
+            children: Vec.[u32].new(),
+            sizes: Vec.[f64].new(),
+            mins: Vec.[f64].new(),
+            maxs: Vec.[f64].new(),
+            weights: Vec.[f64].new(),
+            frozen: Vec.[bool].new(),
+            track_sizes: Vec.[f64].new(),
+            track_offsets: Vec.[f64].new(),
+            grid_col: Vec.[u16].new(),
+            grid_row: Vec.[u16].new(),
+            grid_occ: Vec.[u8].new(),
+            line_start: Vec.[usize].new(),
+            line_end: Vec.[usize].new(),
+            line_w: Vec.[f32].new(),
+            line_h: Vec.[f32].new(),
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self needs Alloc {
+        Self.{
+            children: Vec.[u32].with_capacity(capacity),
+            sizes: Vec.[f64].with_capacity(capacity),
+            mins: Vec.[f64].with_capacity(capacity),
+            maxs: Vec.[f64].with_capacity(capacity),
+            weights: Vec.[f64].with_capacity(capacity),
+            frozen: Vec.[bool].with_capacity(capacity),
+            track_sizes: Vec.[f64].with_capacity(32usize),
+            track_offsets: Vec.[f64].with_capacity(32usize),
+            grid_col: Vec.[u16].with_capacity(capacity),
+            grid_row: Vec.[u16].with_capacity(capacity),
+            grid_occ: Vec.[u8].with_capacity(128usize),
+            line_start: Vec.[usize].with_capacity(32usize),
+            line_end: Vec.[usize].with_capacity(32usize),
+            line_w: Vec.[f32].with_capacity(32usize),
+            line_h: Vec.[f32].with_capacity(32usize),
+        }
+    }
+}
+
+// Clamps v to [min_v, max_v] where max_v == 0 means unbounded. min_v always wins over smaller max_v.
+fn clamp_dim(v: f32, min_v: f32, max_v: f32) -> f32 {
+    var r = geom.nonneg_f32(v)
+    let mn = geom.nonneg_f32(min_v)
+    let mx = geom.nonneg_f32(max_v)
+    if (mx > 0.0f32) and (r > mx) {
+        r = mx
+    }
+    if r < mn {
+        r = mn
+    }
+    r
+}
+
+fn clamp_dim_f64(v: f64, min_v: f64, max_v: f64) -> f64 {
+    if !math.is_finite(v) {
+        return min_v
+    }
+    var r = if v < 0.0 { 0.0 } else { v }
+    if (max_v > 0.0) and (r > max_v) {
+        r = max_v
+    }
+    if r < min_v {
+        r = min_v
+    }
+    r
+}
+
+fn sanitize_pct(p: f32) -> f32 {
+    if !math.is_finite_f32(p) {
+        0.0f32
+    } else {
+        math.clamp_f32(p, 0.0f32, 1.0f32)
+    }
+}
+
+fn resolve_sizing(sz: geom.Sizing, natural: f32, avail: f32, min_v: f32, max_v: f32) -> f32 {
+    let raw = match sz {
+        .Fit => natural,
+        .Fill => avail,
+        .Fixed(pt) => geom.nonneg_f32(pt),
+        .Percent(p) => avail * sanitize_pct(p),
+    }
+    clamp_dim(raw, min_v, max_v)
+}
+
+fn grid_col_track(in decl: slab.DeclSlab, tstart: usize, decl_cols: usize, col_i: usize) -> slab.GridTrack {
+    if (col_i < decl_cols) and ((tstart + col_i) < Vec.len(decl.grid_tracks)) {
+        decl.grid_tracks[tstart + col_i]
+    } else {
+        slab.GridTrack.Fr(1.0f32)
+    }
+}
+
+fn grid_row_track(in decl: slab.DeclSlab, rstart: usize, decl_rows: usize, row_i: usize) -> slab.GridTrack {
+    if (row_i < decl_rows) and ((rstart + row_i) < Vec.len(decl.grid_tracks)) {
+        decl.grid_tracks[rstart + row_i]
+    } else {
+        slab.GridTrack.Auto
+    }
+}
+
+// Distributes a spanning grid item's unmet size evenly across eligible spanned tracks.
+// Returns the total size added to `track_sizes`.
+fn distribute_grid_span(
+    inout track_sizes: Vec[f64],
+    in decl: slab.DeclSlab,
+    tstart: usize,
+    decl_count: usize,
+    is_col: bool,
+    include_fr: bool,
+    start_idx: usize,
+    end_idx: usize,
+    item_size: f64,
+    gap: f64,
+) -> f64 {
+    if end_idx <= start_idx {
+        return 0.0
+    }
+    var covered: f64 = 0.0
+    var eligible: usize = 0usize
+    for s in start_idx..end_idx {
+        covered = covered + track_sizes[s]
+        let tr = if is_col {
+            grid_col_track(decl, tstart, decl_count, s)
+        } else {
+            grid_row_track(decl, tstart, decl_count, s)
+        }
+        let ok = match tr {
+            .Fixed(_) => false,
+            .Auto => true,
+            .Fr(_) => include_fr,
+        }
+        if ok {
+            eligible = eligible + 1usize
+        }
+    }
+    if end_idx > (start_idx + 1usize) {
+        covered = covered + (gap * f64.from((end_idx - start_idx) - 1usize))
+    }
+    let deficit = item_size - covered
+    if (deficit <= 0.0) or (eligible == 0usize) {
+        return 0.0
+    }
+    let share = deficit / f64.from(eligible)
+    for s in start_idx..end_idx {
+        let tr = if is_col {
+            grid_col_track(decl, tstart, decl_count, s)
+        } else {
+            grid_row_track(decl, tstart, decl_count, s)
+        }
+        let ok = match tr {
+            .Fixed(_) => false,
+            .Auto => true,
+            .Fr(_) => include_fr,
+        }
+        if ok {
+            track_sizes[s] = track_sizes[s] + share
+        }
+    }
+    deficit
+}
+
+fn is_horizontal_container(kind: slab.NodeKind, axis: geom.Axis) -> bool {
+    match kind {
+        .Row => true,
+        .Column => false,
+        .Flex => match axis {
+            .Horizontal => true,
+            .Vertical => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_vertical_container(kind: slab.NodeKind, axis: geom.Axis) -> bool {
+    match kind {
+        .Column => true,
+        .Row => false,
+        .Flex => match axis {
+            .Vertical => true,
+            .Horizontal => false,
+        },
+        _ => false,
+    }
+}
+
+// Collects direct children of pre-order container `parent_idx` into `scratch.children`.
+fn collect_children(in decl: slab.DeclSlab, parent_idx: usize, inout scratch: LayoutScratch) needs Alloc {
+    Vec.clear(inout scratch.children)
+    let end_i = usize.from(decl.end[parent_idx])
+    var c = parent_idx + 1usize
+    loop {
+        if c >= end_i {
+            break
+        }
+        Vec.push(inout scratch.children, u32.trunc(c))
+        let next_c = usize.from(decl.end[c])
+        if next_c <= c {
+            break
+        }
+        c = next_c
+    }
+}
+
+// Exact f64 water-fill flex grow/shrink solver (numerically stable residual formulation).
+fn water_fill_flex(inout scratch: LayoutScratch, avail: f64, is_grow: bool) {
+    let n = Vec.len(scratch.sizes)
+    if n == 0usize {
+        return
+    }
+    for i in 0usize..n {
+        scratch.frozen[i] = scratch.weights[i] <= 0.0
+    }
+    for _iter in 0usize..n {
+        var used: f64 = 0.0
+        var total_w: f64 = 0.0
+        for i in 0usize..n {
+            used = used + scratch.sizes[i]
+            if !scratch.frozen[i] {
+                total_w = total_w + scratch.weights[i]
+            }
+        }
+        let delta = avail - used
+        if (math.abs(delta) <= 1.0e-6) or (total_w <= 0.0) {
+            break
+        }
+        if is_grow and (delta <= 0.0) {
+            break
+        }
+        if (!is_grow) and (delta >= 0.0) {
+            break
+        }
+        var clamped_any = false
+        for i in 0usize..n {
+            if !scratch.frozen[i] {
+                let share = delta * (scratch.weights[i] / total_w)
+                let proposed = scratch.sizes[i] + share
+                let clamped = clamp_dim_f64(proposed, scratch.mins[i], scratch.maxs[i])
+                if math.abs(clamped - proposed) > 1.0e-6 {
+                    scratch.sizes[i] = clamped
+                    scratch.frozen[i] = true
+                    clamped_any = true
+                }
+            }
+        }
+        if !clamped_any {
+            for i in 0usize..n {
+                if !scratch.frozen[i] {
+                    let share = delta * (scratch.weights[i] / total_w)
+                    scratch.sizes[i] = clamp_dim_f64(scratch.sizes[i] + share, scratch.mins[i], scratch.maxs[i])
+                }
+            }
+            break
+        }
+    }
+}
+
+// Computes (leading_offset, item_spacing) for main-axis Justify.
+fn justify_spacing(justify: geom.Justify, free_space: f32, count: usize, base_gap: f32) -> (f32, f32) {
+    let rem = if free_space > 0.0f32 { free_space } else { 0.0f32 }
+    if count == 0usize {
+        return (0.0f32, base_gap)
+    }
+    match justify {
+        .Start => (0.0f32, base_gap),
+        .Center => (rem * 0.5f32, base_gap),
+        .End => (rem, base_gap),
+        .SpaceBetween => {
+            if count <= 1usize {
+                (0.0f32, base_gap)
+            } else {
+                (0.0f32, base_gap + (rem / f32.from(count - 1usize)))
+            }
+        }
+        .SpaceAround => {
+            let slot = rem / f32.from(count)
+            (slot * 0.5f32, base_gap + slot)
+        }
+        .SpaceEvenly => {
+            let slot = rem / f32.from(count + 1usize)
+            (slot, base_gap + slot)
+        }
+    }
+}
+
+fn ensure_occ_rows(inout occ: Vec[u8], cols: usize, rows_needed: usize) needs Alloc {
+    let needed = cols * rows_needed
+    let cur = Vec.len(occ)
+    if needed > cur {
+        for _ in cur..needed {
+            Vec.push(inout occ, 0u8)
+        }
+    }
+}
+
+fn can_place_grid(in occ: Vec[u8], cols: usize, r: usize, c: usize, rspan: usize, cspan: usize) -> bool {
+    if (c + cspan) > cols {
+        return false
+    }
+    for dr in 0usize..rspan {
+        let base = (r + dr) * cols
+        for dc in 0usize..cspan {
+            let idx = base + c + dc
+            if (idx < Vec.len(occ)) and (occ[idx] != 0u8) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn mark_place_grid(inout occ: Vec[u8], cols: usize, r: usize, c: usize, rspan: usize, cspan: usize) needs Alloc {
+    ensure_occ_rows(inout occ, cols, r + rspan)
+    for dr in 0usize..rspan {
+        let base = (r + dr) * cols
+        for dc in 0usize..cspan {
+            occ[base + c + dc] = 1u8
+        }
+    }
+}
+
+// Assigns (col, row) coordinates to children of a Grid container (supports explicit coords + row/col spans + collision-free auto-placement).
+fn assign_grid_cells(
+    in decl: slab.DeclSlab,
+    cols: usize,
+    inout scratch: LayoutScratch,
+) -> usize needs Alloc {
+    let cn = Vec.len(scratch.children)
+    Vec.clear(inout scratch.grid_col)
+    Vec.clear(inout scratch.grid_row)
+    Vec.clear(inout scratch.grid_occ)
+    let eff_cols = if cols == 0usize { 1usize } else { cols }
+    var cur_col: usize = 0usize
+    var cur_row: usize = 0usize
+    var max_row_end: usize = 0usize
+    for k in 0usize..cn {
+        let c = usize.from(scratch.children[k])
+        let gp = decl.cold_meta[c].grid_place
+        let raw_cs = if gp.col_span == 0u16 { 1usize } else { usize.from(gp.col_span) }
+        let cspan_u = if raw_cs > eff_cols { eff_cols } else { raw_cs }
+        let rspan_u = if gp.row_span == 0u16 { 1usize } else { usize.from(gp.row_span) }
+        var col_i: usize = 0usize
+        var row_i: usize = 0usize
+        if (gp.explicit_col >= 0i16) and (gp.explicit_row >= 0i16) {
+            col_i = usize.from(gp.explicit_col)
+            if col_i >= eff_cols {
+                col_i = eff_cols - 1usize
+            }
+            let max_span = eff_cols - col_i
+            let eff_cspan = if cspan_u > max_span { max_span } else { cspan_u }
+            row_i = usize.from(gp.explicit_row)
+            mark_place_grid(inout scratch.grid_occ, eff_cols, row_i, col_i, rspan_u, eff_cspan)
+        } else {
+            loop {
+                if (cur_col + cspan_u) > eff_cols {
+                    cur_col = 0usize
+                    cur_row = cur_row + 1usize
+                }
+                if can_place_grid(scratch.grid_occ, eff_cols, cur_row, cur_col, rspan_u, cspan_u) {
+                    col_i = cur_col
+                    row_i = cur_row
+                    mark_place_grid(inout scratch.grid_occ, eff_cols, row_i, col_i, rspan_u, cspan_u)
+                    cur_col = cur_col + cspan_u
+                    if cur_col >= eff_cols {
+                        cur_col = 0usize
+                        cur_row = cur_row + 1usize
+                    }
+                    break
+                }
+                cur_col = cur_col + 1usize
+            }
+        }
+        Vec.push(inout scratch.grid_col, u16.trunc(col_i))
+        Vec.push(inout scratch.grid_row, u16.trunc(row_i))
+        let rend = row_i + rspan_u
+        if rend > max_row_end {
+            max_row_end = rend
+        }
+    }
+    max_row_end
+}
+
+// Packs Wrap container children into horizontal flow lines using `inner_w`.
+fn pack_wrap_lines(
+    in laid: slab.LaidSlab,
+    inner_w: f32,
+    gap: f32,
+    inout scratch: LayoutScratch,
+) needs Alloc {
+    Vec.clear(inout scratch.line_start)
+    Vec.clear(inout scratch.line_end)
+    Vec.clear(inout scratch.line_w)
+    Vec.clear(inout scratch.line_h)
+    let cn = Vec.len(scratch.children)
+    if cn == 0usize {
+        return
+    }
+    var ls: usize = 0usize
+    var lw: f32 = 0.0f32
+    var lh: f32 = 0.0f32
+    for k in 0usize..cn {
+        let c = usize.from(scratch.children[k])
+        let cw = laid.w[c]
+        let ch = laid.nat_h[c]
+        let add_w = if k == ls { cw } else { gap + cw }
+        if (k > ls) and ((lw + add_w) > inner_w) {
+            Vec.push(inout scratch.line_start, ls)
+            Vec.push(inout scratch.line_end, k)
+            Vec.push(inout scratch.line_w, lw)
+            Vec.push(inout scratch.line_h, lh)
+            ls = k
+            lw = cw
+            lh = ch
+        } else {
+            lw = lw + add_w
+            if ch > lh {
+                lh = ch
+            }
+        }
+    }
+    Vec.push(inout scratch.line_start, ls)
+    Vec.push(inout scratch.line_end, cn)
+    Vec.push(inout scratch.line_w, lw)
+    Vec.push(inout scratch.line_h, lh)
+}
+
+// Sweep 1: Reverse pre-order bottom-up natural widths (+ single-line text probe).
+fn sweep_fit_w(
+    in decl: slab.DeclSlab,
+    inout laid: slab.LaidSlab,
+    inout scratch: LayoutScratch,
+) needs Alloc, tm.TextMeasure {
+    let n = slab.DeclSlab.node_count(decl)
+    for step in 0usize..n {
+        let i = (n - 1usize) - step
+        let kind = decl.kind[i]
+        let pad = decl.pad[i]
+        let gap = decl.gap[i]
+        let mm = decl.min_max[i]
+        let flags = decl.flags[i]
+
+        var nat: f32 = 0.0f32
+        match kind {
+            .Text => {
+                if (flags & style.STYLE_SKIP_TEXT_MEASURE) == 0u32 {
+                    let txt = slab.DeclSlab.text_slice(decl, i)
+                    let m = tm.TextMeasure.measure_line(decl.cold_meta[i].font, txt)
+                    laid.line_w[i] = geom.nonneg_f32(m.width)
+                    laid.line_h[i] = geom.nonneg_f32(m.height)
+                    laid.nat_h[i] = geom.nonneg_f32(m.height) + geom.Insets.vert(pad)
+                    laid.baseline[i] = geom.nonneg_f32(m.baseline) + pad.top
+                    laid.probes[i] = 1u8
+                    nat = laid.line_w[i] + geom.Insets.horiz(pad)
+                } else {
+                    nat = geom.Insets.horiz(pad)
+                }
+            }
+            .Box | .Spacer | .Image => {
+                nat = geom.Insets.horiz(pad)
+            }
+            .Grid => {
+                collect_children(decl, i, inout scratch)
+                let cols = usize.from(decl.cold_meta[i].grid_col_count)
+                let eff_cols = if cols == 0usize { 1usize } else { cols }
+                let _ = assign_grid_cells(decl, eff_cols, inout scratch)
+                let tstart = usize.from(decl.cold_meta[i].grid_track_start)
+                Vec.clear(inout scratch.track_sizes)
+                for col_i in 0usize..eff_cols {
+                    let tr = grid_col_track(decl, tstart, cols, col_i)
+                    let base = match tr {
+                        .Fixed(pt) => f64.from(geom.nonneg_f32(pt)),
+                        .Auto | .Fr(_) => 0.0,
+                    }
+                    Vec.push(inout scratch.track_sizes, base)
+                }
+                let cn = Vec.len(scratch.children)
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let col_i = usize.from(scratch.grid_col[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.col_span <= 1u16) and (col_i < eff_cols) {
+                        let cw = f64.from(laid.nat_w[c])
+                        if cw > scratch.track_sizes[col_i] {
+                            let tr = grid_col_track(decl, tstart, cols, col_i)
+                            match tr {
+                                .Fixed(_) => {}
+                                .Auto | .Fr(_) => {
+                                    scratch.track_sizes[col_i] = cw
+                                }
+                            }
+                        }
+                    }
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let col_i = usize.from(scratch.grid_col[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.col_span > 1u16) and (col_i < eff_cols) {
+                        let raw_sp = usize.from(gp.col_span)
+                        let end_col = if (col_i + raw_sp) > eff_cols { eff_cols } else { col_i + raw_sp }
+                        let _ = distribute_grid_span(inout scratch.track_sizes, decl, tstart, cols, true, true, col_i, end_col, f64.from(laid.nat_w[c]), f64.from(gap))
+                    }
+                }
+                var sum_w: f64 = 0.0
+                for col_i in 0usize..eff_cols {
+                    sum_w = sum_w + scratch.track_sizes[col_i]
+                }
+                let gaps = if eff_cols > 1usize { f64.from(gap) * f64.from(eff_cols - 1usize) } else { 0.0 }
+                nat = f32.from(sum_w + gaps) + geom.Insets.horiz(pad)
+            }
+            .Anchor => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                var max_w: f32 = 0.0f32
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let anc = decl.cold_meta[c].anchor
+                    let span_w = (if anc.has_left { geom.nonneg_f32(anc.left) } else { 0.0f32 }) +
+                    laid.nat_w[c] +
+                    (if anc.has_right { geom.nonneg_f32(anc.right) } else { 0.0f32 })
+                    if span_w > max_w {
+                        max_w = span_w
+                    }
+                }
+                nat = max_w + geom.Insets.horiz(pad)
+            }
+            .Wrap => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                var sum_w: f32 = 0.0f32
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    sum_w = sum_w + laid.nat_w[c]
+                }
+                if cn > 1usize {
+                    sum_w = sum_w + (gap * f32.from(cn - 1usize))
+                }
+                nat = sum_w + geom.Insets.horiz(pad)
+            }
+            .Row | .Column | .Stack | .Flex | .Scroll => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                if is_horizontal_container(kind, decl.axis[i]) {
+                    var sum_w: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        sum_w = sum_w + laid.nat_w[c]
+                    }
+                    if cn > 1usize {
+                        sum_w = sum_w + (gap * f32.from(cn - 1usize))
+                    }
+                    nat = sum_w + geom.Insets.horiz(pad)
+                } else {
+                    var max_w: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        if laid.nat_w[c] > max_w {
+                            max_w = laid.nat_w[c]
+                        }
+                    }
+                    nat = max_w + geom.Insets.horiz(pad)
+                }
+            }
+        }
+
+        let resolved = match decl.w[i] {
+            .Fixed(pt) => clamp_dim(pt, mm.x, mm.y),
+            _ => clamp_dim(nat, mm.x, mm.y),
+        }
+        laid.nat_w[i] = resolved
+    }
+}
+
+// Sweep 2: Forward pre-order top-down widths & X placement (+ wrapped text probe).
+fn sweep_grow_w(
+    in decl: slab.DeclSlab,
+    inout laid: slab.LaidSlab,
+    viewport_w: f32,
+    rtl: bool,
+    inout scratch: LayoutScratch,
+) needs Alloc, tm.TextMeasure {
+    let n = slab.DeclSlab.node_count(decl)
+    if n == 0usize {
+        return
+    }
+    for i in 0usize..n {
+        if decl.parent[i] == slab.NO_PARENT {
+            let rmm = decl.min_max[i]
+            laid.x[i] = 0.0f32
+            laid.w[i] = resolve_sizing(decl.w[i], laid.nat_w[i], viewport_w, rmm.x, rmm.y)
+        }
+        let kind = decl.kind[i]
+        let pad_raw = decl.pad[i]
+        let pad = if rtl { geom.Insets.mirror_rtl(pad_raw) } else { pad_raw }
+        let px = laid.x[i]
+        let pw = laid.w[i]
+        let inner_x = px + pad.left
+        let inner_w = geom.nonneg_f32(pw - geom.Insets.horiz(pad))
+
+        match kind {
+            .Text => {
+                let flags = decl.flags[i]
+                if ((flags & style.STYLE_SKIP_TEXT_MEASURE) == 0u32) and (laid.line_w[i] > (inner_w + 0.01f32)) {
+                    let txt = slab.DeclSlab.text_slice(decl, i)
+                    let m = tm.TextMeasure.measure_wrap(decl.cold_meta[i].font, txt, inner_w)
+                    laid.line_h[i] = geom.nonneg_f32(m.height)
+                    laid.nat_h[i] = geom.nonneg_f32(m.height) + geom.Insets.vert(pad)
+                    laid.baseline[i] = geom.nonneg_f32(m.baseline) + pad.top
+                    laid.probes[i] = laid.probes[i] + 1u8
+                    laid.wrapped[i] = true
+                }
+            }
+            .Box | .Spacer | .Image => {}
+            .Row | .Column | .Flex | .Stack | .Scroll => {
+                if is_horizontal_container(kind, decl.axis[i]) {
+                    collect_children(decl, i, inout scratch)
+                    let cn = Vec.len(scratch.children)
+                    if cn == 0usize {
+                        continue
+                    }
+                    let gap = decl.gap[i]
+                    let total_gaps = if cn > 1usize { f64.from(gap) * f64.from(cn - 1usize) } else { 0.0 }
+                    let avail = math.max(0.0, f64.from(inner_w) - total_gaps)
+
+                    Vec.clear(inout scratch.sizes)
+                    Vec.clear(inout scratch.mins)
+                    Vec.clear(inout scratch.maxs)
+                    Vec.clear(inout scratch.weights)
+                    Vec.clear(inout scratch.frozen)
+
+                    var base_sum: f64 = 0.0
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cmm = decl.min_max[c]
+                        let mn = f64.from(geom.nonneg_f32(cmm.x))
+                        let mx = f64.from(geom.nonneg_f32(cmm.y))
+                        let base = match decl.w[c] {
+                            .Fixed(pt) => clamp_dim_f64(f64.from(geom.nonneg_f32(pt)), mn, mx),
+                            .Percent(p) => clamp_dim_f64(f64.from(inner_w) * f64.from(sanitize_pct(p)), mn, mx),
+                            .Fit => clamp_dim_f64(f64.from(laid.nat_w[c]), mn, mx),
+                            .Fill => clamp_dim_f64(mn, mn, mx),
+                        }
+                        Vec.push(inout scratch.sizes, base)
+                        Vec.push(inout scratch.mins, mn)
+                        Vec.push(inout scratch.maxs, mx)
+                        Vec.push(inout scratch.weights, 0.0)
+                        Vec.push(inout scratch.frozen, false)
+                        base_sum = base_sum + base
+                    }
+
+                    if avail > base_sum {
+                        for k in 0usize..cn {
+                            let c = usize.from(scratch.children[k])
+                            var gw = f64.from(decl.flex_grow[c])
+                            match decl.w[c] {
+                                .Fill => {
+                                    if gw <= 0.0 {
+                                        gw = 1.0
+                                    }
+                                }
+                                _ => {}
+                            }
+                            scratch.weights[k] = gw
+                        }
+                        water_fill_flex(inout scratch, avail, true)
+                    } else if avail < base_sum {
+                        for k in 0usize..cn {
+                            let c = usize.from(scratch.children[k])
+                            let sw = f64.from(decl.flex_shrink[c])
+                            scratch.weights[k] = sw * math.max(scratch.sizes[k], 1.0)
+                        }
+                        water_fill_flex(inout scratch, avail, false)
+                    }
+
+                    var used_w: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cw = f32.from(scratch.sizes[k])
+                        laid.w[c] = cw
+                        used_w = used_w + cw
+                    }
+                    let free_w = inner_w - used_w - f32.from(total_gaps)
+                    let (lead, step_gap) = justify_spacing(decl.justify[i], free_w, cn, gap)
+                    var cursor = inner_x + lead
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cw = laid.w[c]
+                        if rtl {
+                            let offset = cursor - inner_x
+                            laid.x[c] = (inner_x + inner_w) - offset - cw
+                        } else {
+                            laid.x[c] = cursor
+                        }
+                        cursor = cursor + cw + step_gap
+                    }
+                } else {
+                    collect_children(decl, i, inout scratch)
+                    let cn = Vec.len(scratch.children)
+                    let align = decl.align[i]
+                    let scroll_x = match kind {
+                        .Scroll => decl.scroll_offset[i].x,
+                        _ => 0.0f32,
+                    }
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cmm = decl.min_max[c]
+                        let eff_sz = match (align, decl.w[c]) {
+                            (.Stretch, .Fit) => geom.Sizing.Fill,
+                            (_, s) => s,
+                        }
+                        let cw = resolve_sizing(eff_sz, laid.nat_w[c], inner_w, cmm.x, cmm.y)
+                        laid.w[c] = cw
+                        let rem = inner_w - cw
+                        let cx = match align {
+                            .Start | .Stretch | .Baseline => if rtl { inner_x + rem } else { inner_x },
+                            .Center => inner_x + (rem * 0.5f32),
+                            .End => if rtl { inner_x } else { inner_x + rem },
+                        }
+                        laid.x[c] = cx - scroll_x
+                    }
+                }
+            }
+            .Wrap => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                if cn == 0usize {
+                    continue
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let cmm = decl.min_max[c]
+                    laid.w[c] = resolve_sizing(decl.w[c], laid.nat_w[c], inner_w, cmm.x, cmm.y)
+                }
+                let gap = decl.gap[i]
+                pack_wrap_lines(laid, inner_w, gap, inout scratch)
+                let ln = Vec.len(scratch.line_start)
+                for li in 0usize..ln {
+                    let ls = scratch.line_start[li]
+                    let le = scratch.line_end[li]
+                    let count = le - ls
+                    let free_w = inner_w - scratch.line_w[li]
+                    let (lead, step_gap) = justify_spacing(decl.justify[i], free_w, count, gap)
+                    var cursor = inner_x + lead
+                    for k in ls..le {
+                        let c = usize.from(scratch.children[k])
+                        let cw = laid.w[c]
+                        if rtl {
+                            let off = cursor - inner_x
+                            laid.x[c] = (inner_x + inner_w) - off - cw
+                        } else {
+                            laid.x[c] = cursor
+                        }
+                        cursor = cursor + cw + step_gap
+                    }
+                }
+            }
+            .Grid => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                let cols = usize.from(decl.cold_meta[i].grid_col_count)
+                let eff_cols = if cols == 0usize { 1usize } else { cols }
+                let _ = assign_grid_cells(decl, eff_cols, inout scratch)
+                let tstart = usize.from(decl.cold_meta[i].grid_track_start)
+                let gap = decl.gap[i]
+                let total_gaps = if eff_cols > 1usize { f64.from(gap) * f64.from(eff_cols - 1usize) } else { 0.0 }
+
+                Vec.clear(inout scratch.track_sizes)
+                Vec.clear(inout scratch.track_offsets)
+                var fixed_auto_sum: f64 = 0.0
+                var fr_sum: f64 = 0.0
+                for col_i in 0usize..eff_cols {
+                    let tr = grid_col_track(decl, tstart, cols, col_i)
+                    match tr {
+                        .Fixed(pt) => {
+                            let v = f64.from(geom.nonneg_f32(pt))
+                            Vec.push(inout scratch.track_sizes, v)
+                            fixed_auto_sum = fixed_auto_sum + v
+                        }
+                        .Auto => {
+                            var mx: f64 = 0.0
+                            for k in 0usize..cn {
+                                let c = usize.from(scratch.children[k])
+                                if (usize.from(scratch.grid_col[k]) == col_i) and (decl.cold_meta[c].grid_place.col_span <= 1u16) {
+                                    let cw = f64.from(laid.nat_w[c])
+                                    if cw > mx {
+                                        mx = cw
+                                    }
+                                }
+                            }
+                            Vec.push(inout scratch.track_sizes, mx)
+                            fixed_auto_sum = fixed_auto_sum + mx
+                        }
+                        .Fr(f) => {
+                            Vec.push(inout scratch.track_sizes, 0.0)
+                            fr_sum = fr_sum + f64.from(geom.nonneg_f32(f))
+                        }
+                    }
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let col_i = usize.from(scratch.grid_col[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.col_span > 1u16) and (col_i < eff_cols) {
+                        let raw_sp = usize.from(gp.col_span)
+                        let end_col = if (col_i + raw_sp) > eff_cols { eff_cols } else { col_i + raw_sp }
+                        fixed_auto_sum = fixed_auto_sum + distribute_grid_span(inout scratch.track_sizes, decl, tstart, cols, true, false, col_i, end_col, f64.from(laid.nat_w[c]), f64.from(gap))
+                    }
+                }
+                let fr_avail = math.max(0.0, f64.from(inner_w) - total_gaps - fixed_auto_sum)
+                if fr_sum > 0.0 {
+                    for col_i in 0usize..eff_cols {
+                        let tr = grid_col_track(decl, tstart, cols, col_i)
+                        match tr {
+                            .Fr(f) => {
+                                scratch.track_sizes[col_i] = fr_avail * (f64.from(geom.nonneg_f32(f)) / fr_sum)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                var cur_x: f64 = 0.0
+                for col_i in 0usize..eff_cols {
+                    Vec.push(inout scratch.track_offsets, cur_x)
+                    cur_x = cur_x + scratch.track_sizes[col_i] + f64.from(gap)
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let col_i = usize.from(scratch.grid_col[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    let span_raw = if gp.col_span == 0u16 { 1usize } else { usize.from(gp.col_span) }
+                    let span_end = if (col_i + span_raw) > eff_cols { eff_cols } else { col_i + span_raw }
+                    var cell_w: f64 = 0.0
+                    for s in col_i..span_end {
+                        cell_w = cell_w + scratch.track_sizes[s]
+                    }
+                    if span_end > (col_i + 1usize) {
+                        cell_w = cell_w + (f64.from(gap) * f64.from((span_end - col_i) - 1usize))
+                    }
+                    let cmm = decl.min_max[c]
+                    let cw = match decl.w[c] {
+                        .Fit => clamp_dim(f32.from(cell_w), cmm.x, cmm.y),
+                        _ => resolve_sizing(decl.w[c], laid.nat_w[c], f32.from(cell_w), cmm.x, cmm.y),
+                    }
+                    laid.w[c] = cw
+                    let off = f32.from(scratch.track_offsets[col_i])
+                    if rtl {
+                        laid.x[c] = (inner_x + inner_w) - off - cw
+                    } else {
+                        laid.x[c] = inner_x + off
+                    }
+                }
+            }
+            .Anchor => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let anc = decl.cold_meta[c].anchor
+                    let cmm = decl.min_max[c]
+                    var cw = resolve_sizing(decl.w[c], laid.nat_w[c], inner_w, cmm.x, cmm.y)
+                    var cx = inner_x
+                    if anc.use_pct {
+                        let px_off = inner_w * anc.left_pct
+                        cx = if rtl { (inner_x + inner_w) - px_off - cw } else { inner_x + px_off }
+                    } else if anc.has_left and anc.has_right {
+                        cw = clamp_dim(geom.nonneg_f32((inner_w - anc.left) - anc.right), cmm.x, cmm.y)
+                        cx = if rtl { (inner_x + inner_w) - anc.left - cw } else { inner_x + anc.left }
+                    } else if anc.center_x {
+                        let dx = if rtl { -anc.center_x_off } else { anc.center_x_off }
+                        cx = inner_x + ((inner_w - cw) * 0.5f32) + dx
+                    } else if anc.has_left {
+                        cx = if rtl { (inner_x + inner_w) - anc.left - cw } else { inner_x + anc.left }
+                    } else if anc.has_right {
+                        cx = if rtl { inner_x + anc.right } else { (inner_x + inner_w) - anc.right - cw }
+                    }
+                    laid.w[c] = cw
+                    laid.x[c] = cx
+                }
+            }
+        }
+    }
+}
+
+// Sweep 3: Reverse pre-order bottom-up natural heights & recursive first-line baselines (post-wrap).
+fn sweep_fit_h(
+    in decl: slab.DeclSlab,
+    inout laid: slab.LaidSlab,
+    inout scratch: LayoutScratch,
+) needs Alloc {
+    let n = slab.DeclSlab.node_count(decl)
+    for step in 0usize..n {
+        let i = (n - 1usize) - step
+        let kind = decl.kind[i]
+        let pad = decl.pad[i]
+        let gap = decl.gap[i]
+        let cross_gap = decl.cross_gap[i]
+        let mm = decl.min_max[i]
+
+        var nat: f32 = laid.nat_h[i]
+        var base: f32 = laid.baseline[i]
+
+        match kind {
+            .Text => {
+                if (decl.flags[i] & style.STYLE_SKIP_TEXT_MEASURE) != 0u32 {
+                    nat = geom.Insets.vert(pad)
+                }
+            }
+            .Box | .Spacer | .Image => {
+                nat = geom.Insets.vert(pad)
+                base = 0.0f32
+            }
+            .Row | .Column | .Flex => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                if is_horizontal_container(kind, decl.axis[i]) {
+                    var max_h: f32 = 0.0f32
+                    var max_asc: f32 = 0.0f32
+                    var max_desc: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let ch = laid.nat_h[c]
+                        let cb = laid.baseline[c]
+                        if ch > max_h {
+                            max_h = ch
+                        }
+                        if cb > max_asc {
+                            max_asc = cb
+                        }
+                        let desc = geom.nonneg_f32(ch - cb)
+                        if desc > max_desc {
+                            max_desc = desc
+                        }
+                    }
+                    if decl.align[i] == geom.Align.Baseline {
+                        let bh = max_asc + max_desc
+                        if bh > max_h {
+                            max_h = bh
+                        }
+                    }
+                    nat = max_h + geom.Insets.vert(pad)
+                    base = pad.top + (if max_asc > 0.0f32 { max_asc } else { max_h })
+                } else {
+                    var sum_h: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        sum_h = sum_h + laid.nat_h[c]
+                    }
+                    if cn > 1usize {
+                        sum_h = sum_h + (gap * f32.from(cn - 1usize))
+                    }
+                    nat = sum_h + geom.Insets.vert(pad)
+                    base = if cn > 0usize {
+                        pad.top + laid.baseline[usize.from(scratch.children[0usize])]
+                    } else {
+                        nat
+                    }
+                }
+            }
+            .Stack | .Scroll => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                var max_h: f32 = 0.0f32
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    if laid.nat_h[c] > max_h {
+                        max_h = laid.nat_h[c]
+                    }
+                }
+                nat = max_h + geom.Insets.vert(pad)
+                base = if cn > 0usize {
+                    pad.top + laid.baseline[usize.from(scratch.children[0usize])]
+                } else {
+                    nat
+                }
+            }
+            .Wrap => {
+                collect_children(decl, i, inout scratch)
+                let inner_w = geom.nonneg_f32(laid.w[i] - geom.Insets.horiz(pad))
+                pack_wrap_lines(laid, inner_w, gap, inout scratch)
+                let ln = Vec.len(scratch.line_h)
+                var sum_h: f32 = 0.0f32
+                for li in 0usize..ln {
+                    sum_h = sum_h + scratch.line_h[li]
+                }
+                if ln > 1usize {
+                    sum_h = sum_h + (cross_gap * f32.from(ln - 1usize))
+                }
+                nat = sum_h + geom.Insets.vert(pad)
+                base = if Vec.len(scratch.children) > 0usize {
+                    pad.top + laid.baseline[usize.from(scratch.children[0usize])]
+                } else {
+                    nat
+                }
+            }
+            .Grid => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                let cols = usize.from(decl.cold_meta[i].grid_col_count)
+                let eff_cols = if cols == 0usize { 1usize } else { cols }
+                let auto_rows = assign_grid_cells(decl, eff_cols, inout scratch)
+                let decl_rows = usize.from(decl.cold_meta[i].grid_row_count)
+                let eff_rows = if decl_rows > auto_rows { decl_rows } else { auto_rows }
+                let rstart = usize.from(decl.cold_meta[i].grid_track_start) + cols
+                Vec.clear(inout scratch.track_sizes)
+                for row_i in 0usize..eff_rows {
+                    let tr = grid_row_track(decl, rstart, decl_rows, row_i)
+                    let base_h = match tr {
+                        .Fixed(pt) => f64.from(geom.nonneg_f32(pt)),
+                        .Auto | .Fr(_) => 0.0,
+                    }
+                    Vec.push(inout scratch.track_sizes, base_h)
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let row_i = usize.from(scratch.grid_row[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.row_span <= 1u16) and (row_i < eff_rows) {
+                        let ch = f64.from(laid.nat_h[c])
+                        if ch > scratch.track_sizes[row_i] {
+                            let is_fixed = match grid_row_track(decl, rstart, decl_rows, row_i) {
+                                .Fixed(_) => true,
+                                _ => false,
+                            }
+                            if !is_fixed {
+                                scratch.track_sizes[row_i] = ch
+                            }
+                        }
+                    }
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let row_i = usize.from(scratch.grid_row[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.row_span > 1u16) and (row_i < eff_rows) {
+                        let raw_sp = usize.from(gp.row_span)
+                        let end_row = if (row_i + raw_sp) > eff_rows { eff_rows } else { row_i + raw_sp }
+                        let _ = distribute_grid_span(inout scratch.track_sizes, decl, rstart, decl_rows, false, true, row_i, end_row, f64.from(laid.nat_h[c]), f64.from(cross_gap))
+                    }
+                }
+                var sum_h: f64 = 0.0
+                for row_i in 0usize..eff_rows {
+                    sum_h = sum_h + scratch.track_sizes[row_i]
+                }
+                let gaps = if eff_rows > 1usize { f64.from(cross_gap) * f64.from(eff_rows - 1usize) } else { 0.0 }
+                nat = f32.from(sum_h + gaps) + geom.Insets.vert(pad)
+                base = nat
+            }
+            .Anchor => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                var max_h: f32 = 0.0f32
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let anc = decl.cold_meta[c].anchor
+                    let span_h = (if anc.has_top { geom.nonneg_f32(anc.top) } else { 0.0f32 }) +
+                    laid.nat_h[c] +
+                    (if anc.has_bottom { geom.nonneg_f32(anc.bottom) } else { 0.0f32 })
+                    if span_h > max_h {
+                        max_h = span_h
+                    }
+                }
+                nat = max_h + geom.Insets.vert(pad)
+                base = nat
+            }
+        }
+
+        let resolved = match decl.h[i] {
+            .Fixed(pt) => clamp_dim(pt, mm.z, mm.w),
+            _ => clamp_dim(nat, mm.z, mm.w),
+        }
+        laid.nat_h[i] = resolved
+        laid.baseline[i] = if base > 0.0f32 { base } else { resolved }
+    }
+}
+
+// Sweep 4: Forward pre-order top-down heights & Y placement.
+fn sweep_grow_h(
+    in decl: slab.DeclSlab,
+    inout laid: slab.LaidSlab,
+    viewport_h: f32,
+    inout scratch: LayoutScratch,
+) needs Alloc {
+    let n = slab.DeclSlab.node_count(decl)
+    if n == 0usize {
+        return
+    }
+    for i in 0usize..n {
+        if decl.parent[i] == slab.NO_PARENT {
+            let rmm = decl.min_max[i]
+            laid.y[i] = 0.0f32
+            laid.h[i] = resolve_sizing(decl.h[i], laid.nat_h[i], viewport_h, rmm.z, rmm.w)
+        }
+        let kind = decl.kind[i]
+        let pad = decl.pad[i]
+        let py = laid.y[i]
+        let ph = laid.h[i]
+        let inner_y = py + pad.top
+        let inner_h = geom.nonneg_f32(ph - geom.Insets.vert(pad))
+
+        match kind {
+            .Box | .Text | .Spacer | .Image => {}
+            .Column | .Row | .Flex | .Stack | .Scroll => {
+                if is_vertical_container(kind, decl.axis[i]) {
+                    collect_children(decl, i, inout scratch)
+                    let cn = Vec.len(scratch.children)
+                    if cn == 0usize {
+                        continue
+                    }
+                    let gap = decl.gap[i]
+                    let total_gaps = if cn > 1usize { f64.from(gap) * f64.from(cn - 1usize) } else { 0.0 }
+                    let avail = math.max(0.0, f64.from(inner_h) - total_gaps)
+
+                    Vec.clear(inout scratch.sizes)
+                    Vec.clear(inout scratch.mins)
+                    Vec.clear(inout scratch.maxs)
+                    Vec.clear(inout scratch.weights)
+                    Vec.clear(inout scratch.frozen)
+
+                    var base_sum: f64 = 0.0
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cmm = decl.min_max[c]
+                        let mn = f64.from(geom.nonneg_f32(cmm.z))
+                        let mx = f64.from(geom.nonneg_f32(cmm.w))
+                        let base = match decl.h[c] {
+                            .Fixed(pt) => clamp_dim_f64(f64.from(geom.nonneg_f32(pt)), mn, mx),
+                            .Percent(p) => clamp_dim_f64(f64.from(inner_h) * f64.from(sanitize_pct(p)), mn, mx),
+                            .Fit => clamp_dim_f64(f64.from(laid.nat_h[c]), mn, mx),
+                            .Fill => clamp_dim_f64(mn, mn, mx),
+                        }
+                        Vec.push(inout scratch.sizes, base)
+                        Vec.push(inout scratch.mins, mn)
+                        Vec.push(inout scratch.maxs, mx)
+                        Vec.push(inout scratch.weights, 0.0)
+                        Vec.push(inout scratch.frozen, false)
+                        base_sum = base_sum + base
+                    }
+
+                    if avail > base_sum {
+                        for k in 0usize..cn {
+                            let c = usize.from(scratch.children[k])
+                            var gw = f64.from(decl.flex_grow[c])
+                            match decl.h[c] {
+                                .Fill => {
+                                    if gw <= 0.0 {
+                                        gw = 1.0
+                                    }
+                                }
+                                _ => {}
+                            }
+                            scratch.weights[k] = gw
+                        }
+                        water_fill_flex(inout scratch, avail, true)
+                    } else if avail < base_sum {
+                        for k in 0usize..cn {
+                            let c = usize.from(scratch.children[k])
+                            let sw = f64.from(decl.flex_shrink[c])
+                            scratch.weights[k] = sw * math.max(scratch.sizes[k], 1.0)
+                        }
+                        water_fill_flex(inout scratch, avail, false)
+                    }
+
+                    var used_h: f32 = 0.0f32
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let ch = f32.from(scratch.sizes[k])
+                        laid.h[c] = ch
+                        used_h = used_h + ch
+                    }
+                    let free_h = inner_h - used_h - f32.from(total_gaps)
+                    let (lead, step_gap) = justify_spacing(decl.justify[i], free_h, cn, gap)
+                    var cursor = inner_y + lead
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        laid.y[c] = cursor
+                        cursor = cursor + laid.h[c] + step_gap
+                    }
+                } else {
+                    collect_children(decl, i, inout scratch)
+                    let cn = Vec.len(scratch.children)
+                    let align = decl.align[i]
+                    let scroll_y = match kind {
+                        .Scroll => decl.scroll_offset[i].y,
+                        _ => 0.0f32,
+                    }
+                    var max_base: f32 = 0.0f32
+                    if align == geom.Align.Baseline {
+                        for k in 0usize..cn {
+                            let c = usize.from(scratch.children[k])
+                            let b = laid.baseline[c]
+                            if b > max_base {
+                                max_base = b
+                            }
+                        }
+                    }
+                    for k in 0usize..cn {
+                        let c = usize.from(scratch.children[k])
+                        let cmm = decl.min_max[c]
+                        let eff_sz = match (align, decl.h[c]) {
+                            (.Stretch, .Fit) => geom.Sizing.Fill,
+                            (_, s) => s,
+                        }
+                        let ch = resolve_sizing(eff_sz, laid.nat_h[c], inner_h, cmm.z, cmm.w)
+                        laid.h[c] = ch
+                        let rem = inner_h - ch
+                        let cy = match align {
+                            .Start | .Stretch => inner_y,
+                            .Center => inner_y + (rem * 0.5f32),
+                            .End => inner_y + rem,
+                            .Baseline => inner_y + (max_base - laid.baseline[c]),
+                        }
+                        laid.y[c] = cy - scroll_y
+                    }
+                }
+            }
+            .Wrap => {
+                collect_children(decl, i, inout scratch)
+                let inner_w = geom.nonneg_f32(laid.w[i] - geom.Insets.horiz(pad))
+                let gap = decl.gap[i]
+                let cross_gap = decl.cross_gap[i]
+                pack_wrap_lines(laid, inner_w, gap, inout scratch)
+                let ln = Vec.len(scratch.line_start)
+                var cur_y = inner_y
+                let align = decl.align[i]
+                for li in 0usize..ln {
+                    let ls = scratch.line_start[li]
+                    let le = scratch.line_end[li]
+                    let lh = scratch.line_h[li]
+                    var max_base: f32 = 0.0f32
+                    if align == geom.Align.Baseline {
+                        for k in ls..le {
+                            let c = usize.from(scratch.children[k])
+                            let b = laid.baseline[c]
+                            if b > max_base {
+                                max_base = b
+                            }
+                        }
+                    }
+                    for k in ls..le {
+                        let c = usize.from(scratch.children[k])
+                        let cmm = decl.min_max[c]
+                        let eff_sz = match (align, decl.h[c]) {
+                            (.Stretch, .Fit) => geom.Sizing.Fill,
+                            (_, s) => s,
+                        }
+                        let ch = resolve_sizing(eff_sz, laid.nat_h[c], lh, cmm.z, cmm.w)
+                        laid.h[c] = ch
+                        let rem = lh - ch
+                        let cy = match align {
+                            .Start | .Stretch => cur_y,
+                            .Center => cur_y + (rem * 0.5f32),
+                            .End => cur_y + rem,
+                            .Baseline => cur_y + (max_base - laid.baseline[c]),
+                        }
+                        laid.y[c] = cy
+                    }
+                    cur_y = cur_y + lh + cross_gap
+                }
+            }
+            .Grid => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                let cols = usize.from(decl.cold_meta[i].grid_col_count)
+                let eff_cols = if cols == 0usize { 1usize } else { cols }
+                let auto_rows = assign_grid_cells(decl, eff_cols, inout scratch)
+                let decl_rows = usize.from(decl.cold_meta[i].grid_row_count)
+                let eff_rows = if decl_rows > auto_rows { decl_rows } else { auto_rows }
+                let rstart = usize.from(decl.cold_meta[i].grid_track_start) + cols
+                let cross_gap = decl.cross_gap[i]
+                let total_gaps = if eff_rows > 1usize { f64.from(cross_gap) * f64.from(eff_rows - 1usize) } else { 0.0 }
+
+                Vec.clear(inout scratch.track_sizes)
+                Vec.clear(inout scratch.track_offsets)
+                var fixed_auto_sum: f64 = 0.0
+                var fr_sum: f64 = 0.0
+                for row_i in 0usize..eff_rows {
+                    let tr = grid_row_track(decl, rstart, decl_rows, row_i)
+                    match tr {
+                        .Fixed(pt) => {
+                            let v = f64.from(geom.nonneg_f32(pt))
+                            Vec.push(inout scratch.track_sizes, v)
+                            fixed_auto_sum = fixed_auto_sum + v
+                        }
+                        .Auto => {
+                            var mx: f64 = 0.0
+                            for k in 0usize..cn {
+                                let c = usize.from(scratch.children[k])
+                                if (usize.from(scratch.grid_row[k]) == row_i) and (decl.cold_meta[c].grid_place.row_span <= 1u16) {
+                                    let ch = f64.from(laid.nat_h[c])
+                                    if ch > mx {
+                                        mx = ch
+                                    }
+                                }
+                            }
+                            Vec.push(inout scratch.track_sizes, mx)
+                            fixed_auto_sum = fixed_auto_sum + mx
+                        }
+                        .Fr(f) => {
+                            Vec.push(inout scratch.track_sizes, 0.0)
+                            fr_sum = fr_sum + f64.from(geom.nonneg_f32(f))
+                        }
+                    }
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let row_i = usize.from(scratch.grid_row[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    if (gp.row_span > 1u16) and (row_i < eff_rows) {
+                        let raw_sp = usize.from(gp.row_span)
+                        let end_row = if (row_i + raw_sp) > eff_rows { eff_rows } else { row_i + raw_sp }
+                        fixed_auto_sum = fixed_auto_sum + distribute_grid_span(inout scratch.track_sizes, decl, rstart, decl_rows, false, false, row_i, end_row, f64.from(laid.nat_h[c]), f64.from(cross_gap))
+                    }
+                }
+                let fr_avail = math.max(0.0, f64.from(inner_h) - total_gaps - fixed_auto_sum)
+                if fr_sum > 0.0 {
+                    for row_i in 0usize..eff_rows {
+                        let tr = grid_row_track(decl, rstart, decl_rows, row_i)
+                        match tr {
+                            .Fr(f) => {
+                                scratch.track_sizes[row_i] = fr_avail * (f64.from(geom.nonneg_f32(f)) / fr_sum)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                var cur_y: f64 = 0.0
+                for row_i in 0usize..eff_rows {
+                    Vec.push(inout scratch.track_offsets, cur_y)
+                    cur_y = cur_y + scratch.track_sizes[row_i] + f64.from(cross_gap)
+                }
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let row_i = usize.from(scratch.grid_row[k])
+                    let gp = decl.cold_meta[c].grid_place
+                    let span_raw = if gp.row_span == 0u16 { 1usize } else { usize.from(gp.row_span) }
+                    let span_end = if (row_i + span_raw) > eff_rows { eff_rows } else { row_i + span_raw }
+                    var cell_h: f64 = 0.0
+                    for s in row_i..span_end {
+                        cell_h = cell_h + scratch.track_sizes[s]
+                    }
+                    if span_end > (row_i + 1usize) {
+                        cell_h = cell_h + (f64.from(cross_gap) * f64.from((span_end - row_i) - 1usize))
+                    }
+                    let cmm = decl.min_max[c]
+                    let ch = match decl.h[c] {
+                        .Fit => clamp_dim(f32.from(cell_h), cmm.z, cmm.w),
+                        _ => resolve_sizing(decl.h[c], laid.nat_h[c], f32.from(cell_h), cmm.z, cmm.w),
+                    }
+                    laid.h[c] = ch
+                    laid.y[c] = inner_y + f32.from(scratch.track_offsets[row_i])
+                }
+            }
+            .Anchor => {
+                collect_children(decl, i, inout scratch)
+                let cn = Vec.len(scratch.children)
+                for k in 0usize..cn {
+                    let c = usize.from(scratch.children[k])
+                    let anc = decl.cold_meta[c].anchor
+                    let cmm = decl.min_max[c]
+                    var ch = resolve_sizing(decl.h[c], laid.nat_h[c], inner_h, cmm.z, cmm.w)
+                    var cy = inner_y
+                    if anc.use_pct {
+                        cy = inner_y + (inner_h * anc.top_pct)
+                    } else if anc.has_top and anc.has_bottom {
+                        ch = clamp_dim(geom.nonneg_f32((inner_h - anc.top) - anc.bottom), cmm.z, cmm.w)
+                        cy = inner_y + anc.top
+                    } else if anc.center_y {
+                        cy = inner_y + ((inner_h - ch) * 0.5f32) + anc.center_y_off
+                    } else if anc.has_top {
+                        cy = inner_y + anc.top
+                    } else if anc.has_bottom {
+                        cy = (inner_y + inner_h) - anc.bottom - ch
+                    }
+                    laid.h[c] = ch
+                    laid.y[c] = cy
+                }
+            }
+        }
+    }
+}
+
+// Runs the complete flat pre-order 4-sweep O(N) layout kernel (zero recursion).
+pub fn solve_layout(
+    in decl: slab.DeclSlab,
+    inout laid: slab.LaidSlab,
+    viewport_w: f32,
+    viewport_h: f32,
+    rtl: bool,
+    inout scratch: LayoutScratch,
+) needs Alloc, tm.TextMeasure {
+    let n = slab.DeclSlab.node_count(decl)
+    slab.LaidSlab.prepare(inout laid, n)
+    if n == 0usize {
+        return
+    }
+    sweep_fit_w(decl, inout laid, inout scratch)
+    sweep_grow_w(decl, inout laid, geom.nonneg_f32(viewport_w), rtl, inout scratch)
+    sweep_fit_h(decl, inout laid, inout scratch)
+    sweep_grow_h(decl, inout laid, geom.nonneg_f32(viewport_h), inout scratch)
+}
+
+test "4-sweep layout covers flex grid wrap anchor baseline and rtl" {
+    var decl = slab.DeclSlab.with_capacity(64usize)
+    var laid = slab.LaidSlab.with_capacity(64usize)
+    var scratch = LayoutScratch.with_capacity(32usize)
+
+    // 1. Flex water-fill grow with max_w clamp.
+    let g_root = slab.DeclSlab.open_container(
+        inout decl,
+        "row",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fill() |> slab.BoxSpec.with_gap(10.0f32),
+    )
+    let c0 = slab.DeclSlab.box_node(
+        inout decl,
+        "a",
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_h(geom.Sizing.Fixed(40.0f32)) |> slab.BoxSpec.with_flex(1.0f32, 1.0f32) |> slab.BoxSpec.with_max(100.0f32, 0.0f32),
+    )
+    let c1 = slab.DeclSlab.box_node(
+        inout decl,
+        "b",
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_h(geom.Sizing.Fixed(40.0f32)) |> slab.BoxSpec.with_flex(1.0f32, 1.0f32),
+    )
+    slab.DeclSlab.end_group(inout decl, move g_root)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 410.0f32, 100.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.w[usize.from(c0)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(c1)], 300.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(c1)], 110.0f32, 0.01f32))
+
+    // RTL flips child X coordinates cleanly.
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 410.0f32, 100.0f32, true, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.x[usize.from(c0)], 310.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(c1)], 0.0f32, 0.01f32))
+
+    // 2. Grid Fixed + Fr + col_span.
+    slab.DeclSlab.reset(inout decl)
+    let cols = [slab.GridTrack.Fixed(100.0f32), slab.GridTrack.Fr(1.0f32), slab.GridTrack.Fr(2.0f32)]
+    let rows = [slab.GridTrack.Fixed(40.0f32), slab.GridTrack.Fixed(60.0f32)]
+    let g_grid = slab.DeclSlab.open_grid(
+        inout decl,
+        "g",
+        slab.BoxSpec.fill() |> slab.BoxSpec.with_gap(10.0f32) |> slab.BoxSpec.with_cross_gap(8.0f32),
+        Slice.as_view(cols),
+        Slice.as_view(rows),
+    )
+    let g0 = slab.DeclSlab.box_node(inout decl, "g0", slab.BoxSpec.fill())
+    let g1 = slab.DeclSlab.box_node(inout decl, "g1", slab.BoxSpec.fill() |> slab.BoxSpec.with_grid_place(slab.GridPlacement.span(2u16, 1u16)))
+    let g2 = slab.DeclSlab.box_node(inout decl, "g2", slab.BoxSpec.fill())
+    slab.DeclSlab.end_group(inout decl, move g_grid)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 420.0f32, 200.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.w[usize.from(g0)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(g1)], 310.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(g2)], 48.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.h[usize.from(g2)], 60.0f32, 0.01f32))
+
+    // 3. Wrap flow container breaks lines cleanly.
+    slab.DeclSlab.reset(inout decl)
+    let g_wrap = slab.DeclSlab.open_container(
+        inout decl,
+        "w",
+        slab.NodeKind.Wrap,
+        slab.BoxSpec.fill() |> slab.BoxSpec.with_gap(10.0f32) |> slab.BoxSpec.with_cross_gap(12.0f32),
+    )
+    let w0 = slab.DeclSlab.box_node(inout decl, "w0", slab.BoxSpec.fixed(80.0f32, 20.0f32))
+    let w1 = slab.DeclSlab.box_node(inout decl, "w1", slab.BoxSpec.fixed(80.0f32, 20.0f32))
+    let w2 = slab.DeclSlab.box_node(inout decl, "w2", slab.BoxSpec.fixed(80.0f32, 20.0f32))
+    slab.DeclSlab.end_group(inout decl, move g_wrap)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 180.0f32, 200.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.y[usize.from(w0)], 0.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(w1)], 0.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(w2)], 32.0f32, 0.01f32))
+
+    // 4. Anchor positioning.
+    slab.DeclSlab.reset(inout decl)
+    let g_anc = slab.DeclSlab.open_container(inout decl, "anc", slab.NodeKind.Anchor, slab.BoxSpec.fill())
+    let a0 = slab.DeclSlab.box_node(inout decl, "a0", slab.BoxSpec.fixed(50.0f32, 30.0f32) |> slab.BoxSpec.with_anchor(slab.AnchorSpec.centered(10.0f32, -5.0f32)))
+    let a1 = slab.DeclSlab.box_node(inout decl, "a1", slab.BoxSpec.fit() |> slab.BoxSpec.with_anchor(slab.AnchorSpec.fill_inset(geom.Insets.all(20.0f32))))
+    slab.DeclSlab.end_group(inout decl, move g_anc)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 200.0f32, 100.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.x[usize.from(a0)], 85.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(a0)], 30.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(a1)], 160.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.h[usize.from(a1)], 60.0f32, 0.01f32))
+
+    // 5. Baseline alignment between different font sizes.
+    slab.DeclSlab.reset(inout decl)
+    let g_base = slab.DeclSlab.open_container(
+        inout decl,
+        "base",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_align(geom.Align.Baseline),
+    )
+    let t_big = slab.DeclSlab.text(inout decl, "big", "Big", style.FontSpec.new(30.0f32, style.FontWeight.Bold), slab.BoxSpec.fit())
+    let t_sm = slab.DeclSlab.text(inout decl, "sm", "Small", style.FontSpec.new(10.0f32, style.FontWeight.Regular), slab.BoxSpec.fit())
+    slab.DeclSlab.end_group(inout decl, move g_base)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 400.0f32, 100.0f32, false, inout scratch)
+    }
+    let b_big = laid.y[usize.from(t_big)] + laid.baseline[usize.from(t_big)]
+    let b_sm = laid.y[usize.from(t_sm)] + laid.baseline[usize.from(t_sm)]
+    assert(math.approx_eq_f32(b_big, b_sm, 0.01f32))
+
+    // 6. Grid row_span > 1 auto-placement skips occupied cells in subsequent rows.
+    slab.DeclSlab.reset(inout decl)
+    let span_cols = [slab.GridTrack.Fixed(100.0f32), slab.GridTrack.Fixed(100.0f32)]
+    let span_rows = [slab.GridTrack.Fixed(50.0f32), slab.GridTrack.Fixed(50.0f32)]
+    let g_span = slab.DeclSlab.open_grid(inout decl, "gspan", slab.BoxSpec.fixed(200.0f32, 100.0f32), Slice.as_view(span_cols), Slice.as_view(span_rows))
+    // Cell s0 occupies (col 0, row 0..2). s1 takes (col 1, row 0). s2 skips (col 0, row 1) and lands in (col 1, row 1).
+    let s0 = slab.DeclSlab.box_node(inout decl, "s0", slab.BoxSpec.fill() |> slab.BoxSpec.with_grid_place(slab.GridPlacement.span(1u16, 2u16)))
+    let s1 = slab.DeclSlab.box_node(inout decl, "s1", slab.BoxSpec.fill())
+    let s2 = slab.DeclSlab.box_node(inout decl, "s2", slab.BoxSpec.fill())
+    slab.DeclSlab.end_group(inout decl, move g_span)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 200.0f32, 100.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.h[usize.from(s0)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(s1)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(s1)], 0.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(s2)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(s2)], 50.0f32, 0.01f32))
+
+    // 7. Flex shrink compresses overflowing children while respecting min_w.
+    slab.DeclSlab.reset(inout decl)
+    let g_sh = slab.DeclSlab.open_container(inout decl, "shrink", slab.NodeKind.Row, slab.BoxSpec.fixed(100.0f32, 40.0f32))
+    let sh0 = slab.DeclSlab.box_node(inout decl, "sh0", slab.BoxSpec.fixed(80.0f32, 40.0f32) |> slab.BoxSpec.with_flex(0.0f32, 1.0f32) |> slab.BoxSpec.with_min(60.0f32, 0.0f32))
+    let sh1 = slab.DeclSlab.box_node(inout decl, "sh1", slab.BoxSpec.fixed(80.0f32, 40.0f32) |> slab.BoxSpec.with_flex(0.0f32, 1.0f32))
+    slab.DeclSlab.end_group(inout decl, move g_sh)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 100.0f32, 40.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.w[usize.from(sh0)], 60.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(sh1)], 40.0f32, 0.01f32))
+
+    // 8. Explicit Grid placement with col + col_span > eff_cols clamps safely without OOB,
+    //    and Auto tracks absorb spanning items cleanly.
+    slab.DeclSlab.reset(inout decl)
+    let auto_cols = [slab.GridTrack.Auto, slab.GridTrack.Auto]
+    let auto_rows = [slab.GridTrack.Auto, slab.GridTrack.Auto]
+    let g_auto = slab.DeclSlab.open_grid(inout decl, "gauto", slab.BoxSpec.fit(), Slice.as_view(auto_cols), Slice.as_view(auto_rows))
+    let ga_root = g_auto.node
+    let ga0 = slab.DeclSlab.box_node(inout decl, "ga0", slab.BoxSpec.fixed(120.0f32, 80.0f32) |> slab.BoxSpec.with_grid_place(slab.GridPlacement.at(0i16, 0i16, 2u16, 2u16)))
+    // Explicit col 1 with col_span 3 on a 2-column grid must clamp cleanly.
+    let ga1 = slab.DeclSlab.box_node(inout decl, "ga1", slab.BoxSpec.fixed(30.0f32, 20.0f32) |> slab.BoxSpec.with_grid_place(slab.GridPlacement.at(1i16, 2i16, 3u16, 1u16)))
+    slab.DeclSlab.end_group(inout decl, move g_auto)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 400.0f32, 400.0f32, false, inout scratch)
+    }
+    assert(laid.w[usize.from(ga_root)] >= 120.0f32)
+    assert(laid.h[usize.from(ga_root)] >= 100.0f32)
+    assert(laid.x[usize.from(ga1)] >= 60.0f32)
+    let _ = ga0
+
+    // 9. Vertical Column Flex grow/shrink, Justify.SpaceBetween, Stack, Scroll offset, Percent, Wrap Stretch, RTL Anchor, wrapped Text, empty DeclSlab.
+    slab.DeclSlab.reset(inout decl)
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 200.0f32, 200.0f32, false, inout scratch)
+    }
+    assert(slab.LaidSlab.len(laid) == 0usize)
+
+    slab.DeclSlab.reset(inout decl)
+    let g_col = slab.DeclSlab.open_container(
+        inout decl,
+        "col",
+        slab.NodeKind.Column,
+        slab.BoxSpec.fixed(200.0f32, 200.0f32) |> slab.BoxSpec.with_justify(geom.Justify.SpaceBetween),
+    )
+    let vc0 = slab.DeclSlab.box_node(inout decl, "vc0", slab.BoxSpec.fixed(100.0f32, 40.0f32))
+    let vc1 = slab.DeclSlab.box_node(inout decl, "vc1", slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Percent(0.5f32)) |> slab.BoxSpec.with_h(geom.Sizing.Fixed(40.0f32)))
+    let vc_nan = slab.DeclSlab.box_node(inout decl, "vc_nan", slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Percent(bitcast.[f32](0x7FC0_0000u32))) |> slab.BoxSpec.with_h(geom.Sizing.Fixed(20.0f32)))
+    slab.DeclSlab.end_group(inout decl, move g_col)
+    // Second top-level root (Scroll container with offset) is also sized and placed cleanly.
+    let g_sc = slab.DeclSlab.open_container(
+        inout decl,
+        "sc",
+        slab.NodeKind.Scroll,
+        slab.BoxSpec.fixed(100.0f32, 50.0f32) |> slab.BoxSpec.with_scroll(10.0f32, 15.0f32),
+    )
+    let gsc_root = g_sc.node
+    let sc_ch = slab.DeclSlab.box_node(inout decl, "sc_ch", slab.BoxSpec.fixed(80.0f32, 80.0f32))
+    slab.DeclSlab.end_group(inout decl, move g_sc)
+
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 300.0f32, 300.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.y[usize.from(vc0)], 0.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(vc1)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(vc_nan)], 0.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(vc_nan)], 180.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.w[usize.from(gsc_root)], 100.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(sc_ch)], -10.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.y[usize.from(sc_ch)], -15.0f32, 0.01f32))
+
+    // RTL Anchor with has_left && has_right clamped by max_w stays aligned to RTL leading edge.
+    slab.DeclSlab.reset(inout decl)
+    let g_ra = slab.DeclSlab.open_container(inout decl, "ra", slab.NodeKind.Anchor, slab.BoxSpec.fixed(200.0f32, 100.0f32))
+    let ra0 = slab.DeclSlab.box_node(
+        inout decl,
+        "ra0",
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_max(80.0f32, 0.0f32)
+        |> slab.BoxSpec.with_anchor(slab.AnchorSpec.fill_inset(geom.Insets.trbl(0.0f32, 30.0f32, 0.0f32, 10.0f32))),
+    )
+    slab.DeclSlab.end_group(inout decl, move g_ra)
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 200.0f32, 100.0f32, true, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.w[usize.from(ra0)], 80.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.x[usize.from(ra0)], 110.0f32, 0.01f32))
+
+    // Wrap Stretch + multi-line wrapped Text.
+    slab.DeclSlab.reset(inout decl)
+    let g_ws = slab.DeclSlab.open_container(
+        inout decl,
+        "ws",
+        slab.NodeKind.Wrap,
+        slab.BoxSpec.fixed(80.0f32, 200.0f32) |> slab.BoxSpec.with_align(geom.Align.Stretch),
+    )
+    let ws0 = slab.DeclSlab.box_node(inout decl, "ws0", slab.BoxSpec.fixed(30.0f32, 40.0f32))
+    let ws1 = slab.DeclSlab.box_node(inout decl, "ws1", slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fixed(30.0f32)))
+    let wt = slab.DeclSlab.text(inout decl, "wt", "alpha beta gamma delta", style.FontSpec.new(10.0f32, style.FontWeight.Regular), slab.BoxSpec.fill())
+    slab.DeclSlab.end_group(inout decl, move g_ws)
+    with tm.TextMeasure.MonoFallback() {
+        solve_layout(decl, inout laid, 80.0f32, 200.0f32, false, inout scratch)
+    }
+    assert(math.approx_eq_f32(laid.h[usize.from(ws0)], 40.0f32, 0.01f32))
+    assert(math.approx_eq_f32(laid.h[usize.from(ws1)], 40.0f32, 0.01f32))
+    assert(laid.wrapped[usize.from(wt)])
+}

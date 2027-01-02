@@ -1,0 +1,815 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module signal/graph
+
+import core/color as color
+import core/error as error
+import core/geom as geom
+import core/id as id
+import std/collections/slot_map as slot_map
+
+// Invalidation class determines the minimum FrameKind work triggered when a signal changes.
+@flat
+pub enum InvalClass {
+    PaintOnly,
+    Layout,
+    Structural,
+}
+
+impl InvalClass {
+    pub fn to_frame_kind(c: Self) -> geom.FrameKind {
+        match c {
+            .PaintOnly => geom.FrameKind.PaintOnly,
+            .Layout => geom.FrameKind.Layout,
+            .Structural => geom.FrameKind.Full,
+        }
+    }
+}
+
+@flat
+pub enum SignalKind {
+    Source,
+    Computed,
+}
+
+// Inline zero-alloc value representation for hot reactive signals.
+@flat
+pub enum SignalValue {
+    Empty,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Color(color.Color),
+    Rect(geom.Rect),
+    Insets(geom.Insets),
+    UiId(id.UiId),
+    StrSlot(u32),
+}
+
+pub fn signal_value_eq(a: SignalValue, b: SignalValue) -> bool {
+    match (a, b) {
+        (.Empty, .Empty) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.I64(x), .I64(y)) => x == y,
+        (.U64(x), .U64(y)) => x == y,
+        (.F32(x), .F32(y)) => bitcast.[u32](x) == bitcast.[u32](y),
+        (.F64(x), .F64(y)) => bitcast.[u64](x) == bitcast.[u64](y),
+        (.Color(x), .Color(y)) => x.rgba == y.rgba,
+        (.Rect(x), .Rect(y)) => (x.x == y.x) and (x.y == y.y) and (x.w == y.w) and (x.h == y.h),
+        (.Insets(x), .Insets(y)) => (x.top == y.top) and (x.right == y.right) and (x.bottom == y.bottom) and (x.left == y.left),
+        (.UiId(x), .UiId(y)) => x.raw == y.raw,
+        (.StrSlot(x), .StrSlot(y)) => x == y,
+        _ => false,
+    }
+}
+
+// Generational slot entry storing reactive signal node handles -> dense SoA index.
+@flat
+pub struct SignalSlot {
+    dense_idx: u32,
+}
+
+fn slot_key_eq(a: slot_map.SlotKey, b: slot_map.SlotKey) -> bool {
+    (slot_map.SlotKey.index(a) == slot_map.SlotKey.index(b)) and (slot_map.SlotKey.gen(a) == slot_map.SlotKey.gen(b))
+}
+
+// Phantom-typed source signal handle (zero runtime overhead over SlotKey).
+@flat
+pub struct Signal[T: Plain] {
+    node: slot_map.SlotKey,
+}
+
+// Phantom-typed computed signal handle.
+@flat
+pub struct Computed[T: Plain] {
+    node: slot_map.SlotKey,
+}
+
+@flat
+struct DepEdge {
+    from_node: slot_map.SlotKey,
+    to_node: slot_map.SlotKey,
+    alive: bool,
+}
+
+@flat
+struct TagSub {
+    id: usize,
+    node: slot_map.SlotKey,
+    tag: u64,
+    inval: InvalClass,
+    alive: bool,
+}
+
+// Fine-grained push-dirty / pull-lazy reactive DAG with cycle detection and zero dynamic closures.
+// Uses generational SlotMap[SignalSlot] + SlotKey over contiguous SoA columns.
+pub struct SignalGraph {
+    slots: slot_map.SlotMap[SignalSlot],
+    slot_keys: Vec[slot_map.SlotKey],
+    kind: Vec[SignalKind],
+    inval: Vec[InvalClass],
+    dirty: Vec[bool],
+    visiting: Vec[bool],
+    visit_mark: Vec[u32],
+    visit_gen: u32,
+    node_epoch: Vec[u64],
+    node_value_epoch: Vec[u64],
+    value: Vec[SignalValue],
+    eval_tag: Vec[u32],
+    edges: Vec[DepEdge],
+    subs: Vec[TagSub],
+    next_sub_id: usize,
+    strings: Vec[String],
+    work_stack: Vec[slot_map.SlotKey],
+    dirty_tags: Vec[u64],
+    epoch: u64,
+    pending_frame: geom.FrameKind,
+}
+
+impl SignalGraph {
+    pub fn with_capacity(capacity: usize) -> Self needs Alloc {
+        Self.{
+            slots: slot_map.SlotMap.[SignalSlot].with_capacity(capacity),
+            slot_keys: Vec.[slot_map.SlotKey].with_capacity(capacity),
+            kind: Vec.[SignalKind].with_capacity(capacity),
+            inval: Vec.[InvalClass].with_capacity(capacity),
+            dirty: Vec.[bool].with_capacity(capacity),
+            visiting: Vec.[bool].with_capacity(capacity),
+            visit_mark: Vec.[u32].with_capacity(capacity),
+            visit_gen: 0u32,
+            node_epoch: Vec.[u64].with_capacity(capacity),
+            node_value_epoch: Vec.[u64].with_capacity(capacity),
+            value: Vec.[SignalValue].with_capacity(capacity),
+            eval_tag: Vec.[u32].with_capacity(capacity),
+            edges: Vec.[DepEdge].with_capacity(capacity * 2usize),
+            subs: Vec.[TagSub].with_capacity(capacity),
+            next_sub_id: 1usize,
+            strings: Vec.[String].with_capacity(16usize),
+            work_stack: Vec.[slot_map.SlotKey].with_capacity(64usize),
+            dirty_tags: Vec.[u64].with_capacity(64usize),
+            epoch: 1u64,
+            pending_frame: geom.FrameKind.Idle,
+        }
+    }
+
+    fn next_visit_gen(inout self: Self) -> u32 {
+        if self.visit_gen == 0xFFFF_FFFFu32 {
+            var vm = Vec.as_mut_slice(inout self.visit_mark)
+            Slice.fill(inout vm, 0u32)
+            self.visit_gen = 1u32
+        } else {
+            self.visit_gen = self.visit_gen + 1u32
+        }
+        self.visit_gen
+    }
+
+    pub fn current_epoch(in self: Self) -> u64 {
+        self.epoch
+    }
+
+    pub fn take_pending_frame(inout self: Self) -> geom.FrameKind {
+        let f = self.pending_frame
+        self.pending_frame = geom.FrameKind.Idle
+        f
+    }
+
+    pub fn peek_pending_frame(in self: Self) -> geom.FrameKind {
+        self.pending_frame
+    }
+
+    pub fn create_raw(
+        inout self: Self,
+        kind: SignalKind,
+        inval: InvalClass,
+        initial: SignalValue,
+        eval_tag: u32,
+    ) -> slot_map.SlotKey needs Alloc {
+        let ep = self.epoch
+        let is_dirty = match kind {
+            .Source => false,
+            .Computed => true,
+        }
+        let init_node_ep = match kind {
+            .Source => ep,
+            .Computed => 0u64,
+        }
+        let d_idx = Vec.len(self.kind)
+        Vec.push(inout self.kind, kind)
+        Vec.push(inout self.inval, inval)
+        Vec.push(inout self.dirty, is_dirty)
+        Vec.push(inout self.visiting, false)
+        Vec.push(inout self.visit_mark, 0u32)
+        Vec.push(inout self.node_epoch, init_node_ep)
+        Vec.push(inout self.node_value_epoch, init_node_ep)
+        Vec.push(inout self.value, initial)
+        Vec.push(inout self.eval_tag, eval_tag)
+        let key = slot_map.SlotMap.insert(inout self.slots, SignalSlot.{ dense_idx: u32.trunc(d_idx) })
+        Vec.push(inout self.slot_keys, key)
+        key
+    }
+
+    pub fn create_bool(inout self: Self, initial: bool, inval: InvalClass) -> Signal[bool] needs Alloc {
+        Signal.[bool].{ node: Self.create_raw(inout self, SignalKind.Source, inval, SignalValue.Bool(initial), 0u32) }
+    }
+
+    pub fn create_i64(inout self: Self, initial: i64, inval: InvalClass) -> Signal[i64] needs Alloc {
+        Signal.[i64].{ node: Self.create_raw(inout self, SignalKind.Source, inval, SignalValue.I64(initial), 0u32) }
+    }
+
+    pub fn create_f32(inout self: Self, initial: f32, inval: InvalClass) -> Signal[f32] needs Alloc {
+        Signal.[f32].{ node: Self.create_raw(inout self, SignalKind.Source, inval, SignalValue.F32(initial), 0u32) }
+    }
+
+    pub fn create_f64(inout self: Self, initial: f64, inval: InvalClass) -> Signal[f64] needs Alloc {
+        Signal.[f64].{ node: Self.create_raw(inout self, SignalKind.Source, inval, SignalValue.F64(initial), 0u32) }
+    }
+
+    pub fn create_color(inout self: Self, initial: color.Color, inval: InvalClass) -> Signal[color.Color] needs Alloc {
+        Signal.[color.Color].{ node: Self.create_raw(inout self, SignalKind.Source, inval, SignalValue.Color(initial), 0u32) }
+    }
+
+    pub fn create_computed_f32(inout self: Self, eval_tag: u32, inval: InvalClass) -> Computed[f32] needs Alloc {
+        Computed.[f32].{ node: Self.create_raw(inout self, SignalKind.Computed, inval, SignalValue.F32(0.0f32), eval_tag) }
+    }
+
+    pub fn create_computed_i64(inout self: Self, eval_tag: u32, inval: InvalClass) -> Computed[i64] needs Alloc {
+        Computed.[i64].{ node: Self.create_raw(inout self, SignalKind.Computed, inval, SignalValue.I64(0i64), eval_tag) }
+    }
+
+    pub fn create_computed_bool(inout self: Self, eval_tag: u32, inval: InvalClass) -> Computed[bool] needs Alloc {
+        Computed.[bool].{ node: Self.create_raw(inout self, SignalKind.Computed, inval, SignalValue.Bool(false), eval_tag) }
+    }
+
+    pub fn create_computed_color(inout self: Self, eval_tag: u32, inval: InvalClass) -> Computed[color.Color] needs Alloc {
+        Computed.[color.Color].{ node: Self.create_raw(inout self, SignalKind.Computed, inval, SignalValue.Color(color.Color.transparent()), eval_tag) }
+    }
+
+    pub fn remove_node(inout self: Self, node: slot_map.SlotKey) -> bool {
+        let rm_idx = match slot_map.SlotMap.remove(inout self.slots, node) {
+            .Some(slot) => usize.from(slot.dense_idx),
+            .None => { return false }
+        }
+        let last_idx = Vec.len(self.kind) - 1usize
+        if rm_idx < last_idx {
+            let moved_key = self.slot_keys[last_idx]
+            self.slot_keys[rm_idx] = moved_key
+            self.kind[rm_idx] = self.kind[last_idx]
+            self.inval[rm_idx] = self.inval[last_idx]
+            self.dirty[rm_idx] = self.dirty[last_idx]
+            self.visiting[rm_idx] = self.visiting[last_idx]
+            self.visit_mark[rm_idx] = self.visit_mark[last_idx]
+            self.node_epoch[rm_idx] = self.node_epoch[last_idx]
+            self.node_value_epoch[rm_idx] = self.node_value_epoch[last_idx]
+            self.value[rm_idx] = self.value[last_idx]
+            self.eval_tag[rm_idx] = self.eval_tag[last_idx]
+            let new_idx_u32 = u32.trunc(rm_idx)
+            let _ = slot_map.SlotMap.with_mut(inout self.slots, moved_key, |inout row: SignalSlot| {
+                row.dense_idx = new_idx_u32
+            })
+        }
+        let _ = Vec.pop(inout self.slot_keys)
+        let _ = Vec.pop(inout self.kind)
+        let _ = Vec.pop(inout self.inval)
+        let _ = Vec.pop(inout self.dirty)
+        let _ = Vec.pop(inout self.visiting)
+        let _ = Vec.pop(inout self.visit_mark)
+        let _ = Vec.pop(inout self.node_epoch)
+        let _ = Vec.pop(inout self.node_value_epoch)
+        let _ = Vec.pop(inout self.value)
+        let _ = Vec.pop(inout self.eval_tag)
+
+        // Compact dead edges in-place.
+        var write_e: usize = 0usize
+        let ec = Vec.len(self.edges)
+        for i in 0usize..ec {
+            let e = self.edges[i]
+            if e.alive and (!slot_key_eq(e.from_node, node)) and (!slot_key_eq(e.to_node, node)) {
+                if write_e != i {
+                    self.edges[write_e] = e
+                }
+                write_e = write_e + 1usize
+            }
+        }
+        loop {
+            if Vec.len(self.edges) <= write_e {
+                break
+            }
+            let _ = Vec.pop(inout self.edges)
+        }
+
+        // Compact dead subscribers in-place.
+        var write_s: usize = 0usize
+        let sc = Vec.len(self.subs)
+        for i in 0usize..sc {
+            let sub = self.subs[i]
+            if sub.alive and (!slot_key_eq(sub.node, node)) {
+                if write_s != i {
+                    self.subs[write_s] = sub
+                }
+                write_s = write_s + 1usize
+            }
+        }
+        loop {
+            if Vec.len(self.subs) <= write_s {
+                break
+            }
+            let _ = Vec.pop(inout self.subs)
+        }
+        true
+    }
+
+    // Registers a zero-closure tag subscriber on `node`.
+    pub fn subscribe_tag(inout self: Self, node: slot_map.SlotKey, tag: u64, inval: InvalClass) -> usize needs Alloc fails error.UiError {
+        if !slot_map.SlotMap.contains_key(self.slots, node) {
+            fail error.UiError.InvalidSignal
+        }
+        let sid = self.next_sub_id
+        self.next_sub_id = self.next_sub_id + 1usize
+        Vec.push(inout self.subs, TagSub.{ id: sid, node: node, tag: tag, inval: inval, alive: true })
+        sid
+    }
+
+    pub fn unsubscribe_tag(inout self: Self, sub_id: usize) {
+        let sc = Vec.len(self.subs)
+        for i in 0usize..sc {
+            if self.subs[i].alive and (self.subs[i].id == sub_id) {
+                self.subs[i].alive = false
+                return
+            }
+        }
+    }
+
+    // Returns true if `target` is reachable from `start` through existing dependency edges in O(V+E).
+    fn reaches(inout self: Self, start: slot_map.SlotKey, target: slot_map.SlotKey) -> bool needs Alloc {
+        if slot_key_eq(start, target) {
+            return true
+        }
+        let vgen = Self.next_visit_gen(inout self)
+        Vec.clear(inout self.work_stack)
+        match Self.resolve_idx(self, start) {
+            .Some(s0) => {
+                self.visit_mark[s0] = vgen
+                Vec.push(inout self.work_stack, start)
+            }
+            .None => { return false }
+        }
+        loop {
+            match Vec.pop(inout self.work_stack) {
+                .None => { return false }
+                .Some(cid) => {
+                    let ec = Vec.len(self.edges)
+                    for i in 0usize..ec {
+                        let e = self.edges[i]
+                        if e.alive and slot_key_eq(e.from_node, cid) {
+                            if slot_key_eq(e.to_node, target) {
+                                return true
+                            }
+                            match Self.resolve_idx(self, e.to_node) {
+                                .Some(ns) => {
+                                    if self.visit_mark[ns] != vgen {
+                                        self.visit_mark[ns] = vgen
+                                        Vec.push(inout self.work_stack, e.to_node)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Connects `dep -> dependent` (dependent reads dep). Rejects cycles immediately.
+    pub fn add_dep(inout self: Self, dependent: slot_map.SlotKey, dep: slot_map.SlotKey) needs Alloc fails error.UiError {
+        let dep_s = match Self.resolve_idx(self, dependent) {
+            .Some(idx) => idx,
+            .None => { fail error.UiError.InvalidSignal }
+        }
+        if !slot_map.SlotMap.contains_key(self.slots, dep) {
+            fail error.UiError.InvalidSignal
+        }
+        if slot_key_eq(dependent, dep) {
+            fail error.UiError.SignalCycle
+        }
+        if Self.reaches(inout self, dependent, dep) {
+            fail error.UiError.SignalCycle
+        }
+        let ec = Vec.len(self.edges)
+        for i in 0usize..ec {
+            let e = self.edges[i]
+            if e.alive and slot_key_eq(e.from_node, dep) and slot_key_eq(e.to_node, dependent) {
+                return
+            }
+        }
+        Vec.push(inout self.edges, DepEdge.{ from_node: dep, to_node: dependent, alive: true })
+        self.node_epoch[dep_s] = 0u64
+        self.dirty[dep_s] = true
+        let inv = self.inval[dep_s]
+        self.pending_frame = geom.FrameKind.join(self.pending_frame, InvalClass.to_frame_kind(inv))
+        Self.propagate_dirty(inout self, dependent)
+    }
+
+    fn resolve_idx(in self: Self, node: slot_map.SlotKey) -> Option[usize] {
+        match slot_map.SlotMap.get(self.slots, node) {
+            .Some(row) => Option.[usize].Some(usize.from(row.dense_idx)),
+            .None => Option.[usize].None,
+        }
+    }
+
+    // Push phase: propagates dirty flags downstream without evaluating computed nodes yet.
+    // Uses a per-call visited generation so already-dirty nodes still escalate pending_frame
+    // and emit dirty_tags while diamond merges are visited only once.
+    fn propagate_dirty(inout self: Self, root: slot_map.SlotKey) needs Alloc {
+        let vgen = Self.next_visit_gen(inout self)
+        Vec.clear(inout self.work_stack)
+        match Self.resolve_idx(self, root) {
+            .Some(rs) => {
+                self.visit_mark[rs] = vgen
+                Vec.push(inout self.work_stack, root)
+            }
+            .None => { return }
+        }
+        loop {
+            match Vec.pop(inout self.work_stack) {
+                .None => { break }
+                .Some(cur) => {
+                    let sc = Vec.len(self.subs)
+                    for i in 0usize..sc {
+                        let sub = self.subs[i]
+                        if sub.alive and slot_key_eq(sub.node, cur) {
+                            self.pending_frame = geom.FrameKind.join(self.pending_frame, InvalClass.to_frame_kind(sub.inval))
+                            Vec.push(inout self.dirty_tags, sub.tag)
+                        }
+                    }
+                    let ec = Vec.len(self.edges)
+                    for i in 0usize..ec {
+                        let e = self.edges[i]
+                        if e.alive and slot_key_eq(e.from_node, cur) {
+                            match Self.resolve_idx(self, e.to_node) {
+                                .Some(s) => {
+                                    if self.visit_mark[s] != vgen {
+                                        self.visit_mark[s] = vgen
+                                        self.dirty[s] = true
+                                        let inv = self.inval[s]
+                                        self.pending_frame = geom.FrameKind.join(self.pending_frame, InvalClass.to_frame_kind(inv))
+                                        Vec.push(inout self.work_stack, e.to_node)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Updates a raw signal value. Returns true if the value actually changed.
+    pub fn set_raw(inout self: Self, node: slot_map.SlotKey, new_val: SignalValue) -> bool needs Alloc fails error.UiError {
+        let s = match Self.resolve_idx(self, node) {
+            .Some(idx) => idx,
+            .None => { fail error.UiError.InvalidSignal }
+        }
+        let old_val = self.value[s]
+        if signal_value_eq(old_val, new_val) {
+            return false
+        }
+        self.epoch = self.epoch + 1u64
+        let ep = self.epoch
+        self.value[s] = new_val
+        self.node_epoch[s] = ep
+        self.node_value_epoch[s] = ep
+        self.dirty[s] = false
+        let inv = self.inval[s]
+        self.pending_frame = geom.FrameKind.join(self.pending_frame, InvalClass.to_frame_kind(inv))
+        Self.propagate_dirty(inout self, node)
+        true
+    }
+
+    pub fn set_bool(inout self: Self, sig: Signal[bool], v: bool) -> bool needs Alloc fails error.UiError {
+        Self.set_raw(inout self, sig.node, SignalValue.Bool(v))?
+    }
+
+    pub fn set_i64(inout self: Self, sig: Signal[i64], v: i64) -> bool needs Alloc fails error.UiError {
+        Self.set_raw(inout self, sig.node, SignalValue.I64(v))?
+    }
+
+    pub fn set_f32(inout self: Self, sig: Signal[f32], v: f32) -> bool needs Alloc fails error.UiError {
+        Self.set_raw(inout self, sig.node, SignalValue.F32(v))?
+    }
+
+    pub fn set_f64(inout self: Self, sig: Signal[f64], v: f64) -> bool needs Alloc fails error.UiError {
+        Self.set_raw(inout self, sig.node, SignalValue.F64(v))?
+    }
+
+    pub fn set_color(inout self: Self, sig: Signal[color.Color], v: color.Color) -> bool needs Alloc fails error.UiError {
+        Self.set_raw(inout self, sig.node, SignalValue.Color(v))?
+    }
+
+    pub fn get_raw(in self: Self, node: slot_map.SlotKey) -> SignalValue fails error.UiError {
+        let s = match Self.resolve_idx(self, node) {
+            .Some(idx) => idx,
+            .None => { fail error.UiError.InvalidSignal }
+        }
+        self.value[s]
+    }
+
+    pub fn get_bool(in self: Self, sig: Signal[bool]) -> bool fails error.UiError {
+        match Self.get_raw(self, sig.node)? {
+            .Bool(v) => v,
+            _ => false,
+        }
+    }
+
+    pub fn get_i64(in self: Self, sig: Signal[i64]) -> i64 fails error.UiError {
+        match Self.get_raw(self, sig.node)? {
+            .I64(v) => v,
+            _ => 0i64,
+        }
+    }
+
+    pub fn get_f32(in self: Self, sig: Signal[f32]) -> f32 fails error.UiError {
+        match Self.get_raw(self, sig.node)? {
+            .F32(v) => v,
+            _ => 0.0f32,
+        }
+    }
+
+    pub fn get_f64(in self: Self, sig: Signal[f64]) -> f64 fails error.UiError {
+        match Self.get_raw(self, sig.node)? {
+            .F64(v) => v,
+            _ => 0.0,
+        }
+    }
+
+    pub fn get_color(in self: Self, sig: Signal[color.Color]) -> color.Color fails error.UiError {
+        match Self.get_raw(self, sig.node)? {
+            .Color(v) => v,
+            _ => color.Color.transparent(),
+        }
+    }
+
+    pub fn is_dirty(in self: Self, node: slot_map.SlotKey) -> bool {
+        match Self.resolve_idx(self, node) {
+            .Some(s) => self.dirty[s],
+            .None => false,
+        }
+    }
+
+    pub fn value_epoch(in self: Self, node: slot_map.SlotKey) -> u64 {
+        match Self.resolve_idx(self, node) {
+            .Some(s) => self.node_value_epoch[s],
+            .None => 0u64,
+        }
+    }
+
+    // Pull phase: lazily recomputes `node` and its dirty upstream dependencies in topological order.
+    // `eval_fn(in graph, eval_tag)` computes the new SignalValue without dynamic closures or heap allocation.
+    pub fn pull_raw(
+        inout self: Self,
+        node: slot_map.SlotKey,
+        inout eval_fn: fn mut(in SignalGraph, u32) -> SignalValue,
+    ) -> SignalValue needs Alloc fails error.UiError {
+        let s = match Self.resolve_idx(self, node) {
+            .Some(idx) => idx,
+            .None => { fail error.UiError.InvalidSignal }
+        }
+        match self.kind[s] {
+            .Source => { return self.value[s] }
+            .Computed => {},
+        }
+        if !self.dirty[s] {
+            return self.value[s]
+        }
+        if self.visiting[s] {
+            fail error.UiError.SignalCycle
+        }
+        self.visiting[s] = true
+
+        let my_ep = self.node_epoch[s]
+        var any_dep_newer = my_ep == 0u64
+        let ec = Vec.len(self.edges)
+        for i in 0usize..ec {
+            let e = self.edges[i]
+            if e.alive and slot_key_eq(e.to_node, node) {
+                let dep = e.from_node
+                var dep_err: Option[error.UiError] = Option.[error.UiError].None
+                let _ = Self.pull_raw(inout self, dep, inout eval_fn) catch |ev| {
+                    dep_err = Option.[error.UiError].Some(ev)
+                    SignalValue.Empty
+                }
+                match dep_err {
+                    .Some(ev) => {
+                        self.visiting[s] = false
+                        fail ev
+                    }
+                    .None => {}
+                }
+                let dep_vep = Self.value_epoch(self, dep)
+                if dep_vep > my_ep {
+                    any_dep_newer = true
+                }
+            }
+        }
+
+        if any_dep_newer {
+            let tag = self.eval_tag[s]
+            let new_val = eval_fn(self, tag)
+            let old_val = self.value[s]
+            if !signal_value_eq(old_val, new_val) {
+                self.epoch = self.epoch + 1u64
+                let ep = self.epoch
+                self.value[s] = new_val
+                self.node_value_epoch[s] = ep
+            }
+        }
+        self.node_epoch[s] = self.epoch
+        self.dirty[s] = false
+        self.visiting[s] = false
+        self.value[s]
+    }
+
+    pub fn pull_f32(
+        inout self: Self,
+        comp: Computed[f32],
+        inout eval_fn: fn mut(in SignalGraph, u32) -> SignalValue,
+    ) -> f32 needs Alloc fails error.UiError {
+        match Self.pull_raw(inout self, comp.node, inout eval_fn)? {
+            .F32(v) => v,
+            _ => 0.0f32,
+        }
+    }
+
+    pub fn pull_i64(
+        inout self: Self,
+        comp: Computed[i64],
+        inout eval_fn: fn mut(in SignalGraph, u32) -> SignalValue,
+    ) -> i64 needs Alloc fails error.UiError {
+        match Self.pull_raw(inout self, comp.node, inout eval_fn)? {
+            .I64(v) => v,
+            _ => 0i64,
+        }
+    }
+
+    pub fn pull_color(
+        inout self: Self,
+        comp: Computed[color.Color],
+        inout eval_fn: fn mut(in SignalGraph, u32) -> SignalValue,
+    ) -> color.Color needs Alloc fails error.UiError {
+        match Self.pull_raw(inout self, comp.node, inout eval_fn)? {
+            .Color(v) => v,
+            _ => color.Color.transparent(),
+        }
+    }
+
+    // Copies accumulated dirty subscriber tags into `out` and clears the internal buffer (0 warm allocs).
+    pub fn drain_dirty_tags(inout self: Self, inout out: Vec[u64]) needs Alloc {
+        Vec.clear(inout out)
+        let n = Vec.len(self.dirty_tags)
+        for i in 0usize..n {
+            Vec.push(inout out, self.dirty_tags[i])
+        }
+        Vec.clear(inout self.dirty_tags)
+    }
+}
+
+test "signal graph push-pull diamond glitch-free and cycle detection" {
+    var g = SignalGraph.with_capacity(16usize)
+    let a = SignalGraph.create_i64(inout g, 10i64, InvalClass.Layout)
+    let b = SignalGraph.create_computed_i64(inout g, 1u32, InvalClass.Layout)
+    let c = SignalGraph.create_computed_i64(inout g, 2u32, InvalClass.Layout)
+    let d = SignalGraph.create_computed_i64(inout g, 3u32, InvalClass.PaintOnly)
+
+    // Diamond: a -> b, a -> c, b -> d, c -> d.
+    SignalGraph.add_dep(inout g, b.node, a.node) catch |_| { assert(false) }
+    SignalGraph.add_dep(inout g, c.node, a.node) catch |_| { assert(false) }
+    SignalGraph.add_dep(inout g, d.node, b.node) catch |_| { assert(false) }
+    SignalGraph.add_dep(inout g, d.node, c.node) catch |_| { assert(false) }
+
+    // Direct and transitive cycles must fail with UiError.SignalCycle.
+    var saw_cycle = false
+    SignalGraph.add_dep(inout g, a.node, d.node) catch |e| {
+        saw_cycle = (e == error.UiError.SignalCycle)
+    }
+    assert(saw_cycle)
+
+    var eval_count: u32 = 0u32
+    var eval = |in sg: SignalGraph, tag: u32| -> SignalValue {
+        eval_count = eval_count + 1u32
+        if tag == 1u32 {
+            let av = SignalGraph.get_i64(sg, a) catch |_| 0i64
+            return SignalValue.I64(av * 2i64)
+        }
+        if tag == 2u32 {
+            let av = SignalGraph.get_i64(sg, a) catch |_| 0i64
+            return SignalValue.I64(av + 5i64)
+        }
+        let bv = match SignalGraph.get_raw(sg, b.node) catch |_| SignalValue.I64(0i64) {
+            .I64(v) => v,
+            _ => 0i64,
+        }
+        let cv = match SignalGraph.get_raw(sg, c.node) catch |_| SignalValue.I64(0i64) {
+            .I64(v) => v,
+            _ => 0i64,
+        }
+        SignalValue.I64(bv + cv)
+    }
+
+    let r1 = SignalGraph.pull_i64(inout g, d, inout eval) catch |_| 0i64
+    assert(r1 == 35i64)
+    assert(eval_count == 3u32)
+
+    // Pulling again when clean does zero recomputation.
+    let r2 = SignalGraph.pull_i64(inout g, d, inout eval) catch |_| 0i64
+    assert(r2 == 35i64)
+    assert(eval_count == 3u32)
+
+    // Setting same value is a no-op (glitch-free cutoff).
+    let changed0 = SignalGraph.set_i64(inout g, a, 10i64) catch |_| true
+    assert(!changed0)
+    assert(!SignalGraph.is_dirty(g, d.node))
+
+    // Updating source marks diamond dirty and evaluates each node once on pull.
+    let changed1 = SignalGraph.set_i64(inout g, a, 20i64) catch |_| false
+    assert(changed1)
+    assert(SignalGraph.is_dirty(g, d.node))
+    let r3 = SignalGraph.pull_i64(inout g, d, inout eval) catch |_| 0i64
+    assert(r3 == 65i64)
+    assert(eval_count == 6u32)
+
+    // 10-stage chained diamond DAG (2^10 = 1024 paths) must run in O(V+E) with zero false cycles.
+    var g10 = SignalGraph.with_capacity(48usize)
+    var prev = SignalGraph.create_i64(inout g10, 1i64, InvalClass.PaintOnly).node
+    for step in 0u32..10u32 {
+        let left = SignalGraph.create_computed_i64(inout g10, 100u32 + (step * 3u32), InvalClass.PaintOnly).node
+        let right = SignalGraph.create_computed_i64(inout g10, 101u32 + (step * 3u32), InvalClass.PaintOnly).node
+        let join = SignalGraph.create_computed_i64(inout g10, 102u32 + (step * 3u32), InvalClass.PaintOnly).node
+        SignalGraph.add_dep(inout g10, left, prev) catch |_| { assert(false) }
+        SignalGraph.add_dep(inout g10, right, prev) catch |_| { assert(false) }
+        SignalGraph.add_dep(inout g10, join, left) catch |_| { assert(false) }
+        SignalGraph.add_dep(inout g10, join, right) catch |_| { assert(false) }
+        prev = join
+    }
+    var saw_deep_cycle = false
+    let g10_root = g10.slot_keys[0usize]
+    SignalGraph.add_dep(inout g10, g10_root, prev) catch |e| {
+        saw_deep_cycle = (e == error.UiError.SignalCycle)
+    }
+    assert(saw_deep_cycle)
+
+    // Tag subscribers, unsubscribe, InvalClass escalation across already-dirty nodes, and intermediate cutoff.
+    var g2 = SignalGraph.with_capacity(16usize)
+    let src = SignalGraph.create_i64(inout g2, 4i64, InvalClass.PaintOnly)
+    let clamp_mid = SignalGraph.create_computed_i64(inout g2, 10u32, InvalClass.PaintOnly)
+    let leaf = SignalGraph.create_computed_i64(inout g2, 11u32, InvalClass.Structural)
+    SignalGraph.add_dep(inout g2, clamp_mid.node, src.node) catch |_| { assert(false) }
+    SignalGraph.add_dep(inout g2, leaf.node, clamp_mid.node) catch |_| { assert(false) }
+    let sub1 = SignalGraph.subscribe_tag(inout g2, leaf.node, 777u64, InvalClass.Layout) catch |_| 0usize
+    let sub2 = SignalGraph.subscribe_tag(inout g2, leaf.node, 888u64, InvalClass.PaintOnly) catch |_| 0usize
+    SignalGraph.unsubscribe_tag(inout g2, sub2)
+    let _ = SignalGraph.take_pending_frame(inout g2)
+
+    // Even when leaf is already dirty, updating src escalates pending_frame to Full and records tag 777 once.
+    let _ = SignalGraph.set_i64(inout g2, src, 6i64) catch |_| false
+    assert(SignalGraph.take_pending_frame(inout g2) == geom.FrameKind.Full)
+    var tags = Vec.[u64].with_capacity(8usize)
+    SignalGraph.drain_dirty_tags(inout g2, inout tags)
+    assert((Vec.len(tags) == 1usize) and (tags[0usize] == 777u64))
+
+    // Intermediate computed cutoff: clamp_mid clamps src to <= 5 so changing 6 -> 8 skips leaf recompute.
+    var leaf_evals: u32 = 0u32
+    var eval2 = |in sg: SignalGraph, tag: u32| -> SignalValue {
+        if tag == 10u32 {
+            let v = SignalGraph.get_i64(sg, src) catch |_| 0i64
+            return SignalValue.I64(if v > 5i64 { 5i64 } else { v })
+        }
+        leaf_evals = leaf_evals + 1u32
+        let mv = match SignalGraph.get_raw(sg, clamp_mid.node) catch |_| SignalValue.I64(0i64) {
+            .I64(v) => v,
+            _ => 0i64,
+        }
+        SignalValue.I64(mv * 10i64)
+    }
+    assert((SignalGraph.pull_i64(inout g2, leaf, inout eval2) catch |_| 0i64) == 50i64)
+    assert(leaf_evals == 1u32)
+    let _ = SignalGraph.set_i64(inout g2, src, 8i64) catch |_| false
+    assert((SignalGraph.pull_i64(inout g2, leaf, inout eval2) catch |_| 0i64) == 50i64)
+    assert(leaf_evals == 1u32)
+
+    // remove_node compacts dense rows cleanly and turns removed handle into InvalidSignal.
+    assert(SignalGraph.remove_node(inout g2, clamp_mid.node))
+    assert(!SignalGraph.remove_node(inout g2, clamp_mid.node))
+    var saw_inv = false
+    let _ = SignalGraph.get_raw(g2, clamp_mid.node) catch |e| {
+        saw_inv = (e == error.UiError.InvalidSignal)
+        SignalValue.Empty
+    }
+    assert(saw_inv)
+    // Remaining node (leaf) remains intact after swap-remove compaction.
+    assert((SignalGraph.get_i64(g2, src) catch |_| 0i64) == 8i64)
+    let _ = sub1
+}

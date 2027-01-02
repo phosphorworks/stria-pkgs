@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module input/hit_test
+
+import core/geom as geom
+import core/id as id
+import core/style as style
+import layout/slab as slab
+
+@flat
+pub struct HitResult {
+    found: bool,
+    shown_idx: usize,
+    node_id: id.UiId,
+    action_tag: u64,
+    z_index: i32,
+    is_overlay: bool,
+}
+
+impl HitResult {
+    pub fn none() -> Self {
+        Self.{
+            found: false,
+            shown_idx: 0usize,
+            node_id: id.UI_ID_NONE,
+            action_tag: 0u64,
+            z_index: 0,
+            is_overlay: false,
+        }
+    }
+}
+
+fn candidate_beats(
+    best: HitResult,
+    cand_overlay: bool,
+    cand_z: i32,
+    cand_idx: usize,
+) -> bool {
+    if !best.found {
+        return true
+    }
+    if cand_overlay != best.is_overlay {
+        return cand_overlay
+    }
+    if cand_z != best.z_index {
+        return cand_z > best.z_index
+    }
+    cand_idx > best.shown_idx
+}
+
+fn order_ge(
+    a_overlay: bool,
+    a_z: i32,
+    a_idx: usize,
+    b_overlay: bool,
+    b_z: i32,
+    b_idx: usize,
+) -> bool {
+    if a_overlay != b_overlay {
+        return a_overlay
+    }
+    if a_z != b_z {
+        return a_z > b_z
+    }
+    a_idx >= b_idx
+}
+
+fn order_lt(in shown: slab.ShownSlab, a_idx: usize, b_idx: usize) -> bool {
+    let a_ov = (shown.flags[a_idx] & style.STYLE_OVERLAY) != 0u32
+    let b_ov = (shown.flags[b_idx] & style.STYLE_OVERLAY) != 0u32
+    if a_ov != b_ov {
+        return !a_ov
+    }
+    let az = shown.z_index[a_idx]
+    let bz = shown.z_index[b_idx]
+    if az != bz {
+        return az < bz
+    }
+    a_idx < b_idx
+}
+
+// Evaluates one candidate node at index `i` for exact point containment, clipping, visibility, and passthrough.
+fn test_single_node(in shown: slab.ShownSlab, i: usize, px: f32, py: f32) -> bool {
+    if shown.alpha[i] <= 0.001f32 {
+        return false
+    }
+    let flags = shown.flags[i]
+    if (flags & style.STYLE_POINTER_PASSTHROUGH) != 0u32 {
+        return false
+    }
+    let x0 = shown.x0[i]
+    let y0 = shown.y0[i]
+    let x1 = shown.x1[i]
+    let y1 = shown.y1[i]
+    if !((px >= x0) and (py >= y0) and (px < x1) and (py < y1)) {
+        return false
+    }
+    geom.Rect.contains_point(shown.clip[i], px, py)
+}
+
+// Finds the index of the highest-ordered active visible modal input barrier (`STYLE_BLOCKS_INPUT`), if any.
+pub fn topmost_modal_barrier(in shown: slab.ShownSlab) -> Option[usize] {
+    let n = slab.ShownSlab.len(shown)
+    var best: Option[usize] = Option.[usize].None
+    var best_ov = false
+    var best_z: i32 = 0
+    var best_idx: usize = 0usize
+    for i in 0usize..n {
+        if (shown.alpha[i] > 0.001f32) and ((shown.flags[i] & style.STYLE_BLOCKS_INPUT) != 0u32) {
+            let vis = geom.Rect.intersect(slab.ShownSlab.rect_of(shown, i), shown.clip[i])
+            if !geom.Rect.is_empty(vis) {
+                let ov = (shown.flags[i] & style.STYLE_OVERLAY) != 0u32
+                let z = shown.z_index[i]
+                let wins = match best {
+                    .None => true,
+                    .Some(_) => order_ge(ov, z, i, best_ov, best_z, best_idx),
+                }
+                if wins {
+                    best = Option.[usize].Some(i)
+                    best_ov = ov
+                    best_z = z
+                    best_idx = i
+                }
+            }
+        }
+    }
+    best
+}
+
+// Reports whether `cand_idx` is at or above `barrier` in (is_overlay, z_index, shown_idx) order.
+pub fn passes_modal_barrier(in shown: slab.ShownSlab, barrier: Option[usize], cand_idx: usize) -> bool {
+    match barrier {
+        .None => true,
+        .Some(b) => {
+            if cand_idx == b {
+                return true
+            }
+            let c_ov = (shown.flags[cand_idx] & style.STYLE_OVERLAY) != 0u32
+            let b_ov = (shown.flags[b] & style.STYLE_OVERLAY) != 0u32
+            order_ge(c_ov, shown.z_index[cand_idx], cand_idx, b_ov, shown.z_index[b], b)
+        }
+    }
+}
+
+// SIMD 4-wide batch hit-test over ShownSlab's contiguous x0/y0/x1/y1 columns.
+// Respects z-order, overlay layer, modal input barriers, clipping, and pointer passthrough.
+pub fn hit_test_simd(in shown: slab.ShownSlab, px: f32, py: f32) -> HitResult {
+    let n = slab.ShownSlab.len(shown)
+    if n == 0usize {
+        return HitResult.none()
+    }
+    let barrier = topmost_modal_barrier(shown)
+
+    let vx0 = Vec.as_slice(shown.x0)
+    let vy0 = Vec.as_slice(shown.y0)
+    let vx1 = Vec.as_slice(shown.x1)
+    let vy1 = Vec.as_slice(shown.y1)
+
+    var best = HitResult.none()
+    var i: usize = 0usize
+
+    // SIMD 4-wide main loop: rejects non-containing 4-node blocks in one vector branch.
+    loop {
+        if (i + 4usize) > n {
+            break
+        }
+        if geom.simd_any_rect_contains_4(vx0, vy0, vx1, vy1, i, px, py) {
+            for lane in 0usize..4usize {
+                let idx = i + lane
+                if passes_modal_barrier(shown, barrier, idx) and test_single_node(shown, idx, px, py) {
+                    let is_ov = (shown.flags[idx] & style.STYLE_OVERLAY) != 0u32
+                    let z = shown.z_index[idx]
+                    if candidate_beats(best, is_ov, z, idx) {
+                        best = HitResult.{
+                            found: true,
+                            shown_idx: idx,
+                            node_id: shown.id[idx],
+                            action_tag: shown.action_tag[idx],
+                            z_index: z,
+                            is_overlay: is_ov,
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 4usize
+    }
+
+    // Scalar tail for remaining 0..3 nodes.
+    loop {
+        if i >= n {
+            break
+        }
+        if passes_modal_barrier(shown, barrier, i) and test_single_node(shown, i, px, py) {
+            let is_ov = (shown.flags[i] & style.STYLE_OVERLAY) != 0u32
+            let z = shown.z_index[i]
+            if candidate_beats(best, is_ov, z, i) {
+                best = HitResult.{
+                    found: true,
+                    shown_idx: i,
+                    node_id: shown.id[i],
+                    action_tag: shown.action_tag[i],
+                    z_index: z,
+                    is_overlay: is_ov,
+                }
+            }
+        }
+        i = i + 1usize
+    }
+
+    best
+}
+
+// Collects all shown indices hit by (px, py) into `out`, sorted ascending by (is_overlay, z_index, idx) so topmost is last.
+pub fn hit_test_all_simd(in shown: slab.ShownSlab, px: f32, py: f32, inout out: Vec[usize]) needs Alloc {
+    Vec.clear(inout out)
+    let n = slab.ShownSlab.len(shown)
+    if n == 0usize {
+        return
+    }
+    let barrier = topmost_modal_barrier(shown)
+    let vx0 = Vec.as_slice(shown.x0)
+    let vy0 = Vec.as_slice(shown.y0)
+    let vx1 = Vec.as_slice(shown.x1)
+    let vy1 = Vec.as_slice(shown.y1)
+
+    var i: usize = 0usize
+    loop {
+        if (i + 4usize) > n {
+            break
+        }
+        if geom.simd_any_rect_contains_4(vx0, vy0, vx1, vy1, i, px, py) {
+            for lane in 0usize..4usize {
+                let idx = i + lane
+                if passes_modal_barrier(shown, barrier, idx) and test_single_node(shown, idx, px, py) {
+                    Vec.push(inout out, idx)
+                }
+            }
+        }
+        i = i + 4usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        if passes_modal_barrier(shown, barrier, i) and test_single_node(shown, i, px, py) {
+            Vec.push(inout out, i)
+        }
+        i = i + 1usize
+    }
+
+    // Insertion sort into ascending (is_overlay, z_index, idx) order (0 heap allocs).
+    let hn = Vec.len(out)
+    for k in 1usize..hn {
+        let key = out[k]
+        var j = k
+        loop {
+            if j == 0usize {
+                break
+            }
+            if order_lt(shown, key, out[j - 1usize]) {
+                out[j] = out[j - 1usize]
+                j = j - 1usize
+            } else {
+                break
+            }
+        }
+        out[j] = key
+    }
+}
+
+test "simd hit testing respects z order clipping passthrough and modal barrier" {
+    var shown = slab.ShownSlab.with_capacity(16usize)
+    let vp = geom.Rect.new(0.0f32, 0.0f32, 800.0f32, 600.0f32)
+    let r = id.UiId.root()
+    let id_back = id.UiId.child(r, "back")
+    let id_high_z = id.UiId.child(r, "high_z")
+    let id_pass = id.UiId.child(r, "pass")
+    let id_clipped = id.UiId.child(r, "clipped")
+    let id_extra = id.UiId.child(r, "extra")
+
+    let _ = slab.ShownSlab.push_shown(inout shown, id_back, 0u32, slab.NodeKind.Box, geom.Rect.new(10.0f32, 10.0f32, 100.0f32, 100.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 0, style.STYLE_INTERACTIVE, 1u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, id_high_z, 1u32, slab.NodeKind.Box, geom.Rect.new(20.0f32, 20.0f32, 50.0f32, 50.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 10, style.STYLE_INTERACTIVE, 2u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, id_pass, 2u32, slab.NodeKind.Box, geom.Rect.new(20.0f32, 20.0f32, 50.0f32, 50.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 20, style.STYLE_POINTER_PASSTHROUGH, 3u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, id_clipped, 3u32, slab.NodeKind.Box, geom.Rect.new(20.0f32, 20.0f32, 50.0f32, 50.0f32), vp, geom.Rect.new(0.0f32, 0.0f32, 25.0f32, 25.0f32), 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 30, style.STYLE_INTERACTIVE, 4u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, id_extra, 4u32, slab.NodeKind.Box, geom.Rect.new(300.0f32, 300.0f32, 40.0f32, 40.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 0, style.STYLE_INTERACTIVE, 5u64, 0u32)
+
+    // At (40, 40): id_pass is passthrough, id_clipped is outside clip -> id_high_z wins!
+    let h1 = hit_test_simd(shown, 40.0f32, 40.0f32)
+    assert(h1.found)
+    assert(h1.node_id == id_high_z)
+    assert(h1.action_tag == 2u64)
+
+    // At (22, 22): inside id_clipped's clip rect and higher z -> id_clipped wins!
+    let h2 = hit_test_simd(shown, 22.0f32, 22.0f32)
+    assert(h2.found)
+    assert(h2.node_id == id_clipped)
+
+    // NaN coordinates must never hit.
+    let nan32 = bitcast.[f32](0x7FC0_0000u32)
+    assert(!hit_test_simd(shown, nan32, 22.0f32).found)
+
+    // hit_test_all_simd returns hits sorted ascending by (is_overlay, z_index, idx).
+    let id_ov = id.UiId.child(r, "ov")
+    let id_invis = id.UiId.child(r, "invis")
+    let _ = slab.ShownSlab.push_shown(inout shown, id_ov, 5u32, slab.NodeKind.Box, geom.Rect.new(15.0f32, 15.0f32, 20.0f32, 20.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), -5, style.STYLE_OVERLAY | style.STYLE_INTERACTIVE, 7u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, id_invis, 6u32, slab.NodeKind.Box, geom.Rect.new(15.0f32, 15.0f32, 20.0f32, 20.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 0.0f32, 0u8, style.StyleId.default_id(), 500, style.STYLE_OVERLAY | style.STYLE_BLOCKS_INPUT, 8u64, 0u32)
+    // Overlay with z=-5 still beats Base z=30, and invisible barrier is ignored.
+    let hov = hit_test_simd(shown, 22.0f32, 22.0f32)
+    assert(hov.found and (hov.node_id == id_ov))
+    var all_hits = Vec.[usize].with_capacity(8usize)
+    hit_test_all_simd(shown, 22.0f32, 22.0f32, inout all_hits)
+    assert(Vec.len(all_hits) == 4usize)
+    assert(shown.id[all_hits[0usize]] == id_back)
+    assert(shown.id[all_hits[1usize]] == id_high_z)
+    assert(shown.id[all_hits[2usize]] == id_clipped)
+    assert(shown.id[all_hits[3usize]] == id_ov)
+
+    // Clipped-out empty modal barrier is ignored.
+    let id_empty_modal = id.UiId.child(r, "empty_modal")
+    let _ = slab.ShownSlab.push_shown(inout shown, id_empty_modal, 7u32, slab.NodeKind.Box, geom.Rect.new(200.0f32, 200.0f32, 50.0f32, 50.0f32), vp, geom.Rect.new(0.0f32, 0.0f32, 10.0f32, 10.0f32), 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 200, style.STYLE_OVERLAY | style.STYLE_BLOCKS_INPUT, 98u64, 1u32)
+    assert(hit_test_simd(shown, 22.0f32, 22.0f32).found)
+
+    // Adding a visible modal input barrier blocks hits to everything behind it.
+    let id_modal = id.UiId.child(r, "modal")
+    let _ = slab.ShownSlab.push_shown(inout shown, id_modal, 8u32, slab.NodeKind.Box, geom.Rect.new(200.0f32, 200.0f32, 100.0f32, 100.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 100, style.STYLE_OVERLAY | style.STYLE_BLOCKS_INPUT, 99u64, 1u32)
+    let h3 = hit_test_simd(shown, 40.0f32, 40.0f32)
+    assert(!h3.found)
+    let h4 = hit_test_simd(shown, 250.0f32, 250.0f32)
+    assert(h4.found and (h4.node_id == id_modal))
+}

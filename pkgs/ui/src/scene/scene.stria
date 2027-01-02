@@ -1,0 +1,965 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module scene/scene
+
+import core/color as color
+import core/draw as draw
+import core/geom as geom
+import core/id as id
+import core/style as style
+import input/events as events
+import layout/slab as slab
+import layout/solver as solver
+import layout/text_measure as tm
+import motion/spring as spring
+import motion/tracks as tracks
+import signal/graph as signal
+import std/core as core
+import std/math as math
+import std/mem as mem
+import theme/a11y as a11y
+import theme/tokens as tokens
+
+@flat
+pub struct SceneStats {
+    frames_total: u64,
+    full_frames: u64,
+    layout_frames: u64,
+    paint_frames: u64,
+    hover_fast_hits: u64,
+    idle_skips: u64,
+}
+
+impl SceneStats {
+    pub fn zero() -> Self {
+        Self.{
+            frames_total: 0u64,
+            full_frames: 0u64,
+            layout_frames: 0u64,
+            paint_frames: 0u64,
+            hover_fast_hits: 0u64,
+            idle_skips: 0u64,
+        }
+    }
+}
+
+// Top-level 4-Phase SoA UI Frame Engine:
+//   Phase 1: DeclSlab (declarative pre-order node table + interned styles)
+//   Phase 2: LaidSlab (flat pre-order 4-sweep O(N) layout)
+//   Phase 3: ShownSlab (closed-form springs, FLIP, ghosts, clip stack, state bits)
+//   Phase 4: DrawList (80B/64B/32B banded commands) + A11yTree diff
+pub struct Scene {
+    decl: slab.DeclSlab,
+    laid: slab.LaidSlab,
+    shown: slab.ShownSlab,
+    draw_list: draw.DrawList,
+    layout_scratch: solver.LayoutScratch,
+    tracks: tracks.TrackBook,
+    signals: signal.SignalGraph,
+    theme: tokens.ReactiveTheme,
+    a11y_tree: a11y.A11yTree,
+    input: events.InputEngine,
+    undo: events.UndoStack,
+    viewport_w: f32,
+    viewport_h: f32,
+    pending: geom.FrameKind,
+    hover_dirty_only: bool,
+    had_first_frame: bool,
+    last_anim_active: bool,
+    // Reusable scratch buffers for zero warm-frame heap allocations.
+    clip_stack_rect: Vec[geom.Rect],
+    clip_stack_slot: Vec[u32],
+    clip_stack_end: Vec[u32],
+    snap_entries: Vec[tracks.PrevRectEntry],
+    stats: SceneStats,
+}
+
+impl Scene {
+    pub fn new(viewport_w: f32, viewport_h: f32) -> Self needs Alloc {
+        var signals = signal.SignalGraph.with_capacity(64usize)
+        let theme = tokens.ReactiveTheme.new(inout signals, tokens.ThemeTokens.dark())
+        Self.{
+            decl: slab.DeclSlab.with_capacity(256usize),
+            laid: slab.LaidSlab.with_capacity(256usize),
+            shown: slab.ShownSlab.with_capacity(256usize),
+            draw_list: draw.DrawList.with_capacity(256usize),
+            layout_scratch: solver.LayoutScratch.with_capacity(64usize),
+            tracks: tracks.TrackBook.with_capacity(128usize),
+            signals: signals,
+            theme: theme,
+            a11y_tree: a11y.A11yTree.with_capacity(128usize),
+            input: events.InputEngine.new(),
+            undo: events.UndoStack.with_capacity(128usize),
+            viewport_w: geom.nonneg_f32(viewport_w),
+            viewport_h: geom.nonneg_f32(viewport_h),
+            pending: geom.FrameKind.Full,
+            hover_dirty_only: false,
+            had_first_frame: false,
+            last_anim_active: false,
+            clip_stack_rect: Vec.[geom.Rect].with_capacity(32usize),
+            clip_stack_slot: Vec.[u32].with_capacity(32usize),
+            clip_stack_end: Vec.[u32].with_capacity(32usize),
+            snap_entries: Vec.[tracks.PrevRectEntry].with_capacity(256usize),
+            stats: SceneStats.zero(),
+        }
+    }
+
+    pub fn invalidate(inout self: Self, kind: geom.FrameKind) {
+        self.pending = geom.FrameKind.join(self.pending, kind)
+        if kind != geom.FrameKind.PaintOnly {
+            self.hover_dirty_only = false
+        }
+    }
+
+    pub fn resize(inout self: Self, w: f32, h: f32) {
+        let nw = geom.nonneg_f32(w)
+        let nh = geom.nonneg_f32(h)
+        if (nw != self.viewport_w) or (nh != self.viewport_h) {
+            self.viewport_w = nw
+            self.viewport_h = nh
+            if self.decl.reads_viewport {
+                Self.invalidate(inout self, geom.FrameKind.Full)
+            } else {
+                Self.invalidate(inout self, geom.FrameKind.Layout)
+            }
+        }
+    }
+
+    pub fn set_motion_pref(inout self: Self, pref: spring.MotionPref) {
+        tracks.TrackBook.set_pref(inout self.tracks, pref)
+        tokens.ReactiveTheme.set_motion_pref(inout self.theme, pref)
+    }
+
+    pub fn theme_tokens(in self: Self) -> tokens.ThemeTokens {
+        tokens.ReactiveTheme.snapshot(self.theme)
+    }
+
+    pub fn set_color_scheme(inout self: Self, scheme: tokens.ColorScheme) needs Alloc {
+        var rt = self.theme
+        tokens.ReactiveTheme.set_scheme(inout rt, inout self.signals, scheme) catch |_| {}
+        self.theme = rt
+        Self.invalidate(inout self, geom.FrameKind.Full)
+    }
+
+    pub fn set_accent(inout self: Self, accent: color.Color) needs Alloc {
+        var rt = self.theme
+        tokens.ReactiveTheme.set_accent(inout rt, inout self.signals, accent) catch |_| {}
+        self.theme = rt
+        Self.invalidate(inout self, geom.FrameKind.Full)
+    }
+
+    pub fn set_density(inout self: Self, density: tokens.Density) needs Alloc {
+        var rt = self.theme
+        tokens.ReactiveTheme.set_density(inout rt, inout self.signals, density) catch |_| {}
+        self.theme = rt
+        Self.invalidate(inout self, geom.FrameKind.Full)
+    }
+
+    pub fn set_rtl(inout self: Self, rtl: bool) needs Alloc {
+        var rt = self.theme
+        tokens.ReactiveTheme.set_rtl(inout rt, inout self.signals, rtl) catch |_| {}
+        self.theme = rt
+        Self.invalidate(inout self, geom.FrameKind.Layout)
+    }
+
+    pub fn set_font_scale(inout self: Self, scale: f32) needs Alloc {
+        var rt = self.theme
+        tokens.ReactiveTheme.set_font_scale(inout rt, inout self.signals, scale) catch |_| {}
+        self.theme = rt
+        Self.invalidate(inout self, geom.FrameKind.Full)
+    }
+
+    pub fn push_undo(inout self: Self, cmd: events.UndoCommand) needs Alloc {
+        events.UndoStack.push(inout self.undo, cmd)
+    }
+
+    pub fn focused_id(in self: Self) -> id.UiId {
+        events.InputEngine.focused(self.input)
+    }
+
+    pub fn hovered_id(in self: Self) -> id.UiId {
+        events.InputEngine.hovered(self.input)
+    }
+
+    pub fn stats(in self: Self) -> SceneStats {
+        self.stats
+    }
+
+    pub fn pending_kind(in self: Self) -> geom.FrameKind {
+        self.pending
+    }
+
+    // Copies accumulated UI actions into `out` and clears the internal queue so sustained input stays bounded.
+    pub fn drain_actions(inout self: Self, inout out: Vec[events.UiAction]) needs Alloc {
+        Vec.clear(inout out)
+        let acts = events.InputEngine.actions(self.input)
+        let n = Slice.len(acts)
+        for i in 0usize..n {
+            Vec.push(inout out, acts[i])
+        }
+        events.InputEngine.clear_actions(inout self.input)
+    }
+
+    pub fn clear_actions(inout self: Self) {
+        events.InputEngine.clear_actions(inout self.input)
+    }
+
+    // Feeds a synthetic or platform input event and schedules the minimum FrameKind.
+    pub fn push_input(inout self: Self, ev: events.InputEvent, now_ns: u64) needs Alloc {
+        let prev_hover = events.InputEngine.hovered(self.input)
+        let prev_press = events.InputEngine.pressed(self.input)
+        let prev_focus = events.InputEngine.focused(self.input)
+        let prev_actions = events.InputEngine.action_count(self.input)
+
+        // Swap out shown slab (0 allocs) to satisfy disjoint borrow check against inout self.input.
+        let shown_tmp = core.replace(inout self.shown, slab.ShownSlab.empty())
+        let hover_only = events.InputEngine.process(inout self.input, shown_tmp, ev, now_ns)
+        self.shown = move shown_tmp
+
+        let new_hover = events.InputEngine.hovered(self.input)
+        let new_press = events.InputEngine.pressed(self.input)
+        let new_focus = events.InputEngine.focused(self.input)
+        let new_actions = events.InputEngine.action_count(self.input)
+
+        if hover_only and (new_press == prev_press) and (new_focus == prev_focus) and (!self.decl.reads_hover) {
+            if self.pending == geom.FrameKind.Idle {
+                self.pending = geom.FrameKind.PaintOnly
+                self.hover_dirty_only = true
+            }
+            return
+        }
+
+        if (new_hover != prev_hover) or (new_press != prev_press) or (new_focus != prev_focus) or (new_actions != prev_actions) {
+            if self.decl.reads_hover and (new_hover != prev_hover) {
+                Self.invalidate(inout self, geom.FrameKind.Full)
+            } else {
+                Self.invalidate(inout self, geom.FrameKind.PaintOnly)
+                self.hover_dirty_only = false
+            }
+        }
+    }
+
+    // Phase 3: Commits Decl + Laid + Motion tracks + Interaction state into ShownSlab.
+    fn commit_shown(inout self: Self, now_ns: u64, allow_flip: bool) needs Alloc {
+        slab.ShownSlab.reset(inout self.shown)
+        tracks.TrackBook.begin_frame(inout self.tracks, now_ns)
+        // Pre-mark mounted IDs and deposit outgoing unmounted SharedHandoffs before claiming in the node loop.
+        let decl_ids = core.replace(inout self.decl.id, Vec.[id.UiId].new())
+        tracks.TrackBook.prepare_shared_handoffs(inout self.tracks, Vec.as_slice(decl_ids))
+        self.decl.id = move decl_ids
+
+        Vec.clear(inout self.clip_stack_rect)
+        Vec.clear(inout self.clip_stack_slot)
+        Vec.clear(inout self.clip_stack_end)
+        Vec.clear(inout self.snap_entries)
+
+        let vp = geom.Rect.new(0.0f32, 0.0f32, self.viewport_w, self.viewport_h)
+        draw.DrawList.clear(inout self.draw_list, vp)
+        Vec.push(inout self.clip_stack_rect, vp)
+        Vec.push(inout self.clip_stack_slot, draw.CLIP_NONE)
+        Vec.push(inout self.clip_stack_end, 0xFFFF_FFFFu32)
+
+        let hovered = events.InputEngine.hovered(self.input)
+        let pressed = events.InputEngine.pressed(self.input)
+        let focused = events.InputEngine.focused(self.input)
+        let n = slab.DeclSlab.node_count(self.decl)
+
+        for i in 0usize..n {
+            loop {
+                let cn = Vec.len(self.clip_stack_end)
+                if cn <= 1usize {
+                    break
+                }
+                if u32.trunc(i) >= self.clip_stack_end[cn - 1usize] {
+                    let _ = Vec.pop(inout self.clip_stack_rect)
+                    let _ = Vec.pop(inout self.clip_stack_slot)
+                    let _ = Vec.pop(inout self.clip_stack_end)
+                } else {
+                    break
+                }
+            }
+
+            let cur_clip = self.clip_stack_rect[Vec.len(self.clip_stack_rect) - 1usize]
+            let cur_clip_slot = self.clip_stack_slot[Vec.len(self.clip_stack_slot) - 1usize]
+
+            let nid = self.decl.id[i]
+            let nkind = self.decl.kind[i]
+            let sid = self.decl.style_id[i]
+            let st = slab.DeclSlab.get_style(self.decl, sid)
+            let laid_rect = slab.LaidSlab.rect_of(self.laid, i)
+            let meta = self.decl.cold_meta[i]
+            let shared_tag = meta.shared_tag
+            let atag = self.decl.action_tag[i]
+            let fscope = meta.focus_scope
+            let end_i = self.decl.end[i]
+
+            var state_bits: u8 = 0u8
+            if nid == hovered {
+                state_bits = state_bits | slab.STATE_HOVER
+            }
+            if nid == pressed {
+                state_bits = state_bits | slab.STATE_PRESS
+            }
+            if (nid == focused) or (id.UiId.is_valid(st.focus_for) and (st.focus_for == focused)) {
+                state_bits = state_bits | slab.STATE_FOCUS
+            }
+            if ((st.flags & style.STYLE_INHERIT_HOVER) != 0u32) and (self.decl.parent[i] != slab.NO_PARENT) {
+                let p_idx = usize.from(self.decl.parent[i])
+                if p_idx < slab.ShownSlab.len(self.shown) {
+                    let p_bits = self.shown.state_bits[p_idx]
+                    state_bits = state_bits | (p_bits & (slab.STATE_HOVER | slab.STATE_PRESS))
+                }
+            }
+
+            var pres = laid_rect
+            var alpha = style.Style.resolve_opacity(st, (state_bits & slab.STATE_HOVER) != 0u8, (state_bits & slab.STATE_PRESS) != 0u8)
+            let prev_opt = tracks.TrackBook.mark_and_get_prev(inout self.tracks, nid)
+
+            match prev_opt {
+                .None => {
+                    if self.had_first_frame {
+                        match tracks.TrackBook.claim_shared_handoff(inout self.tracks, shared_tag, nid) {
+                            .Some(src_r) => {
+                                pres.x = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.X, spring.MotionChannel.Geometry, now_ns, f64.from(src_r.x), f64.from(laid_rect.x), spring.SpringParams.snappy())
+                                pres.y = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.Y, spring.MotionChannel.Geometry, now_ns, f64.from(src_r.y), f64.from(laid_rect.y), spring.SpringParams.snappy())
+                            }
+                            .None => {
+                                if (st.flags & style.STYLE_FADE_ENTER) != 0u32 {
+                                    let raw_a = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.Alpha, spring.MotionChannel.Fade, now_ns, 0.0, f64.from(alpha), spring.SpringParams.gentle())
+                                    alpha = style.Style.remap_presence_opacity(st, raw_a)
+                                    if st.enter_dy != 0.0f32 {
+                                        let dy = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.OffsetY, spring.MotionChannel.Reveal, now_ns, f64.from(st.enter_dy), 0.0, spring.SpringParams.snappy())
+                                        pres.y = pres.y + dy
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Some(prev_r) => {
+                    if allow_flip and ((st.flags & style.STYLE_ANIMATE_LAYOUT) != 0u32) {
+                        let moved = (math.abs_f32(prev_r.x - laid_rect.x) > 0.5f32) or (math.abs_f32(prev_r.y - laid_rect.y) > 0.5f32)
+                        let active_xy = tracks.TrackBook.has_track(self.tracks, nid, tracks.AnimProp.X) or tracks.TrackBook.has_track(self.tracks, nid, tracks.AnimProp.Y)
+                        if moved or active_xy {
+                            pres.x = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.X, spring.MotionChannel.Geometry, now_ns, f64.from(prev_r.x), f64.from(laid_rect.x), spring.SpringParams.snappy())
+                            pres.y = tracks.TrackBook.drive(inout self.tracks, nid, tracks.AnimProp.Y, spring.MotionChannel.Geometry, now_ns, f64.from(prev_r.y), f64.from(laid_rect.y), spring.SpringParams.snappy())
+                        }
+                    } else {
+                        pres.x = tracks.TrackBook.sample_existing(self.tracks, nid, tracks.AnimProp.X, now_ns, laid_rect.x)
+                        pres.y = tracks.TrackBook.sample_existing(self.tracks, nid, tracks.AnimProp.Y, now_ns, laid_rect.y)
+                    }
+                    if (st.flags & style.STYLE_FADE_ENTER) != 0u32 {
+                        let raw_a = tracks.TrackBook.sample_existing(self.tracks, nid, tracks.AnimProp.Alpha, now_ns, alpha)
+                        alpha = style.Style.remap_presence_opacity(st, raw_a)
+                        if st.enter_dy != 0.0f32 {
+                            pres.y = pres.y + tracks.TrackBook.sample_existing(self.tracks, nid, tracks.AnimProp.OffsetY, now_ns, 0.0f32)
+                        }
+                    }
+                }
+            }
+
+            let _ = slab.ShownSlab.push_shown(
+                inout self.shown,
+                nid,
+                u32.trunc(i),
+                nkind,
+                pres,
+                laid_rect,
+                cur_clip,
+                cur_clip_slot,
+                st.scale,
+                alpha,
+                state_bits,
+                sid,
+                st.z_index,
+                st.flags,
+                atag,
+                fscope,
+            )
+
+            Vec.push(inout self.snap_entries, tracks.PrevRectEntry.{
+                node: nid,
+                rect: pres,
+                shared_tag: shared_tag,
+                fade_exit: (st.flags & style.STYLE_FADE_EXIT) != 0u32,
+                style: st,
+                font: meta.font,
+                clip: cur_clip,
+                clip_slot: cur_clip_slot,
+                is_overlay: (st.flags & style.STYLE_OVERLAY) != 0u32,
+                seen_this_frame: true,
+            })
+
+            let clips_children = ((st.flags & style.STYLE_CLIP_CHILDREN) != 0u32) or (nkind == slab.NodeKind.Scroll)
+            if clips_children and (usize.from(end_i) > (i + 1usize)) {
+                let inset_r = geom.Rect.inset(pres, geom.Insets.all(st.border_w))
+                let next_clip = geom.Rect.intersect(cur_clip, inset_r)
+                let inner_rad = geom.CornerRadii.inset(st.radii, st.border_w)
+                let next_slot = draw.DrawList.push_clip(inout self.draw_list, next_clip, inner_rad, st.corners, cur_clip_slot)
+                Vec.push(inout self.clip_stack_rect, next_clip)
+                Vec.push(inout self.clip_stack_slot, next_slot)
+                Vec.push(inout self.clip_stack_end, end_i)
+            }
+        }
+
+        // Swap snap_entries out (0 allocs) to pass slice alongside inout self.tracks.
+        let snaps = core.replace(inout self.snap_entries, Vec.[tracks.PrevRectEntry].new())
+        tracks.TrackBook.finish_frame(inout self.tracks, now_ns, Vec.as_slice(snaps))
+        self.snap_entries = move snaps
+        self.last_anim_active = tracks.TrackBook.has_active_animations(self.tracks, now_ns)
+    }
+
+    // Hover-only ultra-fast path: updates hover state bits in ShownSlab and re-encodes DrawList
+    // without touching Decl, Layout, Motion tracks, or A11yTree!
+    fn fast_hover_update(inout self: Self) needs Alloc {
+        let hovered = events.InputEngine.hovered(self.input)
+        let n = slab.ShownSlab.len(self.shown)
+        for i in 0usize..n {
+            var bits = self.shown.state_bits[i] & (~slab.STATE_HOVER)
+            if self.shown.id[i] == hovered {
+                bits = bits | slab.STATE_HOVER
+            } else if (self.shown.flags[i] & style.STYLE_INHERIT_HOVER) != 0u32 {
+                let di = usize.from(self.shown.decl_idx[i])
+                let p = self.decl.parent[di]
+                if (p != slab.NO_PARENT) and (usize.from(p) < i) {
+                    bits = bits | (self.shown.state_bits[usize.from(p)] & slab.STATE_HOVER)
+                }
+            }
+            self.shown.state_bits[i] = bits
+            let st = slab.DeclSlab.get_style(self.decl, self.shown.style_id[i])
+            if st.has_hover_opacity {
+                self.shown.alpha[i] = style.Style.resolve_opacity(st, (bits & slab.STATE_HOVER) != 0u8, (bits & slab.STATE_PRESS) != 0u8)
+            }
+        }
+        let vp = geom.Rect.new(0.0f32, 0.0f32, self.viewport_w, self.viewport_h)
+        draw.DrawList.clear(inout self.draw_list, vp)
+        Self.rebuild_clips_for_fast_path(inout self)
+        Self.encode_draw_list(inout self, 0u64, false)
+        self.stats.hover_fast_hits = self.stats.hover_fast_hits + 1u64
+    }
+
+    fn rebuild_clips_for_fast_path(inout self: Self) needs Alloc {
+        let n = slab.ShownSlab.len(self.shown)
+        for i in 0usize..n {
+            let sid = self.shown.style_id[i]
+            let st = slab.DeclSlab.get_style(self.decl, sid)
+            let di = usize.from(self.shown.decl_idx[i])
+            let has_children = usize.from(self.decl.end[di]) > (di + 1usize)
+            let clips_children = ((st.flags & style.STYLE_CLIP_CHILDREN) != 0u32) or (self.shown.kind[i] == slab.NodeKind.Scroll)
+            if clips_children and has_children {
+                let pres = slab.ShownSlab.rect_of(self.shown, i)
+                let inset_r = geom.Rect.inset(pres, geom.Insets.all(st.border_w))
+                let next_clip = geom.Rect.intersect(self.shown.clip[i], inset_r)
+                let inner_rad = geom.CornerRadii.inset(st.radii, st.border_w)
+                let cs = self.shown.clip_slot[i]
+                let _ = draw.DrawList.push_clip(inout self.draw_list, next_clip, inner_rad, st.corners, cs)
+            }
+        }
+    }
+
+    // Phase 4a: Encodes ShownSlab + active fade-exit ghosts into banded 2-layer DrawList.
+    fn encode_draw_list(inout self: Self, now_ns: u64, include_ghosts: bool) needs Alloc {
+        // Swap draw_list out (0 allocs) so encoding can borrow self.decl/self.laid/self.shown cleanly.
+        var dl = core.replace(inout self.draw_list, draw.DrawList.empty())
+        let n = slab.ShownSlab.len(self.shown)
+        for i in 0usize..n {
+            let alpha = self.shown.alpha[i]
+            if alpha <= 0.001f32 {
+                continue
+            }
+            let rect = slab.ShownSlab.rect_of(self.shown, i)
+            if geom.Rect.is_empty(rect) {
+                continue
+            }
+            let sid = self.shown.style_id[i]
+            let st = slab.DeclSlab.get_style(self.decl, sid)
+            let bits = self.shown.state_bits[i]
+            let is_hov = (bits & slab.STATE_HOVER) != 0u8
+            let is_prs = (bits & slab.STATE_PRESS) != 0u8
+            let layer = if (st.flags & style.STYLE_OVERLAY) != 0u32 {
+                draw.DrawLayer.Overlay
+            } else {
+                draw.DrawLayer.Base
+            }
+            let cslot = self.shown.clip_slot[i]
+
+            if st.backdrop_blur > 0.01f32 {
+                draw.DrawList.push_blur(inout dl, layer, rect, st.bg, st.radii, st.backdrop_blur, 1.2f32, cslot)
+            }
+
+            let bg = style.Style.resolve_bg(st, is_hov, is_prs)
+            let border_c = style.Style.resolve_border(st, is_hov, is_prs)
+            let has_visual = color.Color.is_visible(bg) or ((st.border_w > 0.0f32) and color.Color.is_visible(border_c)) or (st.shadow.alpha > 0.001f32) or (st.glass != style.GlassKind.None)
+            if has_visual {
+                let kind = if st.gradient.enabled {
+                    draw.QUAD_KIND_GRADIENT
+                } else {
+                    match st.glass {
+                        .None => draw.QUAD_KIND_SOLID,
+                        .Flat => draw.QUAD_KIND_GLASS_FLAT,
+                        .Surface => draw.QUAD_KIND_GLASS_SURFACE,
+                        .Pill => draw.QUAD_KIND_GLASS_PILL,
+                    }
+                }
+                let eff_bg = color.Color.with_alpha(bg, bg.rgba.w * alpha)
+                let eff_end = color.Color.with_alpha(st.gradient.end_color, st.gradient.end_color.rgba.w * alpha)
+                let eff_border = color.Color.with_alpha(border_c, border_c.rgba.w * alpha)
+                draw.DrawList.push_quad(
+                    inout dl,
+                    layer,
+                    rect,
+                    eff_bg,
+                    eff_end,
+                    eff_border,
+                    st.border_w,
+                    st.radii,
+                    st.corners,
+                    st.shadow,
+                    st.gradient.angle_rad,
+                    alpha,
+                    kind,
+                    cslot,
+                )
+            }
+
+            let di = usize.from(self.shown.decl_idx[i])
+            let meta = self.decl.cold_meta[di]
+            match self.shown.kind[i] {
+                .Text => {
+                    let tcol = style.Style.resolve_text_color(st, is_hov, is_prs)
+                    let eff_tcol = color.Color.with_alpha(tcol, tcol.rgba.w * alpha)
+                    let txt = slab.DeclSlab.text_slice(self.decl, di)
+                    let shift = f32x2.new(rect.x - self.shown.laid[i].x, rect.y - self.shown.laid[i].y)
+                    let moving = (math.abs_f32(shift.x) > 0.05f32) or (math.abs_f32(shift.y) > 0.05f32)
+                    let loose = if moving { 1.0f32 } else { 0.0f32 }
+                    draw.DrawList.push_text(
+                        inout dl,
+                        layer,
+                        rect,
+                        shift,
+                        eff_tcol,
+                        txt,
+                        meta.font,
+                        loose,
+                        self.laid.baseline[di],
+                        cslot,
+                    )
+                }
+                .Image => {
+                    let tint = color.Color.with_alpha(color.Color.white(), alpha)
+                    draw.DrawList.push_image(
+                        inout dl,
+                        layer,
+                        rect,
+                        f32x4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+                        tint,
+                        st.radii,
+                        meta.texture_id,
+                        cslot,
+                    )
+                }
+                _ => {}
+            }
+        }
+
+        if include_ghosts {
+            let gn = tracks.TrackBook.ghost_count(self.tracks)
+            let vp = dl.viewport
+            for gi in 0usize..gn {
+                let g = tracks.TrackBook.ghost_at(self.tracks, gi)
+                let ga = f32.from(spring.Sprung.at(g.alpha_track, now_ns).pos)
+                if (ga > 0.001f32) and (!geom.Rect.is_empty(g.rect)) {
+                    let layer = if g.is_overlay { draw.DrawLayer.Overlay } else { draw.DrawLayer.Base }
+                    let eff_bg = color.Color.with_alpha(g.style.bg, g.style.bg.rgba.w * ga)
+                    let eff_border = color.Color.with_alpha(g.style.border_color, g.style.border_color.rgba.w * ga)
+                    let ghost_clip = if g.clip == vp {
+                        0u32
+                    } else {
+                        draw.DrawList.push_clip(inout dl, g.clip, geom.CornerRadii.zero(), geom.CornerShape.Sharp, 0u32)
+                    }
+                    draw.DrawList.push_quad(
+                        inout dl,
+                        layer,
+                        g.rect,
+                        eff_bg,
+                        color.Color.transparent(),
+                        eff_border,
+                        g.style.border_w,
+                        g.style.radii,
+                        g.style.corners,
+                        g.style.shadow,
+                        0.0f32,
+                        ga,
+                        draw.QUAD_KIND_SOLID,
+                        ghost_clip,
+                    )
+                }
+            }
+        }
+
+        self.draw_list = move dl
+    }
+
+    // Phase 4b: Syncs retained semantic A11yTree and produces minimal diff for external AT-SPI2 bridges.
+    fn sync_a11y(inout self: Self) needs Alloc {
+        var at = core.replace(inout self.a11y_tree, a11y.A11yTree.empty())
+        let focused = events.InputEngine.focused(self.input)
+        a11y.A11yTree.begin_build(inout at, focused)
+        let n = slab.ShownSlab.len(self.shown)
+        for i in 0usize..n {
+            let di = usize.from(self.shown.decl_idx[i])
+            let meta = self.decl.cold_meta[di]
+            let p_idx = self.decl.parent[di]
+            let parent_id = if p_idx == slab.NO_PARENT { id.UI_ID_NONE } else { self.decl.id[usize.from(p_idx)] }
+            var states = meta.a11y_states
+            if (self.shown.flags[i] & style.STYLE_FOCUSABLE) != 0u32 {
+                states = states | a11y.A11Y_STATE_FOCUSABLE
+            }
+            if ((self.shown.flags[i] & style.STYLE_BLOCKS_INPUT) != 0u32) and (self.shown.alpha[i] > 0.001f32) {
+                states = states | a11y.A11Y_STATE_MODAL
+            }
+            if self.shown.alpha[i] <= 0.001f32 {
+                states = states | a11y.A11Y_STATE_HIDDEN
+            }
+            let name = slab.DeclSlab.a11y_name_slice(self.decl, di)
+            let bounds = slab.ShownSlab.rect_of(self.shown, i)
+            let sid = self.shown.id[i]
+            a11y.A11yTree.push_node(
+                inout at,
+                sid,
+                parent_id,
+                meta.a11y_role,
+                states,
+                meta.a11y_actions,
+                bounds,
+                name,
+                "",
+                "",
+                false,
+                0.0,
+                0.0,
+                0.0,
+                0u32,
+                0u32,
+            )
+        }
+        let _ = a11y.A11yTree.finish_and_diff(inout at)
+        self.a11y_tree = move at
+    }
+
+    fn run_layout_phase(inout self: Self, rtl: bool) needs Alloc, tm.TextMeasure {
+        var laid = core.replace(inout self.laid, slab.LaidSlab.empty())
+        var scratch = core.replace(inout self.layout_scratch, solver.LayoutScratch.empty())
+        let vw = self.viewport_w
+        let vh = self.viewport_h
+        solver.solve_layout(self.decl, inout laid, vw, vh, rtl, inout scratch)
+        self.laid = move laid
+        self.layout_scratch = move scratch
+    }
+
+    // Executes one frame step following the FrameKind work ladder (Idle -> PaintOnly -> Layout -> Full).
+    // Returns the FrameKind work actually executed.
+    pub fn step(
+        inout self: Self,
+        now_ns: u64,
+        inout draw_fn: fn mut(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc
+    ) -> geom.FrameKind needs Alloc, tm.TextMeasure {
+        let sig_frame = signal.SignalGraph.take_pending_frame(inout self.signals)
+        if sig_frame != geom.FrameKind.Idle {
+            self.pending = geom.FrameKind.join(self.pending, sig_frame)
+            self.hover_dirty_only = false
+        }
+
+        if tracks.TrackBook.has_active_animations(self.tracks, now_ns) or self.last_anim_active {
+            self.pending = geom.FrameKind.join(self.pending, geom.FrameKind.PaintOnly)
+            self.hover_dirty_only = false
+        }
+
+        let work = self.pending
+        self.pending = geom.FrameKind.Idle
+        self.stats.frames_total = self.stats.frames_total + 1u64
+
+        match work {
+            .Idle => {
+                self.stats.idle_skips = self.stats.idle_skips + 1u64
+                return geom.FrameKind.Idle
+            }
+            .PaintOnly => {
+                self.stats.paint_frames = self.stats.paint_frames + 1u64
+                if self.hover_dirty_only {
+                    self.hover_dirty_only = false
+                    Self.fast_hover_update(inout self)
+                    return geom.FrameKind.PaintOnly
+                }
+                Self.commit_shown(inout self, now_ns, false)
+                Self.encode_draw_list(inout self, now_ns, true)
+                Self.sync_a11y(inout self)
+                return geom.FrameKind.PaintOnly
+            }
+            .Layout => {
+                self.hover_dirty_only = false
+                self.stats.layout_frames = self.stats.layout_frames + 1u64
+                let rtl = tokens.ReactiveTheme.snapshot(self.theme).rtl
+                Self.run_layout_phase(inout self, rtl)
+                let had_first = self.had_first_frame
+                Self.commit_shown(inout self, now_ns, had_first)
+                Self.encode_draw_list(inout self, now_ns, true)
+                Self.sync_a11y(inout self)
+                return geom.FrameKind.Layout
+            }
+            .Full => {
+                self.hover_dirty_only = false
+                self.stats.full_frames = self.stats.full_frames + 1u64
+                slab.DeclSlab.reset(inout self.decl)
+                let snap_theme = tokens.ReactiveTheme.snapshot(self.theme)
+                draw_fn(inout self.decl, snap_theme)
+                assert(slab.DeclSlab.verify_balanced(self.decl))
+                Self.run_layout_phase(inout self, snap_theme.rtl)
+                let had_first = self.had_first_frame
+                Self.commit_shown(inout self, now_ns, had_first)
+                Self.encode_draw_list(inout self, now_ns, true)
+                Self.sync_a11y(inout self)
+                self.had_first_frame = true
+                return geom.FrameKind.Full
+            }
+        }
+    }
+}
+
+fn build_demo_scene(inout decl: slab.DeclSlab, in t: tokens.ThemeTokens) needs Alloc {
+    let bg_st = style.Style.plain()
+    |> style.Style.with_bg(t.colors.bg)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+    let btn_st = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface)
+    |> style.Style.with_hover_bg(t.colors.surface_hover)
+    |> style.Style.with_pressed_bg(t.colors.surface_active)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(t.radius.md)
+    |> style.Style.with_flag(style.STYLE_INTERACTIVE | style.STYLE_FOCUSABLE, true)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+    let txt_st = style.Style.plain()
+    |> style.Style.with_text_color(t.colors.text)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g_root = slab.DeclSlab.open_container(
+        inout decl,
+        "root",
+        slab.NodeKind.Column,
+        slab.BoxSpec.fill() |> slab.BoxSpec.with_pad(geom.Insets.all(16.0f32)) |> slab.BoxSpec.with_gap(12.0f32) |> slab.BoxSpec.with_style(bg_st),
+    )
+    let g_btn = slab.DeclSlab.open_container(
+        inout decl,
+        "save_btn",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fixed(120.0f32, 36.0f32)
+        |> slab.BoxSpec.with_pad(geom.Insets.xy(12.0f32, 8.0f32))
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_style(btn_st)
+        |> slab.BoxSpec.with_action(1u64)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Button, a11y.A11Y_STATE_FOCUSABLE, a11y.A11Y_ACTION_CLICK),
+    )
+    slab.DeclSlab.set_a11y_label(inout decl, g_btn.node, "Save")
+    let _ = slab.DeclSlab.text(inout decl, "lbl", "Save", t.types.label, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(txt_st))
+    slab.DeclSlab.end_group(inout decl, move g_btn)
+    slab.DeclSlab.end_group(inout decl, move g_root)
+}
+
+fn run_scene_warm_frames(extra_warm: u64) needs Alloc {
+    var sc = Scene.new(800.0f32, 600.0f32)
+    var draw_calls: u64 = 0u64
+    var draw_cb = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        draw_calls = draw_calls + 1u64
+        build_demo_scene(inout d, t)
+    }
+    with tm.TextMeasure.MonoFallback() {
+        let k1 = Scene.step(inout sc, 0u64, inout draw_cb)
+        assert(k1 == geom.FrameKind.Full)
+        let k2 = Scene.step(inout sc, 16_000_000u64, inout draw_cb)
+        assert(k2 == geom.FrameKind.Idle)
+        assert(Scene.stats(sc).idle_skips == 1u64)
+
+        Scene.push_input(inout sc, events.InputEvent.PointerMove(40.0f32, 30.0f32), 32_000_000u64)
+        let k3 = Scene.step(inout sc, 32_000_000u64, inout draw_cb)
+        assert(k3 == geom.FrameKind.PaintOnly)
+        assert(Scene.stats(sc).hover_fast_hits == 1u64)
+
+        Scene.invalidate(inout sc, geom.FrameKind.Full)
+        let _ = Scene.step(inout sc, 48_000_000u64, inout draw_cb)
+
+        for f in 0u64..extra_warm {
+            let t_ns = 64_000_000u64 + (f * 16_000_000u64)
+            Scene.invalidate(inout sc, geom.FrameKind.Full)
+            let _ = Scene.step(inout sc, t_ns, inout draw_cb)
+        }
+    }
+    assert(draw_calls == (2u64 + extra_warm))
+    assert(draw.DrawList.quad_count(sc.draw_list) >= 2usize)
+    assert(draw.DrawList.text_count(sc.draw_list) == 1usize)
+}
+
+test "scene 4-phase ladder hover fast path and zero warm-frame heap allocations" {
+    var ta_base = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_base {
+        run_scene_warm_frames(0u64)
+    }
+    let allocs_base = mem.TestingAllocator.stats(in ta_base).alloc_count
+    assert(!mem.TestingAllocator.has_leaks(in ta_base))
+    assert(mem.TestingAllocator.double_free_count(in ta_base) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta_base) == 0usize)
+
+    var ta_warm = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta_warm {
+        run_scene_warm_frames(25u64)
+    }
+    let allocs_warm = mem.TestingAllocator.stats(in ta_warm).alloc_count
+    assert(!mem.TestingAllocator.has_leaks(in ta_warm))
+    assert(mem.TestingAllocator.double_free_count(in ta_warm) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta_warm) == 0usize)
+    assert(allocs_warm == allocs_base)
+}
+
+fn build_flip_card(inout d: slab.DeclSlab, in t: tokens.ThemeTokens, lead_w: f32) needs Alloc {
+    var st_raw = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface)
+    |> style.Style.with_flag(style.STYLE_ANIMATE_LAYOUT | style.STYLE_INTERACTIVE, true)
+    st_raw.has_hover_opacity = true
+    st_raw.hover_opacity = 0.6f32
+    let st = slab.DeclSlab.intern_style(inout d, st_raw)
+    let g = slab.DeclSlab.open_container(inout d, "r", slab.NodeKind.Row, slab.BoxSpec.fixed(600.0f32, 200.0f32))
+    if lead_w > 0.0f32 {
+        let _ = slab.DeclSlab.spacer(inout d, "sp", geom.Sizing.Fixed(lead_w), geom.Sizing.Fixed(10.0f32))
+    }
+    let _ = slab.DeclSlab.box_node(inout d, "card", slab.BoxSpec.fixed(80.0f32, 40.0f32) |> slab.BoxSpec.with_style(st))
+    slab.DeclSlab.end_group(inout d, move g)
+}
+
+test "scene flip repeated retarget same-frame hero handoff fade_enter hover_opacity and layout frames" {
+    // 1. Two consecutive FLIP moves + mid-flight retarget + active hover pointer move must never freeze animation.
+    var sc = Scene.new(600.0f32, 200.0f32)
+    let card_id = id.UiId.child(id.UiId.child(id.UiId.root(), "r"), "card")
+    var c0: u32 = 0u32
+    var cb0 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c0 = c0 + 1u32
+        build_flip_card(inout d, t, 0.0f32)
+    }
+    var c1: u32 = 0u32
+    var cb1 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c1 = c1 + 1u32
+        build_flip_card(inout d, t, 150.0f32)
+    }
+    var c2: u32 = 0u32
+    var cb2 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c2 = c2 + 1u32
+        build_flip_card(inout d, t, 300.0f32)
+    }
+    var c3: u32 = 0u32
+    var cb3 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c3 = c3 + 1u32
+        build_flip_card(inout d, t, 420.0f32)
+    }
+
+    with tm.TextMeasure.MonoFallback() {
+        let _ = Scene.step(inout sc, 0u64, inout cb0)
+        // Hover updates alpha via has_hover_opacity on hover fast path.
+        Scene.push_input(inout sc, events.InputEvent.PointerMove(20.0f32, 20.0f32), 10_000_000u64)
+        let kh = Scene.step(inout sc, 10_000_000u64, inout cb0)
+        assert(kh == geom.FrameKind.PaintOnly)
+        assert(Scene.stats(sc).hover_fast_hits == 1u64)
+        assert(math.approx_eq_f32(sc.shown.alpha[1usize], 0.6f32, 0.01f32))
+
+        // Move 1: 0 -> 150.
+        Scene.invalidate(inout sc, geom.FrameKind.Full)
+        let _ = Scene.step(inout sc, 16_000_000u64, inout cb1)
+        // Hover move while spring is active must NOT take hover fast path or freeze spring.
+        Scene.push_input(inout sc, events.InputEvent.PointerMove(5.0f32, 5.0f32), 48_000_000u64)
+        let k_anim = Scene.step(inout sc, 48_000_000u64, inout cb1)
+        assert(k_anim == geom.FrameKind.PaintOnly)
+        assert(Scene.stats(sc).hover_fast_hits == 1u64)
+        let x_mid1 = sc.shown.x0[2usize]
+        assert((x_mid1 > 5.0f32) and (x_mid1 < 150.0f32))
+
+        // Mid-flight Move 2 retargets smoothly from x_mid1 -> 300!
+        Scene.invalidate(inout sc, geom.FrameKind.Full)
+        let _ = Scene.step(inout sc, 64_000_000u64, inout cb2)
+        let x_retarget = sc.shown.x0[2usize]
+        assert(x_retarget < 290.0f32)
+        let _ = Scene.step(inout sc, 2_000_000_000u64, inout cb2)
+        assert(math.approx_eq_f32(sc.shown.x0[2usize], 300.0f32, 0.5f32))
+
+        // Move 3 after settling: 300 -> 420 animates again (repeated FLIP move!).
+        Scene.invalidate(inout sc, geom.FrameKind.Full)
+        let _ = Scene.step(inout sc, 2_016_000_000u64, inout cb3)
+        assert(math.approx_eq_f32(sc.shown.x0[2usize], 300.0f32, 1.0f32))
+        let _ = Scene.step(inout sc, 2_064_000_000u64, inout cb3)
+        assert((sc.shown.x0[2usize] > 305.0f32) and (sc.shown.x0[2usize] < 420.0f32))
+
+        // FrameKind.Layout re-lays out on resize without calling draw_fn.
+        Scene.resize(inout sc, 500.0f32, 200.0f32)
+        let kl = Scene.step(inout sc, 2_100_000_000u64, inout cb3)
+        assert(kl == geom.FrameKind.Layout)
+
+        // drain_actions empties the queue.
+        var drained = Vec.[events.UiAction].with_capacity(8usize)
+        Scene.drain_actions(inout sc, inout drained)
+        assert(Vec.len(drained) >= 1usize)
+        Scene.drain_actions(inout sc, inout drained)
+        assert(Vec.len(drained) == 0usize)
+    }
+
+    // 2. Same-frame shared(tag) hero handoff + STYLE_FADE_ENTER with enter_dy + Image + backdrop_blur + STYLE_INHERIT_HOVER + A11y sync.
+    var sc2 = Scene.new(600.0f32, 300.0f32)
+    let hero_tag = id.UiId.shared_tag("hero_card")
+    var c_page1: u32 = 0u32
+    var page1 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c_page1 = c_page1 + 1u32
+        let st_h = style.Style.plain() |> style.Style.with_bg(t.colors.accent) |> style.Style.with_glass(style.GlassKind.Surface, 12.0f32) |> slab.DeclSlab.intern_style(inout d, _)
+        let st_p = style.Style.plain() |> style.Style.with_bg(t.colors.surface) |> style.Style.with_flag(style.STYLE_INTERACTIVE, true) |> slab.DeclSlab.intern_style(inout d, _)
+        let st_c = style.Style.plain() |> style.Style.with_bg(t.colors.surface_hover) |> style.Style.with_flag(style.STYLE_INHERIT_HOVER, true) |> slab.DeclSlab.intern_style(inout d, _)
+        let g = slab.DeclSlab.open_container(inout d, "p", slab.NodeKind.Row, slab.BoxSpec.fixed(600.0f32, 300.0f32) |> slab.BoxSpec.with_style(st_p))
+        let _ = slab.DeclSlab.box_node(inout d, "hero_a", slab.BoxSpec.fixed(60.0f32, 60.0f32) |> slab.BoxSpec.with_style(st_h) |> slab.BoxSpec.with_shared(hero_tag))
+        let _ = slab.DeclSlab.image(inout d, "img", 77u64, slab.BoxSpec.fixed(40.0f32, 40.0f32) |> slab.BoxSpec.with_style(st_c))
+        slab.DeclSlab.end_group(inout d, move g)
+    }
+    var c_page2: u32 = 0u32
+    var page2 = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        c_page2 = c_page2 + 1u32
+        let st_h = style.Style.plain() |> style.Style.with_bg(t.colors.accent) |> slab.DeclSlab.intern_style(inout d, _)
+        var st_ent = style.Style.plain() |> style.Style.with_bg(t.colors.surface) |> style.Style.with_flag(style.STYLE_FADE_ENTER, true)
+        st_ent.enter_dy = 24.0f32
+        let st_ent_id = slab.DeclSlab.intern_style(inout d, st_ent)
+        let g = slab.DeclSlab.open_container(inout d, "p", slab.NodeKind.Row, slab.BoxSpec.fixed(600.0f32, 300.0f32))
+        let _ = slab.DeclSlab.spacer(inout d, "gap", geom.Sizing.Fixed(250.0f32), geom.Sizing.Fixed(10.0f32))
+        let _ = slab.DeclSlab.box_node(inout d, "hero_b", slab.BoxSpec.fixed(60.0f32, 60.0f32) |> slab.BoxSpec.with_style(st_h) |> slab.BoxSpec.with_shared(hero_tag))
+        let _ = slab.DeclSlab.box_node(inout d, "toast", slab.BoxSpec.fixed(80.0f32, 30.0f32) |> slab.BoxSpec.with_style(st_ent_id))
+        slab.DeclSlab.end_group(inout d, move g)
+    }
+
+    with tm.TextMeasure.MonoFallback() {
+        let _ = Scene.step(inout sc2, 0u64, inout page1)
+        assert(draw.DrawList.image_count(sc2.draw_list) == 1usize)
+        assert(draw.DrawList.blur_count(sc2.draw_list) == 1usize)
+        assert(a11y.A11yTree.node_count(sc2.a11y_tree) == 3usize)
+        // Hover parent -> STYLE_INHERIT_HOVER child inherits STATE_HOVER.
+        Scene.push_input(inout sc2, events.InputEvent.PointerMove(400.0f32, 150.0f32), 10_000_000u64)
+        let _ = Scene.step(inout sc2, 10_000_000u64, inout page1)
+        assert((sc2.shown.state_bits[2usize] & slab.STATE_HOVER) != 0u8)
+
+        // Same-frame unmount of hero_a + mount of hero_b triggers immediate hero handoff from x=0 toward x=250!
+        Scene.invalidate(inout sc2, geom.FrameKind.Full)
+        let _ = Scene.step(inout sc2, 32_000_000u64, inout page2)
+        // hero_b is at shown index 2 (p=0, gap=1, hero_b=2, toast=3).
+        assert(math.approx_eq_f32(sc2.shown.x0[2usize], 0.0f32, 1.0f32))
+        // toast starts shifted by enter_dy = +24.
+        assert(math.approx_eq_f32(sc2.shown.y0[3usize], 24.0f32, 1.0f32))
+        // Mid-flight step moves hero_b forward and toast upward toward y=0.
+        let _ = Scene.step(inout sc2, 80_000_000u64, inout page2)
+        assert((sc2.shown.x0[2usize] > 20.0f32) and (sc2.shown.x0[2usize] < 250.0f32))
+        assert((sc2.shown.y0[3usize] > 0.5f32) and (sc2.shown.y0[3usize] < 23.5f32))
+        let _ = Scene.step(inout sc2, 3_000_000_000u64, inout page2)
+        assert(math.approx_eq_f32(sc2.shown.x0[2usize], 250.0f32, 0.5f32))
+        assert(math.approx_eq_f32(sc2.shown.y0[3usize], 0.0f32, 0.5f32))
+    }
+    let _ = card_id
+}

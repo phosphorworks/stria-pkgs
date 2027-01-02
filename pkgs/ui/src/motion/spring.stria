@@ -1,0 +1,471 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module motion/spring
+
+import std/math as math
+
+pub const NS_PER_SEC: f64 = 1_000_000_000.0
+const MIN_ZETA: f64 = 0.08
+const MAX_SETTLE_SEC: f64 = 12.0
+
+@flat
+pub struct Pose {
+    pos: f64,
+    vel: f64,
+}
+
+@flat
+pub enum SpringRegime {
+    Instant,
+    Underdamped,
+    CriticallyDamped,
+    Overdamped,
+}
+
+@flat
+pub enum MotionChannel {
+    Geometry,
+    Fade,
+    Scroll,
+    Reveal,
+}
+
+@flat
+pub enum MotionMode {
+    Full,
+    Reduced,
+    Instant,
+}
+
+// Four-channel motion preference: Full, Reduced (snaps Geometry, keeps Fade/Scroll/Reveal),
+// Instant (snaps all), plus a positive time scale factor.
+@flat
+pub struct MotionPref {
+    mode: MotionMode,
+    scale: f32,
+}
+
+impl MotionPref {
+    pub fn full() -> Self {
+        Self.{ mode: MotionMode.Full, scale: 1.0f32 }
+    }
+
+    pub fn reduced() -> Self {
+        Self.{ mode: MotionMode.Reduced, scale: 1.0f32 }
+    }
+
+    pub fn instant() -> Self {
+        Self.{ mode: MotionMode.Instant, scale: 1.0f32 }
+    }
+
+    pub fn with_scale(pref: Self, scale: f32) -> Self {
+        var out = pref
+        out.scale = if (!math.is_finite_f32(scale)) or (scale <= 0.0f32) {
+            1.0f32
+        } else {
+            math.clamp_f32(scale, 0.05f32, 20.0f32)
+        }
+        out
+    }
+
+    pub fn should_animate(pref: Self, ch: MotionChannel) -> bool {
+        match pref.mode {
+            .Full => true,
+            .Instant => false,
+            .Reduced => match ch {
+                .Geometry => false,
+                .Fade | .Scroll | .Reveal => true,
+            },
+        }
+    }
+}
+
+@flat
+pub struct SpringParams {
+    stiffness: f64,
+    damping: f64,
+    mass: f64,
+    pos_eps: f64,
+    vel_eps: f64,
+}
+
+impl SpringParams {
+    pub fn new(stiffness: f64, damping: f64, mass: f64) -> Self {
+        Self.{
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            pos_eps: 0.001,
+            vel_eps: 0.01,
+        }
+    }
+
+    // Constructs a spring from perceptual response time (seconds) and damping ratio zeta.
+    pub fn from_response(response_s: f64, zeta: f64) -> Self {
+        let r = math.max(response_s, 0.01)
+        let w0 = math.TAU / r
+        let k = w0 * w0
+        let c = 2.0 * math.max(zeta, MIN_ZETA) * w0
+        Self.{
+            stiffness: k,
+            damping: c,
+            mass: 1.0,
+            pos_eps: 0.001,
+            vel_eps: 0.01,
+        }
+    }
+
+    // Presets tuned for 60Hz-240Hz desktop UI motion.
+    pub fn snappy() -> Self {
+        Self.from_response(0.24, 0.92)
+    }
+
+    pub fn gentle() -> Self {
+        Self.from_response(0.42, 1.0)
+    }
+
+    pub fn bouncy() -> Self {
+        Self.from_response(0.32, 0.62)
+    }
+
+    pub fn stiff() -> Self {
+        Self.from_response(0.16, 1.0)
+    }
+
+    pub fn overdamped() -> Self {
+        Self.from_response(0.35, 1.35)
+    }
+
+    // Sanitizes unstable or unbounded spring parameters into a bounded convergent spring.
+    pub fn bounded(p: Self) -> Self {
+        if (!math.is_finite(p.stiffness)) or (!math.is_finite(p.damping)) or (!math.is_finite(p.mass)) {
+            return Self.stiff()
+        }
+        let m = if p.mass > 1.0e-4 { p.mass } else { 1.0 }
+        let k = if p.stiffness > 1.0e-2 { p.stiffness } else { 300.0 }
+        let w0 = math.sqrt(k / m)
+        let min_c = 2.0 * MIN_ZETA * w0 * m
+        let c = if p.damping >= min_c { p.damping } else { 2.0 * w0 * m }
+        let pe = if math.is_finite(p.pos_eps) and (p.pos_eps > 1.0e-9) { p.pos_eps } else { 0.001 }
+        let ve = if math.is_finite(p.vel_eps) and (p.vel_eps > 1.0e-9) { p.vel_eps } else { 0.01 }
+        Self.{ stiffness: k, damping: c, mass: m, pos_eps: pe, vel_eps: ve }
+    }
+}
+
+// Closed-form analytical solution for a 1D damped harmonic oscillator.
+@flat
+pub struct SpringSegment {
+    regime: SpringRegime,
+    target: f64,
+    // Regime coefficients:
+    //   Underdamped:      decay = p0, wd = p1, A = c0, B = c1
+    //   CriticallyDamped: w0 = p0, A = c0, B = c1
+    //   Overdamped:       r1 = p0, r2 = p1, C1 = c0, C2 = c1
+    p0: f64,
+    p1: f64,
+    c0: f64,
+    c1: f64,
+    pos_eps: f64,
+    vel_eps: f64,
+    settle_sec: f64,
+}
+
+impl SpringSegment {
+    pub fn instant(target: f64) -> Self {
+        Self.{
+            regime: SpringRegime.Instant,
+            target: target,
+            p0: 0.0,
+            p1: 0.0,
+            c0: 0.0,
+            c1: 0.0,
+            pos_eps: 0.001,
+            vel_eps: 0.01,
+            settle_sec: 0.0,
+        }
+    }
+
+    pub fn build(x0: f64, v0: f64, target: f64, raw_params: SpringParams) -> Self {
+        if !math.is_finite(target) {
+            return Self.instant(0.0)
+        }
+        let sx0 = if math.is_finite(x0) { x0 } else { target }
+        let sv0 = if math.is_finite(v0) { v0 } else { 0.0 }
+        let p = SpringParams.bounded(raw_params)
+        let dx0 = sx0 - target
+        if (math.abs(dx0) <= p.pos_eps) and (math.abs(sv0) <= p.vel_eps) {
+            return Self.instant(target)
+        }
+        let w0 = math.sqrt(p.stiffness / p.mass)
+        let zeta = p.damping / (2.0 * math.sqrt(p.stiffness * p.mass))
+        let amp = math.max(math.abs(dx0), math.abs(sv0) / math.max(w0, 1.0)) + 1.0
+
+        if zeta < (1.0 - 1.0e-5) {
+            let decay = zeta * w0
+            let wd = w0 * math.sqrt(math.max(1.0 - (zeta * zeta), 1.0e-12))
+            let a = dx0
+            let b = (sv0 + (decay * dx0)) / wd
+            let env = math.hypot(a, b) + 1.0e-9
+            let settle = math.clamp(math.ln(env / math.min(p.pos_eps, p.vel_eps / math.max(w0, 1.0))) / decay, 0.01, MAX_SETTLE_SEC)
+            Self.{
+                regime: SpringRegime.Underdamped,
+                target: target,
+                p0: decay,
+                p1: wd,
+                c0: a,
+                c1: b,
+                pos_eps: p.pos_eps,
+                vel_eps: p.vel_eps,
+                settle_sec: settle,
+            }
+        } else if zeta <= (1.0 + 1.0e-5) {
+            let a = dx0
+            let b = sv0 + (w0 * dx0)
+            let eps_eff = math.min(p.pos_eps, p.vel_eps / math.max(w0, 1.0))
+            let settle = math.clamp((math.ln(amp / eps_eff) + 3.0) / w0, 0.01, MAX_SETTLE_SEC)
+            Self.{
+                regime: SpringRegime.CriticallyDamped,
+                target: target,
+                p0: w0,
+                p1: 0.0,
+                c0: a,
+                c1: b,
+                pos_eps: p.pos_eps,
+                vel_eps: p.vel_eps,
+                settle_sec: settle,
+            }
+        } else {
+            // Cancellation-free Vieta roots: r2 is the negative root with larger magnitude, r1 = w0^2 / r2.
+            let disc = math.sqrt((zeta * zeta) - 1.0)
+            let r2 = -w0 * (zeta + disc)
+            let r1 = (w0 * w0) / r2
+            let denom = r1 - r2
+            let c1 = (sv0 - (r2 * dx0)) / denom
+            let c2 = dx0 - c1
+            let slow_decay = math.max(-r1, 1.0e-4)
+            let env = math.max(math.abs(c1), math.abs(c2)) + 1.0e-9
+            let eps_eff = math.min(p.pos_eps, p.vel_eps / math.max(-r1, 1.0))
+            let settle = math.clamp(math.ln(env / eps_eff) / slow_decay, 0.01, MAX_SETTLE_SEC)
+            Self.{
+                regime: SpringRegime.Overdamped,
+                target: target,
+                p0: r1,
+                p1: r2,
+                c0: c1,
+                c1: c2,
+                pos_eps: p.pos_eps,
+                vel_eps: p.vel_eps,
+                settle_sec: settle,
+            }
+        }
+    }
+
+    // Evaluates exact analytical position and velocity at elapsed time t >= 0 (seconds).
+    pub fn eval(seg: Self, t_raw: f64) -> Pose {
+        if !math.is_finite(t_raw) {
+            return Pose.{ pos: seg.target, vel: 0.0 }
+        }
+        let t = if t_raw <= 0.0 { 0.0 } else { t_raw }
+        match seg.regime {
+            .Instant => Pose.{ pos: seg.target, vel: 0.0 },
+            .Underdamped => {
+                if t >= seg.settle_sec {
+                    return Pose.{ pos: seg.target, vel: 0.0 }
+                }
+                let decay = seg.p0
+                let wd = seg.p1
+                let a = seg.c0
+                let b = seg.c1
+                let e = math.exp(-decay * t)
+                let (sn, cs) = math.sin_cos(wd * t)
+                let dx = e * ((a * cs) + (b * sn))
+                let v = e * ((((b * wd) - (a * decay)) * cs) - (((a * wd) + (b * decay)) * sn))
+                Pose.{ pos: seg.target + dx, vel: v }
+            }
+            .CriticallyDamped => {
+                if t >= seg.settle_sec {
+                    return Pose.{ pos: seg.target, vel: 0.0 }
+                }
+                let w0 = seg.p0
+                let a = seg.c0
+                let b = seg.c1
+                let e = math.exp(-w0 * t)
+                let poly = a + (b * t)
+                let dx = e * poly
+                let v = e * (b - (w0 * poly))
+                Pose.{ pos: seg.target + dx, vel: v }
+            }
+            .Overdamped => {
+                if t >= seg.settle_sec {
+                    return Pose.{ pos: seg.target, vel: 0.0 }
+                }
+                let r1 = seg.p0
+                let r2 = seg.p1
+                let c1 = seg.c0
+                let c2 = seg.c1
+                let e1 = math.exp(r1 * t)
+                let e2 = math.exp(r2 * t)
+                let dx = (c1 * e1) + (c2 * e2)
+                let v = (c1 * r1 * e1) + (c2 * r2 * e2)
+                Pose.{ pos: seg.target + dx, vel: v }
+            }
+        }
+    }
+}
+
+// Timestamped analytical spring evaluated directly at monotonic `now_ns`.
+@flat
+pub struct Sprung {
+    seg: SpringSegment,
+    start_ns: u64,
+    end_ns: u64,
+    time_scale: f64,
+}
+
+impl Sprung {
+    pub fn settled(val: f64, now_ns: u64) -> Self {
+        let safe = if math.is_finite(val) { val } else { 0.0 }
+        Self.{
+            seg: SpringSegment.instant(safe),
+            start_ns: now_ns,
+            end_ns: now_ns,
+            time_scale: 1.0,
+        }
+    }
+
+    pub fn start(
+        x0: f64,
+        v0: f64,
+        target: f64,
+        now_ns: u64,
+        params: SpringParams,
+        channel: MotionChannel,
+        pref: MotionPref,
+    ) -> Self {
+        if !MotionPref.should_animate(pref, channel) {
+            return Self.settled(target, now_ns)
+        }
+        let seg = SpringSegment.build(x0, v0, target, params)
+        let scale = f64.from(pref.scale)
+        let dur_ns = if seg.settle_sec <= 0.0 {
+            0u64
+        } else {
+            let ns_i64 = f64.to_i64_sat(math.ceil((seg.settle_sec / scale) * NS_PER_SEC))
+            if ns_i64 <= 0i64 { 0u64 } else { u64.trunc(ns_i64) }
+        }
+        Self.{
+            seg: seg,
+            start_ns: now_ns,
+            end_ns: now_ns +| dur_ns,
+            time_scale: scale,
+        }
+    }
+
+    pub fn is_active(s: Self, now_ns: u64) -> bool {
+        now_ns < s.end_ns
+    }
+
+    pub fn target(s: Self) -> f64 {
+        s.seg.target
+    }
+
+    pub fn at(s: Self, now_ns: u64) -> Pose {
+        if now_ns <= s.start_ns {
+            return SpringSegment.eval(s.seg, 0.0)
+        }
+        if now_ns >= s.end_ns {
+            return Pose.{ pos: s.seg.target, vel: 0.0 }
+        }
+        let dt_s = (f64.from(now_ns - s.start_ns) / NS_PER_SEC) * s.time_scale
+        SpringSegment.eval(s.seg, dt_s)
+    }
+
+    // Interrupts mid-flight from current exact (x, v) with zero discontinuity.
+    pub fn retarget(
+        s: Self,
+        now_ns: u64,
+        new_target: f64,
+        params: SpringParams,
+        channel: MotionChannel,
+        pref: MotionPref,
+    ) -> Self {
+        let cur = Self.at(s, now_ns)
+        Self.start(cur.pos, cur.vel, new_target, now_ns, params, channel, pref)
+    }
+}
+
+test "analytical springs cover underdamped critically damped overdamped and retargeting" {
+    let pref = MotionPref.full()
+
+    // 1. Underdamped spring: starts at 0, genuinely overshoots 100, settles at 100.
+    let s_under = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.bouncy(), MotionChannel.Geometry, pref)
+    assert(s_under.seg.regime == SpringRegime.Underdamped)
+    let p0 = Sprung.at(s_under, 0u64)
+    assert(math.approx_eq(p0.pos, 0.0, 1.0e-6))
+    var max_under = 0.0
+    for k in 1u64..40u64 {
+        let pt = Sprung.at(s_under, k * 15_000_000u64)
+        if pt.pos > max_under {
+            max_under = pt.pos
+        }
+    }
+    assert(max_under > 100.0)
+    let p_end = Sprung.at(s_under, s_under.end_ns)
+    assert(math.approx_eq(p_end.pos, 100.0, 1.0e-6))
+    assert(math.approx_eq(p_end.vel, 0.0, 1.0e-6))
+
+    // 2. Critically damped spring: monotonic approach with no overshoot.
+    let s_crit = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.gentle(), MotionChannel.Geometry, pref)
+    assert(s_crit.seg.regime == SpringRegime.CriticallyDamped)
+    for k in 1u64..20u64 {
+        let pt = Sprung.at(s_crit, k * 25_000_000u64)
+        assert((pt.pos >= 0.0) and (pt.pos <= 100.001))
+    }
+
+    // 3. Overdamped spring: monotonic, slower settle.
+    let s_over = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.overdamped(), MotionChannel.Geometry, pref)
+    assert(s_over.seg.regime == SpringRegime.Overdamped)
+    let po = Sprung.at(s_over, 100_000_000u64)
+    assert((po.pos > 0.0) and (po.pos < 100.0))
+
+    // 4. Mid-flight retargeting preserves exact (x, v) continuity.
+    let t_cut = 80_000_000u64
+    let before = Sprung.at(s_under, t_cut)
+    let retargeted = Sprung.retarget(s_under, t_cut, 20.0, SpringParams.snappy(), MotionChannel.Geometry, pref)
+    let after = Sprung.at(retargeted, t_cut)
+    assert(math.approx_eq(before.pos, after.pos, 1.0e-6))
+    assert(math.approx_eq(before.vel, after.vel, 1.0e-5))
+
+    // 5. Reduced, Instant, and scaled motion preferences + non-finite/extreme bounds safety.
+    let red = MotionPref.reduced()
+    let g_red = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.snappy(), MotionChannel.Geometry, red)
+    assert(!Sprung.is_active(g_red, 0u64))
+    assert(Sprung.at(g_red, 0u64).pos == 100.0)
+    let f_red = Sprung.start(0.0, 0.0, 1.0, 0u64, SpringParams.snappy(), MotionChannel.Fade, red)
+    assert(Sprung.is_active(f_red, 0u64))
+
+    let inst = MotionPref.instant()
+    assert(!MotionPref.should_animate(inst, MotionChannel.Fade))
+    assert(!Sprung.is_active(Sprung.start(0.0, 0.0, 1.0, 0u64, SpringParams.snappy(), MotionChannel.Fade, inst), 0u64))
+
+    let fast = MotionPref.with_scale(pref, 2.0f32)
+    let s_norm = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.gentle(), MotionChannel.Geometry, pref)
+    let s_fast = Sprung.start(0.0, 0.0, 100.0, 0u64, SpringParams.gentle(), MotionChannel.Geometry, fast)
+    assert(s_fast.end_ns < s_norm.end_ns)
+
+    let nan64 = bitcast.[f64](0x7FF8_0000_0000_0000u64)
+    let inf64 = bitcast.[f64](0x7FF0_0000_0000_0000u64)
+    let bad_p = SpringParams.bounded(SpringParams.{ stiffness: nan64, damping: -5.0, mass: 0.0, pos_eps: inf64, vel_eps: -1.0 })
+    assert(math.is_finite(bad_p.stiffness) and (bad_p.stiffness > 0.0))
+    assert(math.is_finite(bad_p.damping) and (bad_p.damping > 0.0))
+    assert(math.is_finite(bad_p.mass) and (bad_p.mass > 0.0))
+    let s_nan = SpringSegment.build(nan64, inf64, nan64, bad_p)
+    assert(s_nan.regime == SpringRegime.Instant)
+    assert(math.is_finite(SpringSegment.eval(s_under.seg, nan64).pos))
+
+    // High-zeta overdamped spring uses cancellation-free Vieta root r1 = w0^2 / r2.
+    let stiff_over = SpringSegment.build(0.0, 0.0, 100.0, SpringParams.{ stiffness: 100.0, damping: 1000.0, mass: 1.0, pos_eps: 0.001, vel_eps: 0.01 })
+    assert(stiff_over.regime == SpringRegime.Overdamped)
+    assert((stiff_over.p0 < 0.0) and (stiff_over.p0 > -0.2))
+}

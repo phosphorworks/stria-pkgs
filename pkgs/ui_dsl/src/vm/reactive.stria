@@ -1,0 +1,915 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Lazy push-pull Reactive Property DAG (UiInstance), UiPatch stream emitter,
+// bounded Repeater evaluation, event/timer dispatch, and PersistentProperties migration.
+
+module vm/reactive
+
+import core/types as types
+import ir/sui_ir as ir_mod
+import std/collections/bit_set as bit_set
+import vm/bytecode as bc
+import vm/expr_vm as vm
+
+pub const MAX_REPEATER_ITEMS: usize = 256usize
+pub const MAX_PENDING_TIMERS: usize = 64usize
+
+@flat
+pub enum UiPatchKind : u8 {
+    SetProp,
+    SetState,
+    RebuildRepeater,
+}
+
+pub struct UiPatch {
+    kind: UiPatchKind,
+    node_idx: u32,
+    target_idx: u32,
+    inv: types.InvalidationClass,
+    active: bool,
+    count: usize,
+    value: types.RuntimeValue,
+}
+
+impl UiPatch {
+    pub fn set_prop(node_idx: u32, prop_idx: u32, inv: types.InvalidationClass, move value: types.RuntimeValue) -> UiPatch {
+        UiPatch.{
+            kind: UiPatchKind.SetProp,
+            node_idx: node_idx,
+            target_idx: prop_idx,
+            inv: inv,
+            active: false,
+            count: 0usize,
+            value: move value,
+        }
+    }
+
+    pub fn set_state(node_idx: u32, state_idx: u32, active: bool) -> UiPatch {
+        UiPatch.{
+            kind: UiPatchKind.SetState,
+            node_idx: node_idx,
+            target_idx: state_idx,
+            inv: types.InvalidationClass.PaintOnly,
+            active: active,
+            count: 0usize,
+            value: types.RuntimeValue.v_unit(),
+        }
+    }
+
+    pub fn rebuild_repeater(node_idx: u32, clamped_row_count: usize) -> UiPatch {
+        UiPatch.{
+            kind: UiPatchKind.RebuildRepeater,
+            node_idx: node_idx,
+            target_idx: 0u32,
+            inv: types.InvalidationClass.Structural,
+            active: false,
+            count: clamped_row_count,
+            value: types.RuntimeValue.v_unit(),
+        }
+    }
+}
+
+pub struct FrameEvalResult {
+    patches: Vec[UiPatch],
+    invalidation: types.InvalidationClass,
+    evaluated_bindings: u32,
+    fuel_used: u32,
+}
+
+pub struct PersistentEntry {
+    node_id: String,
+    prop_name: String,
+    val_type: types.ValueType,
+    value: types.RuntimeValue,
+}
+
+pub struct PersistentSnapshot {
+    entries: Vec[PersistentEntry],
+}
+
+pub struct PendingTimer {
+    remaining_ms: f32,
+    stmt_start: u32,
+    stmt_count: u32,
+    param_val: types.RuntimeValue,
+}
+
+pub struct RepeaterRowEval {
+    row_index: usize,
+    props: Vec[(u32, types.RuntimeValue)],
+}
+
+// Live sandboxed UI instance backed by SuiIr, compiled BytecodeProgram,
+// flat PropTable slots, and BitSet-driven lazy push-pull invalidation.
+pub struct UiInstance {
+    ir: ir_mod.SuiIr,
+    prog: bc.BytecodeProgram,
+    // Current resolved value of every IrPropRow (including active state overrides).
+    prop_values: Vec[types.RuntimeValue],
+    // Base value from binding or default (before state overrides), so exiting a state restores cleanly.
+    prop_base_values: Vec[types.RuntimeValue],
+    // Active state flags per IrStateRow.
+    state_active: Vec[bool],
+    // Properties currently overridden by at least one active state.
+    prop_overridden: bit_set.BitSet,
+    // Lazy dirty bitsets (push marks bits; pull evaluates only dirty bits in topological order).
+    dirty_bindings: bit_set.BitSet,
+    dirty_states: bit_set.BitSet,
+    dirty_repeaters: bit_set.BitSet,
+    // Reverse dependency indices for O(deg) dirty propagation.
+    prop_to_bindings: Vec[Vec[u32]],
+    host_ref_to_bindings: Vec[Vec[u32]],
+    // Bounded pending `after(duration) => { ... }` timers (cancelled automatically on hot-reload).
+    timers: Vec[PendingTimer],
+}
+
+fn mark_prop_dependents_dirty(inout inst: UiInstance, prop_idx: u32) needs Alloc {
+    let pid = usize.from(prop_idx)
+    if pid < Vec.len(inst.prop_to_bindings) {
+        let deps_n = Vec.len(inst.prop_to_bindings[pid])
+        for i in 0usize..deps_n {
+            let bidx = usize.from(inst.prop_to_bindings[pid][i])
+            bit_set.BitSet.set(inout inst.dirty_bindings, bidx)
+        }
+    }
+    // Mark states dirty whenever a property changes so guarded overrides stay exact.
+    let ns = ir_mod.SuiIr.state_count(in inst.ir)
+    for s in 0usize..ns {
+        bit_set.BitSet.set(inout inst.dirty_states, s)
+    }
+}
+
+fn exec_stmt_range(
+    inout inst: UiInstance,
+    stmt_start: usize,
+    stmt_count: usize,
+    in param_val: types.RuntimeValue,
+    inout host: vm.HostEnv,
+    inout fuel: u32,
+) needs Alloc fails vm.VmError {
+    for i in 0usize..stmt_count {
+        let sidx = stmt_start + i
+        let sk = inst.ir.stmts.kind[sidx]
+        if sk == ir_mod.IrStmtKind.AssignProp {
+            let pid = inst.ir.stmts.target_prop[sidx]
+            let expr_idx = inst.ir.stmts.expr_idx[sidx]
+            if pid != ir_mod.NO_IDX {
+                let entry = match bc.BytecodeProgram.entry_for(in inst.prog, expr_idx) {
+                    .Some(e) => e,
+                    .None => fail vm.VmError.MissingEntry,
+                }
+                let val = vm.eval_slice(
+                    in inst.prog,
+                    in inst.ir,
+                    entry,
+                    in inst.prop_values,
+                    in host,
+                    Option.[usize].None,
+                    in param_val,
+                    inout fuel,
+                )?
+                let p = usize.from(pid)
+                let nid = usize.from(inst.ir.props.node_idx[p])
+                if inst.ir.props.is_secret_sink[p] or (inst.ir.props.val_type[p] == types.ValueType.SecretSink) {
+                    fail vm.VmError.SecretSinkViolation
+                }
+                if (inst.ir.nodes.kind[nid] == ir_mod.IrNodeKind.ShaderEffect) and (String.as_str(inst.ir.props.name[p]) == "shader") {
+                    fail vm.VmError.TypeMismatch
+                }
+                if !types.ValueType.is_compatible(inst.ir.props.val_type[p], val.tag) {
+                    fail vm.VmError.TypeMismatch
+                }
+                if !types.RuntimeValue.equals(in inst.prop_base_values[p], in val) {
+                    inst.prop_base_values[p] = types.RuntimeValue.clone(in val)
+                    if !bit_set.BitSet.contains(in inst.prop_overridden, p) {
+                        inst.prop_values[p] = move val
+                    }
+                    mark_prop_dependents_dirty(inout inst, pid)
+                }
+            }
+        } else if sk == ir_mod.IrStmtKind.CallHostAction {
+            let astart = usize.from(inst.ir.stmts.arg_start[sidx])
+            let acount = usize.from(inst.ir.stmts.arg_count[sidx])
+            var eval_args = Vec.[types.RuntimeValue].with_capacity(acount)
+            for j in 0usize..acount {
+                let arg_expr = inst.ir.expr_args[astart + j]
+                let entry = match bc.BytecodeProgram.entry_for(in inst.prog, arg_expr) {
+                    .Some(e) => e,
+                    .None => fail vm.VmError.MissingEntry,
+                }
+                let v = vm.eval_slice(
+                    in inst.prog,
+                    in inst.ir,
+                    entry,
+                    in inst.prop_values,
+                    in host,
+                    Option.[usize].None,
+                    in param_val,
+                    inout fuel,
+                )?
+                Vec.push(inout eval_args, move v)
+            }
+            vm.HostEnv.record_action(
+                inout host,
+                String.as_str(inst.ir.stmts.service_name[sidx]),
+                String.as_str(inst.ir.stmts.action_name[sidx]),
+                move eval_args,
+            )
+        } else if sk == ir_mod.IrStmtKind.ScheduleAfter {
+            if Vec.len(inst.timers) < MAX_PENDING_TIMERS {
+                Vec.push(
+                    inout inst.timers,
+                    PendingTimer.{
+                        remaining_ms: inst.ir.stmts.duration_ms[sidx],
+                        stmt_start: inst.ir.stmts.body_start[sidx],
+                        stmt_count: inst.ir.stmts.body_count[sidx],
+                        param_val: types.RuntimeValue.clone(in param_val),
+                    },
+                )
+            }
+        }
+    }
+}
+
+impl UiInstance {
+    pub fn empty() -> UiInstance needs Alloc {
+        UiInstance.{
+            ir: ir_mod.SuiIr.empty(),
+            prog: bc.BytecodeProgram.empty(),
+            prop_values: Vec.[types.RuntimeValue].new(),
+            prop_base_values: Vec.[types.RuntimeValue].new(),
+            state_active: Vec.[bool].new(),
+            prop_overridden: bit_set.BitSet.new(),
+            dirty_bindings: bit_set.BitSet.new(),
+            dirty_states: bit_set.BitSet.new(),
+            dirty_repeaters: bit_set.BitSet.new(),
+            prop_to_bindings: Vec.[Vec[u32]].new(),
+            host_ref_to_bindings: Vec.[Vec[u32]].new(),
+            timers: Vec.[PendingTimer].new(),
+        }
+    }
+
+    // Instantiates a live reactive UI graph from verified SuiIr.
+    pub fn from_ir(move ir: ir_mod.SuiIr) -> UiInstance needs Alloc fails bc.CompileError {
+        let prog = bc.compile_ir(in ir)?
+        let np = ir_mod.SuiIr.prop_count(in ir)
+        let nb = ir_mod.SuiIr.binding_count(in ir)
+        let ns = ir_mod.SuiIr.state_count(in ir)
+        let nn = ir_mod.SuiIr.node_count(in ir)
+        let nh = Vec.len(ir.host_refs)
+
+        var prop_values = Vec.[types.RuntimeValue].with_capacity(np)
+        var prop_base_values = Vec.[types.RuntimeValue].with_capacity(np)
+        for i in 0usize..np {
+            let cid = usize.from(ir.props.const_idx[i])
+            let v = types.RuntimeValue.clone(in ir.consts[cid])
+            Vec.push(inout prop_base_values, types.RuntimeValue.clone(in v))
+            Vec.push(inout prop_values, move v)
+        }
+
+        var state_active = Vec.[bool].with_capacity(ns)
+        for _ in 0usize..ns {
+            Vec.push(inout state_active, false)
+        }
+
+        // Build reverse dependency indices.
+        var prop_to_bindings = Vec.[Vec[u32]].with_capacity(np)
+        for _ in 0usize..np {
+            Vec.push(inout prop_to_bindings, Vec.[u32].new())
+        }
+        var host_ref_to_bindings = Vec.[Vec[u32]].with_capacity(nh)
+        for _ in 0usize..nh {
+            Vec.push(inout host_ref_to_bindings, Vec.[u32].new())
+        }
+
+        var dirty_bindings = bit_set.BitSet.with_bits(nb)
+        for b in 0usize..nb {
+            if !ir.bindings.is_delegate_expr[b] {
+                bit_set.BitSet.set(inout dirty_bindings, b)
+            }
+            let pd_start = usize.from(ir.bindings.prop_dep_start[b])
+            let pd_count = usize.from(ir.bindings.prop_dep_count[b])
+            for j in 0usize..pd_count {
+                let dep_p = usize.from(ir.binding_prop_deps[pd_start + j])
+                if dep_p < np {
+                    Vec.push(inout prop_to_bindings[dep_p], u32.trunc(b))
+                }
+            }
+            let hd_start = usize.from(ir.bindings.host_dep_start[b])
+            let hd_count = usize.from(ir.bindings.host_dep_count[b])
+            for j in 0usize..hd_count {
+                let dep_h = usize.from(ir.binding_host_deps[hd_start + j])
+                if dep_h < nh {
+                    Vec.push(inout host_ref_to_bindings[dep_h], u32.trunc(b))
+                }
+            }
+        }
+
+        var dirty_states = bit_set.BitSet.with_bits(ns)
+        for s in 0usize..ns {
+            bit_set.BitSet.set(inout dirty_states, s)
+        }
+
+        var dirty_repeaters = bit_set.BitSet.with_bits(nn)
+        for i in 0usize..nn {
+            if ir.nodes.kind[i] == ir_mod.IrNodeKind.Repeater {
+                bit_set.BitSet.set(inout dirty_repeaters, i)
+            }
+        }
+
+        UiInstance.{
+            ir: move ir,
+            prog: move prog,
+            prop_values: move prop_values,
+            prop_base_values: move prop_base_values,
+            state_active: move state_active,
+            prop_overridden: bit_set.BitSet.with_bits(np),
+            dirty_bindings: move dirty_bindings,
+            dirty_states: move dirty_states,
+            dirty_repeaters: move dirty_repeaters,
+            prop_to_bindings: move prop_to_bindings,
+            host_ref_to_bindings: move host_ref_to_bindings,
+            timers: Vec.[PendingTimer].new(),
+        }
+    }
+
+    // Push phase: notifies that a host service property changed, marking only dependent bindings dirty.
+    pub fn notify_host_prop(inout inst: UiInstance, service: Str, prop: Str) needs Alloc {
+        let nh = Vec.len(inst.ir.host_refs)
+        for i in 0usize..nh {
+            if (String.as_str(inst.ir.host_refs[i].service) == service) and (String.as_str(inst.ir.host_refs[i].member) == prop) {
+                let deps_n = Vec.len(inst.host_ref_to_bindings[i])
+                for j in 0usize..deps_n {
+                    let bidx = usize.from(inst.host_ref_to_bindings[i][j])
+                    bit_set.BitSet.set(inout inst.dirty_bindings, bidx)
+                }
+            }
+        }
+        // Mark states whose condition may depend on host properties.
+        let ns = ir_mod.SuiIr.state_count(in inst.ir)
+        for s in 0usize..ns {
+            bit_set.BitSet.set(inout inst.dirty_states, s)
+        }
+        // Mark only Repeaters whose bound (model_service, model_prop) matches the changed host property.
+        let nn = ir_mod.SuiIr.node_count(in inst.ir)
+        for i in 0usize..nn {
+            if (inst.ir.nodes.kind[i] == ir_mod.IrNodeKind.Repeater) and (String.as_str(inst.ir.nodes.model_service[i]) == service) and (String.as_str(inst.ir.nodes.model_prop[i]) == prop) {
+                bit_set.BitSet.set(inout inst.dirty_repeaters, i)
+            }
+        }
+    }
+
+    // Push phase: sets a local declared property by (node_id, prop_name) and marks dependents dirty.
+    pub fn set_local_prop(inout inst: UiInstance, node_id: Str, prop_name: Str, move val: types.RuntimeValue) -> bool needs Alloc {
+        let nid = match ir_mod.SuiIr.find_node_by_id(in inst.ir, node_id) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        let pid = match ir_mod.SuiIr.find_prop(in inst.ir, nid, prop_name) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        let p = usize.from(pid)
+        if inst.ir.props.is_secret_sink[p] or (inst.ir.props.val_type[p] == types.ValueType.SecretSink) {
+            return false
+        }
+        if (inst.ir.nodes.kind[usize.from(nid)] == ir_mod.IrNodeKind.ShaderEffect) and (prop_name == "shader") {
+            return false
+        }
+        if !types.ValueType.is_compatible(inst.ir.props.val_type[p], val.tag) {
+            return false
+        }
+        if !types.RuntimeValue.equals(in inst.prop_base_values[p], in val) {
+            inst.prop_base_values[p] = types.RuntimeValue.clone(in val)
+            if !bit_set.BitSet.contains(in inst.prop_overridden, p) {
+                inst.prop_values[p] = move val
+            }
+            mark_prop_dependents_dirty(inout inst, pid)
+        }
+        true
+    }
+
+    // Reads the current evaluated value of a property by (node_id, prop_name). Refuses SecretSink!
+    pub fn get_prop(in inst: UiInstance, node_id: Str, prop_name: Str) -> Option[types.RuntimeValue] needs Alloc {
+        let nid = match ir_mod.SuiIr.find_node_by_id(in inst.ir, node_id) {
+            .Some(id) => id,
+            .None => { return Option.[types.RuntimeValue].None }
+        }
+        let pid = match ir_mod.SuiIr.find_prop(in inst.ir, nid, prop_name) {
+            .Some(id) => id,
+            .None => { return Option.[types.RuntimeValue].None }
+        }
+        let p = usize.from(pid)
+        if inst.ir.props.is_secret_sink[p] {
+            return Option.[types.RuntimeValue].None
+        }
+        Option.[types.RuntimeValue].Some(types.RuntimeValue.clone(in inst.prop_values[p]))
+    }
+
+    pub fn is_state_active(in inst: UiInstance, state_name: Str) -> bool {
+        let ns = ir_mod.SuiIr.state_count(in inst.ir)
+        for s in 0usize..ns {
+            if String.as_str(inst.ir.states.name[s]) == state_name {
+                return inst.state_active[s]
+            }
+        }
+        false
+    }
+
+    fn pull_dirty_bindings(
+        inout inst: UiInstance,
+        in host: vm.HostEnv,
+        inout fuel: u32,
+        inout patches: Vec[UiPatch],
+        inout frame_inv: types.InvalidationClass,
+        inout eval_count: u32,
+    ) needs Alloc fails vm.VmError {
+        let unit_param = types.RuntimeValue.v_unit()
+        let nt = Vec.len(inst.ir.topo_bindings)
+        for ti in 0usize..nt {
+            let bidx = usize.from(inst.ir.topo_bindings[ti])
+            if !bit_set.BitSet.contains(in inst.dirty_bindings, bidx) {
+                continue
+            }
+            if inst.ir.bindings.is_delegate_expr[bidx] {
+                bit_set.BitSet.clear(inout inst.dirty_bindings, bidx)
+                continue
+            }
+            let pid = inst.ir.bindings.target_prop[bidx]
+            let p = usize.from(pid)
+            let expr_root = inst.ir.bindings.expr_root[bidx]
+            let entry = match bc.BytecodeProgram.entry_for(in inst.prog, expr_root) {
+                .Some(e) => e,
+                .None => fail vm.VmError.MissingEntry,
+            }
+            // Evaluate BEFORE clearing dirty bit so a fuel/VM failure leaves dirty state intact.
+            let next_val = vm.eval_slice(
+                in inst.prog,
+                in inst.ir,
+                entry,
+                in inst.prop_values,
+                in host,
+                Option.[usize].None,
+                in unit_param,
+                inout fuel,
+            )?
+            bit_set.BitSet.clear(inout inst.dirty_bindings, bidx)
+            eval_count = eval_count +% 1u32
+
+            // Glitch-free equality cutoff: update base value; only update live prop_values if not overridden by an active state.
+            if !types.RuntimeValue.equals(in inst.prop_base_values[p], in next_val) {
+                inst.prop_base_values[p] = types.RuntimeValue.clone(in next_val)
+                if !bit_set.BitSet.contains(in inst.prop_overridden, p) {
+                    inst.prop_values[p] = types.RuntimeValue.clone(in next_val)
+                    let inv = inst.ir.props.invalidation[p]
+                    frame_inv = types.InvalidationClass.join(frame_inv, inv)
+                    Vec.push(
+                        inout patches,
+                        UiPatch.set_prop(inst.ir.props.node_idx[p], pid, inv, move next_val),
+                    )
+                    // Propagate dirtiness to downstream dependent bindings (which appear later in topo_bindings!).
+                    let deps_n = Vec.len(inst.prop_to_bindings[p])
+                    for j in 0usize..deps_n {
+                        let dep_b = usize.from(inst.prop_to_bindings[p][j])
+                        bit_set.BitSet.set(inout inst.dirty_bindings, dep_b)
+                    }
+                }
+            }
+        }
+    }
+
+    // Pull phase: evaluates ONLY dirty bindings in static topological order under fuel_budget,
+    // applies glitch-free equality cutoff, evaluates dirty states, and emits UiPatch stream.
+    pub fn evaluate_frame(
+        inout inst: UiInstance,
+        in host: vm.HostEnv,
+        fuel_budget: u32,
+    ) -> FrameEvalResult needs Alloc fails vm.VmError {
+        var fuel = fuel_budget
+        var patches = Vec.[UiPatch].new()
+        var frame_inv = types.InvalidationClass.Idle
+        var eval_count: u32 = 0u32
+        let unit_param = types.RuntimeValue.v_unit()
+
+        // 1. Pull dirty bindings in guaranteed acyclic topological order.
+        UiInstance.pull_dirty_bindings(inout inst, in host, inout fuel, inout patches, inout frame_inv, inout eval_count)?
+
+        // 2. Pull dirty declarative `state "name" when <cond>` clauses atomically.
+        // Stage all condition and override evaluations in temporary buffers before committing
+        // so a mid-frame FuelExhausted or DivisionByZero never wipes active state overrides.
+        let ns = ir_mod.SuiIr.state_count(in inst.ir)
+        var next_state_active = Vec.[bool].with_capacity(ns)
+        for s in 0usize..ns {
+            Vec.push(inout next_state_active, inst.state_active[s])
+        }
+        var need_state_recompute = false
+        for s in 0usize..ns {
+            if !bit_set.BitSet.contains(in inst.dirty_states, s) {
+                continue
+            }
+            let cond_expr = inst.ir.states.cond_expr[s]
+            let entry = match bc.BytecodeProgram.entry_for(in inst.prog, cond_expr) {
+                .Some(e) => e,
+                .None => fail vm.VmError.MissingEntry,
+            }
+            let cond_val = vm.eval_slice(
+                in inst.prog,
+                in inst.ir,
+                entry,
+                in inst.prop_values,
+                in host,
+                Option.[usize].None,
+                in unit_param,
+                inout fuel,
+            )?
+            let active = if cond_val.tag == types.ValueType.Bool { cond_val.b_val } else { false }
+            next_state_active[s] = active
+            if (active != inst.state_active[s]) or active {
+                need_state_recompute = true
+            }
+        }
+
+        if need_state_recompute {
+            let n_ov = Vec.len(inst.ir.state_overrides.target_prop)
+            var affected_pids = Vec.[u32].new()
+            for oi in 0usize..n_ov {
+                let pid = inst.ir.state_overrides.target_prop[oi]
+                var seen = false
+                for k in 0usize..Vec.len(affected_pids) {
+                    if affected_pids[k] == pid {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    Vec.push(inout affected_pids, pid)
+                }
+            }
+
+            // Build staged prop_values overlay starting from current values with affected props reset to base.
+            let np = Vec.len(inst.prop_values)
+            var staged_vals = Vec.[types.RuntimeValue].with_capacity(np)
+            for p in 0usize..np {
+                Vec.push(inout staged_vals, types.RuntimeValue.clone(in inst.prop_values[p]))
+            }
+            for k in 0usize..Vec.len(affected_pids) {
+                let p = usize.from(affected_pids[k])
+                staged_vals[p] = types.RuntimeValue.clone(in inst.prop_base_values[p])
+            }
+            var next_overridden = bit_set.BitSet.with_bits(np)
+
+            // Evaluate every active state's overrides into staged_vals; any VmError aborts cleanly without mutating inst.
+            for s in 0usize..ns {
+                if !next_state_active[s] {
+                    continue
+                }
+                let ostart = usize.from(inst.ir.states.override_start[s])
+                let ocount = usize.from(inst.ir.states.override_count[s])
+                for j in 0usize..ocount {
+                    let oidx = ostart + j
+                    let pid = inst.ir.state_overrides.target_prop[oidx]
+                    let p = usize.from(pid)
+                    let ov_expr = inst.ir.state_overrides.expr_root[oidx]
+                    let ov_entry = match bc.BytecodeProgram.entry_for(in inst.prog, ov_expr) {
+                        .Some(e) => e,
+                        .None => fail vm.VmError.MissingEntry,
+                    }
+                    let ov_val = vm.eval_slice(
+                        in inst.prog,
+                        in inst.ir,
+                        ov_entry,
+                        in staged_vals,
+                        in host,
+                        Option.[usize].None,
+                        in unit_param,
+                        inout fuel,
+                    )?
+                    staged_vals[p] = move ov_val
+                    bit_set.BitSet.set(inout next_overridden, p)
+                }
+            }
+
+            // Commit atomically now that all state conditions and overrides succeeded.
+            for s in 0usize..ns {
+                bit_set.BitSet.clear(inout inst.dirty_states, s)
+                if next_state_active[s] != inst.state_active[s] {
+                    inst.state_active[s] = next_state_active[s]
+                    Vec.push(inout patches, UiPatch.set_state(inst.ir.states.node_idx[s], u32.trunc(s), next_state_active[s]))
+                }
+            }
+            inst.prop_overridden = move next_overridden
+
+            // Emit one deduplicated UiPatch per changed affected property and propagate to dependent bindings.
+            var propagated = false
+            for k in 0usize..Vec.len(affected_pids) {
+                let pid = affected_pids[k]
+                let p = usize.from(pid)
+                if !types.RuntimeValue.equals(in inst.prop_values[p], in staged_vals[p]) {
+                    inst.prop_values[p] = types.RuntimeValue.clone(in staged_vals[p])
+                    let inv = inst.ir.props.invalidation[p]
+                    frame_inv = types.InvalidationClass.join(frame_inv, inv)
+                    Vec.push(
+                        inout patches,
+                        UiPatch.set_prop(
+                            inst.ir.props.node_idx[p],
+                            pid,
+                            inv,
+                            types.RuntimeValue.clone(in inst.prop_values[p]),
+                        ),
+                    )
+                    let deps_n = Vec.len(inst.prop_to_bindings[p])
+                    for d in 0usize..deps_n {
+                        let dep_b = usize.from(inst.prop_to_bindings[p][d])
+                        bit_set.BitSet.set(inout inst.dirty_bindings, dep_b)
+                        propagated = true
+                    }
+                }
+            }
+            if propagated {
+                UiInstance.pull_dirty_bindings(inout inst, in host, inout fuel, inout patches, inout frame_inv, inout eval_count)?
+            }
+        } else {
+            for s in 0usize..ns {
+                bit_set.BitSet.clear(inout inst.dirty_states, s)
+            }
+        }
+
+        // 3. Emit structural RebuildRepeater patches for dirty Repeaters (per-Repeater model service, clamped at MAX_REPEATER_ITEMS).
+        let nn = ir_mod.SuiIr.node_count(in inst.ir)
+        for i in 0usize..nn {
+            if bit_set.BitSet.contains(in inst.dirty_repeaters, i) {
+                bit_set.BitSet.clear(inout inst.dirty_repeaters, i)
+                var row_count: usize = 0usize
+                let msvc = String.as_str(inst.ir.nodes.model_service[i])
+                if Slice.len(msvc) > 0usize {
+                    row_count = vm.HostEnv.model_row_count(in host, msvc)
+                }
+                if row_count > MAX_REPEATER_ITEMS {
+                    row_count = MAX_REPEATER_ITEMS
+                }
+                frame_inv = types.InvalidationClass.join(frame_inv, types.InvalidationClass.Structural)
+                Vec.push(inout patches, UiPatch.rebuild_repeater(u32.trunc(i), row_count))
+            }
+        }
+
+        FrameEvalResult.{
+            patches: move patches,
+            invalidation: frame_inv,
+            evaluated_bindings: eval_count,
+            fuel_used: fuel_budget - fuel,
+        }
+    }
+
+    // Evaluates all delegate bindings for a Repeater node's rows in topological order up to MAX_REPEATER_ITEMS.
+    pub fn evaluate_repeater_rows(
+        in inst: UiInstance,
+        repeater_node: u32,
+        service_name: Str,
+        in host: vm.HostEnv,
+        fuel_budget: u32,
+    ) -> Vec[RepeaterRowEval] needs Alloc fails vm.VmError {
+        var fuel = fuel_budget
+        let raw_count = vm.HostEnv.model_row_count(in host, service_name)
+        let count = if raw_count > MAX_REPEATER_ITEMS { MAX_REPEATER_ITEMS } else { raw_count }
+        var out = Vec.[RepeaterRowEval].with_capacity(count)
+        let nt = Vec.len(inst.ir.topo_bindings)
+        let np = Vec.len(inst.prop_values)
+        let unit_param = types.RuntimeValue.v_unit()
+
+        for row_i in 0usize..count {
+            var row_props = Vec.[(u32, types.RuntimeValue)].new()
+            var row_overlay = Vec.[types.RuntimeValue].with_capacity(np)
+            for p in 0usize..np {
+                Vec.push(inout row_overlay, types.RuntimeValue.clone(in inst.prop_values[p]))
+            }
+            for ti in 0usize..nt {
+                let b = usize.from(inst.ir.topo_bindings[ti])
+                if !inst.ir.bindings.is_delegate_expr[b] {
+                    continue
+                }
+                let pid = inst.ir.bindings.target_prop[b]
+                let nid = inst.ir.props.node_idx[usize.from(pid)]
+                if inst.ir.nodes.repeater_owner[usize.from(nid)] != repeater_node {
+                    continue
+                }
+                let expr_root = inst.ir.bindings.expr_root[b]
+                let entry = match bc.BytecodeProgram.entry_for(in inst.prog, expr_root) {
+                    .Some(e) => e,
+                    .None => fail vm.VmError.MissingEntry,
+                }
+                let val = vm.eval_slice(
+                    in inst.prog,
+                    in inst.ir,
+                    entry,
+                    in row_overlay,
+                    in host,
+                    Option.[usize].Some(row_i),
+                    in unit_param,
+                    inout fuel,
+                )?
+                row_overlay[usize.from(pid)] = types.RuntimeValue.clone(in val)
+                Vec.push(inout row_props, (pid, move val))
+            }
+            Vec.push(inout out, RepeaterRowEval.{ row_index: row_i, props: move row_props })
+        }
+        out
+    }
+
+    // Dispatches a UI event (`click`, `wheel`, `submit`, `dismiss`, `change`) on a named element.
+    pub fn dispatch_event(
+        inout inst: UiInstance,
+        node_id: Str,
+        event_kind: ir_mod.IrEventKind,
+        in param_val: types.RuntimeValue,
+        inout host: vm.HostEnv,
+        fuel_budget: u32,
+    ) -> bool needs Alloc fails vm.VmError {
+        let nid = match ir_mod.SuiIr.find_node_by_id(in inst.ir, node_id) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var fuel = fuel_budget
+        var handled = false
+        let nh = ir_mod.SuiIr.handler_count(in inst.ir)
+        for i in 0usize..nh {
+            if (inst.ir.handlers.node_idx[i] == nid) and (inst.ir.handlers.event_kind[i] == event_kind) {
+                exec_stmt_range(
+                    inout inst,
+                    usize.from(inst.ir.handlers.stmt_start[i]),
+                    usize.from(inst.ir.handlers.stmt_count[i]),
+                    in param_val,
+                    inout host,
+                    inout fuel,
+                )?
+                handled = true
+            }
+        }
+        handled
+    }
+
+    // Dispatches a host service signal (e.g., `on pam_auth.failed => { ... }`).
+    pub fn dispatch_host_signal(
+        inout inst: UiInstance,
+        service: Str,
+        signal_name: Str,
+        in param_val: types.RuntimeValue,
+        inout host: vm.HostEnv,
+        fuel_budget: u32,
+    ) -> u32 needs Alloc fails vm.VmError {
+        var fuel = fuel_budget
+        var fired: u32 = 0u32
+        let nh = ir_mod.SuiIr.handler_count(in inst.ir)
+        for i in 0usize..nh {
+            if (inst.ir.handlers.event_kind[i] == ir_mod.IrEventKind.HostSignal) and (String.as_str(inst.ir.handlers.target_service[i]) == service) and (String.as_str(inst.ir.handlers.event_name[i]) == signal_name) {
+                exec_stmt_range(
+                    inout inst,
+                    usize.from(inst.ir.handlers.stmt_start[i]),
+                    usize.from(inst.ir.handlers.stmt_count[i]),
+                    in param_val,
+                    inout host,
+                    inout fuel,
+                )?
+                fired = fired +% 1u32
+            }
+        }
+        fired
+    }
+
+    // Advances bounded `after(ms)` timers by dt_ms and executes any expired timer blocks.
+    // Guards against NaN/negative dt_ms and preserves remaining expired timers on VmError.
+    pub fn tick_timers(
+        inout inst: UiInstance,
+        dt_ms: f32,
+        inout host: vm.HostEnv,
+        fuel_budget: u32,
+    ) -> u32 needs Alloc fails vm.VmError {
+        if !(dt_ms >= 0.0f32) {
+            return 0u32
+        }
+        var fuel = fuel_budget
+        var expired = Vec.[PendingTimer].new()
+        var kept = Vec.[PendingTimer].new()
+        let n = Vec.len(inst.timers)
+        for i in 0usize..n {
+            let rem = inst.timers[i].remaining_ms - dt_ms
+            if rem <= 0.0f32 {
+                Vec.push(
+                    inout expired,
+                    PendingTimer.{
+                        remaining_ms: 0.0f32,
+                        stmt_start: inst.timers[i].stmt_start,
+                        stmt_count: inst.timers[i].stmt_count,
+                        param_val: types.RuntimeValue.clone(in inst.timers[i].param_val),
+                    },
+                )
+            } else {
+                Vec.push(
+                    inout kept,
+                    PendingTimer.{
+                        remaining_ms: rem,
+                        stmt_start: inst.timers[i].stmt_start,
+                        stmt_count: inst.timers[i].stmt_count,
+                        param_val: types.RuntimeValue.clone(in inst.timers[i].param_val),
+                    },
+                )
+            }
+        }
+        inst.timers = move kept
+        let ne = Vec.len(expired)
+        for i in 0usize..ne {
+            let run_ok = exec_stmt_range(
+                inout inst,
+                usize.from(expired[i].stmt_start),
+                usize.from(expired[i].stmt_count),
+                in expired[i].param_val,
+                inout host,
+                inout fuel,
+            ) catch |ve| {
+                // Re-queue remaining un-executed expired timers before propagating VmError.
+                for r in i..ne {
+                    if Vec.len(inst.timers) < MAX_PENDING_TIMERS {
+                        Vec.push(
+                            inout inst.timers,
+                            PendingTimer.{
+                                remaining_ms: 0.0f32,
+                                stmt_start: expired[r].stmt_start,
+                                stmt_count: expired[r].stmt_count,
+                                param_val: types.RuntimeValue.clone(in expired[r].param_val),
+                            },
+                        )
+                    }
+                }
+                fail ve
+            }
+            let _ = run_ok
+        }
+        u32.trunc(ne)
+    }
+
+    // Captures declared, unbound, non-SecretSink base property values on elements with an `id`
+    // for state migration across atomic hot-reloads (`PersistentProperties`).
+    pub fn capture_persistent_state(in inst: UiInstance, persistent_only: bool) -> PersistentSnapshot needs Alloc {
+        var entries = Vec.[PersistentEntry].new()
+        let np = ir_mod.SuiIr.prop_count(in inst.ir)
+        for i in 0usize..np {
+            if !inst.ir.props.is_declared[i] or inst.ir.props.is_secret_sink[i] {
+                continue
+            }
+            if inst.ir.props.binding_idx[i] != ir_mod.NO_IDX {
+                continue
+            }
+            if persistent_only and !inst.ir.props.is_persistent[i] {
+                continue
+            }
+            let nid = usize.from(inst.ir.props.node_idx[i])
+            let id_str = String.as_str(inst.ir.nodes.id_name[nid])
+            if Slice.len(id_str) == 0usize {
+                continue
+            }
+            Vec.push(
+                inout entries,
+                PersistentEntry.{
+                    node_id: String.from_str(id_str),
+                    prop_name: String.from_str(String.as_str(inst.ir.props.name[i])),
+                    val_type: inst.ir.props.val_type[i],
+                    value: types.RuntimeValue.clone(in inst.prop_base_values[i]),
+                },
+            )
+        }
+        PersistentSnapshot.{ entries: move entries }
+    }
+
+    // Restores matching (node_id, prop_name, val_type) properties into a freshly reloaded instance.
+    pub fn restore_persistent_state(
+        inout inst: UiInstance,
+        in snap: PersistentSnapshot,
+        persistent_only: bool,
+    ) -> u32 needs Alloc {
+        var restored: u32 = 0u32
+        let ne = Vec.len(snap.entries)
+        for i in 0usize..ne {
+            let id_str = String.as_str(snap.entries[i].node_id)
+            let pname = String.as_str(snap.entries[i].prop_name)
+            match ir_mod.SuiIr.find_node_by_id(in inst.ir, id_str) {
+                .Some(nid) => {
+                    match ir_mod.SuiIr.find_prop(in inst.ir, nid, pname) {
+                        .Some(pid) => {
+                            let p = usize.from(pid)
+                            let allowed = inst.ir.props.is_declared[p] and !inst.ir.props.is_secret_sink[p] and (inst.ir.props.binding_idx[p] == ir_mod.NO_IDX) and (!persistent_only or inst.ir.props.is_persistent[p]) and (inst.ir.props.val_type[p] == snap.entries[i].val_type) and types.ValueType.is_compatible(inst.ir.props.val_type[p], snap.entries[i].value.tag)
+                            if allowed {
+                                inst.prop_base_values[p] = types.RuntimeValue.clone(in snap.entries[i].value)
+                                inst.prop_values[p] = types.RuntimeValue.clone(in snap.entries[i].value)
+                                mark_prop_dependents_dirty(inout inst, pid)
+                                restored = restored +% 1u32
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        restored
+    }
+}

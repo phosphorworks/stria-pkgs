@@ -1,0 +1,454 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Atomic HotReloader with std/sys/watch inotify integration, PersistentProperties state
+// migration, lockscreen PathSafety hardened loading, reload-hold while locked, and
+// unoverridable built-in fallback.
+
+module vm/hot_reload
+
+import core/capability as caps
+import core/path_safety as path_safety
+import core/span as span
+import core/types as types
+import ir/checker as checker
+import parser/parser as parser_mod
+import std/fs as fs
+import std/sys/watch as watch
+import vm/expr_vm as vm
+import vm/reactive as reactive
+
+pub const MAX_DESKTOP_SUI_BYTES: usize = 1048576usize
+
+@flat
+pub enum ReloadStatus : u8 {
+    Loaded,
+    ReloadedPreservedState,
+    HeldPending,
+    KeptPreviousOnError,
+    RevertedToFallback,
+    FallbackFailed,
+}
+
+@flat
+pub struct HotReloadConfig {
+    fail_closed_to_fallback: bool,
+    migrate_all_declared: bool,
+    preflight_fuel_budget: u32,
+}
+
+impl HotReloadConfig {
+    // Desktop shell mode: keeps previous live UI untouched on syntax/type/capability errors.
+    pub fn desktop_shell() -> HotReloadConfig {
+        HotReloadConfig.{
+            fail_closed_to_fallback: false,
+            migrate_all_declared: true,
+            preflight_fuel_budget: vm.DEFAULT_FRAME_FUEL,
+        }
+    }
+
+    // Pre-login lockscreen mode: fails closed to unoverridable built-in fallback on any error.
+    pub fn lockscreen_strict() -> HotReloadConfig {
+        HotReloadConfig.{
+            fail_closed_to_fallback: true,
+            migrate_all_declared: false,
+            preflight_fuel_budget: vm.DEFAULT_FRAME_FUEL,
+        }
+    }
+}
+
+pub struct HotReloader {
+    live: reactive.UiInstance,
+    has_live_ui: bool,
+    fallback_source: String,
+    using_fallback: bool,
+    policy: caps.CapabilityPolicy,
+    fallback_policy: caps.CapabilityPolicy,
+    registry: caps.HostRegistry,
+    config: HotReloadConfig,
+    last_diags: span.DiagList,
+    reload_count: u64,
+    failed_reload_count: u64,
+    migrated_prop_count: u32,
+    reload_held: bool,
+    pending_reload: bool,
+    // Optional std/sys/watch handle watching both file and parent directory.
+    watcher: watch.Watcher,
+    watcher_active: bool,
+    watched_file_path: String,
+    watched_dir_path: String,
+    watched_leaf_name: String,
+    hardened_watch: bool,
+    hardened_root: String,
+    hardened_rel_path: String,
+    hardened_safety: path_safety.SafetyPolicy,
+}
+
+fn build_and_preflight(
+    src: Str,
+    in policy: caps.CapabilityPolicy,
+    in registry: caps.HostRegistry,
+    in host: vm.HostEnv,
+    fuel_budget: u32,
+) -> (Option[reactive.UiInstance], span.DiagList) needs Alloc {
+    let ast_doc = parser_mod.parse(src)
+    var checked = checker.check_and_lower(src, move ast_doc, in policy, in registry)
+    if span.DiagList.has_errors(in checked.diags) {
+        let d = checker.CheckOutput.take_diags(inout checked)
+        return (Option.[reactive.UiInstance].None, move d)
+    }
+    let ir_val = checker.CheckOutput.take_ir(inout checked)
+    var inst = reactive.UiInstance.from_ir(move ir_val) catch |_| {
+        var d = checker.CheckOutput.take_diags(inout checked)
+        span.DiagList.push_error_str(
+            inout d,
+            src,
+            span.DiagnosticKind.HotReloadFailed,
+            span.Span.empty(0usize),
+            "bytecode register limit exceeded during preflight compilation",
+        )
+        return (Option.[reactive.UiInstance].None, move d)
+    }
+    let eval_res = reactive.UiInstance.evaluate_frame(inout inst, in host, fuel_budget) catch |ve| {
+        var d = checker.CheckOutput.take_diags(inout checked)
+        let msg = match ve {
+            .FuelExhausted => "preflight evaluation exhausted fuel budget",
+            .SecretSinkViolation => "preflight runtime SecretSink read violation",
+            .DivisionByZero => "preflight division by zero",
+            .StringCapExceeded => "preflight string length cap exceeded",
+            _ => "preflight bytecode evaluation failed",
+        }
+        let kind = match ve {
+            .FuelExhausted => span.DiagnosticKind.FuelExhausted,
+            .SecretSinkViolation => span.DiagnosticKind.SecretSinkRead,
+            _ => span.DiagnosticKind.HotReloadFailed,
+        }
+        span.DiagList.push_error_str(inout d, src, kind, span.Span.empty(0usize), msg)
+        return (Option.[reactive.UiInstance].None, move d)
+    }
+    let _ = eval_res
+    let ok_diags = checker.CheckOutput.take_diags(inout checked)
+    (Option.[reactive.UiInstance].Some(move inst), move ok_diags)
+}
+
+impl HotReloader {
+    pub fn new(
+        fallback_source: Str,
+        move policy: caps.CapabilityPolicy,
+        move fallback_policy: caps.CapabilityPolicy,
+        move registry: caps.HostRegistry,
+        config: HotReloadConfig,
+    ) -> HotReloader needs Alloc {
+        HotReloader.{
+            live: reactive.UiInstance.empty(),
+            has_live_ui: false,
+            fallback_source: String.from_str(fallback_source),
+            using_fallback: false,
+            policy: move policy,
+            fallback_policy: move fallback_policy,
+            registry: move registry,
+            config: config,
+            last_diags: span.DiagList.new(),
+            reload_count: 0u64,
+            failed_reload_count: 0u64,
+            migrated_prop_count: 0u32,
+            reload_held: false,
+            pending_reload: false,
+            watcher: watch.Watcher.empty(),
+            watcher_active: false,
+            watched_file_path: String.new(),
+            watched_dir_path: String.new(),
+            watched_leaf_name: String.new(),
+            hardened_watch: false,
+            hardened_root: String.new(),
+            hardened_rel_path: String.new(),
+            hardened_safety: path_safety.SafetyPolicy.lockscreen_strict(),
+        }
+    }
+
+    pub fn close_watcher(inout hr: HotReloader) {
+        if hr.watcher_active {
+            let _ = watch.Watcher.close(inout hr.watcher)
+            hr.watcher_active = false
+        }
+    }
+
+    // Arms std/sys/watch on both the target .sui file and its parent directory
+    // so atomic editor save-via-rename events trigger hot-reloads reliably.
+    pub fn arm_watcher(inout hr: HotReloader, file_path: Str) -> bool needs Alloc {
+        HotReloader.close_watcher(inout hr)
+        var w = watch.Watcher.new() catch |_| {
+            return false
+        }
+        let mask = watch.IN_MODIFY | watch.IN_CLOSE_WRITE | watch.IN_MOVED_TO | watch.IN_CREATE | watch.IN_ATTRIB
+        let dir_path = match fs.parent(file_path) {
+            .Some(d) => d,
+            .None => ".",
+        }
+        let leaf = match fs.file_name(file_path) {
+            .Some(n) => n,
+            .None => file_path,
+        }
+        let _ = (watch.Watcher.add(inout w, dir_path, mask) catch |_| {
+            let _ = watch.Watcher.close(inout w)
+            return false
+        })
+        let _ = (watch.Watcher.add(inout w, file_path, mask) catch |_| { 0 })
+        hr.watcher = move w
+        hr.watcher_active = true
+        hr.watched_file_path = String.from_str(file_path)
+        hr.watched_dir_path = String.from_str(dir_path)
+        hr.watched_leaf_name = String.from_str(leaf)
+        hr.hardened_watch = false
+        true
+    }
+
+    // Arms std/sys/watch in hardened mode so poll_watcher always re-reads through PathSafety.
+    pub fn arm_hardened_watcher(
+        inout hr: HotReloader,
+        vetted_root: Str,
+        rel_path: Str,
+        safety: path_safety.SafetyPolicy,
+    ) -> bool needs Alloc {
+        let _ = path_safety.split_rel_segments(rel_path, safety.max_depth) catch |_| {
+            return false
+        }
+        let full = String.fmt("{}/{}", vetted_root, rel_path)
+        if !HotReloader.arm_watcher(inout hr, String.as_str(full)) {
+            return false
+        }
+        hr.hardened_watch = true
+        hr.hardened_root = String.from_str(vetted_root)
+        hr.hardened_rel_path = String.from_str(rel_path)
+        hr.hardened_safety = safety
+        true
+    }
+
+    // Holds reloads while session is locked; flushes automatically on unlock.
+    pub fn set_reload_held(inout hr: HotReloader, held: bool) {
+        hr.reload_held = held
+    }
+
+    pub fn has_pending_reload(in hr: HotReloader) -> bool {
+        hr.pending_reload
+    }
+
+    pub fn is_using_fallback(in hr: HotReloader) -> bool {
+        hr.using_fallback
+    }
+
+    pub fn has_live(in hr: HotReloader) -> bool {
+        hr.has_live_ui
+    }
+
+    fn activate_fallback(inout hr: HotReloader, in host: vm.HostEnv) -> ReloadStatus needs Alloc {
+        let fb_src = String.as_str(hr.fallback_source)
+        let (fb_opt, _) = build_and_preflight(
+            fb_src,
+            in hr.fallback_policy,
+            in hr.registry,
+            in host,
+            hr.config.preflight_fuel_budget,
+        )
+        match fb_opt {
+            .Some(fb_inst) => {
+                hr.live = move fb_inst
+                hr.has_live_ui = true
+                hr.using_fallback = true
+                ReloadStatus.RevertedToFallback
+            }
+            .None => ReloadStatus.FallbackFailed,
+        }
+    }
+
+    // Atomically compiles, validates, migrates persistent state, and swaps in new .sui source.
+    // On any error, keeps previous live UI (shell mode) or activates unoverridable fallback (lockscreen mode).
+    pub fn reload_from_source(inout hr: HotReloader, src: Str, in host: vm.HostEnv) -> ReloadStatus needs Alloc {
+        if hr.reload_held {
+            hr.pending_reload = true
+            return ReloadStatus.HeldPending
+        }
+        hr.pending_reload = false
+
+        let (new_opt, diags) = build_and_preflight(
+            src,
+            in hr.policy,
+            in hr.registry,
+            in host,
+            hr.config.preflight_fuel_budget,
+        )
+        match new_opt {
+            .Some(new_inst_raw) => {
+                var new_inst = move new_inst_raw
+                let had_live = hr.has_live_ui
+                var migrated: u32 = 0u32
+                if hr.has_live_ui {
+                    let pers_only = !hr.config.migrate_all_declared
+                    let snap = reactive.UiInstance.capture_persistent_state(in hr.live, pers_only)
+                    migrated = reactive.UiInstance.restore_persistent_state(inout new_inst, in snap, pers_only)
+                    // Re-evaluate once after state restoration; fail reload atomically if post-migration eval fails!
+                    let post_ok = reactive.UiInstance.evaluate_frame(inout new_inst, in host, hr.config.preflight_fuel_budget) catch |_| {
+                        var err_diags = move diags
+                        span.DiagList.push_error_str(
+                            inout err_diags,
+                            src,
+                            span.DiagnosticKind.HotReloadFailed,
+                            span.Span.empty(0usize),
+                            "post-migration frame evaluation failed",
+                        )
+                        hr.last_diags = move err_diags
+                        hr.failed_reload_count = hr.failed_reload_count +% 1u64
+                        if hr.config.fail_closed_to_fallback or !hr.has_live_ui {
+                            return HotReloader.activate_fallback(inout hr, in host)
+                        }
+                        return ReloadStatus.KeptPreviousOnError
+                    }
+                    let _ = post_ok
+                }
+                hr.live = move new_inst
+                hr.has_live_ui = true
+                hr.using_fallback = false
+                hr.last_diags = move diags
+                hr.reload_count = hr.reload_count +% 1u64
+                hr.migrated_prop_count = migrated
+                if had_live { ReloadStatus.ReloadedPreservedState } else { ReloadStatus.Loaded }
+            }
+            .None => {
+                hr.last_diags = move diags
+                hr.failed_reload_count = hr.failed_reload_count +% 1u64
+                if hr.config.fail_closed_to_fallback or !hr.has_live_ui {
+                    return HotReloader.activate_fallback(inout hr, in host)
+                }
+                ReloadStatus.KeptPreviousOnError
+            }
+        }
+    }
+
+    // Hardened lockscreen loader: reads rel_path inside vetted_root via openat(O_NOFOLLOW) + fstat,
+    // failing closed to the unoverridable built-in fallback on any filesystem or DSL violation.
+    pub fn load_hardened_file(
+        inout hr: HotReloader,
+        vetted_root: Str,
+        rel_path: Str,
+        safety: path_safety.SafetyPolicy,
+        in host: vm.HostEnv,
+    ) -> ReloadStatus needs Alloc {
+        if hr.reload_held {
+            hr.pending_reload = true
+            return ReloadStatus.HeldPending
+        }
+        let src = path_safety.safe_read_file_in_root(vetted_root, rel_path, safety) catch |_| {
+            span.DiagList.clear(inout hr.last_diags)
+            span.DiagList.push_error_str(
+                inout hr.last_diags,
+                rel_path,
+                span.DiagnosticKind.PathSafety,
+                span.Span.empty(0usize),
+                "hardened path safety check rejected .sui file",
+            )
+            hr.failed_reload_count = hr.failed_reload_count +% 1u64
+            return HotReloader.activate_fallback(inout hr, in host)
+        }
+        HotReloader.reload_from_source(inout hr, String.as_str(src), in host)
+    }
+
+    // Polls std/sys/watch for queued filesystem changes on the watched .sui file and reloads atomically.
+    pub fn poll_watcher(inout hr: HotReloader, in host: vm.HostEnv) -> Option[ReloadStatus] needs Alloc {
+        if !hr.watcher_active {
+            return Option.[ReloadStatus].None
+        }
+        let events = watch.Watcher.poll_events(in hr.watcher) catch |_| {
+            return Option.[ReloadStatus].None
+        }
+        let ne = Vec.len(events)
+        if (ne == 0usize) and !hr.pending_reload {
+            return Option.[ReloadStatus].None
+        }
+        var relevant = hr.pending_reload
+        let leaf = String.as_str(hr.watched_leaf_name)
+        for i in 0usize..ne {
+            let ename = String.as_str(events[i].name)
+            if (Slice.len(ename) == 0usize) or (ename == leaf) {
+                relevant = true
+                break
+            }
+        }
+        if !relevant {
+            return Option.[ReloadStatus].None
+        }
+        if hr.reload_held {
+            hr.pending_reload = true
+            return Option.[ReloadStatus].Some(ReloadStatus.HeldPending)
+        }
+        let path_copy = String.from_str(String.as_str(hr.watched_file_path))
+        if hr.hardened_watch {
+            let root_copy = String.from_str(String.as_str(hr.hardened_root))
+            let rel_copy = String.from_str(String.as_str(hr.hardened_rel_path))
+            let safety_copy = hr.hardened_safety
+            let rearmed = HotReloader.arm_hardened_watcher(inout hr, String.as_str(root_copy), String.as_str(rel_copy), safety_copy)
+            let st = HotReloader.load_hardened_file(inout hr, String.as_str(root_copy), String.as_str(rel_copy), safety_copy, in host)
+            if !rearmed {
+                span.DiagList.push_warning_str(
+                    inout hr.last_diags,
+                    String.as_str(rel_copy),
+                    span.DiagnosticKind.HotReloadFailed,
+                    span.Span.empty(0usize),
+                    "failed to re-arm hardened file watcher after change",
+                )
+            }
+            return Option.[ReloadStatus].Some(st)
+        }
+        let size_ok = fs.with_os_fs(|| -> bool needs fs.Fs, Alloc {
+            let md = fs.stat(String.as_str(path_copy)) catch |_| {
+                return false
+            }
+            (md.size > 0u64) and (md.size <= u64.from(MAX_DESKTOP_SUI_BYTES))
+        })
+        if !size_ok {
+            hr.failed_reload_count = hr.failed_reload_count +% 1u64
+            if hr.config.fail_closed_to_fallback or !HotReloader.has_live(in hr) {
+                return Option.[ReloadStatus].Some(HotReloader.activate_fallback(inout hr, in host))
+            }
+            return Option.[ReloadStatus].Some(ReloadStatus.KeptPreviousOnError)
+        }
+        let src = fs.with_os_fs(|| -> String needs fs.Fs, Alloc {
+            fs.read_to_string(String.as_str(path_copy)) catch |_| { String.new() }
+        })
+        let src_len = Slice.len(String.as_str(src))
+        if (src_len == 0usize) or (src_len > MAX_DESKTOP_SUI_BYTES) {
+            hr.failed_reload_count = hr.failed_reload_count +% 1u64
+            if hr.config.fail_closed_to_fallback or !HotReloader.has_live(in hr) {
+                return Option.[ReloadStatus].Some(HotReloader.activate_fallback(inout hr, in host))
+            }
+            return Option.[ReloadStatus].Some(ReloadStatus.KeptPreviousOnError)
+        }
+        // Re-arm file watch unconditionally (handles atomic editor save-via-rename), recording any warning after reload.
+        let rearmed = HotReloader.arm_watcher(inout hr, String.as_str(path_copy))
+        let st = HotReloader.reload_from_source(inout hr, String.as_str(src), in host)
+        if !rearmed {
+            span.DiagList.push_warning_str(
+                inout hr.last_diags,
+                String.as_str(path_copy),
+                span.DiagnosticKind.HotReloadFailed,
+                span.Span.empty(0usize),
+                "failed to re-arm file watcher after change",
+            )
+        }
+        Option.[ReloadStatus].Some(st)
+    }
+
+    // Convenience helper to read a property from the active live (or fallback) UiInstance.
+    pub fn get_live_prop(in hr: HotReloader, node_id: Str, prop_name: Str) -> Option[types.RuntimeValue] needs Alloc {
+        if !hr.has_live_ui {
+            return Option.[types.RuntimeValue].None
+        }
+        reactive.UiInstance.get_prop(in hr.live, node_id, prop_name)
+    }
+
+    pub fn set_live_local_prop(inout hr: HotReloader, node_id: Str, prop_name: Str, move val: types.RuntimeValue) -> bool needs Alloc {
+        if !hr.has_live_ui {
+            return false
+        }
+        reactive.UiInstance.set_local_prop(inout hr.live, node_id, prop_name, move val)
+    }
+}

@@ -1,0 +1,522 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Hardened pure-Stria filesystem loader for pre-login lockscreen and greeter .sui bundles.
+// Traverses every path component via openat(..., O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) and
+// fstat verification on Linux and FreeBSD, rejecting symlinks, traversal segments, special
+// files, group/world-writable permissions, oversized files, and containment escapes.
+
+module core/path_safety
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+import std/text/utf8 as utf8
+
+pub const MODE_IWGRP: u32 = 0x0010u32
+pub const MODE_IWOTH: u32 = 0x0002u32
+pub const MODE_ISVTX: u32 = 0x0200u32
+pub const POSIX_S_IFMT: u32 = 0xF000u32
+pub const POSIX_S_IFDIR: u32 = 0x4000u32
+pub const POSIX_S_IFREG: u32 = 0x8000u32
+pub const POSIX_S_IFLNK: u32 = 0xA000u32
+
+@flat
+pub struct SafetyPolicy {
+    reject_group_writable: bool,
+    reject_world_writable: bool,
+    verify_fd_containment: bool,
+    max_file_bytes: usize,
+    max_depth: usize,
+}
+
+@flat
+pub enum PathSafetyError : u8 {
+    EmptyPath,
+    InteriorNul,
+    InvalidSegment,
+    DepthExceeded,
+    NotAbsoluteRoot,
+    RelativeMustNotBeAbsolute,
+    OpenFailed,
+    SymlinkRejected,
+    NotDirectory,
+    NotRegularFile,
+    GroupWritable,
+    WorldWritable,
+    FileTooLarge,
+    ContainmentEscape,
+    InvalidUtf8,
+    UnsupportedPlatform,
+}
+
+@flat
+struct ReadChunk4K {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct ProcLinkBuf {
+    bytes: [u8; 4096],
+}
+
+impl SafetyPolicy {
+    pub fn lockscreen_strict() -> SafetyPolicy {
+        SafetyPolicy.{
+            reject_group_writable: true,
+            reject_world_writable: true,
+            verify_fd_containment: true,
+            max_file_bytes: 262144usize,
+            max_depth: 16usize,
+        }
+    }
+}
+
+fn contains_nul(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_segment(seg: Str) -> bool {
+    let n = Slice.len(seg)
+    if n == 0usize {
+        return false
+    }
+    if (seg == ".") or (seg == "..") {
+        return false
+    }
+    for i in 0usize..n {
+        if (seg[i] == 0u8) or (seg[i] == '/') or (seg[i] == '\\') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn split_rel_segments(rel_path: Str, max_depth: usize) -> Vec[String] needs Alloc fails PathSafetyError {
+    let n = Slice.len(rel_path)
+    if n == 0usize {
+        fail PathSafetyError.EmptyPath
+    }
+    if contains_nul(rel_path) {
+        fail PathSafetyError.InteriorNul
+    }
+    if rel_path[0usize] == '/' {
+        fail PathSafetyError.RelativeMustNotBeAbsolute
+    }
+    var segs = Vec.[String].new()
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let start = i
+        loop {
+            if (i >= n) or (rel_path[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let seg = Slice.sub(rel_path, start, i)
+        if !is_valid_segment(seg) {
+            fail PathSafetyError.InvalidSegment
+        }
+        Vec.push(inout segs, String.from_str(seg))
+        if Vec.len(segs) > max_depth {
+            fail PathSafetyError.DepthExceeded
+        }
+        if (i < n) and (rel_path[i] == '/') {
+            i = i + 1usize
+            if i == n {
+                fail PathSafetyError.InvalidSegment
+            }
+        }
+    }
+    if Vec.len(segs) == 0usize {
+        fail PathSafetyError.EmptyPath
+    }
+    segs
+}
+
+fn split_abs_segments(abs_root: Str, max_depth: usize) -> Vec[String] needs Alloc fails PathSafetyError {
+    let n = Slice.len(abs_root)
+    if n == 0usize {
+        fail PathSafetyError.EmptyPath
+    }
+    if contains_nul(abs_root) {
+        fail PathSafetyError.InteriorNul
+    }
+    if abs_root[0usize] != '/' {
+        fail PathSafetyError.NotAbsoluteRoot
+    }
+    var segs = Vec.[String].new()
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            break
+        }
+        loop {
+            if (i >= n) or (abs_root[i] != '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        loop {
+            if (i >= n) or (abs_root[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let seg = Slice.sub(abs_root, start, i)
+        if !is_valid_segment(seg) {
+            fail PathSafetyError.InvalidSegment
+        }
+        Vec.push(inout segs, String.from_str(seg))
+        if Vec.len(segs) > max_depth {
+            fail PathSafetyError.DepthExceeded
+        }
+    }
+    segs
+}
+
+fn check_mode_bits(
+    mode: u32,
+    expect_dir: bool,
+    allow_sticky_ancestor: bool,
+    policy: SafetyPolicy,
+) fails PathSafetyError {
+    let ftype = mode & POSIX_S_IFMT
+    if ftype == POSIX_S_IFLNK {
+        fail PathSafetyError.SymlinkRejected
+    }
+    if expect_dir {
+        if ftype != POSIX_S_IFDIR {
+            fail PathSafetyError.NotDirectory
+        }
+    } else {
+        if ftype != POSIX_S_IFREG {
+            fail PathSafetyError.NotRegularFile
+        }
+    }
+    let sticky_ancestor = allow_sticky_ancestor and expect_dir and ((mode & MODE_ISVTX) != 0u32)
+    if !sticky_ancestor {
+        if policy.reject_group_writable and ((mode & MODE_IWGRP) != 0u32) {
+            fail PathSafetyError.GroupWritable
+        }
+        if policy.reject_world_writable and ((mode & MODE_IWOTH) != 0u32) {
+            fail PathSafetyError.WorldWritable
+        }
+    }
+}
+
+@target(os = .Linux)
+fn read_proc_fd_path(fd: i32) -> String needs Alloc fails PathSafetyError {
+    let proc_path = String.fmt("/proc/self/fd/{}", fd)
+    var buf = ProcLinkBuf.{ ..zeroed }
+    var bv = Slice.as_mut(inout buf.bytes)
+    let r = linux.readlinkat(linux.AT_FDCWD, String.as_str(proc_path), inout bv)
+    if r <= 0i64 {
+        fail PathSafetyError.ContainmentEscape
+    }
+    let got = usize.trunc(r)
+    if got >= Slice.len(buf.bytes) {
+        fail PathSafetyError.ContainmentEscape
+    }
+    let raw = Slice.sub(Slice.as_view(buf.bytes), 0usize, got)
+    if !utf8.is_valid_utf8(raw) {
+        fail PathSafetyError.ContainmentEscape
+    }
+    String.from_str(raw)
+}
+
+fn path_starts_with_dir(full_path: Str, root_dir: Str) -> bool {
+    let rn = Slice.len(root_dir)
+    let fn_len = Slice.len(full_path)
+    if rn == 0usize {
+        return false
+    }
+    if root_dir == "/" {
+        return (fn_len >= 1usize) and (full_path[0usize] == '/')
+    }
+    if fn_len <= rn {
+        return false
+    }
+    for i in 0usize..rn {
+        if full_path[i] != root_dir[i] {
+            return false
+        }
+    }
+    full_path[rn] == '/'
+}
+
+// Opens and reads rel_path inside vetted_root using component-by-component openat(O_NOFOLLOW)
+// and fstat verification, ensuring zero symlink traversal, zero unsafe group/world
+// writability, and verified containment.
+pub fn safe_read_file_in_root(
+    vetted_root: Str,
+    rel_path: Str,
+    policy: SafetyPolicy,
+) -> String needs Alloc fails PathSafetyError {
+    let root_segs = split_abs_segments(vetted_root, 64usize)?
+    let rel_segs = split_rel_segments(rel_path, policy.max_depth)?
+
+    match target.os {
+        .Linux => {
+            let dir_flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW | linux.O_DIRECTORY
+            let leaf_flags = linux.O_RDONLY | linux.O_CLOEXEC | linux.O_NONBLOCK | linux.O_NOFOLLOW
+
+            var cur_fd = linux.openat(linux.AT_FDCWD, "/", dir_flags, 0u32)
+            if cur_fd < 0 {
+                fail PathSafetyError.OpenFailed
+            }
+
+            // Walk vetted_root from '/' without following symlinks on any ancestor.
+            let rn = Vec.len(root_segs)
+            for i in 0usize..rn {
+                let next_fd = linux.openat(cur_fd, String.as_str(root_segs[i]), dir_flags, 0u32)
+                let _ = linux.close(cur_fd)
+                if next_fd < 0 {
+                    if -next_fd == linux.ELOOP {
+                        fail PathSafetyError.SymlinkRejected
+                    }
+                    fail PathSafetyError.OpenFailed
+                }
+                cur_fd = next_fd
+                let st = linux.fstat_identity(cur_fd)
+                if st.rc < 0 {
+                    let _ = linux.close(cur_fd)
+                    fail PathSafetyError.OpenFailed
+                }
+                let is_ancestor = (i + 1usize) < rn
+                let _ = check_mode_bits(st.mode, true, is_ancestor, policy) catch |e| {
+                    let _ = linux.close(cur_fd)
+                    fail e
+                }
+            }
+
+            let root_fd_path = if policy.verify_fd_containment {
+                read_proc_fd_path(cur_fd) catch |e| {
+                    let _ = linux.close(cur_fd)
+                    fail e
+                }
+            } else {
+                String.new()
+            }
+
+            // Walk every relative directory segment with O_NOFOLLOW + strict mode check.
+            let rel_n = Vec.len(rel_segs)
+            if rel_n > 1usize {
+                for i in 0usize..(rel_n - 1usize) {
+                    let next_fd = linux.openat(cur_fd, String.as_str(rel_segs[i]), dir_flags, 0u32)
+                    let _ = linux.close(cur_fd)
+                    if next_fd < 0 {
+                        if -next_fd == linux.ELOOP {
+                            fail PathSafetyError.SymlinkRejected
+                        }
+                        fail PathSafetyError.OpenFailed
+                    }
+                    cur_fd = next_fd
+                    let st = linux.fstat_identity(cur_fd)
+                    if st.rc < 0 {
+                        let _ = linux.close(cur_fd)
+                        fail PathSafetyError.OpenFailed
+                    }
+                    let _ = check_mode_bits(st.mode, true, false, policy) catch |e| {
+                        let _ = linux.close(cur_fd)
+                        fail e
+                    }
+                }
+            }
+
+            // Open leaf regular file with O_NOFOLLOW and verify mode, size, and containment.
+            let leaf_name = String.as_str(rel_segs[rel_n - 1usize])
+            let leaf_fd = linux.openat(cur_fd, leaf_name, leaf_flags, 0u32)
+            let _ = linux.close(cur_fd)
+            if leaf_fd < 0 {
+                if -leaf_fd == linux.ELOOP {
+                    fail PathSafetyError.SymlinkRejected
+                }
+                fail PathSafetyError.OpenFailed
+            }
+
+            let st = linux.fstat_identity(leaf_fd)
+            if st.rc < 0 {
+                let _ = linux.close(leaf_fd)
+                fail PathSafetyError.OpenFailed
+            }
+            let _ = check_mode_bits(st.mode, false, false, policy) catch |e| {
+                let _ = linux.close(leaf_fd)
+                fail e
+            }
+            if (st.size < 0i64) or (u64.trunc(st.size) > u64.from(policy.max_file_bytes)) {
+                let _ = linux.close(leaf_fd)
+                fail PathSafetyError.FileTooLarge
+            }
+
+            if policy.verify_fd_containment {
+                let leaf_fd_path = read_proc_fd_path(leaf_fd) catch |e| {
+                    let _ = linux.close(leaf_fd)
+                    fail e
+                }
+                if !path_starts_with_dir(String.as_str(leaf_fd_path), String.as_str(root_fd_path)) {
+                    let _ = linux.close(leaf_fd)
+                    fail PathSafetyError.ContainmentEscape
+                }
+            }
+
+            // Read directly from the verified open fd (zero TOCTOU race).
+            var out = Vec.[u8].with_capacity(usize.trunc(st.size))
+            var chunk = ReadChunk4K.{ ..zeroed }
+            loop {
+                var cm = Slice.as_mut(inout chunk.bytes)
+                let nr = linux.read_mut(leaf_fd, inout cm)
+                if nr < 0i64 {
+                    let _ = linux.close(leaf_fd)
+                    fail PathSafetyError.OpenFailed
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                if got > (policy.max_file_bytes - Vec.len(out)) {
+                    let _ = linux.close(leaf_fd)
+                    fail PathSafetyError.FileTooLarge
+                }
+                let view_chunk = Slice.sub(Slice.as_view(chunk.bytes), 0usize, got)
+                for j in 0usize..got {
+                    Vec.push(inout out, view_chunk[j])
+                }
+            }
+            let _ = linux.close(leaf_fd)
+
+            let out_view = Vec.as_slice(out)
+            if !utf8.is_valid_utf8(out_view) {
+                fail PathSafetyError.InvalidUtf8
+            }
+            String.from_str(out_view)
+        }
+        .FreeBSD => {
+            let dir_flags = freebsd.O_RDONLY | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK | freebsd.O_NOFOLLOW | freebsd.O_DIRECTORY
+            let leaf_flags = freebsd.O_RDONLY | freebsd.O_CLOEXEC | freebsd.O_NONBLOCK | freebsd.O_NOFOLLOW
+
+            var cur_fd = freebsd.openat(freebsd.AT_FDCWD, "/", dir_flags, 0u32)
+            if cur_fd < 0 {
+                fail PathSafetyError.OpenFailed
+            }
+
+            let rn = Vec.len(root_segs)
+            for i in 0usize..rn {
+                let next_fd = freebsd.openat(cur_fd, String.as_str(root_segs[i]), dir_flags, 0u32)
+                let _ = freebsd.close(cur_fd)
+                if next_fd < 0 {
+                    if (-next_fd == freebsd.EMLINK) or (-next_fd == freebsd.ELOOP) {
+                        fail PathSafetyError.SymlinkRejected
+                    }
+                    fail PathSafetyError.OpenFailed
+                }
+                cur_fd = next_fd
+                let st = freebsd.fstat_identity(cur_fd)
+                if st.rc < 0 {
+                    let _ = freebsd.close(cur_fd)
+                    fail PathSafetyError.OpenFailed
+                }
+                let is_ancestor = (i + 1usize) < rn
+                let _ = check_mode_bits(st.mode, true, is_ancestor, policy) catch |e| {
+                    let _ = freebsd.close(cur_fd)
+                    fail e
+                }
+            }
+
+            let rel_n = Vec.len(rel_segs)
+            if rel_n > 1usize {
+                for i in 0usize..(rel_n - 1usize) {
+                    let next_fd = freebsd.openat(cur_fd, String.as_str(rel_segs[i]), dir_flags, 0u32)
+                    let _ = freebsd.close(cur_fd)
+                    if next_fd < 0 {
+                        if (-next_fd == freebsd.EMLINK) or (-next_fd == freebsd.ELOOP) {
+                            fail PathSafetyError.SymlinkRejected
+                        }
+                        fail PathSafetyError.OpenFailed
+                    }
+                    cur_fd = next_fd
+                    let st = freebsd.fstat_identity(cur_fd)
+                    if st.rc < 0 {
+                        let _ = freebsd.close(cur_fd)
+                        fail PathSafetyError.OpenFailed
+                    }
+                    let _ = check_mode_bits(st.mode, true, false, policy) catch |e| {
+                        let _ = freebsd.close(cur_fd)
+                        fail e
+                    }
+                }
+            }
+
+            let leaf_name = String.as_str(rel_segs[rel_n - 1usize])
+            let leaf_fd = freebsd.openat(cur_fd, leaf_name, leaf_flags, 0u32)
+            let _ = freebsd.close(cur_fd)
+            if leaf_fd < 0 {
+                if (-leaf_fd == freebsd.EMLINK) or (-leaf_fd == freebsd.ELOOP) {
+                    fail PathSafetyError.SymlinkRejected
+                }
+                fail PathSafetyError.OpenFailed
+            }
+
+            let st = freebsd.fstat_identity(leaf_fd)
+            if st.rc < 0 {
+                let _ = freebsd.close(leaf_fd)
+                fail PathSafetyError.OpenFailed
+            }
+            let _ = check_mode_bits(st.mode, false, false, policy) catch |e| {
+                let _ = freebsd.close(leaf_fd)
+                fail e
+            }
+            if (st.size < 0i64) or (u64.trunc(st.size) > u64.from(policy.max_file_bytes)) {
+                let _ = freebsd.close(leaf_fd)
+                fail PathSafetyError.FileTooLarge
+            }
+
+            var out = Vec.[u8].with_capacity(usize.trunc(st.size))
+            var chunk = ReadChunk4K.{ ..zeroed }
+            loop {
+                var cm = Slice.as_mut(inout chunk.bytes)
+                let nr = freebsd.read_mut(leaf_fd, inout cm)
+                if nr < 0i64 {
+                    let _ = freebsd.close(leaf_fd)
+                    fail PathSafetyError.OpenFailed
+                }
+                if nr == 0i64 {
+                    break
+                }
+                let got = usize.trunc(nr)
+                if got > (policy.max_file_bytes - Vec.len(out)) {
+                    let _ = freebsd.close(leaf_fd)
+                    fail PathSafetyError.FileTooLarge
+                }
+                let view_chunk = Slice.sub(Slice.as_view(chunk.bytes), 0usize, got)
+                for j in 0usize..got {
+                    Vec.push(inout out, view_chunk[j])
+                }
+            }
+            let _ = freebsd.close(leaf_fd)
+
+            let out_view = Vec.as_slice(out)
+            if !utf8.is_valid_utf8(out_view) {
+                fail PathSafetyError.InvalidUtf8
+            }
+            String.from_str(out_view)
+        }
+        _ => fail PathSafetyError.UnsupportedPlatform,
+    }
+}

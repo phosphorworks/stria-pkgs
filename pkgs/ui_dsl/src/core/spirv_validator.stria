@@ -1,0 +1,425 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Static SPIR-V 1.0-1.5 binary validator for sandboxed user ShaderEffect fragment shaders.
+// Enforces Fragment-only execution, capability/extension/storage-class allowlists, loop-free
+// and call-free control flow, zero storage-buffer/atomic/barrier/image writes, bounded
+// texture fetches, and bounded instruction counts.
+
+module core/spirv_validator
+
+pub const SPIRV_MAGIC: u32 = 0x07230203u32
+pub const SPIRV_MAX_VERSION: u32 = 0x00010500u32
+pub const SPIRV_HEADER_WORDS: usize = 5usize
+
+// SPIR-V opcodes inspected by the static validator.
+pub const OP_NOP: u16 = 0u16
+pub const OP_EXTENSION: u16 = 10u16
+pub const OP_EXT_INST_IMPORT: u16 = 11u16
+pub const OP_ENTRY_POINT: u16 = 15u16
+pub const OP_CAPABILITY: u16 = 17u16
+pub const OP_TYPE_POINTER: u16 = 32u16
+pub const OP_TYPE_FORWARD_POINTER: u16 = 39u16
+pub const OP_FUNCTION_CALL: u16 = 57u16
+pub const OP_VARIABLE: u16 = 59u16
+pub const OP_STORE: u16 = 62u16
+pub const OP_DECORATE: u16 = 71u16
+pub const OP_DECORATE_ID: u16 = 332u16
+pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87u16
+pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88u16
+pub const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89u16
+pub const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90u16
+pub const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u16 = 91u16
+pub const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u16 = 92u16
+pub const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u16 = 93u16
+pub const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u16 = 94u16
+pub const OP_IMAGE_FETCH: u16 = 95u16
+pub const OP_IMAGE_GATHER: u16 = 96u16
+pub const OP_IMAGE_DREF_GATHER: u16 = 97u16
+pub const OP_IMAGE_READ: u16 = 98u16
+pub const OP_IMAGE_WRITE: u16 = 99u16
+pub const OP_IMAGE_TEXEL_POINTER: u16 = 100u16
+pub const OP_CONTROL_BARRIER: u16 = 224u16
+pub const OP_MEMORY_BARRIER: u16 = 225u16
+pub const OP_LOOP_MERGE: u16 = 246u16
+pub const OP_LABEL: u16 = 248u16
+pub const OP_BRANCH: u16 = 249u16
+pub const OP_BRANCH_CONDITIONAL: u16 = 250u16
+pub const OP_SWITCH: u16 = 251u16
+
+// SPIR-V execution model, capability, decoration, and storage class constants.
+pub const EXEC_MODEL_FRAGMENT: u32 = 4u32
+pub const CAP_MATRIX: u32 = 0u32
+pub const CAP_SHADER: u32 = 1u32
+pub const CAP_IMAGE_QUERY: u32 = 50u32
+pub const CAP_DERIVATIVE_CONTROL: u32 = 51u32
+pub const DEC_BUFFER_BLOCK: u32 = 3u32
+pub const STORAGE_UNIFORM_CONSTANT: u32 = 0u32
+pub const STORAGE_INPUT: u32 = 1u32
+pub const STORAGE_UNIFORM: u32 = 2u32
+pub const STORAGE_OUTPUT: u32 = 3u32
+pub const STORAGE_WORKGROUP: u32 = 4u32
+pub const STORAGE_CROSS_WORKGROUP: u32 = 5u32
+pub const STORAGE_PRIVATE: u32 = 6u32
+pub const STORAGE_FUNCTION: u32 = 7u32
+pub const STORAGE_PUSH_CONSTANT: u32 = 9u32
+pub const STORAGE_STORAGE_BUFFER: u32 = 12u32
+pub const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349u32
+
+@flat
+pub struct SpirvLimits {
+    max_words: u32,
+    max_texture_fetches: u32,
+    max_instructions: u32,
+    forbid_loops: bool,
+    require_fragment_entry: bool,
+}
+
+@flat
+pub enum SpirvRejectReason : u8 {
+    EmptyOrTruncated,
+    BadMagic,
+    UnsupportedVersion,
+    MalformedInstruction,
+    SizeLimitExceeded,
+    InstructionLimitExceeded,
+    DisallowedCapability,
+    DisallowedExtension,
+    DisallowedExecutionModel,
+    MissingFragmentEntry,
+    DisallowedStorageClass,
+    DisallowedImageWrite,
+    DisallowedOpcode,
+    LoopOrBackwardBranch,
+    TextureFetchLimitExceeded,
+}
+
+@flat
+pub struct SpirvValidationError {
+    reason: SpirvRejectReason,
+    word_offset: u32,
+    detail: u32,
+}
+
+@flat
+pub struct SpirvValidationSummary {
+    version: u32,
+    instruction_count: u32,
+    texture_fetch_count: u32,
+    fragment_entries: u32,
+}
+
+@flat
+struct LabelPos {
+    id: u32,
+    word_off: u32,
+}
+
+impl SpirvLimits {
+    pub fn sandbox_default() -> SpirvLimits {
+        SpirvLimits.{
+            max_words: 4096u32,
+            max_texture_fetches: 16u32,
+            max_instructions: 2048u32,
+            forbid_loops: true,
+            require_fragment_entry: true,
+        }
+    }
+}
+
+fn is_allowed_capability(cap_id: u32) -> bool {
+    (cap_id == CAP_MATRIX) or (cap_id == CAP_SHADER) or (cap_id == CAP_IMAGE_QUERY) or (cap_id == CAP_DERIVATIVE_CONTROL)
+}
+
+fn is_allowed_storage_class(sc: u32) -> bool {
+    (sc == STORAGE_UNIFORM_CONSTANT) or (sc == STORAGE_INPUT) or (sc == STORAGE_UNIFORM) or (sc == STORAGE_OUTPUT) or (sc == STORAGE_PRIVATE) or (sc == STORAGE_FUNCTION) or (sc == STORAGE_PUSH_CONSTANT)
+}
+
+fn is_disallowed_atomic_or_barrier(op: u16) -> bool {
+    if (op == OP_CONTROL_BARRIER) or (op == OP_MEMORY_BARRIER) {
+        return true
+    }
+    if (op >= 227u16) and (op <= 243u16) {
+        return true
+    }
+    if (op >= 336u16) and (op <= 339u16) {
+        return true
+    }
+    false
+}
+
+fn is_texture_fetch_opcode(op: u16) -> bool {
+    if (op >= OP_IMAGE_SAMPLE_IMPLICIT_LOD) and (op <= OP_IMAGE_READ) {
+        return true
+    }
+    if (op >= 305u16) and (op <= 320u16) {
+        return true
+    }
+    false
+}
+
+// Verifies that an OpExtInstImport name literal matches "GLSL.std.450\0" exactly.
+fn is_glsl_std_450_import(words: view [u32], name_start: usize, name_words: usize) -> bool {
+    // "GLSL.std.450\0" is 13 bytes -> 4 little-endian u32 words with trailing zero padding.
+    if name_words != 4usize {
+        return false
+    }
+    let w0 = words[name_start]
+    let w1 = words[name_start + 1usize]
+    let w2 = words[name_start + 2usize]
+    let w3 = words[name_start + 3usize]
+    (w0 == 0x4C534C47u32) and (w1 == 0x6474732Eu32) and (w2 == 0x3035342Eu32) and (w3 == 0x00000000u32)
+}
+
+fn find_label_offset(in labels: Vec[LabelPos], target_id: u32) -> Option[u32] {
+    let n = Vec.len(labels)
+    for i in 0usize..n {
+        if labels[i].id == target_id {
+            return Option.[u32].Some(labels[i].word_off)
+        }
+    }
+    Option.[u32].None
+}
+
+// Validates a SPIR-V word stream against sandbox limits for user-supplied ShaderEffect nodes.
+pub fn validate_spirv_words(words: view [u32], limits: SpirvLimits) -> SpirvValidationSummary needs Alloc fails SpirvValidationError {
+    let n = Slice.len(words)
+    if n < SPIRV_HEADER_WORDS {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.EmptyOrTruncated, word_offset: 0u32, detail: u32.trunc(n) }
+    }
+    if n > usize.from(limits.max_words) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.SizeLimitExceeded, word_offset: 0u32, detail: u32.trunc(n) }
+    }
+    if words[0usize] != SPIRV_MAGIC {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.BadMagic, word_offset: 0u32, detail: words[0usize] }
+    }
+    let version = words[1usize]
+    if ((version & 0xFF0000FFu32) != 0u32) or (version < 0x00010000u32) or (version > SPIRV_MAX_VERSION) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.UnsupportedVersion, word_offset: 1u32, detail: version }
+    }
+    if (words[3usize] == 0u32) or (words[4usize] != 0u32) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: 3u32, detail: words[3usize] }
+    }
+
+    // Pass 1: verify framing, capabilities, extensions, storage classes, texture fetches, and record labels.
+    var labels = Vec.[LabelPos].new()
+    var inst_count: u32 = 0u32
+    var tex_fetches: u32 = 0u32
+    var frag_entries: u32 = 0u32
+    var off: usize = SPIRV_HEADER_WORDS
+
+    loop {
+        if off >= n {
+            break
+        }
+        let head = words[off]
+        let wc = usize.from(head >> 16u32)
+        let op = u16.trunc(head & 0xFFFFu32)
+        if (wc == 0usize) or (wc > (n - off)) {
+            fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+        }
+        if inst_count >= limits.max_instructions {
+            fail SpirvValidationError.{ reason: SpirvRejectReason.InstructionLimitExceeded, word_offset: u32.trunc(off), detail: inst_count }
+        }
+        inst_count = inst_count +% 1u32
+
+        if op == OP_CAPABILITY {
+            if wc != 2usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let cap_id = words[off + 1usize]
+            if !is_allowed_capability(cap_id) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedCapability, word_offset: u32.trunc(off), detail: cap_id }
+            }
+        } else if op == OP_EXTENSION {
+            fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedExtension, word_offset: u32.trunc(off), detail: 0u32 }
+        } else if op == OP_EXT_INST_IMPORT {
+            if wc < 3usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            if !is_glsl_std_450_import(words, off + 2usize, wc - 2usize) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedExtension, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+        } else if op == OP_ENTRY_POINT {
+            if wc < 4usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let exec_model = words[off + 1usize]
+            if exec_model != EXEC_MODEL_FRAGMENT {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedExecutionModel, word_offset: u32.trunc(off), detail: exec_model }
+            }
+            frag_entries = frag_entries +% 1u32
+        } else if op == OP_TYPE_POINTER {
+            if wc < 4usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let sc = words[off + 2usize]
+            if !is_allowed_storage_class(sc) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedStorageClass, word_offset: u32.trunc(off), detail: sc }
+            }
+        } else if op == OP_TYPE_FORWARD_POINTER {
+            if wc < 3usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let sc = words[off + 2usize]
+            if !is_allowed_storage_class(sc) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedStorageClass, word_offset: u32.trunc(off), detail: sc }
+            }
+        } else if op == OP_VARIABLE {
+            if wc < 4usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let sc = words[off + 3usize]
+            if !is_allowed_storage_class(sc) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedStorageClass, word_offset: u32.trunc(off), detail: sc }
+            }
+        } else if (op == OP_DECORATE) or (op == OP_DECORATE_ID) {
+            if wc < 3usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            if words[off + 2usize] == DEC_BUFFER_BLOCK {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedStorageClass, word_offset: u32.trunc(off), detail: DEC_BUFFER_BLOCK }
+            }
+        } else if (op == OP_IMAGE_WRITE) or (op == OP_IMAGE_TEXEL_POINTER) {
+            fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedImageWrite, word_offset: u32.trunc(off), detail: u32.from(op) }
+        } else if is_disallowed_atomic_or_barrier(op) {
+            fail SpirvValidationError.{ reason: SpirvRejectReason.DisallowedOpcode, word_offset: u32.trunc(off), detail: u32.from(op) }
+        } else if op == OP_FUNCTION_CALL {
+            if limits.forbid_loops {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+        } else if op == OP_LOOP_MERGE {
+            if limits.forbid_loops {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+        } else if op == OP_LABEL {
+            if wc != 2usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: u32.from(op) }
+            }
+            let lbl_id = words[off + 1usize]
+            match find_label_offset(in labels, lbl_id) {
+                .Some(_) => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: u32.trunc(off), detail: lbl_id },
+                .None => {}
+            }
+            Vec.push(inout labels, LabelPos.{ id: lbl_id, word_off: u32.trunc(off) })
+        }
+
+        if is_texture_fetch_opcode(op) {
+            if tex_fetches >= limits.max_texture_fetches {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.TextureFetchLimitExceeded, word_offset: u32.trunc(off), detail: tex_fetches }
+            }
+            tex_fetches = tex_fetches +% 1u32
+        }
+
+        off = off + wc
+    }
+
+    if limits.require_fragment_entry and (frag_entries == 0u32) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.MissingFragmentEntry, word_offset: 0u32, detail: 0u32 }
+    }
+
+    // Pass 2: validate branch instruction arity, resolve all targets, and reject backward branches.
+    var off2: usize = SPIRV_HEADER_WORDS
+    loop {
+        if off2 >= n {
+            break
+        }
+        let head = words[off2]
+        let wc = usize.from(head >> 16u32)
+        let op = u16.trunc(head & 0xFFFFu32)
+        let cur_off = u32.trunc(off2)
+
+        if op == OP_BRANCH {
+            if wc != 2usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: u32.from(op) }
+            }
+            let target = words[off2 + 1usize]
+            match find_label_offset(in labels, target) {
+                .Some(lbl_off) => {
+                    if limits.forbid_loops and (lbl_off <= cur_off) {
+                        fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: cur_off, detail: target }
+                    }
+                }
+                .None => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: target },
+            }
+        } else if op == OP_BRANCH_CONDITIONAL {
+            if wc < 4usize {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: u32.from(op) }
+            }
+            let t_lbl = words[off2 + 2usize]
+            let f_lbl = words[off2 + 3usize]
+            match find_label_offset(in labels, t_lbl) {
+                .Some(lbl_off) => {
+                    if limits.forbid_loops and (lbl_off <= cur_off) {
+                        fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: cur_off, detail: t_lbl }
+                    }
+                }
+                .None => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: t_lbl },
+            }
+            match find_label_offset(in labels, f_lbl) {
+                .Some(lbl_off) => {
+                    if limits.forbid_loops and (lbl_off <= cur_off) {
+                        fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: cur_off, detail: f_lbl }
+                    }
+                }
+                .None => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: f_lbl },
+            }
+        } else if op == OP_SWITCH {
+            if (wc < 3usize) or (((wc - 3usize) % 2usize) != 0usize) {
+                fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: u32.from(op) }
+            }
+            let def_lbl = words[off2 + 2usize]
+            match find_label_offset(in labels, def_lbl) {
+                .Some(lbl_off) => {
+                    if limits.forbid_loops and (lbl_off <= cur_off) {
+                        fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: cur_off, detail: def_lbl }
+                    }
+                }
+                .None => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: def_lbl },
+            }
+            var k: usize = 4usize
+            loop {
+                if k >= wc {
+                    break
+                }
+                let case_lbl = words[off2 + k]
+                match find_label_offset(in labels, case_lbl) {
+                    .Some(lbl_off) => {
+                        if limits.forbid_loops and (lbl_off <= cur_off) {
+                            fail SpirvValidationError.{ reason: SpirvRejectReason.LoopOrBackwardBranch, word_offset: cur_off, detail: case_lbl }
+                        }
+                    }
+                    .None => fail SpirvValidationError.{ reason: SpirvRejectReason.MalformedInstruction, word_offset: cur_off, detail: case_lbl },
+                }
+                k = k + 2usize
+            }
+        }
+        off2 = off2 + wc
+    }
+
+    SpirvValidationSummary.{
+        version: version,
+        instruction_count: inst_count,
+        texture_fetch_count: tex_fetches,
+        fragment_entries: frag_entries,
+    }
+}
+
+// Convenience wrapper validating raw little-endian SPIR-V bytes without over-allocating.
+pub fn validate_spirv_bytes(bytes: view [u8], limits: SpirvLimits) -> SpirvValidationSummary needs Alloc fails SpirvValidationError {
+    let n = Slice.len(bytes)
+    if (n == 0usize) or ((n % 4usize) != 0usize) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.EmptyOrTruncated, word_offset: 0u32, detail: u32.trunc(n) }
+    }
+    let word_count = n / 4usize
+    if word_count > usize.from(limits.max_words) {
+        fail SpirvValidationError.{ reason: SpirvRejectReason.SizeLimitExceeded, word_offset: 0u32, detail: u32.trunc(word_count) }
+    }
+    var words = Vec.[u32].with_capacity(word_count)
+    for i in 0usize..word_count {
+        let base = i * 4usize
+        let w = u32.from(bytes[base]) | (u32.from(bytes[base + 1usize]) << 8u32) | (u32.from(bytes[base + 2usize]) << 16u32) | (u32.from(bytes[base + 3usize]) << 24u32)
+        Vec.push(inout words, w)
+    }
+    validate_spirv_words(Vec.as_slice(words), limits)?
+}

@@ -1,0 +1,1740 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Static typechecker, capability validator, write-only SecretSink enforcer,
+// binding dependency cycle detector (topological sort), and AST -> SuiIr lowering.
+
+module ir/checker
+
+import core/capability as caps
+import core/path_safety as path_safety
+import core/span as span
+import core/types as types
+import ir/sui_ir as ir_mod
+import lexer/lexer as lexer
+import lexer/token as tok
+import parser/ast as ast
+import parser/parser as parser_mod
+import std/core as core
+
+const MAX_STMT_DEPTH: u32 = 64u32
+
+pub struct CheckOutput {
+    ir: ir_mod.SuiIr,
+    diags: span.DiagList,
+}
+
+impl CheckOutput {
+    pub fn take_ir(inout out: CheckOutput) -> ir_mod.SuiIr needs Alloc {
+        core.replace(inout out.ir, ir_mod.SuiIr.empty())
+    }
+
+    pub fn take_diags(inout out: CheckOutput) -> span.DiagList {
+        core.replace(inout out.diags, span.DiagList.new())
+    }
+}
+
+struct LowerCtx {
+    doc: ast.AstDoc,
+    ir: ir_mod.SuiIr,
+    diags: span.DiagList,
+    policy: caps.CapabilityPolicy,
+    registry: caps.HostRegistry,
+    declared_caps: caps.CapabilitySet,
+    cur_prop_deps: Vec[u32],
+    cur_host_deps: Vec[u32],
+    state_dep_src: Vec[u32],
+    state_dep_dst: Vec[u32],
+}
+
+struct StmtTmp {
+    kind: ir_mod.IrStmtKind,
+    target_prop: u32,
+    expr_idx: u32,
+    arg_start: u32,
+    arg_count: u32,
+    body_start: u32,
+    body_count: u32,
+    duration_ms: f32,
+    span_start: u32,
+    span_end: u32,
+    service_name: String,
+    action_name: String,
+}
+
+fn push_unique_u32(inout v: Vec[u32], x: u32) needs Alloc {
+    let n = Vec.len(v)
+    for i in 0usize..n {
+        if v[i] == x {
+            return
+        }
+    }
+    Vec.push(inout v, x)
+}
+
+fn parse_i64_literal(s: Str) -> (i64, bool) {
+    let n = Slice.len(s)
+    var acc: i64 = 0i64
+    var overflow = false
+    for i in 0usize..n {
+        let b = s[i]
+        if (b >= '0') and (b <= '9') {
+            let d = i64.from(b - '0')
+            if acc > ((i64.MAX - d) / 10i64) {
+                overflow = true
+                acc = i64.MAX
+            } else {
+                acc = (acc * 10i64) + d
+            }
+        }
+    }
+    (acc, overflow)
+}
+
+fn parse_f64_literal(s: Str) -> f64 {
+    let n = Slice.len(s)
+    var int_part: f64 = 0.0
+    var frac_part: f64 = 0.0
+    var frac_div: f64 = 1.0
+    var in_frac = false
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '.' {
+            in_frac = true
+        } else if (b >= '0') and (b <= '9') {
+            let d = f64.from(b - '0')
+            if in_frac {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + (d / frac_div)
+            } else {
+                int_part = (int_part * 10.0) + d
+            }
+        }
+    }
+    int_part + frac_part
+}
+
+fn builtin_prop_type(node_kind: ir_mod.IrNodeKind, prop_name: Str) -> types.ValueType {
+    if (prop_name == "width") or (prop_name == "height") or (prop_name == "min_width") or (prop_name == "max_width") or (prop_name == "min_height") or (prop_name == "max_height") or (prop_name == "gap") or (prop_name == "radius") or (prop_name == "border_bottom") or (prop_name == "border_top") or (prop_name == "border_width") or (prop_name == "exclusive_zone") or (prop_name == "size") or (prop_name == "offset_x") or (prop_name == "offset_y") {
+        return types.ValueType.Length
+    }
+    if prop_name == "padding" {
+        return types.ValueType.Insets
+    }
+    if (prop_name == "background") or (prop_name == "hover_background") or (prop_name == "border_color") or (prop_name == "color") or (prop_name == "tint") {
+        return types.ValueType.Color
+    }
+    if (prop_name == "text") or (prop_name == "name") or (prop_name == "placeholder") or (prop_name == "shader") {
+        return types.ValueType.Str
+    }
+    if prop_name == "font" {
+        return types.ValueType.Font
+    }
+    if prop_name == "shadow" {
+        return types.ValueType.Shadow
+    }
+    if (prop_name == "visible") or (prop_name == "disabled") or (prop_name == "fade_enter") or (prop_name == "fade_exit") or (prop_name == "clip") or (prop_name == "checked") {
+        return types.ValueType.Bool
+    }
+    if (prop_name == "scale") or (prop_name == "opacity") or (prop_name == "backdrop_blur") or (prop_name == "value") or (prop_name == "min") or (prop_name == "max") {
+        return types.ValueType.F32
+    }
+    if (prop_name == "layer") or (prop_name == "anchors") or (prop_name == "keyboard") or (prop_name == "align") or (prop_name == "justify") or (prop_name == "corners") or (prop_name == "glass") or (prop_name == "anchor") {
+        return types.ValueType.Enum
+    }
+    if prop_name == "secret_sink" {
+        if node_kind == ir_mod.IrNodeKind.PasswordField {
+            return types.ValueType.SecretSink
+        }
+        return types.ValueType.Unknown
+    }
+    if prop_name == "model" {
+        return types.ValueType.ListModel
+    }
+    types.ValueType.Unknown
+}
+
+fn check_shader_path_safe(path: Str) -> bool needs Alloc {
+    let _ = path_safety.split_rel_segments(path, 16usize) catch |_| {
+        return false
+    }
+    true
+}
+
+fn is_valid_curve_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    var dot_count: u32 = 0u32
+    for i in 0usize..n {
+        let b = s[i]
+        let ok_ch = ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z')) or ((b >= '0') and (b <= '9')) or (b == '_')
+        if b == '.' {
+            if (i == 0usize) or ((i + 1usize) == n) or (dot_count > 0u32) {
+                return false
+            }
+            dot_count = dot_count +% 1u32
+        } else if !ok_ch {
+            return false
+        }
+    }
+    true
+}
+
+fn find_enclosing_repeater(in ctx: LowerCtx, node_idx: u32) -> u32 {
+    var cur = node_idx
+    loop {
+        if cur == ir_mod.NO_IDX {
+            break
+        }
+        if ctx.ir.nodes.kind[usize.from(cur)] == ir_mod.IrNodeKind.Repeater {
+            return cur
+        }
+        cur = ctx.ir.nodes.parent[usize.from(cur)]
+    }
+    ir_mod.NO_IDX
+}
+
+fn repeater_model_service(src: Str, in ctx: LowerCtx, repeater_idx: u32) -> Option[usize] {
+    if repeater_idx == ir_mod.NO_IDX {
+        return Option.[usize].None
+    }
+    let nb = Vec.len(ctx.doc.bindings.node_idx)
+    for i in 0usize..nb {
+        if ctx.doc.bindings.node_idx[i] == repeater_idx {
+            let bname = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.bindings.name_start[i], end: ctx.doc.bindings.name_end[i] },
+            )
+            if bname == "model" {
+                let expr_idx = ctx.doc.bindings.expr_idx[i]
+                if ctx.doc.exprs.kind[usize.from(expr_idx)] == ast.ExprKind.Member {
+                    let base = ctx.doc.exprs.a[usize.from(expr_idx)]
+                    if ctx.doc.exprs.kind[usize.from(base)] == ast.ExprKind.Ident {
+                        let svc_name = span.Span.slice(
+                            src,
+                            span.Span.{ start: ctx.doc.exprs.span_start[usize.from(base)], end: ctx.doc.exprs.span_end[usize.from(base)] },
+                        )
+                        return caps.HostRegistry.find_service(in ctx.registry, svc_name)
+                    }
+                }
+            }
+        }
+    }
+    Option.[usize].None
+}
+
+fn resolve_lexical_prop(in ctx: LowerCtx, node_idx: u32, name: Str) -> Option[u32] {
+    var cur = node_idx
+    loop {
+        if cur == ir_mod.NO_IDX {
+            break
+        }
+        match ir_mod.SuiIr.find_prop(in ctx.ir, cur, name) {
+            .Some(pid) => { return Option.[u32].Some(pid) }
+            .None => {}
+        }
+        cur = ctx.ir.nodes.parent[usize.from(cur)]
+    }
+    Option.[u32].None
+}
+
+fn require_service_capability(src: Str, inout ctx: LowerCtx, cap_name: Str, sp: span.Span) -> bool needs Alloc {
+    if !caps.CapabilitySet.contains(in ctx.declared_caps, cap_name) {
+        let msg = String.fmt("use of capability '{}' requires 'requires capability {}'", cap_name, cap_name)
+        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndeclaredCapability, sp, move msg)
+        return false
+    }
+    if !caps.CapabilityPolicy.is_allowed(in ctx.policy, cap_name) {
+        let msg = String.fmt("capability '{}' is denied by host policy", cap_name)
+        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.CapabilityDenied, sp, move msg)
+        return false
+    }
+    true
+}
+
+fn push_ir_expr(
+    inout ctx: LowerCtx,
+    kind: ir_mod.IrExprKind,
+    val_type: types.ValueType,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    sp: span.Span,
+) -> u32 needs Alloc {
+    let idx = u32.trunc(Vec.len(ctx.ir.exprs.kind))
+    Vec.push(inout ctx.ir.exprs.kind, kind)
+    Vec.push(inout ctx.ir.exprs.val_type, val_type)
+    Vec.push(inout ctx.ir.exprs.a, a)
+    Vec.push(inout ctx.ir.exprs.b, b)
+    Vec.push(inout ctx.ir.exprs.c, c)
+    Vec.push(inout ctx.ir.exprs.d, d)
+    Vec.push(inout ctx.ir.exprs.span_start, sp.start)
+    Vec.push(inout ctx.ir.exprs.span_end, sp.end)
+    idx
+}
+
+fn push_ir_prop(
+    inout ctx: LowerCtx,
+    node_idx: u32,
+    val_type: types.ValueType,
+    inv: types.InvalidationClass,
+    is_decl: bool,
+    is_pers: bool,
+    is_unif: bool,
+    is_sink: bool,
+    const_idx: u32,
+    sp: span.Span,
+    name: Str,
+) -> u32 needs Alloc {
+    let pid = u32.trunc(Vec.len(ctx.ir.props.node_idx))
+    Vec.push(inout ctx.ir.props.node_idx, node_idx)
+    Vec.push(inout ctx.ir.props.val_type, val_type)
+    Vec.push(inout ctx.ir.props.invalidation, inv)
+    Vec.push(inout ctx.ir.props.is_declared, is_decl)
+    Vec.push(inout ctx.ir.props.is_persistent, is_pers)
+    Vec.push(inout ctx.ir.props.is_uniform, is_unif)
+    Vec.push(inout ctx.ir.props.is_secret_sink, is_sink)
+    Vec.push(inout ctx.ir.props.binding_idx, ir_mod.NO_IDX)
+    Vec.push(inout ctx.ir.props.const_idx, const_idx)
+    Vec.push(inout ctx.ir.props.span_start, sp.start)
+    Vec.push(inout ctx.ir.props.span_end, sp.end)
+    Vec.push(inout ctx.ir.props.name, String.from_str(name))
+    pid
+}
+
+fn push_ir_binding(
+    inout ctx: LowerCtx,
+    target_prop: u32,
+    expr_root: u32,
+    val_type: types.ValueType,
+    pd_start: u32,
+    pd_count: u32,
+    hd_start: u32,
+    hd_count: u32,
+    is_del: bool,
+    sp: span.Span,
+) -> u32 needs Alloc {
+    let bidx = u32.trunc(Vec.len(ctx.ir.bindings.target_prop))
+    Vec.push(inout ctx.ir.bindings.target_prop, target_prop)
+    Vec.push(inout ctx.ir.bindings.expr_root, expr_root)
+    Vec.push(inout ctx.ir.bindings.val_type, val_type)
+    Vec.push(inout ctx.ir.bindings.prop_dep_start, pd_start)
+    Vec.push(inout ctx.ir.bindings.prop_dep_count, pd_count)
+    Vec.push(inout ctx.ir.bindings.host_dep_start, hd_start)
+    Vec.push(inout ctx.ir.bindings.host_dep_count, hd_count)
+    Vec.push(inout ctx.ir.bindings.is_delegate_expr, is_del)
+    Vec.push(inout ctx.ir.bindings.span_start, sp.start)
+    Vec.push(inout ctx.ir.bindings.span_end, sp.end)
+    bidx
+}
+
+fn lower_expr(
+    src: Str,
+    inout ctx: LowerCtx,
+    expr_idx: u32,
+    node_idx: u32,
+    allow_secret_sink_passthrough: bool,
+    param_name: Str,
+    param_type: types.ValueType,
+) -> u32 needs Alloc {
+    let eidx = usize.from(expr_idx)
+    let ek = ctx.doc.exprs.kind[eidx]
+    let sp = span.Span.{ start: ctx.doc.exprs.span_start[eidx], end: ctx.doc.exprs.span_end[eidx] }
+    let text = span.Span.slice(src, sp)
+
+    if ek == ast.ExprKind.BoolLit {
+        let bv = ctx.doc.exprs.a[eidx] != 0u32
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_bool(bv))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Bool, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.IntLit {
+        let (iv, overflowed) = parse_i64_literal(text)
+        if overflowed {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "integer literal overflows i64 range")
+        }
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_i64(iv))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.I64, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.FloatLit {
+        let fv = parse_f64_literal(text)
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_f64(fv))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.F64, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.UnitLit {
+        let fv = parse_f64_literal(text)
+        let u = ctx.doc.exprs.unit[eidx]
+        if (u == tok.UnitTag.Ms) or (u == tok.UnitTag.Sec) {
+            let ms = if u == tok.UnitTag.Sec { f32.trunc(fv * 1000.0) } else { f32.trunc(fv) }
+            let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_duration(types.DurationVal.{ ms: ms }))
+            return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Duration, cid, 0u32, 0u32, 0u32, sp)
+        }
+        let lu = match u {
+            .Px => types.LengthUnit.Px,
+            .Pt => types.LengthUnit.Pt,
+            .Percent => types.LengthUnit.Percent,
+            .Fr => types.LengthUnit.Fr,
+            _ => types.LengthUnit.Px,
+        }
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_length(types.LengthVal.{ value: f32.trunc(fv), unit: lu }))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Length, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.ColorLit {
+        let col = match types.ColorRgba.parse_hex(text) {
+            .Some(c) => c,
+            .None => {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "malformed hex color literal")
+                types.ColorRgba.transparent()
+            }
+        }
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_color(col))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Color, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.StringLit {
+        let has_esc = (ctx.doc.exprs.d[eidx] & u32.from(tok.TOK_FLAG_HAS_ESCAPE)) != 0u32
+        let decoded = lexer.unescape_string(text, has_esc)
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_str(move decoded))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Str, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.EnumShort {
+        let vname = span.Span.slice(src, span.Span.{ start: ctx.doc.exprs.c[eidx], end: ctx.doc.exprs.d[eidx] })
+        let eid = ir_mod.enum_id_from_name(vname)
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_enum(eid))
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Enum, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.Ident {
+        if (Slice.len(param_name) > 0usize) and (text == param_name) {
+            return push_ir_expr(inout ctx, ir_mod.IrExprKind.ParamRef, param_type, 0u32, 0u32, 0u32, 0u32, sp)
+        }
+        if text == "hovered" {
+            return push_ir_expr(inout ctx, ir_mod.IrExprKind.HoveredRef, types.ValueType.Bool, node_idx, 0u32, 0u32, 0u32, sp)
+        }
+        if (ctx.ir.nodes.kind[usize.from(node_idx)] == ir_mod.IrNodeKind.PasswordField) and ((text == "secret_sink") or (text == "text") or (text == "value")) {
+            span.DiagList.push_error_str(
+                inout ctx.diags,
+                src,
+                span.DiagnosticKind.SecretSinkRead,
+                sp,
+                "cannot read plaintext or secret_sink on PasswordField",
+            )
+            let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+            return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+        }
+        match resolve_lexical_prop(in ctx, node_idx, text) {
+            .Some(pid) => {
+                let pvt = ctx.ir.props.val_type[usize.from(pid)]
+                if ctx.ir.props.is_secret_sink[usize.from(pid)] or (pvt == types.ValueType.SecretSink) {
+                    span.DiagList.push_error_str(
+                        inout ctx.diags,
+                        src,
+                        span.DiagnosticKind.SecretSinkRead,
+                        sp,
+                        "cannot read write-only SecretSink property",
+                    )
+                }
+                push_unique_u32(inout ctx.cur_prop_deps, pid)
+                return push_ir_expr(inout ctx, ir_mod.IrExprKind.PropRef, pvt, pid, 0u32, 0u32, 0u32, sp)
+            }
+            .None => {}
+        }
+        let msg = String.fmt("undefined identifier '{}'", text)
+        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.Member {
+        let base_idx = ctx.doc.exprs.a[eidx]
+        let member_name = span.Span.slice(src, span.Span.{ start: ctx.doc.exprs.c[eidx], end: ctx.doc.exprs.d[eidx] })
+        if ctx.doc.exprs.kind[usize.from(base_idx)] == ast.ExprKind.Ident {
+            let base_name = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.exprs.span_start[usize.from(base_idx)], end: ctx.doc.exprs.span_end[usize.from(base_idx)] },
+            )
+            if base_name == "model" {
+                let rep = find_enclosing_repeater(in ctx, node_idx)
+                match repeater_model_service(src, in ctx, rep) {
+                    .Some(svc_idx) => {
+                        match caps.HostRegistry.find_model_field(in ctx.registry, svc_idx, member_name) {
+                            .Some(fidx) => {
+                                let fvt = ctx.registry.services[svc_idx].model_fields[fidx].val_type
+                                let svc_n = String.from_str(String.as_str(ctx.registry.services[svc_idx].name))
+                                let mref = ir_mod.SuiIr.intern_model_ref(inout ctx.ir, String.as_str(svc_n), member_name, fvt)
+                                return push_ir_expr(inout ctx, ir_mod.IrExprKind.ModelFieldRef, fvt, mref, 0u32, 0u32, 0u32, sp)
+                            }
+                            .None => {
+                                let msg = String.fmt("unknown model field 'model.{}'", member_name)
+                                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                            }
+                        }
+                    }
+                    .None => {
+                        span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, "'model' is only valid inside a Repeater delegate")
+                    }
+                }
+                let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+                return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+            }
+
+            match ir_mod.SuiIr.find_node_by_id(in ctx.ir, base_name) {
+                .Some(target_node) => {
+                    if (ctx.ir.nodes.kind[usize.from(target_node)] == ir_mod.IrNodeKind.PasswordField) and ((member_name == "secret_sink") or (member_name == "text") or (member_name == "value")) {
+                        span.DiagList.push_error_str(
+                            inout ctx.diags,
+                            src,
+                            span.DiagnosticKind.SecretSinkRead,
+                            sp,
+                            "cannot read plaintext or secret_sink from PasswordField (only has_text and length are readable)",
+                        )
+                        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+                        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+                    }
+                    match ir_mod.SuiIr.find_prop(in ctx.ir, target_node, member_name) {
+                        .Some(pid) => {
+                            let pvt = ctx.ir.props.val_type[usize.from(pid)]
+                            if ctx.ir.props.is_secret_sink[usize.from(pid)] or (pvt == types.ValueType.SecretSink) {
+                                span.DiagList.push_error_str(
+                                    inout ctx.diags,
+                                    src,
+                                    span.DiagnosticKind.SecretSinkRead,
+                                    sp,
+                                    "cannot read write-only SecretSink property",
+                                )
+                            }
+                            push_unique_u32(inout ctx.cur_prop_deps, pid)
+                            return push_ir_expr(inout ctx, ir_mod.IrExprKind.PropRef, pvt, pid, 0u32, 0u32, 0u32, sp)
+                        }
+                        .None => {
+                            let msg = String.fmt("element '{}' has no property '{}'", base_name, member_name)
+                            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                            let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+                            return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+                        }
+                    }
+                }
+                .None => {}
+            }
+
+            match caps.HostRegistry.find_service(in ctx.registry, base_name) {
+                .Some(svc_idx) => {
+                    let cap_name = String.from_str(String.as_str(ctx.registry.services[svc_idx].capability))
+                    let _ = require_service_capability(src, inout ctx, String.as_str(cap_name), sp)
+                    match caps.HostRegistry.find_prop(in ctx.registry, svc_idx, member_name) {
+                        .Some(pidx) => {
+                            let pvt = ctx.registry.services[svc_idx].props[pidx].val_type
+                            let is_wo = ctx.registry.services[svc_idx].props[pidx].write_only
+                            let href = ir_mod.SuiIr.intern_host_ref(inout ctx.ir, base_name, member_name, pvt, is_wo)
+                            if is_wo or (pvt == types.ValueType.SecretSink) {
+                                if !allow_secret_sink_passthrough {
+                                    let msg = String.fmt("cannot read write-only SecretSink '{}.{}' in expression", base_name, member_name)
+                                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.SecretSinkRead, sp, move msg)
+                                }
+                                return push_ir_expr(inout ctx, ir_mod.IrExprKind.SecretSinkRef, types.ValueType.SecretSink, href, 0u32, 0u32, 0u32, sp)
+                            }
+                            push_unique_u32(inout ctx.cur_host_deps, href)
+                            return push_ir_expr(inout ctx, ir_mod.IrExprKind.HostPropRef, pvt, href, 0u32, 0u32, 0u32, sp)
+                        }
+                        .None => {
+                            let msg = String.fmt("host service '{}' has no property '{}'", base_name, member_name)
+                            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                        }
+                    }
+                }
+                .None => {
+                    let msg = String.fmt("unknown service or element '{}'", base_name)
+                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                }
+            }
+        } else {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "chained member access is not supported")
+        }
+        let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.Unary {
+        let op = ctx.doc.exprs.d[eidx]
+        let op_expr = ctx.doc.exprs.a[eidx]
+        let operand = lower_expr(src, inout ctx, op_expr, node_idx, false, param_name, param_type)
+        let ovt = ctx.ir.exprs.val_type[usize.from(operand)]
+        var rvt = ovt
+        if op == 1u32 {
+            rvt = types.ValueType.Bool
+            if (ovt != types.ValueType.Bool) and (ovt != types.ValueType.Unknown) {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "logical '!' requires bool operand")
+            }
+        } else {
+            if !types.ValueType.is_numeric(ovt) and (ovt != types.ValueType.Unknown) {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "unary '-' requires numeric operand")
+            }
+        }
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Unary, rvt, operand, 0u32, 0u32, op, sp)
+    }
+    if ek == ast.ExprKind.Binary {
+        let op_tag = ctx.doc.exprs.d[eidx]
+        let op = parser_mod.u32_to_binop(op_tag)
+        let lhs_ast = ctx.doc.exprs.a[eidx]
+        let rhs_ast = ctx.doc.exprs.b[eidx]
+        let lhs = lower_expr(src, inout ctx, lhs_ast, node_idx, false, param_name, param_type)
+        let rhs = lower_expr(src, inout ctx, rhs_ast, node_idx, false, param_name, param_type)
+        let lt = ctx.ir.exprs.val_type[usize.from(lhs)]
+        let rt = ctx.ir.exprs.val_type[usize.from(rhs)]
+        var rvt = types.ValueType.Unknown
+        match op {
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                if (lt == types.ValueType.F64) or (rt == types.ValueType.F64) {
+                    rvt = types.ValueType.F64
+                } else if (lt == types.ValueType.F32) or (rt == types.ValueType.F32) {
+                    rvt = types.ValueType.F32
+                } else {
+                    rvt = types.ValueType.I64
+                }
+                if !types.ValueType.is_numeric(lt) and (lt != types.ValueType.Unknown) {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "arithmetic operator requires numeric left operand")
+                }
+                if !types.ValueType.is_numeric(rt) and (rt != types.ValueType.Unknown) {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "arithmetic operator requires numeric right operand")
+                }
+            }
+            .Eq | .Ne => {
+                rvt = types.ValueType.Bool
+            }
+            .Lt | .Le | .Gt | .Ge => {
+                rvt = types.ValueType.Bool
+                if !types.ValueType.is_numeric(lt) and (lt != types.ValueType.Unknown) {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "comparison operator requires numeric operand")
+                }
+            }
+            .And | .Or => {
+                rvt = types.ValueType.Bool
+                if (lt != types.ValueType.Bool) and (lt != types.ValueType.Unknown) {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "logical operator requires bool operands")
+                }
+                if (rt != types.ValueType.Bool) and (rt != types.ValueType.Unknown) {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "logical operator requires bool operands")
+                }
+            }
+            .BitOr | .BitAnd => {
+                if (lt == types.ValueType.Enum) or (rt == types.ValueType.Enum) {
+                    rvt = types.ValueType.Enum
+                } else {
+                    rvt = types.ValueType.I64
+                }
+            }
+        }
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Binary, rvt, lhs, rhs, 0u32, op_tag, sp)
+    }
+    if ek == ast.ExprKind.Ternary {
+        let cond_ast = ctx.doc.exprs.a[eidx]
+        let then_ast = ctx.doc.exprs.b[eidx]
+        let else_ast = ctx.doc.exprs.c[eidx]
+        let cond = lower_expr(src, inout ctx, cond_ast, node_idx, false, param_name, param_type)
+        let then_e = lower_expr(src, inout ctx, then_ast, node_idx, false, param_name, param_type)
+        let else_e = lower_expr(src, inout ctx, else_ast, node_idx, false, param_name, param_type)
+        let ct = ctx.ir.exprs.val_type[usize.from(cond)]
+        if (ct != types.ValueType.Bool) and (ct != types.ValueType.Unknown) {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "ternary condition must be bool")
+        }
+        let tt = ctx.ir.exprs.val_type[usize.from(then_e)]
+        let et = ctx.ir.exprs.val_type[usize.from(else_e)]
+        if !types.ValueType.is_compatible(tt, et) and !types.ValueType.is_compatible(et, tt) {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "ternary branches have incompatible types")
+        }
+        let rvt = if tt != types.ValueType.Unknown { tt } else { et }
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.Ternary, rvt, cond, then_e, else_e, 0u32, sp)
+    }
+    if ek == ast.ExprKind.Interp {
+        let pstart = usize.from(ctx.doc.exprs.a[eidx])
+        let pcount = usize.from(ctx.doc.exprs.b[eidx])
+        var lowered = Vec.[u32].with_capacity(pcount)
+        for i in 0usize..pcount {
+            let part_ast = ctx.doc.interp_parts[pstart + i]
+            let part_ir = lower_expr(src, inout ctx, part_ast, node_idx, false, param_name, param_type)
+            if ctx.ir.exprs.val_type[usize.from(part_ir)] == types.ValueType.SecretSink {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.SecretSinkRead, sp, "cannot interpolate write-only SecretSink into string")
+            }
+            Vec.push(inout lowered, part_ir)
+        }
+        let ir_start = u32.trunc(Vec.len(ctx.ir.expr_args))
+        for i in 0usize..pcount {
+            Vec.push(inout ctx.ir.expr_args, lowered[i])
+        }
+        return push_ir_expr(inout ctx, ir_mod.IrExprKind.InterpConcat, types.ValueType.Str, ir_start, u32.trunc(pcount), 0u32, 0u32, sp)
+    }
+    if ek == ast.ExprKind.Call {
+        let callee_idx = ctx.doc.exprs.a[eidx]
+        let astart = usize.from(ctx.doc.exprs.b[eidx])
+        let acount = usize.from(ctx.doc.exprs.c[eidx])
+        let ck = ctx.doc.exprs.kind[usize.from(callee_idx)]
+
+        var lowered_args = Vec.[u32].with_capacity(acount)
+        for i in 0usize..acount {
+            let arg_ast = ctx.doc.call_args.expr_idx[astart + i]
+            let arg_ir = lower_expr(src, inout ctx, arg_ast, node_idx, false, param_name, param_type)
+            Vec.push(inout lowered_args, arg_ir)
+        }
+        let ir_arg_start = u32.trunc(Vec.len(ctx.ir.expr_args))
+        for i in 0usize..acount {
+            Vec.push(inout ctx.ir.expr_args, lowered_args[i])
+        }
+
+        if ck == ast.ExprKind.Ident {
+            let fn_name = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.exprs.span_start[usize.from(callee_idx)], end: ctx.doc.exprs.span_end[usize.from(callee_idx)] },
+            )
+            var bid: u32 = 0u32
+            var rvt = types.ValueType.Unknown
+            if fn_name == "round" {
+                bid = ir_mod.BUILTIN_ROUND
+                rvt = types.ValueType.I64
+            } else if fn_name == "floor" {
+                bid = ir_mod.BUILTIN_FLOOR
+                rvt = types.ValueType.I64
+            } else if fn_name == "ceil" {
+                bid = ir_mod.BUILTIN_CEIL
+                rvt = types.ValueType.I64
+            } else if fn_name == "abs" {
+                bid = ir_mod.BUILTIN_ABS
+                rvt = types.ValueType.F64
+            } else if fn_name == "min" {
+                bid = ir_mod.BUILTIN_MIN
+                rvt = types.ValueType.F64
+            } else if fn_name == "max" {
+                bid = ir_mod.BUILTIN_MAX
+                rvt = types.ValueType.F64
+            } else if fn_name == "clamp" {
+                bid = ir_mod.BUILTIN_CLAMP
+                rvt = types.ValueType.F64
+            } else if fn_name == "insets" {
+                bid = ir_mod.BUILTIN_INSETS
+                rvt = types.ValueType.Insets
+            } else if fn_name == "font" {
+                bid = ir_mod.BUILTIN_FONT
+                rvt = types.ValueType.Font
+            } else if fn_name == "shadow" {
+                bid = ir_mod.BUILTIN_SHADOW
+                rvt = types.ValueType.Shadow
+            } else if fn_name == "len" {
+                bid = ir_mod.BUILTIN_STR_LEN
+                rvt = types.ValueType.I64
+            } else {
+                let msg = String.fmt("unknown builtin function '{}'", fn_name)
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+            }
+            return push_ir_expr(inout ctx, ir_mod.IrExprKind.BuiltinCall, rvt, bid, ir_arg_start, u32.trunc(acount), 0u32, sp)
+        }
+
+        if ck == ast.ExprKind.Member {
+            let base_idx = ctx.doc.exprs.a[usize.from(callee_idx)]
+            let meth = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.exprs.c[usize.from(callee_idx)], end: ctx.doc.exprs.d[usize.from(callee_idx)] },
+            )
+            if ctx.doc.exprs.kind[usize.from(base_idx)] == ast.ExprKind.Ident {
+                let svc_name = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.exprs.span_start[usize.from(base_idx)], end: ctx.doc.exprs.span_end[usize.from(base_idx)] },
+                )
+                match caps.HostRegistry.find_service(in ctx.registry, svc_name) {
+                    .Some(svc_idx) => {
+                        let cap_name = String.from_str(String.as_str(ctx.registry.services[svc_idx].capability))
+                        let _ = require_service_capability(src, inout ctx, String.as_str(cap_name), sp)
+                        match caps.HostRegistry.find_action(in ctx.registry, svc_idx, meth) {
+                            .Some(aidx) => {
+                                if !ctx.registry.services[svc_idx].actions[aidx].is_pure {
+                                    let msg = String.fmt("host action '{}.{}' is not pure and cannot run in a binding expression", svc_name, meth)
+                                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                                }
+                                let expected_argc = Vec.len(ctx.registry.services[svc_idx].actions[aidx].param_types)
+                                if acount != expected_argc {
+                                    let msg = String.fmt("host method '{}.{}' expects {} argument(s), got {}", svc_name, meth, expected_argc, acount)
+                                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                                } else {
+                                    for ai in 0usize..acount {
+                                        let exp_t = ctx.registry.services[svc_idx].actions[aidx].param_types[ai]
+                                        let act_t = ctx.ir.exprs.val_type[usize.from(lowered_args[ai])]
+                                        if !types.ValueType.is_compatible(exp_t, act_t) {
+                                            let msg = String.fmt("argument type mismatch in call to '{}.{}'", svc_name, meth)
+                                            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                                        }
+                                    }
+                                }
+                                let act_ret = ctx.registry.services[svc_idx].actions[aidx].ret_type
+                                let href = ir_mod.SuiIr.intern_host_ref(inout ctx.ir, svc_name, meth, act_ret, false)
+                                if svc_name == "clock" {
+                                    let clk_ref = ir_mod.SuiIr.intern_host_ref(inout ctx.ir, "clock", "epoch_s", types.ValueType.I64, false)
+                                    push_unique_u32(inout ctx.cur_host_deps, clk_ref)
+                                }
+                                return push_ir_expr(inout ctx, ir_mod.IrExprKind.HostPureCall, act_ret, href, ir_arg_start, u32.trunc(acount), 0u32, sp)
+                            }
+                            .None => {
+                                let msg = String.fmt("host service '{}' has no method '{}'", svc_name, meth)
+                                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                            }
+                        }
+                    }
+                    .None => {
+                        let msg = String.fmt("unknown host service '{}'", svc_name)
+                        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                    }
+                }
+            } else {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "unsupported callee expression in call")
+            }
+        } else {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "unsupported callee expression in call")
+        }
+    }
+
+    let cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.v_unit())
+    push_ir_expr(inout ctx, ir_mod.IrExprKind.Const, types.ValueType.Unknown, cid, 0u32, 0u32, 0u32, sp)
+}
+
+fn lower_stmt_range(
+    src: Str,
+    inout ctx: LowerCtx,
+    stmt_start: usize,
+    stmt_count: usize,
+    node_idx: u32,
+    param_name: Str,
+    param_type: types.ValueType,
+    depth: u32,
+) -> (u32, u32) needs Alloc {
+    if depth >= MAX_STMT_DEPTH {
+        span.DiagList.push_error_str(
+            inout ctx.diags,
+            src,
+            span.DiagnosticKind.SyntaxError,
+            span.Span.empty(0usize),
+            "action block nesting exceeds maximum depth",
+        )
+        return (u32.trunc(Vec.len(ctx.ir.stmts.kind)), 0u32)
+    }
+    var local_rows = Vec.[StmtTmp].new()
+    for i in 0usize..stmt_count {
+        let sidx = stmt_start + i
+        let sk = ctx.doc.stmts.kind[sidx]
+        let sp = span.Span.{ start: ctx.doc.stmts.span_start[sidx], end: ctx.doc.stmts.span_end[sidx] }
+        if sk == ast.StmtKind.Assign {
+            let target_str = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.stmts.target_start[sidx], end: ctx.doc.stmts.target_end[sidx] },
+            )
+            var dot_pos: usize = Slice.len(target_str)
+            for j in 0usize..Slice.len(target_str) {
+                if target_str[j] == '.' {
+                    dot_pos = j
+                    break
+                }
+            }
+            var target_prop = ir_mod.NO_IDX
+            if dot_pos < Slice.len(target_str) {
+                let id_s = Slice.sub(target_str, 0usize, dot_pos)
+                let prop_s = Slice.sub(target_str, dot_pos + 1usize, Slice.len(target_str))
+                match ir_mod.SuiIr.find_node_by_id(in ctx.ir, id_s) {
+                    .Some(nid) => {
+                        match ir_mod.SuiIr.find_prop(in ctx.ir, nid, prop_s) {
+                            .Some(pid) => { target_prop = pid }
+                            .None => {
+                                let msg = String.fmt("assignment target '{}.{}' not found", id_s, prop_s)
+                                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                            }
+                        }
+                    }
+                    .None => {
+                        let msg = String.fmt("assignment target element '{}' not found", id_s)
+                        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                    }
+                }
+            } else {
+                match resolve_lexical_prop(in ctx, node_idx, target_str) {
+                    .Some(pid) => { target_prop = pid }
+                    .None => {
+                        let msg = String.fmt("assignment target property '{}' not found", target_str)
+                        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                    }
+                }
+            }
+            let rhs_ast = ctx.doc.stmts.expr_idx[sidx]
+            let rhs_ir = lower_expr(src, inout ctx, rhs_ast, node_idx, false, param_name, param_type)
+            if target_prop != ir_mod.NO_IDX {
+                let tp = usize.from(target_prop)
+                let tnid = usize.from(ctx.ir.props.node_idx[tp])
+                if ctx.ir.props.is_secret_sink[tp] or (ctx.ir.props.val_type[tp] == types.ValueType.SecretSink) {
+                    span.DiagList.push_error_str(
+                        inout ctx.diags,
+                        src,
+                        span.DiagnosticKind.SecretSinkRead,
+                        sp,
+                        "cannot assign to write-only SecretSink property in event handler",
+                    )
+                } else if (ctx.ir.nodes.kind[tnid] == ir_mod.IrNodeKind.ShaderEffect) and (String.as_str(ctx.ir.props.name[tp]) == "shader") {
+                    span.DiagList.push_error_str(
+                        inout ctx.diags,
+                        src,
+                        span.DiagnosticKind.ShaderValidation,
+                        sp,
+                        "cannot dynamically mutate ShaderEffect.shader in event handler",
+                    )
+                } else {
+                    let target_vt = ctx.ir.props.val_type[tp]
+                    let rhs_vt = ctx.ir.exprs.val_type[usize.from(rhs_ir)]
+                    if !types.ValueType.is_compatible(target_vt, rhs_vt) {
+                        span.DiagList.push_error_str(
+                            inout ctx.diags,
+                            src,
+                            span.DiagnosticKind.TypeError,
+                            sp,
+                            "type mismatch in event handler assignment",
+                        )
+                    }
+                }
+            }
+            Vec.push(
+                inout local_rows,
+                StmtTmp.{
+                    kind: ir_mod.IrStmtKind.AssignProp,
+                    target_prop: target_prop,
+                    expr_idx: rhs_ir,
+                    arg_start: 0u32,
+                    arg_count: 0u32,
+                    body_start: 0u32,
+                    body_count: 0u32,
+                    duration_ms: 0.0f32,
+                    span_start: sp.start,
+                    span_end: sp.end,
+                    service_name: String.new(),
+                    action_name: String.new(),
+                },
+            )
+        } else if sk == ast.StmtKind.AfterTimer {
+            let dur_ast = ctx.doc.stmts.expr_idx[sidx]
+            let dur_ir = lower_expr(src, inout ctx, dur_ast, node_idx, false, param_name, param_type)
+            var dur_ms: f32 = 0.0f32
+            var dur_ok = false
+            if ctx.ir.exprs.kind[usize.from(dur_ir)] == ir_mod.IrExprKind.Const {
+                let cid = usize.from(ctx.ir.exprs.a[usize.from(dur_ir)])
+                let ct = ctx.ir.consts[cid].tag
+                if ct == types.ValueType.Duration {
+                    dur_ms = ctx.ir.consts[cid].duration_val.ms
+                    dur_ok = true
+                } else if (ct == types.ValueType.I32) or (ct == types.ValueType.I64) {
+                    dur_ms = f32.from(ctx.ir.consts[cid].i_val)
+                    dur_ok = true
+                } else if (ct == types.ValueType.F32) or (ct == types.ValueType.F64) {
+                    dur_ms = f32.trunc(ctx.ir.consts[cid].f_val)
+                    dur_ok = true
+                }
+            }
+            if !dur_ok or !(dur_ms >= 0.0f32) or (dur_ms > 60000.0f32) {
+                span.DiagList.push_error_str(
+                    inout ctx.diags,
+                    src,
+                    span.DiagnosticKind.TypeError,
+                    sp,
+                    "after() timer requires a constant non-negative duration up to 60000ms",
+                )
+            }
+            let b_start = usize.from(ctx.doc.stmts.body_start[sidx])
+            let b_count = usize.from(ctx.doc.stmts.body_count[sidx])
+            let (ir_bstart, ir_bcount) = lower_stmt_range(src, inout ctx, b_start, b_count, node_idx, param_name, param_type, depth +% 1u32)
+            Vec.push(
+                inout local_rows,
+                StmtTmp.{
+                    kind: ir_mod.IrStmtKind.ScheduleAfter,
+                    target_prop: ir_mod.NO_IDX,
+                    expr_idx: dur_ir,
+                    arg_start: 0u32,
+                    arg_count: 0u32,
+                    body_start: ir_bstart,
+                    body_count: ir_bcount,
+                    duration_ms: dur_ms,
+                    span_start: sp.start,
+                    span_end: sp.end,
+                    service_name: String.new(),
+                    action_name: String.new(),
+                },
+            )
+        } else {
+            let call_ast = ctx.doc.stmts.expr_idx[sidx]
+            let cidx = usize.from(call_ast)
+            if ctx.doc.exprs.kind[cidx] == ast.ExprKind.Call {
+                let callee = ctx.doc.exprs.a[cidx]
+                let astart = usize.from(ctx.doc.exprs.b[cidx])
+                let acount = usize.from(ctx.doc.exprs.c[cidx])
+                var arg_irs = Vec.[u32].with_capacity(acount)
+                for j in 0usize..acount {
+                    let a_ast = ctx.doc.call_args.expr_idx[astart + j]
+                    let a_ir = lower_expr(src, inout ctx, a_ast, node_idx, false, param_name, param_type)
+                    Vec.push(inout arg_irs, a_ir)
+                }
+                let ir_astart = u32.trunc(Vec.len(ctx.ir.expr_args))
+                for j in 0usize..acount {
+                    Vec.push(inout ctx.ir.expr_args, arg_irs[j])
+                }
+                var svc_str = String.new()
+                var act_str = String.new()
+                if ctx.doc.exprs.kind[usize.from(callee)] == ast.ExprKind.Member {
+                    let base = ctx.doc.exprs.a[usize.from(callee)]
+                    if ctx.doc.exprs.kind[usize.from(base)] == ast.ExprKind.Ident {
+                        let svc = span.Span.slice(
+                            src,
+                            span.Span.{ start: ctx.doc.exprs.span_start[usize.from(base)], end: ctx.doc.exprs.span_end[usize.from(base)] },
+                        )
+                        let act = span.Span.slice(
+                            src,
+                            span.Span.{ start: ctx.doc.exprs.c[usize.from(callee)], end: ctx.doc.exprs.d[usize.from(callee)] },
+                        )
+                        svc_str = String.from_str(svc)
+                        act_str = String.from_str(act)
+                        match caps.HostRegistry.find_service(in ctx.registry, svc) {
+                            .Some(svc_idx) => {
+                                let cap_name = String.from_str(String.as_str(ctx.registry.services[svc_idx].capability))
+                                let _ = require_service_capability(src, inout ctx, String.as_str(cap_name), sp)
+                                match caps.HostRegistry.find_action(in ctx.registry, svc_idx, act) {
+                                    .Some(aidx) => {
+                                        let expected_argc = Vec.len(ctx.registry.services[svc_idx].actions[aidx].param_types)
+                                        if acount != expected_argc {
+                                            let msg = String.fmt("host action '{}.{}' expects {} argument(s), got {}", svc, act, expected_argc, acount)
+                                            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                                        } else {
+                                            for ai in 0usize..acount {
+                                                let exp_t = ctx.registry.services[svc_idx].actions[aidx].param_types[ai]
+                                                let act_t = ctx.ir.exprs.val_type[usize.from(arg_irs[ai])]
+                                                if !types.ValueType.is_compatible(exp_t, act_t) {
+                                                    let msg = String.fmt("argument type mismatch in host action '{}.{}'", svc, act)
+                                                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        let msg = String.fmt("host service '{}' has no action '{}'", svc, act)
+                                        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                                    }
+                                }
+                            }
+                            .None => {
+                                let msg = String.fmt("unknown host service '{}'", svc)
+                                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                            }
+                        }
+                    } else {
+                        span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "host action callee must be service.action(...)")
+                    }
+                } else {
+                    span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "event handler statement must call service.action(...)")
+                }
+                Vec.push(
+                    inout local_rows,
+                    StmtTmp.{
+                        kind: ir_mod.IrStmtKind.CallHostAction,
+                        target_prop: ir_mod.NO_IDX,
+                        expr_idx: ir_mod.NO_IDX,
+                        arg_start: ir_astart,
+                        arg_count: u32.trunc(acount),
+                        body_start: 0u32,
+                        body_count: 0u32,
+                        duration_ms: 0.0f32,
+                        span_start: sp.start,
+                        span_end: sp.end,
+                        service_name: move svc_str,
+                        action_name: move act_str,
+                    },
+                )
+            } else {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.SyntaxError, sp, "expected assignment, timer, or host action call in event handler")
+            }
+        }
+    }
+    let out_start = u32.trunc(Vec.len(ctx.ir.stmts.kind))
+    let n = Vec.len(local_rows)
+    for i in 0usize..n {
+        Vec.push(inout ctx.ir.stmts.kind, local_rows[i].kind)
+        Vec.push(inout ctx.ir.stmts.target_prop, local_rows[i].target_prop)
+        Vec.push(inout ctx.ir.stmts.expr_idx, local_rows[i].expr_idx)
+        Vec.push(inout ctx.ir.stmts.arg_start, local_rows[i].arg_start)
+        Vec.push(inout ctx.ir.stmts.arg_count, local_rows[i].arg_count)
+        Vec.push(inout ctx.ir.stmts.body_start, local_rows[i].body_start)
+        Vec.push(inout ctx.ir.stmts.body_count, local_rows[i].body_count)
+        Vec.push(inout ctx.ir.stmts.duration_ms, local_rows[i].duration_ms)
+        Vec.push(inout ctx.ir.stmts.span_start, local_rows[i].span_start)
+        Vec.push(inout ctx.ir.stmts.span_end, local_rows[i].span_end)
+        Vec.push(inout ctx.ir.stmts.service_name, String.from_str(String.as_str(local_rows[i].service_name)))
+        Vec.push(inout ctx.ir.stmts.action_name, String.from_str(String.as_str(local_rows[i].action_name)))
+    }
+    (out_start, u32.trunc(n))
+}
+
+fn topo_sort_bindings(src: Str, inout ctx: LowerCtx) needs Alloc {
+    let np = Vec.len(ctx.ir.props.node_idx)
+    if np == 0usize {
+        return
+    }
+    let nb = Vec.len(ctx.ir.bindings.target_prop)
+
+    var in_deg = Vec.[u32].with_capacity(np)
+    var adj_head = Vec.[Vec[u32]].with_capacity(np)
+    for _ in 0usize..np {
+        Vec.push(inout in_deg, 0u32)
+        Vec.push(inout adj_head, Vec.[u32].new())
+    }
+
+    // Add property-to-property edges from reactive bindings.
+    for b in 0usize..nb {
+        let target_p = usize.from(ctx.ir.bindings.target_prop[b])
+        let dstart = usize.from(ctx.ir.bindings.prop_dep_start[b])
+        let dcount = usize.from(ctx.ir.bindings.prop_dep_count[b])
+        for j in 0usize..dcount {
+            let dep_prop = usize.from(ctx.ir.binding_prop_deps[dstart + j])
+            if (dep_prop < np) and (target_p < np) {
+                if dep_prop == target_p {
+                    let sp = span.Span.{
+                        start: ctx.ir.bindings.span_start[b],
+                        end: ctx.ir.bindings.span_end[b],
+                    }
+                    let pname = String.from_str(String.as_str(ctx.ir.props.name[target_p]))
+                    let msg = String.fmt("binding cycle: property '{}' depends on itself", String.as_str(pname))
+                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.BindingCycle, sp, move msg)
+                    return
+                }
+                Vec.push(inout adj_head[dep_prop], u32.trunc(target_p))
+                in_deg[target_p] = in_deg[target_p] +% 1u32
+            }
+        }
+    }
+
+    // Add property-to-property edges from state conditions and state overrides.
+    let n_se = Vec.len(ctx.state_dep_src)
+    for e in 0usize..n_se {
+        let src_p = usize.from(ctx.state_dep_src[e])
+        let dst_p = usize.from(ctx.state_dep_dst[e])
+        if (src_p < np) and (dst_p < np) {
+            if src_p == dst_p {
+                let sp = span.Span.{ start: ctx.ir.props.span_start[dst_p], end: ctx.ir.props.span_end[dst_p] }
+                let pname = String.from_str(String.as_str(ctx.ir.props.name[dst_p]))
+                let msg = String.fmt("binding cycle: state override on '{}' depends on itself", String.as_str(pname))
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.BindingCycle, sp, move msg)
+                return
+            }
+            Vec.push(inout adj_head[src_p], u32.trunc(dst_p))
+            in_deg[dst_p] = in_deg[dst_p] +% 1u32
+        }
+    }
+
+    var queue = Vec.[u32].with_capacity(np)
+    for p in 0usize..np {
+        if in_deg[p] == 0u32 {
+            Vec.push(inout queue, u32.trunc(p))
+        }
+    }
+
+    var qhead: usize = 0usize
+    var visited: usize = 0usize
+    loop {
+        if qhead >= Vec.len(queue) {
+            break
+        }
+        let u = usize.from(queue[qhead])
+        qhead = qhead + 1usize
+        visited = visited + 1usize
+        let bidx = ctx.ir.props.binding_idx[u]
+        if bidx != ir_mod.NO_IDX {
+            Vec.push(inout ctx.ir.topo_bindings, bidx)
+        }
+        let deg_n = Vec.len(adj_head[u])
+        for k in 0usize..deg_n {
+            let v = usize.from(adj_head[u][k])
+            in_deg[v] = in_deg[v] - 1u32
+            if in_deg[v] == 0u32 {
+                Vec.push(inout queue, u32.trunc(v))
+            }
+        }
+    }
+
+    if visited < np {
+        for p in 0usize..np {
+            if in_deg[p] > 0u32 {
+                let sp = span.Span.{
+                    start: ctx.ir.props.span_start[p],
+                    end: ctx.ir.props.span_end[p],
+                }
+                let pname = String.from_str(String.as_str(ctx.ir.props.name[p]))
+                let msg = String.fmt("binding cycle detected involving property '{}'", String.as_str(pname))
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.BindingCycle, sp, move msg)
+                break
+            }
+        }
+    }
+}
+
+pub fn check_and_lower(
+    src: Str,
+    move doc: ast.AstDoc,
+    in policy: caps.CapabilityPolicy,
+    in registry: caps.HostRegistry,
+) -> CheckOutput needs Alloc {
+    var init_diags = span.DiagList.clone(in doc.diags)
+    var ctx = LowerCtx.{
+        doc: move doc,
+        ir: ir_mod.SuiIr.empty(),
+        diags: move init_diags,
+        policy: caps.CapabilityPolicy.clone(in policy),
+        registry: caps.HostRegistry.clone(in registry),
+        declared_caps: caps.CapabilitySet.empty(),
+        cur_prop_deps: Vec.[u32].new(),
+        cur_host_deps: Vec.[u32].new(),
+        state_dep_src: Vec.[u32].new(),
+        state_dep_dst: Vec.[u32].new(),
+    }
+
+    // 1. Validate declared `requires capability ...` against Host CapabilityPolicy.
+    let n_caps = Vec.len(ctx.doc.cap_reqs.name_start)
+    for i in 0usize..n_caps {
+        let cname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.cap_reqs.name_start[i], end: ctx.doc.cap_reqs.name_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.cap_reqs.span_start[i], end: ctx.doc.cap_reqs.span_end[i] }
+        caps.CapabilitySet.add(inout ctx.declared_caps, cname)
+        caps.CapabilitySet.add(inout ctx.ir.capabilities, cname)
+        if !caps.CapabilityPolicy.is_allowed(in ctx.policy, cname) {
+            let msg = String.fmt("requested capability '{}' is denied by host policy", cname)
+            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.CapabilityDenied, sp, move msg)
+        }
+    }
+
+    // 2. Copy imports.
+    let n_imp = Vec.len(ctx.doc.imports.path_start)
+    for i in 0usize..n_imp {
+        let path = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.imports.path_start[i], end: ctx.doc.imports.path_end[i] },
+        )
+        let alias = if ctx.doc.imports.has_alias[i] {
+            span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.imports.alias_start[i], end: ctx.doc.imports.alias_end[i] },
+            )
+        } else {
+            ""
+        }
+        Vec.push(inout ctx.ir.imports, ir_mod.IrImport.{ path: String.from_str(path), alias: String.from_str(alias) })
+    }
+
+    // 3. Lower all UI element nodes and check duplicate IDs + ShaderEffect capability.
+    let n_nodes = Vec.len(ctx.doc.nodes.parent)
+    ctx.ir.root_node = ctx.doc.root_node
+    for i in 0usize..n_nodes {
+        let tname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.nodes.type_start[i], end: ctx.doc.nodes.type_end[i] },
+        )
+        let qname = if ctx.doc.nodes.qual_end[i] > ctx.doc.nodes.qual_start[i] {
+            span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.nodes.qual_start[i], end: ctx.doc.nodes.qual_end[i] },
+            )
+        } else {
+            ""
+        }
+        let id_str = if ctx.doc.nodes.has_id[i] {
+            span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.nodes.id_start[i], end: ctx.doc.nodes.id_end[i] },
+            )
+        } else {
+            ""
+        }
+        let sp = span.Span.{ start: ctx.doc.nodes.span_start[i], end: ctx.doc.nodes.span_end[i] }
+        if Slice.len(id_str) > 0usize {
+            if (id_str == "model") or (id_str == "hovered") {
+                let msg = String.fmt("element id '{}' shadows a reserved runtime symbol", id_str)
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.DuplicateId, sp, move msg)
+            } else {
+                match caps.HostRegistry.find_service(in ctx.registry, id_str) {
+                    .Some(_) => {
+                        let msg = String.fmt("element id '{}' shadows registered host service", id_str)
+                        span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.DuplicateId, sp, move msg)
+                    }
+                    .None => {}
+                }
+            }
+            match ir_mod.SuiIr.find_node_by_id(in ctx.ir, id_str) {
+                .Some(_) => {
+                    let msg = String.fmt("duplicate element id '{}'", id_str)
+                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.DuplicateId, sp, move msg)
+                }
+                .None => {}
+            }
+        }
+        if ctx.doc.nodes.is_component_def[i] {
+            span.DiagList.push_error_str(
+                inout ctx.diags,
+                src,
+                span.DiagnosticKind.SyntaxError,
+                sp,
+                "inline component definitions are not supported in standalone .sui documents",
+            )
+        }
+        let kind = ir_mod.classify_node_kind(tname)
+        if kind == ir_mod.IrNodeKind.ShaderEffect {
+            let _ = require_service_capability(src, inout ctx, "shader_effect", sp)
+        }
+        let parent_i = ctx.doc.nodes.parent[i]
+        let rep_owner = if parent_i != ir_mod.NO_IDX {
+            find_enclosing_repeater(in ctx, parent_i)
+        } else {
+            ir_mod.NO_IDX
+        }
+        Vec.push(inout ctx.ir.nodes.parent, parent_i)
+        Vec.push(inout ctx.ir.nodes.end, ctx.doc.nodes.end[i])
+        Vec.push(inout ctx.ir.nodes.kind, kind)
+        Vec.push(inout ctx.ir.nodes.is_delegate, ctx.doc.nodes.is_delegate[i])
+        Vec.push(inout ctx.ir.nodes.repeater_owner, rep_owner)
+        Vec.push(inout ctx.ir.nodes.span_start, sp.start)
+        Vec.push(inout ctx.ir.nodes.span_end, sp.end)
+        Vec.push(inout ctx.ir.nodes.qual_name, String.from_str(qname))
+        Vec.push(inout ctx.ir.nodes.type_name, String.from_str(tname))
+        Vec.push(inout ctx.ir.nodes.id_name, String.from_str(id_str))
+        Vec.push(inout ctx.ir.nodes.shader_path, String.new())
+        Vec.push(inout ctx.ir.nodes.model_service, String.new())
+        Vec.push(inout ctx.ir.nodes.model_prop, String.new())
+    }
+
+    let n_sigs = Vec.len(ctx.doc.signals.node_idx)
+    for i in 0usize..n_sigs {
+        let sp = span.Span.{ start: ctx.doc.signals.span_start[i], end: ctx.doc.signals.span_end[i] }
+        span.DiagList.push_error_str(
+            inout ctx.diags,
+            src,
+            span.DiagnosticKind.SyntaxError,
+            sp,
+            "custom signal declarations are not supported in standalone .sui documents",
+        )
+    }
+
+    // 4. Register all declared properties & uniforms first (rejecting duplicates).
+    let n_pdecl = Vec.len(ctx.doc.prop_decls.node_idx)
+    for i in 0usize..n_pdecl {
+        let nid = ctx.doc.prop_decls.node_idx[i]
+        let tname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.prop_decls.type_start[i], end: ctx.doc.prop_decls.type_end[i] },
+        )
+        let pname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.prop_decls.name_start[i], end: ctx.doc.prop_decls.name_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.prop_decls.span_start[i], end: ctx.doc.prop_decls.span_end[i] }
+        match ir_mod.SuiIr.find_prop(in ctx.ir, nid, pname) {
+            .Some(_) => {
+                let msg = String.fmt("duplicate property declaration '{}'", pname)
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+            }
+            .None => {}
+        }
+        let vt = match types.ValueType.from_name(tname) {
+            .Some(t) => t,
+            .None => {
+                let msg = String.fmt("unknown property type '{}'", tname)
+                span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+                types.ValueType.Unknown
+            }
+        }
+        let def_cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.default_for(vt))
+        let is_pers = ctx.doc.prop_decls.is_persistent[i]
+        let is_unif = ctx.doc.prop_decls.is_uniform[i]
+        let _ = push_ir_prop(
+            inout ctx,
+            nid,
+            vt,
+            types.property_invalidation_class(pname),
+            true,
+            is_pers,
+            is_unif,
+            vt == types.ValueType.SecretSink,
+            def_cid,
+            sp,
+            pname,
+        )
+    }
+
+    // 5. Register property slots for all element bindings.
+    let n_bind = Vec.len(ctx.doc.bindings.node_idx)
+    var binding_prop_ids = Vec.[u32].with_capacity(n_bind)
+    for i in 0usize..n_bind {
+        let nid = ctx.doc.bindings.node_idx[i]
+        let bname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.bindings.name_start[i], end: ctx.doc.bindings.name_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.bindings.span_start[i], end: ctx.doc.bindings.span_end[i] }
+        let existing = ir_mod.SuiIr.find_prop(in ctx.ir, nid, bname)
+        let pid = match existing {
+            .Some(id) => id,
+            .None => {
+                let nkind = ctx.ir.nodes.kind[usize.from(nid)]
+                let bvt = builtin_prop_type(nkind, bname)
+                let def_cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.default_for(bvt))
+                push_ir_prop(
+                    inout ctx,
+                    nid,
+                    bvt,
+                    types.property_invalidation_class(bname),
+                    false,
+                    false,
+                    false,
+                    (bname == "secret_sink") and (nkind == ir_mod.IrNodeKind.PasswordField),
+                    def_cid,
+                    sp,
+                    bname,
+                )
+            }
+        }
+        Vec.push(inout binding_prop_ids, pid)
+    }
+
+    // 6. Lower initializers for declared properties and uniforms.
+    for i in 0usize..n_pdecl {
+        let init_e = ctx.doc.prop_decls.init_expr[i]
+        if init_e == ast.NO_IDX {
+            continue
+        }
+        let nid = ctx.doc.prop_decls.node_idx[i]
+        let pid = u32.trunc(i)
+        let pvt = ctx.ir.props.val_type[i]
+        let sp = span.Span.{ start: ctx.doc.prop_decls.span_start[i], end: ctx.doc.prop_decls.span_end[i] }
+        Vec.clear(inout ctx.cur_prop_deps)
+        Vec.clear(inout ctx.cur_host_deps)
+        let ir_e = lower_expr(src, inout ctx, init_e, nid, false, "", types.ValueType.Unit)
+        let evt = ctx.ir.exprs.val_type[usize.from(ir_e)]
+        if !types.ValueType.is_compatible(pvt, evt) {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "property initializer type mismatch")
+        }
+        let pdep_n = Vec.len(ctx.cur_prop_deps)
+        let hdep_n = Vec.len(ctx.cur_host_deps)
+        if (ctx.ir.exprs.kind[usize.from(ir_e)] == ir_mod.IrExprKind.Const) and (pdep_n == 0usize) and (hdep_n == 0usize) {
+            ctx.ir.props.const_idx[i] = ctx.ir.exprs.a[usize.from(ir_e)]
+        } else {
+            let pd_start = u32.trunc(Vec.len(ctx.ir.binding_prop_deps))
+            for j in 0usize..pdep_n { Vec.push(inout ctx.ir.binding_prop_deps, ctx.cur_prop_deps[j]) }
+            let hd_start = u32.trunc(Vec.len(ctx.ir.binding_host_deps))
+            for j in 0usize..hdep_n { Vec.push(inout ctx.ir.binding_host_deps, ctx.cur_host_deps[j]) }
+            let is_del = ctx.ir.nodes.repeater_owner[usize.from(nid)] != ir_mod.NO_IDX
+            let bidx = push_ir_binding(inout ctx, pid, ir_e, pvt, pd_start, u32.trunc(pdep_n), hd_start, u32.trunc(hdep_n), is_del, sp)
+            ctx.ir.props.binding_idx[i] = bidx
+        }
+    }
+
+    // 7. Lower element property bindings (with SecretSink pass-through ONLY on PasswordField.secret_sink!).
+    for i in 0usize..n_bind {
+        let nid = ctx.doc.bindings.node_idx[i]
+        let pid = binding_prop_ids[i]
+        let bname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.bindings.name_start[i], end: ctx.doc.bindings.name_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.bindings.span_start[i], end: ctx.doc.bindings.span_end[i] }
+        if ctx.ir.props.binding_idx[usize.from(pid)] != ir_mod.NO_IDX {
+            let msg = String.fmt("duplicate binding for property '{}'", bname)
+            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+            continue
+        }
+        let allow_sink = (bname == "secret_sink") and (ctx.ir.nodes.kind[usize.from(nid)] == ir_mod.IrNodeKind.PasswordField)
+        Vec.clear(inout ctx.cur_prop_deps)
+        Vec.clear(inout ctx.cur_host_deps)
+        let bind_expr = ctx.doc.bindings.expr_idx[i]
+        let ir_e = lower_expr(src, inout ctx, bind_expr, nid, allow_sink, "", types.ValueType.Unit)
+        let evt = ctx.ir.exprs.val_type[usize.from(ir_e)]
+        let pvt = ctx.ir.props.val_type[usize.from(pid)]
+        if pvt == types.ValueType.Unknown {
+            ctx.ir.props.val_type[usize.from(pid)] = evt
+        } else if !types.ValueType.is_compatible(pvt, evt) {
+            let msg = String.fmt("type mismatch in binding for property '{}'", bname)
+            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, move msg)
+        }
+
+        if (ctx.ir.nodes.kind[usize.from(nid)] == ir_mod.IrNodeKind.Repeater) and (bname == "model") {
+            if ctx.ir.exprs.kind[usize.from(ir_e)] == ir_mod.IrExprKind.HostPropRef {
+                let href = usize.from(ctx.ir.exprs.a[usize.from(ir_e)])
+                ctx.ir.nodes.model_service[usize.from(nid)] = String.from_str(String.as_str(ctx.ir.host_refs[href].service))
+                ctx.ir.nodes.model_prop[usize.from(nid)] = String.from_str(String.as_str(ctx.ir.host_refs[href].member))
+            }
+        }
+
+        if (ctx.ir.nodes.kind[usize.from(nid)] == ir_mod.IrNodeKind.ShaderEffect) and (bname == "shader") {
+            var shader_ok = false
+            if ctx.ir.exprs.kind[usize.from(ir_e)] == ir_mod.IrExprKind.Const {
+                let cid = usize.from(ctx.ir.exprs.a[usize.from(ir_e)])
+                if ctx.ir.consts[cid].tag == types.ValueType.Str {
+                    let path_copy = String.from_str(String.as_str(ctx.ir.consts[cid].str_val))
+                    if check_shader_path_safe(String.as_str(path_copy)) {
+                        ctx.ir.nodes.shader_path[usize.from(nid)] = move path_copy
+                        shader_ok = true
+                    }
+                }
+            }
+            if !shader_ok {
+                span.DiagList.push_error_str(
+                    inout ctx.diags,
+                    src,
+                    span.DiagnosticKind.ShaderValidation,
+                    sp,
+                    "ShaderEffect.shader must be a static safe relative string path",
+                )
+            }
+        }
+
+        let pdep_n = Vec.len(ctx.cur_prop_deps)
+        let hdep_n = Vec.len(ctx.cur_host_deps)
+        let pd_start = u32.trunc(Vec.len(ctx.ir.binding_prop_deps))
+        for j in 0usize..pdep_n { Vec.push(inout ctx.ir.binding_prop_deps, ctx.cur_prop_deps[j]) }
+        let hd_start = u32.trunc(Vec.len(ctx.ir.binding_host_deps))
+        for j in 0usize..hdep_n { Vec.push(inout ctx.ir.binding_host_deps, ctx.cur_host_deps[j]) }
+        let is_del = ctx.ir.nodes.repeater_owner[usize.from(nid)] != ir_mod.NO_IDX
+        let resolved_vt = ctx.ir.props.val_type[usize.from(pid)]
+        let bidx = push_ir_binding(inout ctx, pid, ir_e, resolved_vt, pd_start, u32.trunc(pdep_n), hd_start, u32.trunc(hdep_n), is_del, sp)
+        ctx.ir.props.binding_idx[usize.from(pid)] = bidx
+    }
+
+    // 8. Lower states and state overrides (tracking state dependencies for cycle detection).
+    let n_states = Vec.len(ctx.doc.states.node_idx)
+    for i in 0usize..n_states {
+        let nid = ctx.doc.states.node_idx[i]
+        let sname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.states.name_start[i], end: ctx.doc.states.name_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.states.span_start[i], end: ctx.doc.states.span_end[i] }
+        let state_cond_ast = ctx.doc.states.cond_expr[i]
+        Vec.clear(inout ctx.cur_prop_deps)
+        Vec.clear(inout ctx.cur_host_deps)
+        let cond_ir = lower_expr(src, inout ctx, state_cond_ast, nid, false, "", types.ValueType.Unit)
+        var cond_deps = Vec.[u32].with_capacity(Vec.len(ctx.cur_prop_deps))
+        for cd in 0usize..Vec.len(ctx.cur_prop_deps) {
+            Vec.push(inout cond_deps, ctx.cur_prop_deps[cd])
+        }
+        let cvt = ctx.ir.exprs.val_type[usize.from(cond_ir)]
+        if (cvt != types.ValueType.Bool) and (cvt != types.ValueType.Unknown) {
+            span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.TypeError, sp, "state 'when' condition must evaluate to bool")
+        }
+        let ov_start_ast = usize.from(ctx.doc.states.override_start[i])
+        let ov_count_ast = usize.from(ctx.doc.states.override_count[i])
+        let ir_ov_start = u32.trunc(Vec.len(ctx.ir.state_overrides.state_idx))
+        let ir_state_idx = u32.trunc(Vec.len(ctx.ir.states.node_idx))
+        for j in 0usize..ov_count_ast {
+            let oidx = ov_start_ast + j
+            let pname = span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.state_overrides.prop_start[oidx], end: ctx.doc.state_overrides.prop_end[oidx] },
+            )
+            let osp = span.Span.{ start: ctx.doc.state_overrides.span_start[oidx], end: ctx.doc.state_overrides.span_end[oidx] }
+            let ov_expr_ast = ctx.doc.state_overrides.expr_idx[oidx]
+            Vec.clear(inout ctx.cur_prop_deps)
+            Vec.clear(inout ctx.cur_host_deps)
+            let val_ir = lower_expr(src, inout ctx, ov_expr_ast, nid, false, "", types.ValueType.Unit)
+            let ovt = ctx.ir.exprs.val_type[usize.from(val_ir)]
+            let nkind = ctx.ir.nodes.kind[usize.from(nid)]
+            let pid = match ir_mod.SuiIr.find_prop(in ctx.ir, nid, pname) {
+                .Some(id) => id,
+                .None => {
+                    let bvt = builtin_prop_type(nkind, pname)
+                    let def_cid = ir_mod.SuiIr.add_const(inout ctx.ir, types.RuntimeValue.default_for(bvt))
+                    push_ir_prop(
+                        inout ctx,
+                        nid,
+                        bvt,
+                        types.property_invalidation_class(pname),
+                        false,
+                        false,
+                        false,
+                        (pname == "secret_sink") and (nkind == ir_mod.IrNodeKind.PasswordField),
+                        def_cid,
+                        osp,
+                        pname,
+                    )
+                }
+            }
+            if ctx.ir.props.is_secret_sink[usize.from(pid)] or (ctx.ir.props.val_type[usize.from(pid)] == types.ValueType.SecretSink) {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.SecretSinkRead, osp, "cannot override write-only SecretSink property in state block")
+            } else if (nkind == ir_mod.IrNodeKind.ShaderEffect) and (pname == "shader") {
+                span.DiagList.push_error_str(inout ctx.diags, src, span.DiagnosticKind.ShaderValidation, osp, "cannot override ShaderEffect.shader in state block")
+            } else {
+                let pvt = ctx.ir.props.val_type[usize.from(pid)]
+                if pvt == types.ValueType.Unknown {
+                    ctx.ir.props.val_type[usize.from(pid)] = ovt
+                } else if !types.ValueType.is_compatible(pvt, ovt) {
+                    let msg = String.fmt("type mismatch in state override for property '{}'", pname)
+                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.TypeError, osp, move msg)
+                }
+            }
+            for cd in 0usize..Vec.len(cond_deps) {
+                Vec.push(inout ctx.state_dep_src, cond_deps[cd])
+                Vec.push(inout ctx.state_dep_dst, pid)
+            }
+            for od in 0usize..Vec.len(ctx.cur_prop_deps) {
+                Vec.push(inout ctx.state_dep_src, ctx.cur_prop_deps[od])
+                Vec.push(inout ctx.state_dep_dst, pid)
+            }
+            Vec.push(inout ctx.ir.state_overrides.state_idx, ir_state_idx)
+            Vec.push(inout ctx.ir.state_overrides.target_prop, pid)
+            Vec.push(inout ctx.ir.state_overrides.expr_root, val_ir)
+            Vec.push(inout ctx.ir.state_overrides.span_start, osp.start)
+            Vec.push(inout ctx.ir.state_overrides.span_end, osp.end)
+        }
+        Vec.push(inout ctx.ir.states.node_idx, nid)
+        Vec.push(inout ctx.ir.states.cond_expr, cond_ir)
+        Vec.push(inout ctx.ir.states.override_start, ir_ov_start)
+        Vec.push(inout ctx.ir.states.override_count, u32.trunc(ov_count_ast))
+        Vec.push(inout ctx.ir.states.span_start, sp.start)
+        Vec.push(inout ctx.ir.states.span_end, sp.end)
+        Vec.push(inout ctx.ir.states.name, String.from_str(sname))
+    }
+
+    // 9. Lower transitions (strictly validated curve names prevent AOT comment injection).
+    let n_trans = Vec.len(ctx.doc.transitions.node_idx)
+    for i in 0usize..n_trans {
+        let nid = ctx.doc.transitions.node_idx[i]
+        let pname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.transitions.prop_start[i], end: ctx.doc.transitions.prop_end[i] },
+        )
+        let sp = span.Span.{ start: ctx.doc.transitions.span_start[i], end: ctx.doc.transitions.span_end[i] }
+        let ce = ctx.doc.transitions.curve_expr[i]
+        let ck = ctx.doc.exprs.kind[usize.from(ce)]
+        let curve_str = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.exprs.span_start[usize.from(ce)], end: ctx.doc.exprs.span_end[usize.from(ce)] },
+        )
+        let valid_curve = ((ck == ast.ExprKind.Ident) or (ck == ast.ExprKind.Member)) and is_valid_curve_name(curve_str)
+        if !valid_curve {
+            span.DiagList.push_error_str(
+                inout ctx.diags,
+                src,
+                span.DiagnosticKind.TypeError,
+                sp,
+                "invalid Transition curve identifier",
+            )
+        }
+        let pid = match ir_mod.SuiIr.find_prop(in ctx.ir, nid, pname) {
+            .Some(id) => id,
+            .None => ir_mod.NO_IDX,
+        }
+        let dur: f32 = if curve_str == "Motion.snappy" {
+            140.0f32
+        } else if curve_str == "Motion.bouncy" {
+            240.0f32
+        } else {
+            200.0f32
+        }
+        Vec.push(inout ctx.ir.transitions.node_idx, nid)
+        Vec.push(inout ctx.ir.transitions.target_prop, pid)
+        Vec.push(inout ctx.ir.transitions.duration_ms, dur)
+        Vec.push(inout ctx.ir.transitions.span_start, sp.start)
+        Vec.push(inout ctx.ir.transitions.span_end, sp.end)
+        Vec.push(inout ctx.ir.transitions.curve_name, String.from_str(curve_str))
+    }
+
+    // 10. Lower event and signal handlers.
+    let n_hand = Vec.len(ctx.doc.handlers.node_idx)
+    for i in 0usize..n_hand {
+        let nid = ctx.doc.handlers.node_idx[i]
+        let target_str = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.handlers.target_start[i], end: ctx.doc.handlers.target_end[i] },
+        )
+        let has_param = ctx.doc.handlers.has_param[i]
+        let p_str = if has_param {
+            span.Span.slice(
+                src,
+                span.Span.{ start: ctx.doc.handlers.param_start[i], end: ctx.doc.handlers.param_end[i] },
+            )
+        } else {
+            ""
+        }
+        let sp = span.Span.{ start: ctx.doc.handlers.span_start[i], end: ctx.doc.handlers.span_end[i] }
+
+        var ek = ir_mod.IrEventKind.CustomSignal
+        var ptype = types.ValueType.Unit
+        var svc_str = String.new()
+        var ev_str = String.from_str(target_str)
+
+        var dot_pos: usize = Slice.len(target_str)
+        for j in 0usize..Slice.len(target_str) {
+            if target_str[j] == '.' {
+                dot_pos = j
+                break
+            }
+        }
+        if dot_pos < Slice.len(target_str) {
+            ek = ir_mod.IrEventKind.HostSignal
+            let s_part = Slice.sub(target_str, 0usize, dot_pos)
+            let e_part = Slice.sub(target_str, dot_pos + 1usize, Slice.len(target_str))
+            svc_str = String.from_str(s_part)
+            ev_str = String.from_str(e_part)
+            match caps.HostRegistry.find_service(in ctx.registry, s_part) {
+                .Some(svc_idx) => {
+                    let cap_name = String.from_str(String.as_str(ctx.registry.services[svc_idx].capability))
+                    let _ = require_service_capability(src, inout ctx, String.as_str(cap_name), sp)
+                    match caps.HostRegistry.find_signal(in ctx.registry, svc_idx, e_part) {
+                        .Some(sig_idx) => {
+                            ptype = ctx.registry.services[svc_idx].signals[sig_idx].param_type
+                        }
+                        .None => {
+                            let msg = String.fmt("host service '{}' has no signal '{}'", s_part, e_part)
+                            span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                        }
+                    }
+                }
+                .None => {
+                    let msg = String.fmt("unknown host service '{}' in signal handler", s_part)
+                    span.DiagList.push_error(inout ctx.diags, src, span.DiagnosticKind.UndefinedSymbol, sp, move msg)
+                }
+            }
+        } else if target_str == "click" {
+            ek = ir_mod.IrEventKind.Click
+        } else if target_str == "right_click" {
+            ek = ir_mod.IrEventKind.RightClick
+        } else if target_str == "press" {
+            ek = ir_mod.IrEventKind.Press
+        } else if target_str == "wheel" {
+            ek = ir_mod.IrEventKind.Wheel
+            ptype = types.ValueType.F32
+        } else if target_str == "submit" {
+            ek = ir_mod.IrEventKind.Submit
+        } else if target_str == "dismiss" {
+            ek = ir_mod.IrEventKind.Dismiss
+        } else if target_str == "change" {
+            ek = ir_mod.IrEventKind.Change
+            ptype = types.ValueType.F32
+        }
+
+        let s_start = usize.from(ctx.doc.handlers.stmt_start[i])
+        let s_count = usize.from(ctx.doc.handlers.stmt_count[i])
+        let (ir_sstart, ir_scount) = lower_stmt_range(src, inout ctx, s_start, s_count, nid, p_str, ptype, 0u32)
+
+        Vec.push(inout ctx.ir.handlers.node_idx, nid)
+        Vec.push(inout ctx.ir.handlers.event_kind, ek)
+        Vec.push(inout ctx.ir.handlers.has_param, has_param)
+        Vec.push(inout ctx.ir.handlers.param_type, ptype)
+        Vec.push(inout ctx.ir.handlers.stmt_start, ir_sstart)
+        Vec.push(inout ctx.ir.handlers.stmt_count, ir_scount)
+        Vec.push(inout ctx.ir.handlers.span_start, sp.start)
+        Vec.push(inout ctx.ir.handlers.span_end, sp.end)
+        Vec.push(inout ctx.ir.handlers.target_service, move svc_str)
+        Vec.push(inout ctx.ir.handlers.event_name, move ev_str)
+        Vec.push(inout ctx.ir.handlers.param_name, String.from_str(p_str))
+    }
+
+    // 11. Static binding cycle detection and topological ordering.
+    topo_sort_bindings(src, inout ctx)
+
+    let out_ir = core.replace(inout ctx.ir, ir_mod.SuiIr.empty())
+    let out_diags = core.replace(inout ctx.diags, span.DiagList.new())
+    CheckOutput.{
+        ir: move out_ir,
+        diags: move out_diags,
+    }
+}

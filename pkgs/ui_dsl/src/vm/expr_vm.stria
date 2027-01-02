@@ -1,0 +1,697 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Fuel-metered sandboxed register bytecode VM (ExprVm) and HostEnv state container.
+// Guarantees termination via forward-only jumps and strict per-evaluation fuel metering,
+// enforces string length caps, and blocks reading SecretSink slots at runtime.
+
+module vm/expr_vm
+
+import core/types as types
+import ir/sui_ir as ir_mod
+import vm/bytecode as bc
+
+pub const DEFAULT_FRAME_FUEL: u32 = 10_000u32
+pub const MAX_INTERP_STR_BYTES: usize = 4096usize
+
+@flat
+pub enum VmError : u8 {
+    FuelExhausted,
+    InvalidPc,
+    RegOutOfBounds,
+    DivisionByZero,
+    TypeMismatch,
+    SecretSinkViolation,
+    StringCapExceeded,
+    MissingEntry,
+}
+
+pub struct HostPropEntry {
+    service: String,
+    prop: String,
+    value: types.RuntimeValue,
+}
+
+pub struct ModelFieldEntry {
+    field: String,
+    value: types.RuntimeValue,
+}
+
+pub struct ModelRow {
+    fields: Vec[ModelFieldEntry],
+}
+
+pub struct HostModelEntry {
+    service: String,
+    model_name: String,
+    rows: Vec[ModelRow],
+}
+
+pub struct ActionCall {
+    service: String,
+    action: String,
+    args: Vec[types.RuntimeValue],
+}
+
+// Host environment exposed to ExprVm and UiInstance (properties, list models, clock string,
+// hovered node state, and captured host capability action calls).
+pub struct HostEnv {
+    props: Vec[HostPropEntry],
+    models: Vec[HostModelEntry],
+    hovered_nodes: Vec[u32],
+    clock_display: String,
+    action_log: Vec[ActionCall],
+}
+
+impl ModelRow {
+    pub fn new() -> ModelRow {
+        ModelRow.{ fields: Vec.[ModelFieldEntry].new() }
+    }
+
+    pub fn set(inout r: ModelRow, field: Str, move val: types.RuntimeValue) needs Alloc {
+        let n = Vec.len(r.fields)
+        for i in 0usize..n {
+            if String.as_str(r.fields[i].field) == field {
+                r.fields[i].value = move val
+                return
+            }
+        }
+        Vec.push(inout r.fields, ModelFieldEntry.{ field: String.from_str(field), value: move val })
+    }
+
+    pub fn get(in r: ModelRow, field: Str) -> Option[types.RuntimeValue] needs Alloc {
+        let n = Vec.len(r.fields)
+        for i in 0usize..n {
+            if String.as_str(r.fields[i].field) == field {
+                return Option.[types.RuntimeValue].Some(types.RuntimeValue.clone(in r.fields[i].value))
+            }
+        }
+        Option.[types.RuntimeValue].None
+    }
+}
+
+impl HostEnv {
+    pub fn new() -> HostEnv needs Alloc {
+        HostEnv.{
+            props: Vec.[HostPropEntry].new(),
+            models: Vec.[HostModelEntry].new(),
+            hovered_nodes: Vec.[u32].new(),
+            clock_display: String.from_str("00:00"),
+            action_log: Vec.[ActionCall].new(),
+        }
+    }
+
+    pub fn set_prop(inout h: HostEnv, service: Str, prop: Str, move val: types.RuntimeValue) needs Alloc {
+        let n = Vec.len(h.props)
+        for i in 0usize..n {
+            if (String.as_str(h.props[i].service) == service) and (String.as_str(h.props[i].prop) == prop) {
+                h.props[i].value = move val
+                return
+            }
+        }
+        Vec.push(
+            inout h.props,
+            HostPropEntry.{
+                service: String.from_str(service),
+                prop: String.from_str(prop),
+                value: move val,
+            },
+        )
+    }
+
+    pub fn get_prop(in h: HostEnv, service: Str, prop: Str) -> Option[types.RuntimeValue] needs Alloc {
+        let n = Vec.len(h.props)
+        for i in 0usize..n {
+            if (String.as_str(h.props[i].service) == service) and (String.as_str(h.props[i].prop) == prop) {
+                return Option.[types.RuntimeValue].Some(types.RuntimeValue.clone(in h.props[i].value))
+            }
+        }
+        Option.[types.RuntimeValue].None
+    }
+
+    pub fn set_clock_display(inout h: HostEnv, display: Str) needs Alloc {
+        h.clock_display = String.from_str(display)
+    }
+
+    pub fn set_hovered(inout h: HostEnv, node_idx: u32, hovered: bool) needs Alloc {
+        let n = Vec.len(h.hovered_nodes)
+        for i in 0usize..n {
+            if h.hovered_nodes[i] == node_idx {
+                if !hovered {
+                    let last = n - 1usize
+                    if i != last {
+                        h.hovered_nodes[i] = h.hovered_nodes[last]
+                    }
+                    let _ = Vec.pop(inout h.hovered_nodes)
+                }
+                return
+            }
+        }
+        if hovered {
+            Vec.push(inout h.hovered_nodes, node_idx)
+        }
+    }
+
+    pub fn is_hovered(in h: HostEnv, node_idx: u32) -> bool {
+        let n = Vec.len(h.hovered_nodes)
+        for i in 0usize..n {
+            if h.hovered_nodes[i] == node_idx {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn set_model_rows(inout h: HostEnv, service: Str, model_name: Str, move rows: Vec[ModelRow]) needs Alloc {
+        let n = Vec.len(h.models)
+        for i in 0usize..n {
+            if (String.as_str(h.models[i].service) == service) and (String.as_str(h.models[i].model_name) == model_name) {
+                h.models[i].rows = move rows
+                return
+            }
+        }
+        Vec.push(
+            inout h.models,
+            HostModelEntry.{
+                service: String.from_str(service),
+                model_name: String.from_str(model_name),
+                rows: move rows,
+            },
+        )
+    }
+
+    pub fn model_row_count(in h: HostEnv, service: Str) -> usize {
+        let n = Vec.len(h.models)
+        for i in 0usize..n {
+            if String.as_str(h.models[i].service) == service {
+                return Vec.len(h.models[i].rows)
+            }
+        }
+        0usize
+    }
+
+    pub fn get_model_field(in h: HostEnv, service: Str, row_idx: usize, field: Str) -> Option[types.RuntimeValue] needs Alloc {
+        let n = Vec.len(h.models)
+        for i in 0usize..n {
+            if String.as_str(h.models[i].service) == service {
+                if row_idx < Vec.len(h.models[i].rows) {
+                    return ModelRow.get(in h.models[i].rows[row_idx], field)
+                }
+            }
+        }
+        Option.[types.RuntimeValue].None
+    }
+
+    pub fn record_action(inout h: HostEnv, service: Str, action: Str, move args: Vec[types.RuntimeValue]) needs Alloc {
+        Vec.push(
+            inout h.action_log,
+            ActionCall.{
+                service: String.from_str(service),
+                action: String.from_str(action),
+                args: move args,
+            },
+        )
+    }
+
+    pub fn action_count(in h: HostEnv) -> usize {
+        Vec.len(h.action_log)
+    }
+
+    pub fn clear_actions(inout h: HostEnv) {
+        Vec.clear(inout h.action_log)
+    }
+}
+
+fn eval_builtin(bid: u32, in regs: Vec[types.RuntimeValue], base: usize, argc: usize) -> types.RuntimeValue needs Alloc fails VmError {
+    if bid == ir_mod.BUILTIN_ROUND {
+        if argc < 1usize { fail VmError.TypeMismatch }
+        let v = match types.RuntimeValue.as_f64(in regs[base]) {
+            .Some(x) => x,
+            .None => fail VmError.TypeMismatch,
+        }
+        let r = if v >= 0.0 { f64.to_i64_sat(v + 0.5) } else { f64.to_i64_sat(v - 0.5) }
+        return types.RuntimeValue.v_i64(r)
+    }
+    if bid == ir_mod.BUILTIN_FLOOR {
+        if argc < 1usize { fail VmError.TypeMismatch }
+        let v = match types.RuntimeValue.as_f64(in regs[base]) {
+            .Some(x) => x,
+            .None => fail VmError.TypeMismatch,
+        }
+        let ti = f64.to_i64_sat(v)
+        let r = if (f64.from(ti) > v) and (ti > i64.MIN) { ti - 1i64 } else { ti }
+        return types.RuntimeValue.v_i64(r)
+    }
+    if bid == ir_mod.BUILTIN_CEIL {
+        if argc < 1usize { fail VmError.TypeMismatch }
+        let v = match types.RuntimeValue.as_f64(in regs[base]) {
+            .Some(x) => x,
+            .None => fail VmError.TypeMismatch,
+        }
+        let ti = f64.to_i64_sat(v)
+        let r = if (f64.from(ti) < v) and (ti < i64.MAX) { ti + 1i64 } else { ti }
+        return types.RuntimeValue.v_i64(r)
+    }
+    if bid == ir_mod.BUILTIN_ABS {
+        if argc < 1usize { fail VmError.TypeMismatch }
+        let v = match types.RuntimeValue.as_f64(in regs[base]) {
+            .Some(x) => x,
+            .None => fail VmError.TypeMismatch,
+        }
+        return types.RuntimeValue.v_f64(if v < 0.0 { -v } else { v })
+    }
+    if bid == ir_mod.BUILTIN_MIN {
+        if argc < 2usize { fail VmError.TypeMismatch }
+        let a = match types.RuntimeValue.as_f64(in regs[base]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+        let b = match types.RuntimeValue.as_f64(in regs[base + 1usize]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+        return types.RuntimeValue.v_f64(if a < b { a } else { b })
+    }
+    if bid == ir_mod.BUILTIN_MAX {
+        if argc < 2usize { fail VmError.TypeMismatch }
+        let a = match types.RuntimeValue.as_f64(in regs[base]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+        let b = match types.RuntimeValue.as_f64(in regs[base + 1usize]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+        return types.RuntimeValue.v_f64(if a > b { a } else { b })
+    }
+    if bid == ir_mod.BUILTIN_CLAMP {
+        if argc < 3usize { fail VmError.TypeMismatch }
+        let x = match types.RuntimeValue.as_f64(in regs[base]) { .Some(v) => v, .None => fail VmError.TypeMismatch }
+        let lo = match types.RuntimeValue.as_f64(in regs[base + 1usize]) { .Some(v) => v, .None => fail VmError.TypeMismatch }
+        let hi = match types.RuntimeValue.as_f64(in regs[base + 2usize]) { .Some(v) => v, .None => fail VmError.TypeMismatch }
+        let clamped = if x < lo { lo } else if x > hi { hi } else { x }
+        return types.RuntimeValue.v_f64(clamped)
+    }
+    if bid == ir_mod.BUILTIN_INSETS {
+        if argc == 1usize {
+            let v = match types.RuntimeValue.as_f64(in regs[base]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            return types.RuntimeValue.v_insets(types.InsetsVal.{ top: v, right: v, bottom: v, left: v })
+        }
+        if argc == 2usize {
+            let h = match types.RuntimeValue.as_f64(in regs[base]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            let v = match types.RuntimeValue.as_f64(in regs[base + 1usize]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            return types.RuntimeValue.v_insets(types.InsetsVal.{ top: v, right: h, bottom: v, left: h })
+        }
+        if argc >= 4usize {
+            let t = match types.RuntimeValue.as_f64(in regs[base]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            let r = match types.RuntimeValue.as_f64(in regs[base + 1usize]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            let b = match types.RuntimeValue.as_f64(in regs[base + 2usize]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            let l = match types.RuntimeValue.as_f64(in regs[base + 3usize]) { .Some(x) => f32.trunc(x), .None => 0.0f32 }
+            return types.RuntimeValue.v_insets(types.InsetsVal.{ top: t, right: r, bottom: b, left: l })
+        }
+        return types.RuntimeValue.v_insets(types.InsetsVal.{ top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 })
+    }
+    if bid == ir_mod.BUILTIN_FONT {
+        var sz: f32 = 14.0f32
+        var wt: u16 = 500u16
+        var tab = false
+        if argc >= 1usize {
+            match types.RuntimeValue.as_f64(in regs[base]) {
+                .Some(x) => { sz = f32.trunc(x) }
+                .None => {}
+            }
+        }
+        if argc >= 2usize {
+            let r1t = regs[base + 1usize].tag
+            if r1t == types.ValueType.Enum {
+                let eid = regs[base + 1usize].u_val
+                if eid == ir_mod.ENUM_LIGHT { wt = 300u16 }
+                else if eid == ir_mod.ENUM_REGULAR { wt = 400u16 }
+                else if eid == ir_mod.ENUM_MEDIUM { wt = 500u16 }
+                else if eid == ir_mod.ENUM_SEMIBOLD { wt = 600u16 }
+                else if eid == ir_mod.ENUM_BOLD { wt = 700u16 }
+            } else if (r1t == types.ValueType.I32) or (r1t == types.ValueType.I64) {
+                wt = u16.trunc(regs[base + 1usize].i_val)
+            }
+        }
+        if argc >= 3usize {
+            if regs[base + 2usize].tag == types.ValueType.Bool {
+                tab = regs[base + 2usize].b_val
+            }
+        }
+        return types.RuntimeValue.v_font(types.FontVal.{ size: sz, weight: wt, tabular: tab })
+    }
+    if bid == ir_mod.BUILTIN_SHADOW {
+        var blur: f32 = 0.0f32
+        var dy: f32 = 0.0f32
+        var alpha: f32 = 0.25f32
+        if argc >= 1usize {
+            match types.RuntimeValue.as_f64(in regs[base]) {
+                .Some(x) => { blur = f32.trunc(x) }
+                .None => {}
+            }
+        }
+        if argc >= 2usize {
+            match types.RuntimeValue.as_f64(in regs[base + 1usize]) {
+                .Some(x) => { dy = f32.trunc(x) }
+                .None => {}
+            }
+        }
+        if argc >= 3usize {
+            match types.RuntimeValue.as_f64(in regs[base + 2usize]) {
+                .Some(x) => { alpha = f32.trunc(x) }
+                .None => {}
+            }
+        }
+        return types.RuntimeValue.v_shadow(types.ShadowVal.{ blur: blur, dy: dy, alpha: alpha })
+    }
+    if bid == ir_mod.BUILTIN_STR_LEN {
+        if argc < 1usize { fail VmError.TypeMismatch }
+        if regs[base].tag == types.ValueType.Str {
+            return types.RuntimeValue.v_i64(i64.trunc(Slice.len(String.as_str(regs[base].str_val))))
+        }
+        fail VmError.TypeMismatch
+    }
+    fail VmError.TypeMismatch
+}
+
+// Evaluates a compiled bytecode slice with strict fuel metering, forward-only jump checks,
+// and runtime SecretSink isolation.
+pub fn eval_slice(
+    in prog: bc.BytecodeProgram,
+    in ir: ir_mod.SuiIr,
+    entry: bc.ExprSlice,
+    in props: Vec[types.RuntimeValue],
+    in host: HostEnv,
+    model_row_idx: Option[usize],
+    in param_val: types.RuntimeValue,
+    inout fuel: u32,
+) -> types.RuntimeValue needs Alloc fails VmError {
+    let code_len = Vec.len(prog.code)
+    let start_pc = usize.from(entry.entry_pc)
+    let end_pc = usize.from(entry.end_pc)
+    if (start_pc >= end_pc) or (end_pc > code_len) {
+        fail VmError.InvalidPc
+    }
+
+    var regs = Vec.[types.RuntimeValue].with_capacity(usize.from(bc.MAX_REGS))
+    for _ in 0usize..usize.from(bc.MAX_REGS) {
+        Vec.push(inout regs, types.RuntimeValue.v_unit())
+    }
+
+    var pc = start_pc
+    loop {
+        if pc >= end_pc {
+            fail VmError.InvalidPc
+        }
+        if fuel == 0u32 {
+            fail VmError.FuelExhausted
+        }
+        fuel = fuel - 1u32
+
+        let ins = prog.code[pc]
+        let dst = usize.from(ins.dst)
+        let ra = usize.from(ins.a)
+        let rb = usize.from(ins.b)
+        if (dst >= usize.from(bc.MAX_REGS)) or (ra >= usize.from(bc.MAX_REGS)) {
+            fail VmError.RegOutOfBounds
+        }
+
+        let op = ins.op
+        if op == bc.OP_LOAD_CONST {
+            let cid = usize.from(ins.imm)
+            if cid >= Vec.len(ir.consts) {
+                fail VmError.InvalidPc
+            }
+            regs[dst] = types.RuntimeValue.clone(in ir.consts[cid])
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_PROP {
+            let pid = usize.from(ins.imm)
+            if pid >= Vec.len(props) {
+                fail VmError.InvalidPc
+            }
+            // Defense in depth: never allow ExprVm to read a SecretSink property!
+            if props[pid].tag == types.ValueType.SecretSink {
+                fail VmError.SecretSinkViolation
+            }
+            regs[dst] = types.RuntimeValue.clone(in props[pid])
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_HOST_PROP {
+            let hid = usize.from(ins.imm)
+            if hid >= Vec.len(ir.host_refs) {
+                fail VmError.InvalidPc
+            }
+            if ir.host_refs[hid].is_write_only {
+                fail VmError.SecretSinkViolation
+            }
+            let val = match HostEnv.get_prop(
+                in host,
+                String.as_str(ir.host_refs[hid].service),
+                String.as_str(ir.host_refs[hid].member),
+            ) {
+                .Some(v) => move v,
+                .None => types.RuntimeValue.default_for(ir.host_refs[hid].val_type),
+            }
+            if val.tag == types.ValueType.SecretSink {
+                fail VmError.SecretSinkViolation
+            }
+            regs[dst] = move val
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_SECRET_SINK {
+            // Opaque handle pass-through only (never exposes plaintext bytes).
+            regs[dst] = types.RuntimeValue.v_secret_sink(ins.imm)
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_MODEL_FIELD {
+            let mid = usize.from(ins.imm)
+            if mid >= Vec.len(ir.model_refs) {
+                fail VmError.InvalidPc
+            }
+            let ridx = match model_row_idx {
+                .Some(r) => r,
+                .None => 0usize,
+            }
+            let val = match HostEnv.get_model_field(
+                in host,
+                String.as_str(ir.model_refs[mid].service),
+                ridx,
+                String.as_str(ir.model_refs[mid].field),
+            ) {
+                .Some(v) => move v,
+                .None => types.RuntimeValue.default_for(ir.model_refs[mid].val_type),
+            }
+            if val.tag == types.ValueType.SecretSink {
+                fail VmError.SecretSinkViolation
+            }
+            regs[dst] = move val
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_HOVERED {
+            regs[dst] = types.RuntimeValue.v_bool(HostEnv.is_hovered(in host, ins.imm))
+            pc = pc + 1usize
+        } else if op == bc.OP_LOAD_PARAM {
+            if param_val.tag == types.ValueType.SecretSink {
+                fail VmError.SecretSinkViolation
+            }
+            regs[dst] = types.RuntimeValue.clone(in param_val)
+            pc = pc + 1usize
+        } else if op == bc.OP_NEG {
+            let rt = regs[ra].tag
+            if rt == types.ValueType.I32 {
+                let x = i32.trunc(regs[ra].i_val)
+                regs[dst] = types.RuntimeValue.v_i32(if x == i32.MIN { i32.MAX } else { -x })
+            } else if rt == types.ValueType.I64 {
+                let x = regs[ra].i_val
+                regs[dst] = types.RuntimeValue.v_i64(if x == i64.MIN { i64.MAX } else { -x })
+            } else if rt == types.ValueType.F32 {
+                regs[dst] = types.RuntimeValue.v_f32(-f32.trunc(regs[ra].f_val))
+            } else if rt == types.ValueType.F64 {
+                regs[dst] = types.RuntimeValue.v_f64(-regs[ra].f_val)
+            } else if rt == types.ValueType.Length {
+                let l = regs[ra].length_val
+                regs[dst] = types.RuntimeValue.v_length(types.LengthVal.{ value: -l.value, unit: l.unit })
+            } else if rt == types.ValueType.Duration {
+                let d = regs[ra].duration_val
+                regs[dst] = types.RuntimeValue.v_duration(types.DurationVal.{ ms: -d.ms })
+            } else {
+                fail VmError.TypeMismatch
+            }
+            pc = pc + 1usize
+        } else if op == bc.OP_NOT {
+            if regs[ra].tag != types.ValueType.Bool {
+                fail VmError.TypeMismatch
+            }
+            regs[dst] = types.RuntimeValue.v_bool(!regs[ra].b_val)
+            pc = pc + 1usize
+        } else if (op == bc.OP_ADD) or (op == bc.OP_SUB) or (op == bc.OP_MUL) or (op == bc.OP_DIV) or (op == bc.OP_MOD) {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let ta = regs[ra].tag
+            let tb = regs[rb].tag
+            let both_int = ((ta == types.ValueType.I32) or (ta == types.ValueType.I64)) and ((tb == types.ValueType.I32) or (tb == types.ValueType.I64))
+            if both_int and ((op == bc.OP_ADD) or (op == bc.OP_SUB) or (op == bc.OP_MUL)) {
+                let ia = regs[ra].i_val
+                let ib = regs[rb].i_val
+                let ir_val = if op == bc.OP_ADD {
+                    ia +% ib
+                } else if op == bc.OP_SUB {
+                    ia -% ib
+                } else {
+                    ia *% ib
+                }
+                regs[dst] = types.RuntimeValue.v_i64(ir_val)
+                pc = pc + 1usize
+            } else {
+                let fa = match types.RuntimeValue.as_f64(in regs[ra]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+                let fb = match types.RuntimeValue.as_f64(in regs[rb]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+                let res = if op == bc.OP_ADD {
+                    fa + fb
+                } else if op == bc.OP_SUB {
+                    fa - fb
+                } else if op == bc.OP_MUL {
+                    fa * fb
+                } else if op == bc.OP_DIV {
+                    if fb == 0.0 { fail VmError.DivisionByZero }
+                    fa / fb
+                } else {
+                    if fb == 0.0 { fail VmError.DivisionByZero }
+                    let ia = f64.to_i64_sat(fa)
+                    let ib = f64.to_i64_sat(fb)
+                    if ib == 0i64 { fail VmError.DivisionByZero }
+                    if (ia == i64.MIN) and (ib == -1i64) { 0.0 } else { f64.from(ia % ib) }
+                }
+                regs[dst] = types.RuntimeValue.v_f64(res)
+                pc = pc + 1usize
+            }
+        } else if (op == bc.OP_EQ) or (op == bc.OP_NE) {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let ta = regs[ra].tag
+            let tb = regs[rb].tag
+            let a_int = (ta == types.ValueType.I32) or (ta == types.ValueType.I64)
+            let b_int = (tb == types.ValueType.I32) or (tb == types.ValueType.I64)
+            let a_num = a_int or (ta == types.ValueType.F32) or (ta == types.ValueType.F64)
+            let b_num = b_int or (tb == types.ValueType.F32) or (tb == types.ValueType.F64)
+            let eq = if a_int and b_int {
+                regs[ra].i_val == regs[rb].i_val
+            } else if a_num and b_num {
+                let fa = if a_int { f64.from(regs[ra].i_val) } else { regs[ra].f_val }
+                let fb = if b_int { f64.from(regs[rb].i_val) } else { regs[rb].f_val }
+                fa == fb
+            } else {
+                types.RuntimeValue.equals(in regs[ra], in regs[rb])
+            }
+            regs[dst] = types.RuntimeValue.v_bool(if op == bc.OP_EQ { eq } else { !eq })
+            pc = pc + 1usize
+        } else if (op == bc.OP_LT) or (op == bc.OP_LE) or (op == bc.OP_GT) or (op == bc.OP_GE) {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let fa = match types.RuntimeValue.as_f64(in regs[ra]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            let fb = match types.RuntimeValue.as_f64(in regs[rb]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            let cond = if op == bc.OP_LT {
+                fa < fb
+            } else if op == bc.OP_LE {
+                fa <= fb
+            } else if op == bc.OP_GT {
+                fa > fb
+            } else {
+                fa >= fb
+            }
+            regs[dst] = types.RuntimeValue.v_bool(cond)
+            pc = pc + 1usize
+        } else if op == bc.OP_AND {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let ba = match types.RuntimeValue.as_bool(in regs[ra]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            let bb = match types.RuntimeValue.as_bool(in regs[rb]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            regs[dst] = types.RuntimeValue.v_bool(ba and bb)
+            pc = pc + 1usize
+        } else if op == bc.OP_OR {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let ba = match types.RuntimeValue.as_bool(in regs[ra]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            let bb = match types.RuntimeValue.as_bool(in regs[rb]) { .Some(x) => x, .None => fail VmError.TypeMismatch }
+            regs[dst] = types.RuntimeValue.v_bool(ba or bb)
+            pc = pc + 1usize
+        } else if (op == bc.OP_BIT_OR) or (op == bc.OP_BIT_AND) {
+            if rb >= usize.from(bc.MAX_REGS) { fail VmError.RegOutOfBounds }
+            let ta = regs[ra].tag
+            let ea: u32 = if ta == types.ValueType.Enum {
+                regs[ra].u_val
+            } else if (ta == types.ValueType.I32) or (ta == types.ValueType.I64) {
+                u32.trunc(regs[ra].i_val)
+            } else {
+                fail VmError.TypeMismatch
+            }
+            let tb = regs[rb].tag
+            let eb: u32 = if tb == types.ValueType.Enum {
+                regs[rb].u_val
+            } else if (tb == types.ValueType.I32) or (tb == types.ValueType.I64) {
+                u32.trunc(regs[rb].i_val)
+            } else {
+                fail VmError.TypeMismatch
+            }
+            let out_u = if op == bc.OP_BIT_OR { ea | eb } else { ea & eb }
+            regs[dst] = types.RuntimeValue.v_enum(out_u)
+            pc = pc + 1usize
+        } else if op == bc.OP_JUMP_IF_FALSE {
+            let cond = match types.RuntimeValue.as_bool(in regs[ra]) {
+                .Some(b) => b,
+                .None => fail VmError.TypeMismatch,
+            }
+            if !cond {
+                let target = usize.from(ins.imm)
+                if (target <= pc) or (target >= end_pc) {
+                    fail VmError.InvalidPc
+                }
+                pc = target
+            } else {
+                pc = pc + 1usize
+            }
+        } else if op == bc.OP_JUMP {
+            let target = usize.from(ins.imm)
+            if (target <= pc) or (target >= end_pc) {
+                fail VmError.InvalidPc
+            }
+            pc = target
+        } else if op == bc.OP_MOVE {
+            regs[dst] = types.RuntimeValue.clone(in regs[ra])
+            pc = pc + 1usize
+        } else if op == bc.OP_CALL_BUILTIN {
+            if (ra + rb) > usize.from(bc.MAX_REGS) {
+                fail VmError.RegOutOfBounds
+            }
+            let res = eval_builtin(ins.imm, in regs, ra, rb)?
+            regs[dst] = move res
+            pc = pc + 1usize
+        } else if op == bc.OP_CALL_HOST_PURE {
+            let hid = usize.from(ins.imm)
+            if hid >= Vec.len(ir.host_refs) {
+                fail VmError.InvalidPc
+            }
+            if (String.as_str(ir.host_refs[hid].service) == "clock") and (String.as_str(ir.host_refs[hid].member) == "format") {
+                regs[dst] = types.RuntimeValue.v_str(String.from_str(String.as_str(host.clock_display)))
+            } else {
+                regs[dst] = types.RuntimeValue.default_for(ir.host_refs[hid].val_type)
+            }
+            pc = pc + 1usize
+        } else if op == bc.OP_FORMAT_CONCAT {
+            if (ra + rb) > usize.from(bc.MAX_REGS) {
+                fail VmError.RegOutOfBounds
+            }
+            var out_s = String.new()
+            for k in 0usize..rb {
+                if fuel == 0u32 {
+                    fail VmError.FuelExhausted
+                }
+                fuel = fuel - 1u32
+                let cur_len = Slice.len(String.as_str(out_s))
+                if regs[ra + k].tag == types.ValueType.Str {
+                    let sv = String.as_str(regs[ra + k].str_val)
+                    if Slice.len(sv) > (MAX_INTERP_STR_BYTES - cur_len) {
+                        fail VmError.StringCapExceeded
+                    }
+                    String.push_str(inout out_s, sv)
+                } else {
+                    let part = match types.RuntimeValue.format_for_interp(in regs[ra + k]) {
+                        .Some(s) => move s,
+                        .None => fail VmError.SecretSinkViolation,
+                    }
+                    let plen = Slice.len(String.as_str(part))
+                    if plen > (MAX_INTERP_STR_BYTES - cur_len) {
+                        fail VmError.StringCapExceeded
+                    }
+                    String.push_str(inout out_s, String.as_str(part))
+                }
+            }
+            regs[dst] = types.RuntimeValue.v_str(move out_s)
+            pc = pc + 1usize
+        } else if op == bc.OP_RET {
+            return types.RuntimeValue.clone(in regs[ra])
+        } else {
+            fail VmError.InvalidPc
+        }
+    }
+    types.RuntimeValue.v_unit()
+}

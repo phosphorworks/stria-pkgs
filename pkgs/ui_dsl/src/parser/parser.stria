@@ -1,0 +1,1137 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Recursive-descent + Pratt expression parser for .sui declarative UI files.
+// Builds a flat SoA AstDoc with error recovery and exact source spans.
+
+module parser/parser
+
+import core/span as span
+import lexer/lexer as lexer
+import lexer/token as tok
+import parser/ast as ast
+import std/core as core
+
+const MAX_PARSE_DEPTH: u32 = 64u32
+
+struct Parser {
+    stream: tok.TokenStream,
+    pos: usize,
+    doc: ast.AstDoc,
+    depth: u32,
+    aborted: bool,
+}
+
+@flat
+struct CallArgTmp {
+    name_start: u32,
+    name_end: u32,
+    has_name: bool,
+    expr_idx: u32,
+}
+
+@flat
+struct StmtTmp {
+    kind: ast.StmtKind,
+    span_start: u32,
+    span_end: u32,
+    target_start: u32,
+    target_end: u32,
+    expr_idx: u32,
+    body_start: u32,
+    body_count: u32,
+}
+
+fn cur_kind(in p: Parser) -> tok.TokenKind {
+    tok.TokenStream.kind_at(in p.stream, p.pos)
+}
+
+fn peek_kind(in p: Parser, ahead: usize) -> tok.TokenKind {
+    tok.TokenStream.kind_at(in p.stream, p.pos + ahead)
+}
+
+fn cur_span(in p: Parser) -> span.Span {
+    tok.TokenStream.span_at(in p.stream, p.pos)
+}
+
+fn advance(inout p: Parser) -> usize {
+    let idx = p.pos
+    if cur_kind(in p) != tok.TokenKind.Eof {
+        p.pos = p.pos + 1usize
+    }
+    idx
+}
+
+fn error_here(src: Str, inout p: Parser, msg: Str) needs Alloc {
+    let sp = cur_span(in p)
+    span.DiagList.push_error_str(inout p.doc.diags, src, span.DiagnosticKind.SyntaxError, sp, msg)
+}
+
+fn expect_kind(src: Str, inout p: Parser, k: tok.TokenKind, msg: Str) -> bool needs Alloc {
+    if cur_kind(in p) == k {
+        let _ = advance(inout p)
+        return true
+    }
+    error_here(src, inout p, msg)
+    false
+}
+
+fn is_ident_like(k: tok.TokenKind) -> bool {
+    match k {
+        .Ident | .KwState | .KwUsing | .KwAnimate | .KwCapability | .KwWhen | .KwAfter | .KwOn | .KwPersistent => true,
+        _ => false,
+    }
+}
+
+fn push_expr(
+    inout p: Parser,
+    kind: ast.ExprKind,
+    span_start: u32,
+    span_end: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    unit: tok.UnitTag,
+) -> u32 needs Alloc {
+    let idx = u32.trunc(Vec.len(p.doc.exprs.kind))
+    Vec.push(inout p.doc.exprs.kind, kind)
+    Vec.push(inout p.doc.exprs.span_start, span_start)
+    Vec.push(inout p.doc.exprs.span_end, span_end)
+    Vec.push(inout p.doc.exprs.a, a)
+    Vec.push(inout p.doc.exprs.b, b)
+    Vec.push(inout p.doc.exprs.c, c)
+    Vec.push(inout p.doc.exprs.d, d)
+    Vec.push(inout p.doc.exprs.unit, unit)
+    idx
+}
+
+fn infix_bp(k: tok.TokenKind) -> (u8, u8) {
+    match k {
+        .Question => (2u8, 1u8),
+        .PipePipe => (3u8, 4u8),
+        .AmpAmp => (5u8, 6u8),
+        .Pipe => (7u8, 8u8),
+        .Amp => (9u8, 10u8),
+        .EqEq | .BangEq => (11u8, 12u8),
+        .Lt | .LtEq | .Gt | .GtEq => (13u8, 14u8),
+        .Plus | .Minus => (15u8, 16u8),
+        .Star | .Slash | .Percent => (17u8, 18u8),
+        _ => (0u8, 0u8),
+    }
+}
+
+fn tok_to_binop(k: tok.TokenKind) -> ast.BinaryOp {
+    match k {
+        .Plus => ast.BinaryOp.Add,
+        .Minus => ast.BinaryOp.Sub,
+        .Star => ast.BinaryOp.Mul,
+        .Slash => ast.BinaryOp.Div,
+        .Percent => ast.BinaryOp.Mod,
+        .EqEq => ast.BinaryOp.Eq,
+        .BangEq => ast.BinaryOp.Ne,
+        .Lt => ast.BinaryOp.Lt,
+        .LtEq => ast.BinaryOp.Le,
+        .Gt => ast.BinaryOp.Gt,
+        .GtEq => ast.BinaryOp.Ge,
+        .AmpAmp => ast.BinaryOp.And,
+        .PipePipe => ast.BinaryOp.Or,
+        .Pipe => ast.BinaryOp.BitOr,
+        _ => ast.BinaryOp.BitAnd,
+    }
+}
+
+fn binop_to_u32(op: ast.BinaryOp) -> u32 {
+    match op {
+        .Add => 0u32,
+        .Sub => 1u32,
+        .Mul => 2u32,
+        .Div => 3u32,
+        .Mod => 4u32,
+        .Eq => 5u32,
+        .Ne => 6u32,
+        .Lt => 7u32,
+        .Le => 8u32,
+        .Gt => 9u32,
+        .Ge => 10u32,
+        .And => 11u32,
+        .Or => 12u32,
+        .BitOr => 13u32,
+        .BitAnd => 14u32,
+    }
+}
+
+pub fn u32_to_binop(tag: u32) -> ast.BinaryOp {
+    if tag == 0u32 { return ast.BinaryOp.Add }
+    if tag == 1u32 { return ast.BinaryOp.Sub }
+    if tag == 2u32 { return ast.BinaryOp.Mul }
+    if tag == 3u32 { return ast.BinaryOp.Div }
+    if tag == 4u32 { return ast.BinaryOp.Mod }
+    if tag == 5u32 { return ast.BinaryOp.Eq }
+    if tag == 6u32 { return ast.BinaryOp.Ne }
+    if tag == 7u32 { return ast.BinaryOp.Lt }
+    if tag == 8u32 { return ast.BinaryOp.Le }
+    if tag == 9u32 { return ast.BinaryOp.Gt }
+    if tag == 10u32 { return ast.BinaryOp.Ge }
+    if tag == 11u32 { return ast.BinaryOp.And }
+    if tag == 12u32 { return ast.BinaryOp.Or }
+    if tag == 13u32 { return ast.BinaryOp.BitOr }
+    ast.BinaryOp.BitAnd
+}
+
+fn parse_expr(src: Str, inout p: Parser, min_bp: u8) -> u32 needs Alloc {
+    if p.aborted or (p.depth >= MAX_PARSE_DEPTH) {
+        if !p.aborted {
+            error_here(src, inout p, "expression nesting exceeds maximum depth")
+            p.aborted = true
+        }
+        let sp = cur_span(in p)
+        return push_expr(inout p, ast.ExprKind.Error, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    p.depth = p.depth +% 1u32
+
+    var lhs: u32 = parse_prefix_expr(src, inout p)
+
+    loop {
+        if p.aborted {
+            break
+        }
+        let k = cur_kind(in p)
+        if k == tok.TokenKind.Dot {
+            let _ = advance(inout p)
+            let msp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected member identifier after '.'")
+            }
+            let lstart = p.doc.exprs.span_start[usize.from(lhs)]
+            lhs = push_expr(inout p, ast.ExprKind.Member, lstart, msp.end, lhs, 0u32, msp.start, msp.end, tok.UnitTag.None)
+            continue
+        }
+        if k == tok.TokenKind.LParen {
+            let _ = advance(inout p)
+            var local_args = Vec.[CallArgTmp].new()
+            if cur_kind(in p) != tok.TokenKind.RParen {
+                loop {
+                    if is_ident_like(cur_kind(in p)) and (peek_kind(in p, 1usize) == tok.TokenKind.Colon) {
+                        let nsp = cur_span(in p)
+                        let _ = advance(inout p)
+                        let _ = advance(inout p)
+                        let val_expr = parse_expr(src, inout p, 0u8)
+                        Vec.push(
+                            inout local_args,
+                            CallArgTmp.{ name_start: nsp.start, name_end: nsp.end, has_name: true, expr_idx: val_expr },
+                        )
+                    } else {
+                        let val_expr = parse_expr(src, inout p, 0u8)
+                        Vec.push(
+                            inout local_args,
+                            CallArgTmp.{ name_start: 0u32, name_end: 0u32, has_name: false, expr_idx: val_expr },
+                        )
+                    }
+                    if cur_kind(in p) == tok.TokenKind.Comma {
+                        let _ = advance(inout p)
+                        if cur_kind(in p) == tok.TokenKind.RParen {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            let end_sp = cur_span(in p)
+            let _ = expect_kind(src, inout p, tok.TokenKind.RParen, "expected ')' after call arguments")
+            let arg_start = u32.trunc(Vec.len(p.doc.call_args.expr_idx))
+            let arg_n = Vec.len(local_args)
+            for i in 0usize..arg_n {
+                let a = local_args[i]
+                Vec.push(inout p.doc.call_args.name_start, a.name_start)
+                Vec.push(inout p.doc.call_args.name_end, a.name_end)
+                Vec.push(inout p.doc.call_args.has_name, a.has_name)
+                Vec.push(inout p.doc.call_args.expr_idx, a.expr_idx)
+            }
+            let lstart = p.doc.exprs.span_start[usize.from(lhs)]
+            lhs = push_expr(inout p, ast.ExprKind.Call, lstart, end_sp.end, lhs, arg_start, u32.trunc(arg_n), 0u32, tok.UnitTag.None)
+            continue
+        }
+
+        let (lbp, rbp) = infix_bp(k)
+        if (lbp == 0u8) or (lbp < min_bp) {
+            break
+        }
+
+        if k == tok.TokenKind.Question {
+            let _ = advance(inout p)
+            let then_e = parse_expr(src, inout p, 0u8)
+            let _ = expect_kind(src, inout p, tok.TokenKind.Colon, "expected ':' in ternary expression")
+            let else_e = parse_expr(src, inout p, rbp)
+            let lstart = p.doc.exprs.span_start[usize.from(lhs)]
+            let rend = p.doc.exprs.span_end[usize.from(else_e)]
+            lhs = push_expr(inout p, ast.ExprKind.Ternary, lstart, rend, lhs, then_e, else_e, 0u32, tok.UnitTag.None)
+            continue
+        }
+
+        let op = tok_to_binop(k)
+        let _ = advance(inout p)
+        let rhs = parse_expr(src, inout p, rbp)
+        let lstart = p.doc.exprs.span_start[usize.from(lhs)]
+        let rend = p.doc.exprs.span_end[usize.from(rhs)]
+        lhs = push_expr(inout p, ast.ExprKind.Binary, lstart, rend, lhs, rhs, 0u32, binop_to_u32(op), tok.UnitTag.None)
+    }
+
+    p.depth = p.depth - 1u32
+    lhs
+}
+
+fn parse_prefix_expr(src: Str, inout p: Parser) -> u32 needs Alloc {
+    let k = cur_kind(in p)
+    let sp = cur_span(in p)
+    let fl = tok.TokenStream.flags_at(in p.stream, p.pos)
+    let unit = tok.TokenStream.unit_at(in p.stream, p.pos)
+
+    if k == tok.TokenKind.KwTrue {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.BoolLit, sp.start, sp.end, 1u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.KwFalse {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.BoolLit, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.IntLit {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.IntLit, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.FloatLit {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.FloatLit, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.UnitNumber {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.UnitLit, sp.start, sp.end, 0u32, 0u32, 0u32, u32.from(fl), unit)
+    }
+    if k == tok.TokenKind.ColorLit {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.ColorLit, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.StringLit {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.StringLit, sp.start, sp.end, 0u32, 0u32, 0u32, u32.from(fl), tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.InterpStart {
+        let mut_start = sp.start
+        var parts = Vec.[u32].new()
+        let first_lit = push_expr(inout p, ast.ExprKind.StringLit, sp.start, sp.end, 0u32, 0u32, 0u32, u32.from(fl), tok.UnitTag.None)
+        Vec.push(inout parts, first_lit)
+        let _ = advance(inout p)
+        var last_end = sp.end
+        loop {
+            let sub_e = parse_expr(src, inout p, 0u8)
+            Vec.push(inout parts, sub_e)
+            let nk = cur_kind(in p)
+            let nsp = cur_span(in p)
+            let nfl = tok.TokenStream.flags_at(in p.stream, p.pos)
+            if nk == tok.TokenKind.InterpMid {
+                let mid_lit = push_expr(inout p, ast.ExprKind.StringLit, nsp.start, nsp.end, 0u32, 0u32, 0u32, u32.from(nfl), tok.UnitTag.None)
+                Vec.push(inout parts, mid_lit)
+                last_end = nsp.end
+                let _ = advance(inout p)
+            } else if nk == tok.TokenKind.InterpEnd {
+                let end_lit = push_expr(inout p, ast.ExprKind.StringLit, nsp.start, nsp.end, 0u32, 0u32, 0u32, u32.from(nfl), tok.UnitTag.None)
+                Vec.push(inout parts, end_lit)
+                last_end = nsp.end
+                let _ = advance(inout p)
+                break
+            } else {
+                error_here(src, inout p, "expected closing '}' in interpolated string")
+                break
+            }
+        }
+        let pstart = u32.trunc(Vec.len(p.doc.interp_parts))
+        let pn = Vec.len(parts)
+        for i in 0usize..pn {
+            Vec.push(inout p.doc.interp_parts, parts[i])
+        }
+        return push_expr(inout p, ast.ExprKind.Interp, mut_start, last_end, pstart, u32.trunc(pn), 0u32, 0u32, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.Dot {
+        let _ = advance(inout p)
+        let esp = cur_span(in p)
+        if is_ident_like(cur_kind(in p)) {
+            let _ = advance(inout p)
+        } else {
+            error_here(src, inout p, "expected enum variant name after '.'")
+        }
+        return push_expr(inout p, ast.ExprKind.EnumShort, sp.start, esp.end, 0u32, 0u32, esp.start, esp.end, tok.UnitTag.None)
+    }
+    if is_ident_like(k) {
+        let _ = advance(inout p)
+        return push_expr(inout p, ast.ExprKind.Ident, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+    }
+    if (k == tok.TokenKind.Minus) or (k == tok.TokenKind.Bang) {
+        let op_tag: u32 = if k == tok.TokenKind.Minus { 0u32 } else { 1u32 }
+        let _ = advance(inout p)
+        let operand = parse_expr(src, inout p, 19u8)
+        let oend = p.doc.exprs.span_end[usize.from(operand)]
+        return push_expr(inout p, ast.ExprKind.Unary, sp.start, oend, operand, 0u32, 0u32, op_tag, tok.UnitTag.None)
+    }
+    if k == tok.TokenKind.LParen {
+        let _ = advance(inout p)
+        let inner = parse_expr(src, inout p, 0u8)
+        let _ = expect_kind(src, inout p, tok.TokenKind.RParen, "expected ')' after grouped expression")
+        return inner
+    }
+
+    error_here(src, inout p, "expected expression")
+    if (k != tok.TokenKind.Eof) and (k != tok.TokenKind.RBrace) and (k != tok.TokenKind.Semicolon) {
+        let _ = advance(inout p)
+    }
+    push_expr(inout p, ast.ExprKind.Error, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+}
+
+fn parse_action_stmt(src: Str, inout p: Parser) -> StmtTmp needs Alloc {
+    let sp = cur_span(in p)
+    if p.aborted or (p.depth >= MAX_PARSE_DEPTH) {
+        if !p.aborted {
+            error_here(src, inout p, "action nesting exceeds maximum depth")
+            p.aborted = true
+        }
+        let err_e = push_expr(inout p, ast.ExprKind.Error, sp.start, sp.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+        return StmtTmp.{
+            kind: ast.StmtKind.ExprCall,
+            span_start: sp.start,
+            span_end: sp.end,
+            target_start: 0u32,
+            target_end: 0u32,
+            expr_idx: err_e,
+            body_start: 0u32,
+            body_count: 0u32,
+        }
+    }
+    p.depth = p.depth +% 1u32
+
+    if cur_kind(in p) == tok.TokenKind.KwAfter {
+        let _ = advance(inout p)
+        let _ = expect_kind(src, inout p, tok.TokenKind.LParen, "expected '(' after 'after'")
+        let dur_e = parse_expr(src, inout p, 0u8)
+        let _ = expect_kind(src, inout p, tok.TokenKind.RParen, "expected ')' after timer duration")
+        let _ = expect_kind(src, inout p, tok.TokenKind.Arrow, "expected '=>' after timer duration")
+        let (bstart, bcount, bend) = parse_action_body(src, inout p)
+        p.depth = p.depth - 1u32
+        return StmtTmp.{
+            kind: ast.StmtKind.AfterTimer,
+            span_start: sp.start,
+            span_end: bend,
+            target_start: 0u32,
+            target_end: 0u32,
+            expr_idx: dur_e,
+            body_start: bstart,
+            body_count: bcount,
+        }
+    }
+
+    if is_ident_like(cur_kind(in p)) {
+        if peek_kind(in p, 1usize) == tok.TokenKind.Eq {
+            let tsp = cur_span(in p)
+            let _ = advance(inout p)
+            let _ = advance(inout p)
+            let rhs = parse_expr(src, inout p, 0u8)
+            let rend = p.doc.exprs.span_end[usize.from(rhs)]
+            p.depth = p.depth - 1u32
+            return StmtTmp.{
+                kind: ast.StmtKind.Assign,
+                span_start: tsp.start,
+                span_end: rend,
+                target_start: tsp.start,
+                target_end: tsp.end,
+                expr_idx: rhs,
+                body_start: 0u32,
+                body_count: 0u32,
+            }
+        }
+        if (peek_kind(in p, 1usize) == tok.TokenKind.Dot) and is_ident_like(peek_kind(in p, 2usize)) and (peek_kind(in p, 3usize) == tok.TokenKind.Eq) {
+            let tstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let _ = advance(inout p)
+            let tend = cur_span(in p).end
+            let _ = advance(inout p)
+            let _ = advance(inout p)
+            let rhs = parse_expr(src, inout p, 0u8)
+            let rend = p.doc.exprs.span_end[usize.from(rhs)]
+            p.depth = p.depth - 1u32
+            return StmtTmp.{
+                kind: ast.StmtKind.Assign,
+                span_start: tstart,
+                span_end: rend,
+                target_start: tstart,
+                target_end: tend,
+                expr_idx: rhs,
+                body_start: 0u32,
+                body_count: 0u32,
+            }
+        }
+    }
+
+    let call_e = parse_expr(src, inout p, 0u8)
+    let cstart = p.doc.exprs.span_start[usize.from(call_e)]
+    let cend = p.doc.exprs.span_end[usize.from(call_e)]
+    p.depth = p.depth - 1u32
+    StmtTmp.{
+        kind: ast.StmtKind.ExprCall,
+        span_start: cstart,
+        span_end: cend,
+        target_start: 0u32,
+        target_end: 0u32,
+        expr_idx: call_e,
+        body_start: 0u32,
+        body_count: 0u32,
+    }
+}
+
+fn parse_action_body(src: Str, inout p: Parser) -> (u32, u32, u32) needs Alloc {
+    var end_off = cur_span(in p).end
+    if p.aborted or (p.depth >= MAX_PARSE_DEPTH) {
+        if !p.aborted {
+            error_here(src, inout p, "action block nesting exceeds maximum depth")
+            p.aborted = true
+        }
+        return (u32.trunc(Vec.len(p.doc.stmts.kind)), 0u32, end_off)
+    }
+    p.depth = p.depth +% 1u32
+    var local_stmts = Vec.[StmtTmp].new()
+    if cur_kind(in p) == tok.TokenKind.LBrace {
+        let _ = advance(inout p)
+        loop {
+            if p.aborted {
+                break
+            }
+            let k = cur_kind(in p)
+            if (k == tok.TokenKind.RBrace) or (k == tok.TokenKind.Eof) {
+                break
+            }
+            if k == tok.TokenKind.Semicolon {
+                let _ = advance(inout p)
+                continue
+            }
+            let before = p.pos
+            let st = parse_action_stmt(src, inout p)
+            Vec.push(inout local_stmts, st)
+            if cur_kind(in p) == tok.TokenKind.Semicolon {
+                let _ = advance(inout p)
+            }
+            if (p.pos == before) and (cur_kind(in p) != tok.TokenKind.Eof) {
+                let _ = advance(inout p)
+            }
+        }
+        end_off = cur_span(in p).end
+        if !p.aborted {
+            let _ = expect_kind(src, inout p, tok.TokenKind.RBrace, "expected '}' at end of action block")
+        }
+    } else {
+        let st = parse_action_stmt(src, inout p)
+        end_off = st.span_end
+        Vec.push(inout local_stmts, st)
+    }
+    let start_idx = u32.trunc(Vec.len(p.doc.stmts.kind))
+    let n = Vec.len(local_stmts)
+    for i in 0usize..n {
+        let s = local_stmts[i]
+        Vec.push(inout p.doc.stmts.kind, s.kind)
+        Vec.push(inout p.doc.stmts.span_start, s.span_start)
+        Vec.push(inout p.doc.stmts.span_end, s.span_end)
+        Vec.push(inout p.doc.stmts.target_start, s.target_start)
+        Vec.push(inout p.doc.stmts.target_end, s.target_end)
+        Vec.push(inout p.doc.stmts.expr_idx, s.expr_idx)
+        Vec.push(inout p.doc.stmts.body_start, s.body_start)
+        Vec.push(inout p.doc.stmts.body_count, s.body_count)
+    }
+    p.depth = p.depth - 1u32
+    (start_idx, u32.trunc(n), end_off)
+}
+
+fn looks_like_child_node(in p: Parser) -> bool {
+    if cur_kind(in p) != tok.TokenKind.Ident {
+        return false
+    }
+    if peek_kind(in p, 1usize) == tok.TokenKind.LBrace {
+        return true
+    }
+    if (peek_kind(in p, 1usize) == tok.TokenKind.Dot) and (peek_kind(in p, 2usize) == tok.TokenKind.Ident) and (peek_kind(in p, 3usize) == tok.TokenKind.LBrace) {
+        return true
+    }
+    false
+}
+
+fn parse_element(src: Str, inout p: Parser, parent_idx: u32, is_delegate: bool, is_comp_def: bool) -> u32 needs Alloc {
+    if p.aborted or (p.depth >= MAX_PARSE_DEPTH) {
+        if !p.aborted {
+            error_here(src, inout p, "element tree nesting exceeds maximum depth")
+            p.aborted = true
+        }
+        return ast.NO_IDX
+    }
+    p.depth = p.depth +% 1u32
+
+    let start_sp = cur_span(in p)
+    var qual_start: u32 = 0u32
+    var qual_end: u32 = 0u32
+    var type_start = start_sp.start
+    var type_end = start_sp.end
+
+    if cur_kind(in p) == tok.TokenKind.Ident {
+        let _ = advance(inout p)
+        if cur_kind(in p) == tok.TokenKind.Dot {
+            qual_start = type_start
+            qual_end = type_end
+            let _ = advance(inout p)
+            let tsp = cur_span(in p)
+            if cur_kind(in p) == tok.TokenKind.Ident {
+                type_start = tsp.start
+                type_end = tsp.end
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected component type name after '.'")
+            }
+        }
+    } else {
+        error_here(src, inout p, "expected UI component type name")
+    }
+
+    let _ = expect_kind(src, inout p, tok.TokenKind.LBrace, "expected '{' after component type name")
+
+    let node_idx = u32.trunc(Vec.len(p.doc.nodes.parent))
+    Vec.push(inout p.doc.nodes.parent, parent_idx)
+    Vec.push(inout p.doc.nodes.end, 0u32)
+    Vec.push(inout p.doc.nodes.qual_start, qual_start)
+    Vec.push(inout p.doc.nodes.qual_end, qual_end)
+    Vec.push(inout p.doc.nodes.type_start, type_start)
+    Vec.push(inout p.doc.nodes.type_end, type_end)
+    Vec.push(inout p.doc.nodes.id_start, 0u32)
+    Vec.push(inout p.doc.nodes.id_end, 0u32)
+    Vec.push(inout p.doc.nodes.has_id, false)
+    Vec.push(inout p.doc.nodes.is_delegate, is_delegate)
+    Vec.push(inout p.doc.nodes.is_component_def, is_comp_def)
+    Vec.push(inout p.doc.nodes.span_start, start_sp.start)
+    Vec.push(inout p.doc.nodes.span_end, start_sp.end)
+
+    loop {
+        if p.aborted {
+            break
+        }
+        let k = cur_kind(in p)
+        if (k == tok.TokenKind.RBrace) or (k == tok.TokenKind.Eof) {
+            break
+        }
+        if k == tok.TokenKind.Semicolon {
+            let _ = advance(inout p)
+            continue
+        }
+
+        if k == tok.TokenKind.KwProperty {
+            let pstart = cur_span(in p).start
+            let _ = advance(inout p)
+            var is_pers = false
+            if cur_kind(in p) == tok.TokenKind.KwPersistent {
+                is_pers = true
+                let _ = advance(inout p)
+            }
+            let type_sp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected property type name")
+            }
+            let name_sp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected property name")
+            }
+            var init_e = ast.NO_IDX
+            var pend = name_sp.end
+            if cur_kind(in p) == tok.TokenKind.Colon {
+                let _ = advance(inout p)
+                init_e = parse_expr(src, inout p, 0u8)
+                pend = p.doc.exprs.span_end[usize.from(init_e)]
+            }
+            Vec.push(inout p.doc.prop_decls.node_idx, node_idx)
+            Vec.push(inout p.doc.prop_decls.type_start, type_sp.start)
+            Vec.push(inout p.doc.prop_decls.type_end, type_sp.end)
+            Vec.push(inout p.doc.prop_decls.name_start, name_sp.start)
+            Vec.push(inout p.doc.prop_decls.name_end, name_sp.end)
+            Vec.push(inout p.doc.prop_decls.init_expr, init_e)
+            Vec.push(inout p.doc.prop_decls.is_persistent, is_pers)
+            Vec.push(inout p.doc.prop_decls.is_uniform, false)
+            Vec.push(inout p.doc.prop_decls.span_start, pstart)
+            Vec.push(inout p.doc.prop_decls.span_end, pend)
+            continue
+        }
+
+        if k == tok.TokenKind.KwUniform {
+            let ustart = cur_span(in p).start
+            let _ = advance(inout p)
+            let type_sp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected uniform type name")
+            }
+            let name_sp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected uniform name")
+            }
+            let _ = expect_kind(src, inout p, tok.TokenKind.Colon, "expected ':' after uniform name")
+            let init_e = parse_expr(src, inout p, 0u8)
+            let uend = p.doc.exprs.span_end[usize.from(init_e)]
+            Vec.push(inout p.doc.prop_decls.node_idx, node_idx)
+            Vec.push(inout p.doc.prop_decls.type_start, type_sp.start)
+            Vec.push(inout p.doc.prop_decls.type_end, type_sp.end)
+            Vec.push(inout p.doc.prop_decls.name_start, name_sp.start)
+            Vec.push(inout p.doc.prop_decls.name_end, name_sp.end)
+            Vec.push(inout p.doc.prop_decls.init_expr, init_e)
+            Vec.push(inout p.doc.prop_decls.is_persistent, false)
+            Vec.push(inout p.doc.prop_decls.is_uniform, true)
+            Vec.push(inout p.doc.prop_decls.span_start, ustart)
+            Vec.push(inout p.doc.prop_decls.span_end, uend)
+            continue
+        }
+
+        if k == tok.TokenKind.KwSignal {
+            let sstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let name_sp = cur_span(in p)
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected signal name")
+            }
+            var has_param = false
+            var pn_s: u32 = 0u32
+            var pn_e: u32 = 0u32
+            var pt_s: u32 = 0u32
+            var pt_e: u32 = 0u32
+            var send = name_sp.end
+            if cur_kind(in p) == tok.TokenKind.LParen {
+                let _ = advance(inout p)
+                if cur_kind(in p) != tok.TokenKind.RParen {
+                    has_param = true
+                    let pn = cur_span(in p)
+                    pn_s = pn.start
+                    pn_e = pn.end
+                    let _ = advance(inout p)
+                    let _ = expect_kind(src, inout p, tok.TokenKind.Colon, "expected ':' after signal parameter name")
+                    let pt = cur_span(in p)
+                    pt_s = pt.start
+                    pt_e = pt.end
+                    let _ = advance(inout p)
+                }
+                send = cur_span(in p).end
+                let _ = expect_kind(src, inout p, tok.TokenKind.RParen, "expected ')' after signal parameters")
+            }
+            Vec.push(inout p.doc.signals.node_idx, node_idx)
+            Vec.push(inout p.doc.signals.name_start, name_sp.start)
+            Vec.push(inout p.doc.signals.name_end, name_sp.end)
+            Vec.push(inout p.doc.signals.param_name_start, pn_s)
+            Vec.push(inout p.doc.signals.param_name_end, pn_e)
+            Vec.push(inout p.doc.signals.param_type_start, pt_s)
+            Vec.push(inout p.doc.signals.param_type_end, pt_e)
+            Vec.push(inout p.doc.signals.has_param, has_param)
+            Vec.push(inout p.doc.signals.span_start, sstart)
+            Vec.push(inout p.doc.signals.span_end, send)
+            continue
+        }
+
+        if k == tok.TokenKind.KwState {
+            let sstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let name_sp = cur_span(in p)
+            if cur_kind(in p) == tok.TokenKind.StringLit {
+                let _ = advance(inout p)
+            } else {
+                error_here(src, inout p, "expected string name after 'state'")
+            }
+            let _ = expect_kind(src, inout p, tok.TokenKind.KwWhen, "expected 'when' after state name")
+            let cond_e = parse_expr(src, inout p, 0u8)
+            let _ = expect_kind(src, inout p, tok.TokenKind.LBrace, "expected '{' after state condition")
+            let state_idx = u32.trunc(Vec.len(p.doc.states.node_idx))
+            let ov_start = u32.trunc(Vec.len(p.doc.state_overrides.state_idx))
+            var ov_count: u32 = 0u32
+            loop {
+                if p.aborted {
+                    break
+                }
+                let sk = cur_kind(in p)
+                if (sk == tok.TokenKind.RBrace) or (sk == tok.TokenKind.Eof) {
+                    break
+                }
+                if sk == tok.TokenKind.Semicolon {
+                    let _ = advance(inout p)
+                    continue
+                }
+                let before = p.pos
+                let psp = cur_span(in p)
+                if is_ident_like(sk) {
+                    let _ = advance(inout p)
+                } else {
+                    error_here(src, inout p, "expected property name inside state block")
+                    let _ = advance(inout p)
+                    continue
+                }
+                let _ = expect_kind(src, inout p, tok.TokenKind.Colon, "expected ':' after state override property name")
+                let val_e = parse_expr(src, inout p, 0u8)
+                let vend = p.doc.exprs.span_end[usize.from(val_e)]
+                Vec.push(inout p.doc.state_overrides.state_idx, state_idx)
+                Vec.push(inout p.doc.state_overrides.prop_start, psp.start)
+                Vec.push(inout p.doc.state_overrides.prop_end, psp.end)
+                Vec.push(inout p.doc.state_overrides.expr_idx, val_e)
+                Vec.push(inout p.doc.state_overrides.span_start, psp.start)
+                Vec.push(inout p.doc.state_overrides.span_end, vend)
+                ov_count = ov_count +% 1u32
+                if (p.pos == before) and (cur_kind(in p) != tok.TokenKind.Eof) {
+                    let _ = advance(inout p)
+                }
+            }
+            let send = cur_span(in p).end
+            let _ = expect_kind(src, inout p, tok.TokenKind.RBrace, "expected '}' at end of state block")
+            Vec.push(inout p.doc.states.node_idx, node_idx)
+            Vec.push(inout p.doc.states.name_start, name_sp.start)
+            Vec.push(inout p.doc.states.name_end, name_sp.end)
+            Vec.push(inout p.doc.states.cond_expr, cond_e)
+            Vec.push(inout p.doc.states.override_start, ov_start)
+            Vec.push(inout p.doc.states.override_count, ov_count)
+            Vec.push(inout p.doc.states.span_start, sstart)
+            Vec.push(inout p.doc.states.span_end, send)
+            continue
+        }
+
+        if k == tok.TokenKind.KwTransition {
+            let tstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let _ = expect_kind(src, inout p, tok.TokenKind.LBrace, "expected '{' after 'Transition'")
+            loop {
+                if p.aborted {
+                    break
+                }
+                let tk = cur_kind(in p)
+                if (tk == tok.TokenKind.RBrace) or (tk == tok.TokenKind.Eof) {
+                    break
+                }
+                if tk == tok.TokenKind.Semicolon {
+                    let _ = advance(inout p)
+                    continue
+                }
+                let before = p.pos
+                if tk == tok.TokenKind.KwAnimate {
+                    let astart = cur_span(in p).start
+                    let _ = advance(inout p)
+                    var prop_spans = Vec.[span.Span].new()
+                    loop {
+                        let psp = cur_span(in p)
+                        if is_ident_like(cur_kind(in p)) {
+                            Vec.push(inout prop_spans, psp)
+                            let _ = advance(inout p)
+                        } else {
+                            error_here(src, inout p, "expected property name in Transition animate clause")
+                            break
+                        }
+                        if cur_kind(in p) == tok.TokenKind.Comma {
+                            let _ = advance(inout p)
+                        } else {
+                            break
+                        }
+                    }
+                    let _ = expect_kind(src, inout p, tok.TokenKind.KwUsing, "expected 'using' in Transition animate clause")
+                    // Parse curve strictly as an identifier or Member path (e.g. Motion.snappy), never an arbitrary expression.
+                    let c_sp0 = cur_span(in p)
+                    var curve_e: u32 = ast.NO_IDX
+                    if is_ident_like(cur_kind(in p)) {
+                        let _ = advance(inout p)
+                        curve_e = push_expr(inout p, ast.ExprKind.Ident, c_sp0.start, c_sp0.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+                        if cur_kind(in p) == tok.TokenKind.Dot {
+                            let _ = advance(inout p)
+                            let msp = cur_span(in p)
+                            if is_ident_like(cur_kind(in p)) {
+                                let _ = advance(inout p)
+                                curve_e = push_expr(inout p, ast.ExprKind.Member, c_sp0.start, msp.end, curve_e, 0u32, msp.start, msp.end, tok.UnitTag.None)
+                            } else {
+                                error_here(src, inout p, "expected curve name after '.' in Transition clause")
+                            }
+                        }
+                    } else {
+                        error_here(src, inout p, "expected transition curve identifier (for example Motion.snappy)")
+                        curve_e = push_expr(inout p, ast.ExprKind.Error, c_sp0.start, c_sp0.end, 0u32, 0u32, 0u32, 0u32, tok.UnitTag.None)
+                    }
+                    let cend = p.doc.exprs.span_end[usize.from(curve_e)]
+                    let np = Vec.len(prop_spans)
+                    for i in 0usize..np {
+                        Vec.push(inout p.doc.transitions.node_idx, node_idx)
+                        Vec.push(inout p.doc.transitions.prop_start, prop_spans[i].start)
+                        Vec.push(inout p.doc.transitions.prop_end, prop_spans[i].end)
+                        Vec.push(inout p.doc.transitions.curve_expr, curve_e)
+                        Vec.push(inout p.doc.transitions.span_start, astart)
+                        Vec.push(inout p.doc.transitions.span_end, cend)
+                    }
+                } else {
+                    error_here(src, inout p, "expected 'animate' inside Transition block")
+                    let _ = advance(inout p)
+                }
+                if (p.pos == before) and (cur_kind(in p) != tok.TokenKind.Eof) {
+                    let _ = advance(inout p)
+                }
+            }
+            let _ = expect_kind(src, inout p, tok.TokenKind.RBrace, "expected '}' at end of Transition block")
+            let _ = tstart
+            continue
+        }
+
+        if k == tok.TokenKind.KwOn {
+            let hstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let tstart = cur_span(in p).start
+            var tend = cur_span(in p).end
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+                if cur_kind(in p) == tok.TokenKind.Dot {
+                    let _ = advance(inout p)
+                    if is_ident_like(cur_kind(in p)) {
+                        tend = cur_span(in p).end
+                        let _ = advance(inout p)
+                    } else {
+                        error_here(src, inout p, "expected signal name after '.' in handler")
+                    }
+                }
+            } else {
+                error_here(src, inout p, "expected event or signal name after 'on'")
+            }
+            var has_param = false
+            var p_start: u32 = 0u32
+            var p_end: u32 = 0u32
+            if cur_kind(in p) == tok.TokenKind.LParen {
+                let _ = advance(inout p)
+                if is_ident_like(cur_kind(in p)) {
+                    has_param = true
+                    let psp = cur_span(in p)
+                    p_start = psp.start
+                    p_end = psp.end
+                    let _ = advance(inout p)
+                }
+                let _ = expect_kind(src, inout p, tok.TokenKind.RParen, "expected ')' after handler parameter")
+            }
+            let _ = expect_kind(src, inout p, tok.TokenKind.Arrow, "expected '=>' after event handler header")
+            let (sstart, scount, send) = parse_action_body(src, inout p)
+            Vec.push(inout p.doc.handlers.node_idx, node_idx)
+            Vec.push(inout p.doc.handlers.target_start, tstart)
+            Vec.push(inout p.doc.handlers.target_end, tend)
+            Vec.push(inout p.doc.handlers.param_start, p_start)
+            Vec.push(inout p.doc.handlers.param_end, p_end)
+            Vec.push(inout p.doc.handlers.has_param, has_param)
+            Vec.push(inout p.doc.handlers.stmt_start, sstart)
+            Vec.push(inout p.doc.handlers.stmt_count, scount)
+            Vec.push(inout p.doc.handlers.span_start, hstart)
+            Vec.push(inout p.doc.handlers.span_end, send)
+            continue
+        }
+
+        if looks_like_child_node(in p) {
+            let _ = parse_element(src, inout p, node_idx, false, false)
+            continue
+        }
+
+        if is_ident_like(k) and (peek_kind(in p, 1usize) == tok.TokenKind.Colon) {
+            let name_sp = cur_span(in p)
+            let name_str = span.Span.slice(src, name_sp)
+            let _ = advance(inout p)
+            let _ = advance(inout p)
+
+            if name_str == "id" {
+                let id_sp = cur_span(in p)
+                if is_ident_like(cur_kind(in p)) {
+                    p.doc.nodes.id_start[usize.from(node_idx)] = id_sp.start
+                    p.doc.nodes.id_end[usize.from(node_idx)] = id_sp.end
+                    p.doc.nodes.has_id[usize.from(node_idx)] = true
+                    let _ = advance(inout p)
+                } else {
+                    error_here(src, inout p, "expected identifier after 'id:'")
+                }
+                continue
+            }
+
+            if (name_str == "delegate") and looks_like_child_node(in p) {
+                let _ = parse_element(src, inout p, node_idx, true, false)
+                continue
+            }
+
+            let val_e = parse_expr(src, inout p, 0u8)
+            let vend = p.doc.exprs.span_end[usize.from(val_e)]
+            Vec.push(inout p.doc.bindings.node_idx, node_idx)
+            Vec.push(inout p.doc.bindings.name_start, name_sp.start)
+            Vec.push(inout p.doc.bindings.name_end, name_sp.end)
+            Vec.push(inout p.doc.bindings.expr_idx, val_e)
+            Vec.push(inout p.doc.bindings.span_start, name_sp.start)
+            Vec.push(inout p.doc.bindings.span_end, vend)
+            continue
+        }
+
+        error_here(src, inout p, "unexpected token inside component body")
+        let _ = advance(inout p)
+    }
+
+    let end_sp = cur_span(in p)
+    if !p.aborted {
+        let _ = expect_kind(src, inout p, tok.TokenKind.RBrace, "expected '}' at end of component")
+    }
+    p.doc.nodes.span_end[usize.from(node_idx)] = end_sp.end
+    p.doc.nodes.end[usize.from(node_idx)] = u32.trunc(Vec.len(p.doc.nodes.parent))
+    p.depth = p.depth - 1u32
+    node_idx
+}
+
+// Parses a complete .sui source string into an SoA AstDoc with diagnostics.
+pub fn parse(src: Str) -> ast.AstDoc needs Alloc {
+    var stream = lexer.lex(src)
+    var doc = ast.AstDoc.empty()
+    let ldn = span.DiagList.len(in stream.diags)
+    for i in 0usize..ldn {
+        let diag = span.Diagnostic.{
+            kind: stream.diags.items[i].kind,
+            severity: stream.diags.items[i].severity,
+            span: stream.diags.items[i].span,
+            line: stream.diags.items[i].line,
+            col: stream.diags.items[i].col,
+            message: String.from_str(String.as_str(stream.diags.items[i].message)),
+        }
+        Vec.push(inout doc.diags.items, move diag)
+    }
+    doc.diags.error_count = stream.diags.error_count
+    doc.diags.warning_count = stream.diags.warning_count
+
+    var p = Parser.{
+        stream: move stream,
+        pos: 0usize,
+        doc: move doc,
+        depth: 0u32,
+        aborted: false,
+    }
+
+    loop {
+        if p.aborted {
+            break
+        }
+        let k = cur_kind(in p)
+        if k == tok.TokenKind.Eof {
+            break
+        }
+        if k == tok.TokenKind.Semicolon {
+            let _ = advance(inout p)
+            continue
+        }
+
+        if k == tok.TokenKind.KwRequires {
+            let rstart = cur_span(in p).start
+            let _ = advance(inout p)
+            let _ = expect_kind(src, inout p, tok.TokenKind.KwCapability, "expected 'capability' after 'requires'")
+            loop {
+                let csp = cur_span(in p)
+                if is_ident_like(cur_kind(in p)) {
+                    let _ = advance(inout p)
+                    Vec.push(inout p.doc.cap_reqs.name_start, csp.start)
+                    Vec.push(inout p.doc.cap_reqs.name_end, csp.end)
+                    Vec.push(inout p.doc.cap_reqs.span_start, rstart)
+                    Vec.push(inout p.doc.cap_reqs.span_end, csp.end)
+                } else {
+                    error_here(src, inout p, "expected capability name in 'requires capability' declaration")
+                    break
+                }
+                if cur_kind(in p) == tok.TokenKind.Comma {
+                    let _ = advance(inout p)
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+
+        if k == tok.TokenKind.KwImport {
+            let istart = cur_span(in p).start
+            let _ = advance(inout p)
+            let pstart = cur_span(in p).start
+            var pend = cur_span(in p).end
+            if is_ident_like(cur_kind(in p)) {
+                let _ = advance(inout p)
+                loop {
+                    if cur_kind(in p) != tok.TokenKind.Dot {
+                        break
+                    }
+                    let _ = advance(inout p)
+                    if is_ident_like(cur_kind(in p)) {
+                        pend = cur_span(in p).end
+                        let _ = advance(inout p)
+                    } else {
+                        error_here(src, inout p, "expected module segment after '.' in import")
+                        break
+                    }
+                }
+            } else {
+                error_here(src, inout p, "expected module path after 'import'")
+            }
+            var has_alias = false
+            var astart: u32 = 0u32
+            var aend: u32 = 0u32
+            var iend = pend
+            if cur_kind(in p) == tok.TokenKind.KwAs {
+                let _ = advance(inout p)
+                let asp = cur_span(in p)
+                if is_ident_like(cur_kind(in p)) {
+                    has_alias = true
+                    astart = asp.start
+                    aend = asp.end
+                    iend = asp.end
+                    let _ = advance(inout p)
+                } else {
+                    error_here(src, inout p, "expected alias identifier after 'as'")
+                }
+            }
+            Vec.push(inout p.doc.imports.path_start, pstart)
+            Vec.push(inout p.doc.imports.path_end, pend)
+            Vec.push(inout p.doc.imports.alias_start, astart)
+            Vec.push(inout p.doc.imports.alias_end, aend)
+            Vec.push(inout p.doc.imports.has_alias, has_alias)
+            Vec.push(inout p.doc.imports.span_start, istart)
+            Vec.push(inout p.doc.imports.span_end, iend)
+            continue
+        }
+
+        if k == tok.TokenKind.KwComponent {
+            let _ = advance(inout p)
+            let _ = parse_element(src, inout p, ast.NO_IDX, false, true)
+            continue
+        }
+
+        if looks_like_child_node(in p) {
+            let root = parse_element(src, inout p, ast.NO_IDX, false, false)
+            if p.doc.root_node == ast.NO_IDX {
+                p.doc.root_node = root
+            } else {
+                error_here(src, inout p, "multiple root elements in .sui file")
+            }
+            continue
+        }
+
+        error_here(src, inout p, "expected 'requires', 'import', 'component', or root UI element")
+        let _ = advance(inout p)
+    }
+
+    if (p.doc.root_node == ast.NO_IDX) and !span.DiagList.has_errors(in p.doc.diags) {
+        span.DiagList.push_error_str(
+            inout p.doc.diags,
+            src,
+            span.DiagnosticKind.SyntaxError,
+            span.Span.empty(Slice.len(src)),
+            "missing root UI element in .sui file",
+        )
+    }
+
+    core.replace(inout p.doc, ast.AstDoc.empty())
+}

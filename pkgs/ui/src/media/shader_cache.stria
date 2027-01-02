@@ -1,0 +1,1463 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Two-tier content-addressed SPIR-V shader cache with allowlist validation and 512-entry disk pruning.
+
+module media/shader_cache
+
+import media/shader_effect as se
+import std/encoding/bin as bin
+import std/encoding/hex as hex
+import std/fs/ops as fs_ops
+import std/fs/path as fs_path
+import std/mem as mem
+import std/sys/dirs as dirs
+import std/testing/temp_dir as temp_dir
+import std/text/str as str_mod
+import std/traits as traits
+
+pub const SPIRV_MAGIC: u32 = 0x0723_0203u32
+pub const SPIRV_MIN_VERSION: u32 = 0x0001_0000u32
+pub const SPIRV_MAX_VERSION: u32 = 0x0001_0500u32
+pub const SPIRV_HEADER_WORDS: usize = 5usize
+
+// SPIR-V opcodes enforced by the allowlist validator.
+pub const SPIRV_OP_NOP: u16 = 0u16
+pub const SPIRV_OP_EXTENSION: u16 = 10u16
+pub const SPIRV_OP_EXT_INST_IMPORT: u16 = 11u16
+pub const SPIRV_OP_ENTRY_POINT: u16 = 15u16
+pub const SPIRV_OP_CAPABILITY: u16 = 17u16
+pub const SPIRV_OP_TYPE_POINTER: u16 = 32u16
+pub const SPIRV_OP_TYPE_FORWARD_POINTER: u16 = 39u16
+pub const SPIRV_OP_FUNCTION_CALL: u16 = 57u16
+pub const SPIRV_OP_VARIABLE: u16 = 59u16
+pub const SPIRV_OP_DECORATE: u16 = 71u16
+pub const SPIRV_OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87u16
+pub const SPIRV_OP_IMAGE_READ: u16 = 98u16
+pub const SPIRV_OP_IMAGE_WRITE: u16 = 99u16
+pub const SPIRV_OP_IMAGE_TEXEL_POINTER: u16 = 100u16
+pub const SPIRV_OP_CONTROL_BARRIER: u16 = 224u16
+pub const SPIRV_OP_MEMORY_BARRIER: u16 = 225u16
+pub const SPIRV_OP_LOOP_MERGE: u16 = 246u16
+pub const SPIRV_OP_LABEL: u16 = 248u16
+pub const SPIRV_OP_BRANCH: u16 = 249u16
+pub const SPIRV_OP_BRANCH_CONDITIONAL: u16 = 250u16
+pub const SPIRV_OP_SWITCH: u16 = 251u16
+pub const SPIRV_OP_DECORATE_ID: u16 = 332u16
+
+// Allowlisted SPIR-V execution models, capabilities, decorations, and storage classes.
+pub const EXEC_MODEL_VERTEX: u32 = 0u32
+pub const EXEC_MODEL_FRAGMENT: u32 = 4u32
+pub const CAP_MATRIX: u32 = 0u32
+pub const CAP_SHADER: u32 = 1u32
+pub const CAP_IMAGE_QUERY: u32 = 50u32
+pub const CAP_DERIVATIVE_CONTROL: u32 = 51u32
+pub const CAP_KERNEL: u32 = 6u32
+pub const CAP_VARIABLE_POINTERS: u32 = 4442u32
+pub const DEC_BUFFER_BLOCK: u32 = 3u32
+pub const STORAGE_UNIFORM_CONSTANT: u32 = 0u32
+pub const STORAGE_INPUT: u32 = 1u32
+pub const STORAGE_UNIFORM: u32 = 2u32
+pub const STORAGE_OUTPUT: u32 = 3u32
+pub const STORAGE_PRIVATE: u32 = 6u32
+pub const STORAGE_FUNCTION: u32 = 7u32
+pub const STORAGE_PUSH_CONSTANT: u32 = 9u32
+
+// Sandbox budgets and cache caps.
+pub const MAX_RUNTIME_INSTRUCTIONS: u32 = 2048u32
+pub const MAX_RUNTIME_TEXTURE_FETCHES: u32 = 16u32
+pub const CACHE_FILE_MAGIC: u32 = 0x5355_4943u32
+pub const CACHE_FILE_VERSION: u32 = 2u32
+pub const CACHE_HEADER_BYTES: usize = 24usize
+pub const MAX_DISK_CACHE_ENTRIES: usize = 512usize
+pub const MAX_MEM_CACHE_ENTRIES: usize = 512usize
+pub const MAX_SPIRV_WORDS: usize = 65536usize
+
+const HASH_TABLE_INIT_CAP: usize = 1024usize
+
+@flat
+pub enum ShaderCacheError : u8 {
+    TruncatedSpirv,
+    UnalignedSpirvBytes,
+    BadSpirvMagic,
+    UnsupportedSpirvVersion,
+    MalformedInstruction,
+    ForbiddenCapability,
+    ForbiddenExtension,
+    ForbiddenExecutionModel,
+    MissingEntryPoint,
+    ForbiddenStorageClass,
+    ForbiddenOpcode,
+    LoopOrBackwardBranch,
+    TextureFetchLimitExceeded,
+    SizeLimitExceeded,
+    HashCollision,
+    CorruptCacheFile,
+    IoFailed,
+}
+
+impl traits.Eq for ShaderCacheError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        cache_err_code(a) == cache_err_code(b)
+    }
+}
+
+fn cache_err_code(e: ShaderCacheError) -> u8 {
+    match e {
+        .TruncatedSpirv => 1u8,
+        .UnalignedSpirvBytes => 2u8,
+        .BadSpirvMagic => 3u8,
+        .UnsupportedSpirvVersion => 4u8,
+        .MalformedInstruction => 5u8,
+        .ForbiddenCapability => 6u8,
+        .ForbiddenExtension => 7u8,
+        .ForbiddenExecutionModel => 8u8,
+        .MissingEntryPoint => 9u8,
+        .ForbiddenStorageClass => 10u8,
+        .ForbiddenOpcode => 11u8,
+        .LoopOrBackwardBranch => 12u8,
+        .TextureFetchLimitExceeded => 13u8,
+        .SizeLimitExceeded => 14u8,
+        .HashCollision => 15u8,
+        .CorruptCacheFile => 16u8,
+        .IoFailed => 17u8,
+    }
+}
+
+@flat
+pub struct SpirvHeaderInfo {
+    version: u32,
+    generator: u32,
+    bound: u32,
+    word_count: u32,
+    instruction_count: u32,
+    texture_fetch_count: u32,
+    entry_point_count: u32,
+}
+
+@flat
+pub struct ShaderCacheStats {
+    tier1_hits: u64,
+    tier2_hits: u64,
+    misses: u64,
+    writes: u64,
+    prunes: u64,
+    tier1_evictions: u64,
+    tier1_entries: usize,
+    disk_entries: usize,
+}
+
+@flat
+struct LabelOffset {
+    id: u32,
+    word_off: usize,
+}
+
+fn is_allowed_capability(cap_id: u32) -> bool {
+    (cap_id == CAP_MATRIX) or (cap_id == CAP_SHADER) or (cap_id == CAP_IMAGE_QUERY) or (cap_id == CAP_DERIVATIVE_CONTROL)
+}
+
+fn is_allowed_storage_class(sc: u32) -> bool {
+    (sc == STORAGE_UNIFORM_CONSTANT) or
+        (sc == STORAGE_INPUT) or
+        (sc == STORAGE_UNIFORM) or
+        (sc == STORAGE_OUTPUT) or
+        (sc == STORAGE_PRIVATE) or
+        (sc == STORAGE_FUNCTION) or
+        (sc == STORAGE_PUSH_CONSTANT)
+}
+
+fn is_disallowed_atomic_or_barrier(op: u16) -> bool {
+    if (op == SPIRV_OP_CONTROL_BARRIER) or (op == SPIRV_OP_MEMORY_BARRIER) {
+        return true
+    }
+    if (op >= 227u16) and (op <= 243u16) {
+        return true
+    }
+    if (op >= 336u16) and (op <= 339u16) {
+        return true
+    }
+    false
+}
+
+fn is_texture_fetch_opcode(op: u16) -> bool {
+    if (op >= SPIRV_OP_IMAGE_SAMPLE_IMPLICIT_LOD) and (op <= SPIRV_OP_IMAGE_READ) {
+        return true
+    }
+    if (op >= 305u16) and (op <= 320u16) {
+        return true
+    }
+    false
+}
+
+// Verifies an OpExtInstImport name literal matches "GLSL.std.450\0" exactly.
+fn is_glsl_std_450_import(words: view [u32], name_start: usize, name_words: usize) -> bool {
+    if name_words != 4usize {
+        return false
+    }
+    (words[name_start] == 0x4C53_4C47u32) and
+        (words[name_start + 1usize] == 0x6474_732Eu32) and
+        (words[name_start + 2usize] == 0x3035_342Eu32) and
+        (words[name_start + 3usize] == 0x0000_0000u32)
+}
+
+fn has_seen_label(in labels: Vec[LabelOffset], target_id: u32) -> bool {
+    let n = Vec.len(labels)
+    for i in 0usize..n {
+        if labels[i].id == target_id {
+            return true
+        }
+    }
+    false
+}
+
+// Validates SPIR-V using strict allowlists for capabilities, storage classes, entry points, and control flow.
+// RuntimeSpirv enforces Fragment-only entry points, loop/call-free control flow, and fetch/instruction budgets.
+// AotSpirv allows Vertex and Fragment entry points and helper calls while enforcing the same safety allowlists.
+pub fn validate_spirv_words_for_kind(words: view [u32], kind: se.SpirvSourceKind) -> SpirvHeaderInfo needs Alloc fails ShaderCacheError {
+    let n = Slice.len(words)
+    if n < SPIRV_HEADER_WORDS {
+        fail ShaderCacheError.TruncatedSpirv
+    }
+    if n > MAX_SPIRV_WORDS {
+        fail ShaderCacheError.SizeLimitExceeded
+    }
+    if words[0usize] != SPIRV_MAGIC {
+        fail ShaderCacheError.BadSpirvMagic
+    }
+    let version = words[1usize]
+    if ((version & 0xFF00_00FFu32) != 0u32) or (version < SPIRV_MIN_VERSION) or (version > SPIRV_MAX_VERSION) {
+        fail ShaderCacheError.UnsupportedSpirvVersion
+    }
+    let generator = words[2usize]
+    let bound = words[3usize]
+    if (bound == 0u32) or (words[4usize] != 0u32) {
+        fail ShaderCacheError.MalformedInstruction
+    }
+
+    let is_runtime = kind == se.SpirvSourceKind.RuntimeSpirv
+    var labels = Vec.[LabelOffset].with_capacity(32usize)
+    var branch_targets = Vec.[u32].with_capacity(32usize)
+    var pos: usize = SPIRV_HEADER_WORDS
+    var instr_count: u32 = 0u32
+    var tex_fetches: u32 = 0u32
+    var entry_points: u32 = 0u32
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let head = words[pos]
+        let word_count = usize.from(head >> 16u32)
+        let opcode = u16.trunc(head & 0xFFFFu32)
+        if (word_count == 0usize) or (word_count > (n - pos)) {
+            fail ShaderCacheError.MalformedInstruction
+        }
+        instr_count = instr_count + 1u32
+        if is_runtime and (instr_count > MAX_RUNTIME_INSTRUCTIONS) {
+            fail ShaderCacheError.SizeLimitExceeded
+        }
+
+        if opcode == SPIRV_OP_CAPABILITY {
+            if word_count != 2usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if !is_allowed_capability(words[pos + 1usize]) {
+                fail ShaderCacheError.ForbiddenCapability
+            }
+        } else if opcode == SPIRV_OP_EXTENSION {
+            fail ShaderCacheError.ForbiddenExtension
+        } else if opcode == SPIRV_OP_EXT_INST_IMPORT {
+            if word_count < 3usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if !is_glsl_std_450_import(words, pos + 2usize, word_count - 2usize) {
+                fail ShaderCacheError.ForbiddenExtension
+            }
+        } else if opcode == SPIRV_OP_ENTRY_POINT {
+            if word_count < 4usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            let model = words[pos + 1usize]
+            if is_runtime {
+                if model != EXEC_MODEL_FRAGMENT {
+                    fail ShaderCacheError.ForbiddenExecutionModel
+                }
+            } else {
+                if (model != EXEC_MODEL_VERTEX) and (model != EXEC_MODEL_FRAGMENT) {
+                    fail ShaderCacheError.ForbiddenExecutionModel
+                }
+            }
+            entry_points = entry_points + 1u32
+        } else if opcode == SPIRV_OP_TYPE_POINTER {
+            if word_count != 4usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if !is_allowed_storage_class(words[pos + 2usize]) {
+                fail ShaderCacheError.ForbiddenStorageClass
+            }
+        } else if opcode == SPIRV_OP_TYPE_FORWARD_POINTER {
+            if word_count != 3usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if !is_allowed_storage_class(words[pos + 2usize]) {
+                fail ShaderCacheError.ForbiddenStorageClass
+            }
+        } else if opcode == SPIRV_OP_VARIABLE {
+            if word_count < 4usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if !is_allowed_storage_class(words[pos + 3usize]) {
+                fail ShaderCacheError.ForbiddenStorageClass
+            }
+        } else if (opcode == SPIRV_OP_DECORATE) or (opcode == SPIRV_OP_DECORATE_ID) {
+            if word_count < 3usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if words[pos + 2usize] == DEC_BUFFER_BLOCK {
+                fail ShaderCacheError.ForbiddenStorageClass
+            }
+        } else if (opcode == SPIRV_OP_IMAGE_WRITE) or (opcode == SPIRV_OP_IMAGE_TEXEL_POINTER) or is_disallowed_atomic_or_barrier(opcode) {
+            fail ShaderCacheError.ForbiddenOpcode
+        } else if is_runtime and (opcode == SPIRV_OP_FUNCTION_CALL) {
+            fail ShaderCacheError.ForbiddenOpcode
+        } else if is_runtime and (opcode == SPIRV_OP_LOOP_MERGE) {
+            fail ShaderCacheError.LoopOrBackwardBranch
+        } else if opcode == SPIRV_OP_LABEL {
+            if word_count != 2usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            let lbl_id = words[pos + 1usize]
+            if (lbl_id == 0u32) or (lbl_id >= bound) or has_seen_label(in labels, lbl_id) {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            Vec.push(inout labels, LabelOffset.{ id: lbl_id, word_off: pos })
+        } else if opcode == SPIRV_OP_BRANCH {
+            if word_count != 2usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            let tgt = words[pos + 1usize]
+            if (tgt == 0u32) or (tgt >= bound) {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if is_runtime and has_seen_label(in labels, tgt) {
+                fail ShaderCacheError.LoopOrBackwardBranch
+            }
+            Vec.push(inout branch_targets, tgt)
+        } else if opcode == SPIRV_OP_BRANCH_CONDITIONAL {
+            if word_count < 4usize {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            let t_true = words[pos + 2usize]
+            let t_false = words[pos + 3usize]
+            if (t_true == 0u32) or (t_true >= bound) or (t_false == 0u32) or (t_false >= bound) {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if is_runtime and (has_seen_label(in labels, t_true) or has_seen_label(in labels, t_false)) {
+                fail ShaderCacheError.LoopOrBackwardBranch
+            }
+            Vec.push(inout branch_targets, t_true)
+            Vec.push(inout branch_targets, t_false)
+        } else if opcode == SPIRV_OP_SWITCH {
+            if (word_count < 3usize) or (((word_count - 3usize) & 1usize) != 0usize) {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            let def_tgt = words[pos + 2usize]
+            if (def_tgt == 0u32) or (def_tgt >= bound) {
+                fail ShaderCacheError.MalformedInstruction
+            }
+            if is_runtime and has_seen_label(in labels, def_tgt) {
+                fail ShaderCacheError.LoopOrBackwardBranch
+            }
+            Vec.push(inout branch_targets, def_tgt)
+            var sidx: usize = 3usize
+            loop {
+                if (sidx + 1usize) >= word_count {
+                    break
+                }
+                let case_tgt = words[pos + sidx + 1usize]
+                if (case_tgt == 0u32) or (case_tgt >= bound) {
+                    fail ShaderCacheError.MalformedInstruction
+                }
+                if is_runtime and has_seen_label(in labels, case_tgt) {
+                    fail ShaderCacheError.LoopOrBackwardBranch
+                }
+                Vec.push(inout branch_targets, case_tgt)
+                sidx = sidx + 2usize
+            }
+        } else if is_texture_fetch_opcode(opcode) {
+            tex_fetches = tex_fetches + 1u32
+            if is_runtime and (tex_fetches > MAX_RUNTIME_TEXTURE_FETCHES) {
+                fail ShaderCacheError.TextureFetchLimitExceeded
+            }
+        }
+
+        pos = pos + word_count
+    }
+
+    if entry_points == 0u32 {
+        fail ShaderCacheError.MissingEntryPoint
+    }
+    // Every branch target must resolve to a defined OpLabel ID in this module.
+    let bt_n = Vec.len(branch_targets)
+    for bi in 0usize..bt_n {
+        if !has_seen_label(in labels, branch_targets[bi]) {
+            fail ShaderCacheError.MalformedInstruction
+        }
+    }
+
+    SpirvHeaderInfo.{
+        version: version,
+        generator: generator,
+        bound: bound,
+        word_count: u32.trunc(n),
+        instruction_count: instr_count,
+        texture_fetch_count: tex_fetches,
+        entry_point_count: entry_points,
+    }
+}
+
+// Validates untrusted RuntimeSpirv fragment shader words using the strict sandbox allowlist.
+pub fn validate_spirv_words(words: view [u32]) -> SpirvHeaderInfo needs Alloc fails ShaderCacheError {
+    validate_spirv_words_for_kind(words, se.SpirvSourceKind.RuntimeSpirv)?
+}
+
+// Validates a little-endian byte buffer for 4-byte word alignment and RuntimeSpirv sandbox rules.
+pub fn validate_spirv_bytes(bytes: view [u8]) -> SpirvHeaderInfo needs Alloc fails ShaderCacheError {
+    let n = Slice.len(bytes)
+    if (n % 4usize) != 0usize {
+        fail ShaderCacheError.UnalignedSpirvBytes
+    }
+    let wn = n / 4usize
+    if wn < SPIRV_HEADER_WORDS {
+        fail ShaderCacheError.TruncatedSpirv
+    }
+    if wn > MAX_SPIRV_WORDS {
+        fail ShaderCacheError.SizeLimitExceeded
+    }
+    var words = Vec.[u32].with_capacity(wn)
+    for i in 0usize..wn {
+        Vec.push(inout words, bin.read_u32_le(bytes, i * 4usize))
+    }
+    validate_spirv_words(Vec.as_slice(words))?
+}
+
+@no_drop_alloc
+fn fnv1a_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) *% 0x0000_0100_0000_01B3u64
+}
+
+@no_drop_alloc
+fn finalize_hash64(h_in: u64) -> u64 {
+    var h = h_in ^ (h_in >> 33u64)
+    h = h *% 0xFF51_AFD7_ED55_8CCDu64
+    h = h ^ (h >> 33u64)
+    h = h *% 0xC4CE_B9FE_1A85_EC53u64
+    let out = h ^ (h >> 33u64)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+// Computes a deterministic 64-bit content hash over SPIR-V words and pass specification.
+@no_drop_alloc
+pub fn hash_shader_key(words: view [u32], in pass: se.ShaderPassSpec) -> u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let n = Slice.len(words)
+    h = fnv1a_mix_u64(h, u64.from(n))
+    for i in 0usize..n {
+        h = fnv1a_mix_u64(h, u64.from(words[i]))
+    }
+    let src_tag: u64 = match pass.source_kind {
+        .AotSpirv => 1u64,
+        .RuntimeSpirv => 2u64,
+    }
+    h = fnv1a_mix_u64(h, src_tag)
+    h = fnv1a_mix_u64(h, if pass.ping_pong { 1u64 } else { 0u64 })
+    h = fnv1a_mix_u64(h, u64.from(bitcast.[u32](pass.resolution_scale)))
+    h = fnv1a_mix_u64(h, u64.from(pass.binding_count))
+    let bn = usize.from(pass.binding_count)
+    let lim = if bn > se.MAX_PASS_BINDINGS { se.MAX_PASS_BINDINGS } else { bn }
+    for bi in 0usize..lim {
+        h = fnv1a_mix_u64(h, u64.from(se.TextureBinding.kind_code(pass.bindings[bi])))
+        h = fnv1a_mix_u64(h, pass.binding_names[bi])
+    }
+    finalize_hash64(h)
+}
+
+@no_drop_alloc
+fn checksum32_header_and_payload(buf: view [u8]) -> u32 {
+    var h: u32 = 0x811C_9DC5u32
+    let n = Slice.len(buf)
+    // Hash header fields [0..20) and payload [24..n), skipping checksum field [20..24).
+    let hdr_end = if n < 20usize { n } else { 20usize }
+    for i in 0usize..hdr_end {
+        h = (h ^ u32.from(buf[i])) *% 0x0100_0193u32
+    }
+    if n > CACHE_HEADER_BYTES {
+        for i in CACHE_HEADER_BYTES..n {
+            h = (h ^ u32.from(buf[i])) *% 0x0100_0193u32
+        }
+    }
+    h
+}
+
+fn format_key_filename(key: u64) -> String needs Alloc {
+    var raw = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var m = Slice.as_mut(inout raw)
+    bin.write_u64_be(inout m, 0usize, key)
+    let hex_str = hex.encode(Slice.as_view(raw))
+    var out = String.with_capacity(20usize)
+    String.push_str(inout out, String.as_str(hex_str))
+    String.push_str(inout out, ".spv")
+    move out
+}
+
+// Parses a strict 16-lowercase-hex-char "<hex>.spv" filename back into its 64-bit key.
+fn parse_key_filename(name: Str) -> Option[u64] needs Alloc {
+    if (Slice.len(name) != 20usize) or (!str_mod.ends_with(name, ".spv")) {
+        return Option.[u64].None
+    }
+    for i in 0usize..16usize {
+        let ch = name[i]
+        let is_digit = (ch >= '0') and (ch <= '9')
+        let is_lo_hex = (ch >= 'a') and (ch <= 'f')
+        if (!is_digit) and (!is_lo_hex) {
+            return Option.[u64].None
+        }
+    }
+    let bytes = hex.decode(Slice.sub(name, 0usize, 16usize)) catch |_| {
+        return Option.[u64].None
+    }
+    if Vec.len(bytes) != 8usize {
+        return Option.[u64].None
+    }
+    let k = bin.read_u64_be(Vec.as_slice(bytes), 0usize)
+    if k == 0u64 {
+        return Option.[u64].None
+    }
+    Option.[u64].Some(k)
+}
+
+// Resolves the default XDG cache directory ($XDG_CACHE_HOME/stria_ui/shaders).
+pub fn default_cache_dir() -> Option[String] needs Alloc {
+    match dirs.cache_home() {
+        .Some(base) => {
+            let p1 = fs_path.join(String.as_str(base), "stria_ui")
+            let p2 = fs_path.join(String.as_str(p1), "shaders")
+            Option.[String].Some(move p2)
+        }
+        .None => Option.[String].None,
+    }
+}
+
+@flat
+struct MemSlot {
+    occupied: bool,
+    source_kind: se.SpirvSourceKind,
+    key: u64,
+    word_off: usize,
+    word_len: usize,
+    last_gen: u64,
+}
+
+@flat
+struct DiskRecord {
+    key: u64,
+    gen: u64,
+}
+
+@flat
+struct DiskKeyMtime {
+    key: u64,
+    mtime_ns: i64,
+}
+
+fn words_equal(a: view [u32], b: view [u32]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Two-tier content-addressed SPIR-V cache: bounded O(1) zero-alloc memory tier + pruned XDG disk tier.
+pub struct ShaderCache {
+    slots: Vec[MemSlot],
+    word_arena: Vec[u32],
+    slot_count: usize,
+    max_mem_entries: usize,
+    disk_enabled: bool,
+    disk_dir: String,
+    max_disk_entries: usize,
+    disk_records: Vec[DiskRecord],
+    access_gen: u64,
+    tier1_hits: u64,
+    tier2_hits: u64,
+    misses: u64,
+    writes: u64,
+    prunes: u64,
+    tier1_evictions: u64,
+}
+
+impl ShaderCache {
+    pub fn memory_only() -> Self needs Alloc {
+        var slots = Vec.[MemSlot].with_capacity(HASH_TABLE_INIT_CAP)
+        for _ in 0usize..HASH_TABLE_INIT_CAP {
+            Vec.push(inout slots, MemSlot.{ occupied: false, source_kind: se.SpirvSourceKind.RuntimeSpirv, key: 0u64, word_off: 0usize, word_len: 0usize, last_gen: 0u64 })
+        }
+        Self.{
+            slots: move slots,
+            word_arena: Vec.[u32].with_capacity(4096usize),
+            slot_count: 0usize,
+            max_mem_entries: MAX_MEM_CACHE_ENTRIES,
+            disk_enabled: false,
+            disk_dir: String.new(),
+            max_disk_entries: MAX_DISK_CACHE_ENTRIES,
+            disk_records: Vec.[DiskRecord].new(),
+            access_gen: 1u64,
+            tier1_hits: 0u64,
+            tier2_hits: 0u64,
+            misses: 0u64,
+            writes: 0u64,
+            prunes: 0u64,
+            tier1_evictions: 0u64,
+        }
+    }
+
+    // Creates a two-tier cache rooted at disk_dir, loads existing regular .spv entries, and enforces the 512 cap.
+    pub fn with_disk_dir(disk_dir: Str, max_entries: usize) -> Self needs Alloc fails ShaderCacheError {
+        let entry_cap = if max_entries == 0usize {
+            1usize
+        } else if max_entries > MAX_DISK_CACHE_ENTRIES {
+            MAX_DISK_CACHE_ENTRIES
+        } else {
+            max_entries
+        }
+        fs_ops.mkdir_all(disk_dir) catch |_| {
+            fail ShaderCacheError.IoFailed
+        }
+        var cache = Self.memory_only()
+        cache.disk_enabled = true
+        cache.disk_dir = String.from_str(disk_dir)
+        cache.max_disk_entries = entry_cap
+        Self.hydrate_disk_records(inout cache)
+        Self.prune_disk_if_needed(inout cache)
+        move cache
+    }
+
+    pub fn with_xdg_default() -> Self needs Alloc {
+        match default_cache_dir() {
+            .Some(dir_s) => {
+                let res = Self.with_disk_dir(String.as_str(dir_s), MAX_DISK_CACHE_ENTRIES) catch |_| {
+                    return Self.memory_only()
+                }
+                move res
+            }
+            .None => Self.memory_only(),
+        }
+    }
+
+    pub fn stats(in self: Self) -> ShaderCacheStats {
+        ShaderCacheStats.{
+            tier1_hits: self.tier1_hits,
+            tier2_hits: self.tier2_hits,
+            misses: self.misses,
+            writes: self.writes,
+            prunes: self.prunes,
+            tier1_evictions: self.tier1_evictions,
+            tier1_entries: self.slot_count,
+            disk_entries: Vec.len(self.disk_records),
+        }
+    }
+
+    // Scans disk_dir via lstat for existing regular "<16-hex>.spv" files ordered oldest-first by mtime_ns.
+    fn hydrate_disk_records(inout self: Self) needs Alloc {
+        if !self.disk_enabled {
+            return
+        }
+        Vec.clear(inout self.disk_records)
+        let entries = fs_ops.read_dir(String.as_str(self.disk_dir)) catch |_| {
+            return
+        }
+        var found = Vec.[DiskKeyMtime].new()
+        let en = Vec.len(entries)
+        for i in 0usize..en {
+            let name = String.as_str(entries[i])
+            match parse_key_filename(name) {
+                .Some(k) => {
+                    let full = fs_path.join(String.as_str(self.disk_dir), name)
+                    let mut_ok = fs_ops.lstat(String.as_str(full)) catch |_| {
+                        continue
+                    }
+                    if mut_ok.kind == fs_ops.FileKind.Regular {
+                        Vec.push(inout found, DiskKeyMtime.{ key: k, mtime_ns: mut_ok.mtime_ns })
+                    }
+                }
+                .None => {}
+            }
+        }
+        // Insertion sort ascending by mtime_ns (ties broken by key) for deterministic oldest-first eviction.
+        let fn_len = Vec.len(found)
+        for i in 1usize..fn_len {
+            let cur = found[i]
+            var j = i
+            loop {
+                if j == 0usize {
+                    break
+                }
+                let prev = found[j - 1usize]
+                if (prev.mtime_ns < cur.mtime_ns) or ((prev.mtime_ns == cur.mtime_ns) and (prev.key <= cur.key)) {
+                    break
+                }
+                found[j] = prev
+                j = j - 1usize
+            }
+            found[j] = cur
+        }
+        for i in 0usize..fn_len {
+            self.access_gen = self.access_gen +% 1u64
+            Vec.push(inout self.disk_records, DiskRecord.{ key: found[i].key, gen: self.access_gen })
+        }
+    }
+
+    @no_drop_alloc
+    fn find_slot_const(in self: Self, key: u64) -> Option[usize] {
+        let table_cap = Vec.len(self.slots)
+        if table_cap == 0usize {
+            return Option.[usize].None
+        }
+        let mask = table_cap - 1usize
+        var idx = usize.trunc(key) & mask
+        for _ in 0usize..table_cap {
+            let s = self.slots[idx]
+            if !s.occupied {
+                return Option.[usize].None
+            }
+            if s.key == key {
+                return Option.[usize].Some(idx)
+            }
+            idx = (idx + 1usize) & mask
+        }
+        Option.[usize].None
+    }
+
+    fn grow_table(inout self: Self) needs Alloc {
+        let old_cap = Vec.len(self.slots)
+        let new_cap = if old_cap == 0usize { HASH_TABLE_INIT_CAP } else { old_cap * 2usize }
+        let mask = new_cap - 1usize
+        var next_slots = Vec.[MemSlot].with_capacity(new_cap)
+        for _ in 0usize..new_cap {
+            Vec.push(inout next_slots, MemSlot.{ occupied: false, source_kind: se.SpirvSourceKind.RuntimeSpirv, key: 0u64, word_off: 0usize, word_len: 0usize, last_gen: 0u64 })
+        }
+        for i in 0usize..old_cap {
+            let s = self.slots[i]
+            if s.occupied {
+                var idx = usize.trunc(s.key) & mask
+                loop {
+                    if !next_slots[idx].occupied {
+                        next_slots[idx] = s
+                        break
+                    }
+                    idx = (idx + 1usize) & mask
+                }
+            }
+        }
+        self.slots = move next_slots
+    }
+
+    // Evicts the least-recently-used Tier 1 entry and compacts the open-addressing table and word arena.
+    fn evict_tier1_lru(inout self: Self) needs Alloc {
+        let table_cap = Vec.len(self.slots)
+        var victim: usize = table_cap
+        var oldest_gen: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for i in 0usize..table_cap {
+            let s = self.slots[i]
+            if s.occupied and (s.last_gen < oldest_gen) {
+                oldest_gen = s.last_gen
+                victim = i
+            }
+        }
+        if victim >= table_cap {
+            return
+        }
+        self.slots[victim].occupied = false
+        var new_arena = Vec.[u32].with_capacity(Vec.len(self.word_arena))
+        var next_slots = Vec.[MemSlot].with_capacity(table_cap)
+        for _ in 0usize..table_cap {
+            Vec.push(inout next_slots, MemSlot.{ occupied: false, source_kind: se.SpirvSourceKind.RuntimeSpirv, key: 0u64, word_off: 0usize, word_len: 0usize, last_gen: 0u64 })
+        }
+        let mask = table_cap - 1usize
+        var kept: usize = 0usize
+        for i in 0usize..table_cap {
+            let s = self.slots[i]
+            if s.occupied {
+                let new_off = Vec.len(new_arena)
+                for w in 0usize..s.word_len {
+                    Vec.push(inout new_arena, self.word_arena[s.word_off + w])
+                }
+                var idx = usize.trunc(s.key) & mask
+                loop {
+                    if !next_slots[idx].occupied {
+                        next_slots[idx] = MemSlot.{
+                            occupied: true,
+                            source_kind: s.source_kind,
+                            key: s.key,
+                            word_off: new_off,
+                            word_len: s.word_len,
+                            last_gen: s.last_gen,
+                        }
+                        break
+                    }
+                    idx = (idx + 1usize) & mask
+                }
+                kept = kept + 1usize
+            }
+        }
+        self.slots = move next_slots
+        self.word_arena = move new_arena
+        self.slot_count = kept
+        self.tier1_evictions = self.tier1_evictions +% 1u64
+    }
+
+    fn insert_tier1(inout self: Self, key: u64, words: view [u32], source_kind: se.SpirvSourceKind) -> usize needs Alloc fails ShaderCacheError {
+        match Self.find_slot_const(self, key) {
+            .Some(existing_idx) => {
+                let es = self.slots[existing_idx]
+                let existing_words = Slice.sub(Vec.as_slice(self.word_arena), es.word_off, es.word_off + es.word_len)
+                if (!words_equal(existing_words, words)) or (es.source_kind != source_kind) {
+                    fail ShaderCacheError.HashCollision
+                }
+                self.access_gen = self.access_gen +% 1u64
+                self.slots[existing_idx].last_gen = self.access_gen
+                return existing_idx
+            }
+            .None => {}
+        }
+        if self.slot_count >= self.max_mem_entries {
+            Self.evict_tier1_lru(inout self)
+        }
+        if ((self.slot_count + 1usize) * 2usize) >= Vec.len(self.slots) {
+            Self.grow_table(inout self)
+        }
+        let table_cap = Vec.len(self.slots)
+        let mask = table_cap - 1usize
+        var idx = usize.trunc(key) & mask
+        loop {
+            let s = self.slots[idx]
+            if !s.occupied {
+                let off = Vec.len(self.word_arena)
+                let wn = Slice.len(words)
+                for i in 0usize..wn {
+                    Vec.push(inout self.word_arena, words[i])
+                }
+                self.access_gen = self.access_gen +% 1u64
+                self.slots[idx] = MemSlot.{
+                    occupied: true,
+                    source_kind: source_kind,
+                    key: key,
+                    word_off: off,
+                    word_len: wn,
+                    last_gen: self.access_gen,
+                }
+                self.slot_count = self.slot_count + 1usize
+                return idx
+            }
+            idx = (idx + 1usize) & mask
+        }
+    }
+
+    // Zero-allocation Tier 1 lookup enforcing caller-supplied SpirvSourceKind policy.
+    @no_drop_alloc
+    pub fn lookup_memory_for_kind(inout self: Self, key: u64, expected_kind: se.SpirvSourceKind) -> Option[view [u32]] {
+        match Self.find_slot_const(self, key) {
+            .Some(idx) => {
+                let s = self.slots[idx]
+                if s.source_kind != expected_kind {
+                    return Option.[view [u32]].None
+                }
+                self.tier1_hits = self.tier1_hits +% 1u64
+                self.access_gen = self.access_gen +% 1u64
+                self.slots[idx].last_gen = self.access_gen
+                let sl = Slice.sub(Vec.as_slice(self.word_arena), s.word_off, s.word_off + s.word_len)
+                Option.[view [u32]].Some(sl)
+            }
+            .None => Option.[view [u32]].None,
+        }
+    }
+
+    // Zero-allocation Tier 1 lookup under the conservative RuntimeSpirv sandbox policy.
+    @no_drop_alloc
+    pub fn lookup_memory(inout self: Self, key: u64) -> Option[view [u32]] {
+        Self.lookup_memory_for_kind(inout self, key, se.SpirvSourceKind.RuntimeSpirv)
+    }
+
+    fn record_disk_touch(inout self: Self, key: u64) needs Alloc {
+        self.access_gen = self.access_gen +% 1u64
+        let g = self.access_gen
+        let n = Vec.len(self.disk_records)
+        for i in 0usize..n {
+            if self.disk_records[i].key == key {
+                self.disk_records[i].gen = g
+                return
+            }
+        }
+        Vec.push(inout self.disk_records, DiskRecord.{ key: key, gen: g })
+    }
+
+    fn remove_disk_record(inout self: Self, key: u64) {
+        let n = Vec.len(self.disk_records)
+        for i in 0usize..n {
+            if self.disk_records[i].key == key {
+                let last = n - 1usize
+                self.disk_records[i] = self.disk_records[last]
+                let _ = Vec.pop(inout self.disk_records)
+                return
+            }
+        }
+    }
+
+    fn write_tier2(inout self: Self, key: u64, words: view [u32], kind: se.SpirvSourceKind) needs Alloc fails ShaderCacheError {
+        if !self.disk_enabled {
+            return
+        }
+        let wn = Slice.len(words)
+        let payload_bytes = wn * 4usize
+        var buf = Vec.[u8].with_capacity(CACHE_HEADER_BYTES + payload_bytes)
+        Vec.resize(inout buf, CACHE_HEADER_BYTES + payload_bytes, 0u8)
+        let kind_flag: u32 = match kind {
+            .AotSpirv => 1u32,
+            .RuntimeSpirv => 0u32,
+        }
+        let ver_and_kind = CACHE_FILE_VERSION | (kind_flag << 16u32)
+        {
+            var m = Vec.as_mut_slice(inout buf)
+            bin.write_u32_le(inout m, 0usize, CACHE_FILE_MAGIC)
+            bin.write_u32_le(inout m, 4usize, ver_and_kind)
+            bin.write_u64_le(inout m, 8usize, key)
+            bin.write_u32_le(inout m, 16usize, u32.trunc(wn))
+            for i in 0usize..wn {
+                bin.write_u32_le(inout m, CACHE_HEADER_BYTES + (i * 4usize), words[i])
+            }
+        }
+        let csum = checksum32_header_and_payload(Vec.as_slice(buf))
+        {
+            var m = Vec.as_mut_slice(inout buf)
+            bin.write_u32_le(inout m, 20usize, csum)
+        }
+        let fname = format_key_filename(key)
+        let full_path = fs_path.join(String.as_str(self.disk_dir), String.as_str(fname))
+        fs_ops.write_file_atomic(String.as_str(full_path), Vec.as_slice(buf)) catch |_| {
+            fail ShaderCacheError.IoFailed
+        }
+        self.writes = self.writes +% 1u64
+        Self.record_disk_touch(inout self, key)
+        Self.prune_disk_if_needed(inout self)
+    }
+
+    fn read_tier2(inout self: Self, key: u64, expected_kind: se.SpirvSourceKind) -> Option[Vec[u32]] needs Alloc {
+        if !self.disk_enabled {
+            return Option.[Vec[u32]].None
+        }
+        let fname = format_key_filename(key)
+        let full_path = fs_path.join(String.as_str(self.disk_dir), String.as_str(fname))
+        let path_s = String.as_str(full_path)
+        let meta = fs_ops.lstat(path_s) catch |_| {
+            return Option.[Vec[u32]].None
+        }
+        if meta.kind != fs_ops.FileKind.Regular {
+            return Option.[Vec[u32]].None
+        }
+        let max_bytes = CACHE_HEADER_BYTES + (MAX_SPIRV_WORDS * 4usize)
+        let raw = fs_ops.read_file_bounded(path_s, max_bytes) catch |_| {
+            return Option.[Vec[u32]].None
+        }
+        let n = Vec.len(raw)
+        if n < (CACHE_HEADER_BYTES + (SPIRV_HEADER_WORDS * 4usize)) {
+            let _ = (fs_ops.remove_file(path_s) catch |_| {})
+            Self.remove_disk_record(inout self, key)
+            return Option.[Vec[u32]].None
+        }
+        let view_b = Vec.as_slice(raw)
+        let magic = bin.read_u32_le(view_b, 0usize)
+        let ver_and_kind = bin.read_u32_le(view_b, 4usize)
+        let ver = ver_and_kind & 0xFFFFu32
+        let kind_flag = (ver_and_kind >> 16u32) & 0xFFFFu32
+        let expected_flag: u32 = match expected_kind {
+            .AotSpirv => 1u32,
+            .RuntimeSpirv => 0u32,
+        }
+        let stored_key = bin.read_u64_le(view_b, 8usize)
+        let word_count = usize.from(bin.read_u32_le(view_b, 16usize))
+        let stored_csum = bin.read_u32_le(view_b, 20usize)
+        if (magic != CACHE_FILE_MAGIC) or (ver != CACHE_FILE_VERSION) or (stored_key != key) or (kind_flag != expected_flag) {
+            let _ = (fs_ops.remove_file(path_s) catch |_| {})
+            Self.remove_disk_record(inout self, key)
+            return Option.[Vec[u32]].None
+        }
+        if (word_count < SPIRV_HEADER_WORDS) or (word_count > MAX_SPIRV_WORDS) {
+            let _ = (fs_ops.remove_file(path_s) catch |_| {})
+            Self.remove_disk_record(inout self, key)
+            return Option.[Vec[u32]].None
+        }
+        let expected_len = CACHE_HEADER_BYTES + (word_count * 4usize)
+        if (n != expected_len) or (checksum32_header_and_payload(view_b) != stored_csum) {
+            let _ = (fs_ops.remove_file(path_s) catch |_| {})
+            Self.remove_disk_record(inout self, key)
+            return Option.[Vec[u32]].None
+        }
+        let payload = Slice.sub(view_b, CACHE_HEADER_BYTES, n)
+        var words = Vec.[u32].with_capacity(word_count)
+        for i in 0usize..word_count {
+            Vec.push(inout words, bin.read_u32_le(payload, i * 4usize))
+        }
+        // Always validate against the caller-supplied expected_kind, never trusting the disk header to relax policy.
+        let _ = validate_spirv_words_for_kind(Vec.as_slice(words), expected_kind) catch |_| {
+            let _ = (fs_ops.remove_file(path_s) catch |_| {})
+            Self.remove_disk_record(inout self, key)
+            return Option.[Vec[u32]].None
+        }
+        Option.[Vec[u32]].Some(move words)
+    }
+
+    // Prunes disk entries when count exceeds max_disk_entries (default 512), evicting oldest entries first.
+    pub fn prune_disk_if_needed(inout self: Self) needs Alloc {
+        if !self.disk_enabled {
+            return
+        }
+        loop {
+            let n = Vec.len(self.disk_records)
+            if n <= self.max_disk_entries {
+                break
+            }
+            var oldest_idx: usize = 0usize
+            var oldest_gen: u64 = self.disk_records[0usize].gen
+            for i in 1usize..n {
+                if self.disk_records[i].gen < oldest_gen {
+                    oldest_gen = self.disk_records[i].gen
+                    oldest_idx = i
+                }
+            }
+            let evict_key = self.disk_records[oldest_idx].key
+            let fname = format_key_filename(evict_key)
+            let full_path = fs_path.join(String.as_str(self.disk_dir), String.as_str(fname))
+            var unlinked = true
+            let _ = (fs_ops.remove_file(String.as_str(full_path)) catch |_| {
+                unlinked = false
+            })
+            let last = n - 1usize
+            self.disk_records[oldest_idx] = self.disk_records[last]
+            let _ = Vec.pop(inout self.disk_records)
+            if unlinked {
+                self.prunes = self.prunes +% 1u64
+            }
+        }
+    }
+
+    // Scans disk directory via lstat by mtime and evicts oldest regular .spv entries above max_disk_entries.
+    pub fn prune_disk_dir_scan(inout self: Self) -> usize needs Alloc {
+        if !self.disk_enabled {
+            return 0usize
+        }
+        let before_prunes = self.prunes
+        Self.hydrate_disk_records(inout self)
+        Self.prune_disk_if_needed(inout self)
+        usize.trunc(self.prunes - before_prunes)
+    }
+
+    // Validates SPIR-V, hashes with pass_spec, persists to Tier 2 before mutating Tier 1, and returns key.
+    pub fn put(inout self: Self, words: view [u32], in pass: se.ShaderPassSpec) -> u64 needs Alloc fails ShaderCacheError {
+        let _ = validate_spirv_words_for_kind(words, pass.source_kind)?
+        let key = hash_shader_key(words, in pass)
+        // Verify no Tier 1 hash collision before writing to disk.
+        match Self.find_slot_const(self, key) {
+            .Some(existing_idx) => {
+                let es = self.slots[existing_idx]
+                let existing_words = Slice.sub(Vec.as_slice(self.word_arena), es.word_off, es.word_off + es.word_len)
+                if !words_equal(existing_words, words) {
+                    fail ShaderCacheError.HashCollision
+                }
+            }
+            .None => {}
+        }
+        Self.write_tier2(inout self, key, words, pass.source_kind)?
+        let _ = Self.insert_tier1(inout self, key, words, pass.source_kind)?
+        key
+    }
+
+    // Looks up key in Tier 1 (0 allocs on hit), falls back to Tier 2 disk under expected_kind, and promotes on hit.
+    pub fn get_for_kind(inout self: Self, key: u64, expected_kind: se.SpirvSourceKind) -> Option[view [u32]] needs Alloc {
+        match Self.lookup_memory_for_kind(inout self, key, expected_kind) {
+            .Some(sl) => {
+                return Option.[view [u32]].Some(sl)
+            }
+            .None => {}
+        }
+        match Self.read_tier2(inout self, key, expected_kind) {
+            .Some(words) => {
+                self.tier2_hits = self.tier2_hits +% 1u64
+                let idx = Self.insert_tier1(inout self, key, Vec.as_slice(words), expected_kind) catch |_| {
+                    return Option.[view [u32]].None
+                }
+                Self.record_disk_touch(inout self, key)
+                let s = self.slots[idx]
+                let sl = Slice.sub(Vec.as_slice(self.word_arena), s.word_off, s.word_off + s.word_len)
+                Option.[view [u32]].Some(sl)
+            }
+            .None => {
+                self.misses = self.misses +% 1u64
+                Option.[view [u32]].None
+            }
+        }
+    }
+
+    // Looks up key under the conservative RuntimeSpirv sandbox policy.
+    pub fn get(inout self: Self, key: u64) -> Option[view [u32]] needs Alloc {
+        Self.get_for_kind(inout self, key, se.SpirvSourceKind.RuntimeSpirv)
+    }
+}
+
+fn make_minimal_fragment_spirv(seed: u32) -> [u32; 13] {
+    // Minimal valid Fragment SPIR-V 1.5 header + OpCapability Shader + OpEntryPoint Fragment %1 "main" + OpLabel %2.
+    [
+        SPIRV_MAGIC,
+        0x0001_0500u32,
+        seed,
+        4u32,
+        0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY),
+        CAP_SHADER,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT),
+        EXEC_MODEL_FRAGMENT,
+        1u32,
+        0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL),
+        2u32,
+    ]
+}
+
+test "spirv allowlist validator enforces fragment sandbox capabilities extensions loops and aot vertex" {
+    let good = make_minimal_fragment_spirv(1u32)
+    let info = validate_spirv_words(Slice.as_view(good)) catch |_| {
+        assert(false)
+        SpirvHeaderInfo.{ version: 0u32, generator: 0u32, bound: 0u32, word_count: 0u32, instruction_count: 0u32, texture_fetch_count: 0u32, entry_point_count: 0u32 }
+    }
+    assert(info.version == 0x0001_0500u32)
+    assert(info.entry_point_count == 1u32)
+
+    // Non-allowlisted capability Kernel (6) rejected.
+    var bad_cap = make_minimal_fragment_spirv(2u32)
+    bad_cap[6usize] = CAP_KERNEL
+    var saw_cap = false
+    let _ = validate_spirv_words(Slice.as_view(bad_cap)) catch |e| {
+        saw_cap = e == ShaderCacheError.ForbiddenCapability
+        info
+    }
+    assert(saw_cap)
+
+    // Non-allowlisted capability VariablePointers (4442) rejected.
+    var bad_vp = make_minimal_fragment_spirv(3u32)
+    bad_vp[6usize] = CAP_VARIABLE_POINTERS
+    var saw_vp = false
+    let _ = validate_spirv_words(Slice.as_view(bad_vp)) catch |e| {
+        saw_vp = e == ShaderCacheError.ForbiddenCapability
+        info
+    }
+    assert(saw_vp)
+
+    // Vertex execution model rejected for RuntimeSpirv, accepted for AotSpirv.
+    var vert_spv = make_minimal_fragment_spirv(4u32)
+    vert_spv[8usize] = EXEC_MODEL_VERTEX
+    var saw_model = false
+    let _ = validate_spirv_words(Slice.as_view(vert_spv)) catch |e| {
+        saw_model = e == ShaderCacheError.ForbiddenExecutionModel
+        info
+    }
+    assert(saw_model)
+    let aot_ok = validate_spirv_words_for_kind(Slice.as_view(vert_spv), se.SpirvSourceKind.AotSpirv) catch |_| {
+        assert(false)
+        info
+    }
+    assert(aot_ok.entry_point_count == 1u32)
+
+    // OpExtension rejected.
+    let ext_spv: [u32; 15] = [
+        SPIRV_MAGIC,
+        0x0001_0500u32,
+        5u32,
+        4u32,
+        0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY),
+        CAP_SHADER,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_EXTENSION),
+        0x0000_0041u32,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT),
+        EXEC_MODEL_FRAGMENT,
+        1u32,
+        0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL),
+        2u32,
+    ]
+    var saw_ext = false
+    let _ = validate_spirv_words(Slice.as_view(ext_spv)) catch |e| {
+        saw_ext = e == ShaderCacheError.ForbiddenExtension
+        info
+    }
+    assert(saw_ext)
+
+    // Backward branch to seen OpLabel rejected as LoopOrBackwardBranch for RuntimeSpirv.
+    let loop_spv: [u32; 15] = [
+        SPIRV_MAGIC,
+        0x0001_0500u32,
+        6u32,
+        4u32,
+        0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY),
+        CAP_SHADER,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT),
+        EXEC_MODEL_FRAGMENT,
+        1u32,
+        0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL),
+        2u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_BRANCH),
+        2u32,
+    ]
+    var saw_loop = false
+    let _ = validate_spirv_words(Slice.as_view(loop_spv)) catch |e| {
+        saw_loop = e == ShaderCacheError.LoopOrBackwardBranch
+        info
+    }
+    assert(saw_loop)
+
+    // Bad magic and unaligned bytes rejected.
+    var bad_magic = make_minimal_fragment_spirv(7u32)
+    bad_magic[0usize] = 0xDEAD_BEEFu32
+    var saw_magic = false
+    let _ = validate_spirv_words(Slice.as_view(bad_magic)) catch |e| {
+        saw_magic = e == ShaderCacheError.BadSpirvMagic
+        info
+    }
+    assert(saw_magic)
+
+    let unaligned = [1u8, 2u8, 3u8]
+    var saw_unaligned = false
+    let _ = validate_spirv_bytes(Slice.as_view(unaligned)) catch |e| {
+        saw_unaligned = e == ShaderCacheError.UnalignedSpirvBytes
+        info
+    }
+    assert(saw_unaligned)
+}
+
+test "shader cache two-tier hit zero-alloc warm lookup 512-entry restart pruning and corrupt unlink" {
+    let td = temp_dir.TempDir.new("stria_ui_scache") catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        temp_dir.TempDir.cleanup(move td)
+    }
+    let root = temp_dir.TempDir.path(in td)
+
+    // 1. Write to Tier 1 + Tier 2, verify warm Tier 1 hit, then cold-reload from Tier 2.
+    var cache1 = ShaderCache.with_disk_dir(root, MAX_DISK_CACHE_ENTRIES) catch |_| {
+        assert(false)
+        return
+    }
+    let pass = se.ShaderPassSpec.new(0u64, se.SpirvSourceKind.RuntimeSpirv)
+    let spv = make_minimal_fragment_spirv(100u32)
+    let key = ShaderCache.put(inout cache1, Slice.as_view(spv), in pass) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(key != 0u64)
+
+    match ShaderCache.lookup_memory(inout cache1, key) {
+        .Some(words) => assert((Slice.len(words) == 13usize) and (words[2usize] == 100u32)),
+        .None => assert(false),
+    }
+    assert(ShaderCache.stats(cache1).tier1_hits == 1u64)
+
+    var cache2 = ShaderCache.with_disk_dir(root, MAX_DISK_CACHE_ENTRIES) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ShaderCache.stats(cache2).disk_entries == 1usize)
+    match ShaderCache.get(inout cache2, key) {
+        .Some(words) => assert((Slice.len(words) == 13usize) and (words[2usize] == 100u32)),
+        .None => assert(false),
+    }
+    assert(ShaderCache.stats(cache2).tier2_hits == 1u64)
+
+    // 2. Corrupt cache file on disk is rejected and unlinked on read_tier2.
+    let bad_key: u64 = 0x1122_3344_5566_7788u64
+    let bad_fname = format_key_filename(bad_key)
+    let bad_path = fs_path.join(root, String.as_str(bad_fname))
+    let junk = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    fs_ops.write_file(String.as_str(bad_path), Slice.as_view(junk)) catch |_| {
+        assert(false)
+    }
+    match ShaderCache.get(inout cache2, bad_key) {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+    assert(!fs_ops.exists(String.as_str(bad_path)))
+
+    // 3. Insert 516 entries into a 512-capped dir, then reopen in a fresh process and insert 4 more.
+    let sub_prune = temp_dir.TempDir.join(in td, "prune512")
+    var pcache = ShaderCache.with_disk_dir(String.as_str(sub_prune), MAX_DISK_CACHE_ENTRIES) catch |_| {
+        assert(false)
+        return
+    }
+    var first_key: u64 = 0u64
+    var last_key: u64 = 0u64
+    for i in 0u32..516u32 {
+        let w = make_minimal_fragment_spirv(1000u32 + i)
+        let k = ShaderCache.put(inout pcache, Slice.as_view(w), in pass) catch |_| {
+            assert(false)
+            0u64
+        }
+        if i == 0u32 { first_key = k }
+        if i == 515u32 { last_key = k }
+    }
+    let st = ShaderCache.stats(pcache)
+    assert(st.disk_entries == MAX_DISK_CACHE_ENTRIES)
+    assert(st.tier1_entries == MAX_MEM_CACHE_ENTRIES)
+    assert(st.prunes == 4u64)
+    assert(st.tier1_evictions == 4u64)
+
+    // Reopen directory after restart: hydrates all 512 entries and stays capped at 512 after 4 more puts.
+    var restarted = ShaderCache.with_disk_dir(String.as_str(sub_prune), MAX_DISK_CACHE_ENTRIES) catch |_| {
+        assert(false)
+        return
+    }
+    assert(ShaderCache.stats(restarted).disk_entries == MAX_DISK_CACHE_ENTRIES)
+    match ShaderCache.get(inout restarted, first_key) {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+    match ShaderCache.get(inout restarted, last_key) {
+        .Some(w) => assert(w[2usize] == 1515u32),
+        .None => assert(false),
+    }
+    for i in 0u32..4u32 {
+        let w = make_minimal_fragment_spirv(2000u32 + i)
+        let _ = ShaderCache.put(inout restarted, Slice.as_view(w), in pass) catch |_| {
+            assert(false)
+            0u64
+        }
+    }
+    assert(ShaderCache.stats(restarted).disk_entries == MAX_DISK_CACHE_ENTRIES)
+    assert(ShaderCache.stats(restarted).prunes == 4u64)
+
+    // 3b. Tampering kind_flag on disk cannot relax RuntimeSpirv sandbox policy and unlinks the file.
+    let tamper_spv = make_minimal_fragment_spirv(88u32)
+    let tamper_key = ShaderCache.put(inout cache1, Slice.as_view(tamper_spv), in pass) catch |_| {
+        assert(false)
+        0u64
+    }
+    let tamper_fname = format_key_filename(tamper_key)
+    let tamper_file = fs_path.join(root, String.as_str(tamper_fname))
+    let tamper_path = String.as_str(tamper_file)
+    var tamper_bytes = fs_ops.read_file_bounded(tamper_path, 4096usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    {
+        var tm = Vec.as_mut_slice(inout tamper_bytes)
+        // Flip kind_flag from RuntimeSpirv (0) to AotSpirv (1) and recompute header+payload checksum.
+        bin.write_u32_le(inout tm, 4usize, CACHE_FILE_VERSION | (1u32 << 16u32))
+    }
+    let new_csum = checksum32_header_and_payload(Vec.as_slice(tamper_bytes))
+    {
+        var tm = Vec.as_mut_slice(inout tamper_bytes)
+        bin.write_u32_le(inout tm, 20usize, new_csum)
+    }
+    fs_ops.write_file_atomic(tamper_path, Vec.as_slice(tamper_bytes)) catch |_| { assert(false) }
+
+    var tamper_reader = ShaderCache.with_disk_dir(root, MAX_DISK_CACHE_ENTRIES) catch |_| {
+        assert(false)
+        return
+    }
+    match ShaderCache.get(inout tamper_reader, tamper_key) {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+    // Tampered disk file must have been unlinked on kind mismatch.
+    assert(!fs_ops.exists(tamper_path))
+
+    // 3c. Verify CFG structural checks: duplicate OpLabel, id==0, id>=bound, odd OpSwitch, unresolved branch target.
+    let dup_label: [u32; 15] = [
+        SPIRV_MAGIC, 0x0001_0500u32, 90u32, 6u32, 0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY), CAP_SHADER,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT), EXEC_MODEL_FRAGMENT, 1u32, 0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL), 2u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL), 2u32,
+    ]
+    var saw_dup = false
+    let _ = validate_spirv_words(Slice.as_view(dup_label)) catch |e| {
+        saw_dup = e == ShaderCacheError.MalformedInstruction
+        SpirvHeaderInfo.{ version: 0u32, generator: 0u32, bound: 0u32, word_count: 0u32, instruction_count: 0u32, texture_fetch_count: 0u32, entry_point_count: 0u32 }
+    }
+    assert(saw_dup)
+
+    let unres_branch: [u32; 15] = [
+        SPIRV_MAGIC, 0x0001_0500u32, 91u32, 6u32, 0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY), CAP_SHADER,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT), EXEC_MODEL_FRAGMENT, 1u32, 0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL), 2u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_BRANCH), 5u32,
+    ]
+    var saw_unres = false
+    let _ = validate_spirv_words(Slice.as_view(unres_branch)) catch |e| {
+        saw_unres = e == ShaderCacheError.MalformedInstruction
+        SpirvHeaderInfo.{ version: 0u32, generator: 0u32, bound: 0u32, word_count: 0u32, instruction_count: 0u32, texture_fetch_count: 0u32, entry_point_count: 0u32 }
+    }
+    assert(saw_unres)
+
+    let odd_switch: [u32; 17] = [
+        SPIRV_MAGIC, 0x0001_0500u32, 92u32, 6u32, 0u32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_CAPABILITY), CAP_SHADER,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_ENTRY_POINT), EXEC_MODEL_FRAGMENT, 1u32, 0x6E69_616Du32,
+        (2u32 << 16u32) | u32.from(SPIRV_OP_LABEL), 2u32,
+        (4u32 << 16u32) | u32.from(SPIRV_OP_SWITCH), 3u32, 2u32, 7u32,
+    ]
+    var saw_odd = false
+    let _ = validate_spirv_words(Slice.as_view(odd_switch)) catch |e| {
+        saw_odd = e == ShaderCacheError.MalformedInstruction
+        SpirvHeaderInfo.{ version: 0u32, generator: 0u32, bound: 0u32, word_count: 0u32, instruction_count: 0u32, texture_fetch_count: 0u32, entry_point_count: 0u32 }
+    }
+    assert(saw_odd)
+
+    // 4. Verify zero leaks and zero warm lookup heap allocations under TestingAllocator.
+    var ta_base = mem.TestingAllocator.with_capacity(524288usize, 1024usize)
+    with Alloc = ta_base {
+        var mc = ShaderCache.memory_only()
+        let _ = ShaderCache.put(inout mc, Slice.as_view(spv), in pass) catch |_| {
+            assert(false)
+            0u64
+        }
+    }
+    let base_allocs = mem.TestingAllocator.stats(in ta_base).alloc_count
+    assert(!mem.TestingAllocator.has_leaks(in ta_base))
+
+    var ta_warm = mem.TestingAllocator.with_capacity(524288usize, 1024usize)
+    with Alloc = ta_warm {
+        var mc = ShaderCache.memory_only()
+        let k0 = ShaderCache.put(inout mc, Slice.as_view(spv), in pass) catch |_| {
+            assert(false)
+            0u64
+        }
+        for _ in 0usize..32usize {
+            match ShaderCache.get(inout mc, k0) {
+                .Some(w) => assert(Slice.len(w) == 13usize),
+                .None => assert(false),
+            }
+        }
+    }
+    assert(mem.TestingAllocator.stats(in ta_warm).alloc_count == base_allocs)
+    assert(!mem.TestingAllocator.has_leaks(in ta_warm))
+}

@@ -1,0 +1,490 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Unified RuntimeAssets pipeline bridging codecs, SVG, fonts, DMA-BUF leases, shader cache, and audio FFT.
+
+module media/assets
+
+import codecs/core/media as cmedia
+import codecs/jpeg/decoder as jpeg_dec
+import codecs/png/decoder as png_dec
+import codecs/png/encoder as png_enc
+import codecs/webp/decoder as webp_dec
+import core/error as rerr
+import font/atlas/glyph as font_atlas
+import font/catalog/catalog as font_cat
+import font/core/error as font_err
+import font/core/types as font_types
+import font/layout/rich as font_rich
+import font/outline/font as font_outline
+import std/math as math
+import std/mem as mem
+import svg/core/types as svg_types
+import svg/dom/tree as svg_dom
+import svg/raster/rasterizer as svg_raster
+import svg/vector/extract as svg_vec
+import ui/media/audio_spectrum as spectrum
+import ui/media/dmabuf as ui_dmabuf
+import ui/media/shader_cache as ui_scache
+import ui/media/shader_effect as ui_se
+import vulkan/raw/enums as vk_en
+import vulkan/wsi/dmabuf as vk_dmabuf
+
+// Decoded RGBA8 raster asset stored in RuntimeAssets.
+pub struct DecodedTexture {
+    texture_id: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec[u8],
+}
+
+// Descriptor mapping a leased DMA-BUF ExternalImageId to Vulkan format and plane metadata.
+@flat
+pub struct ExternalTextureDescriptor {
+    image_id: ui_dmabuf.ExternalImageId,
+    width: u32,
+    height: u32,
+    drm_fourcc: u32,
+    vk_format: i32,
+    plane_count: u8,
+    y_inverted: bool,
+    has_alpha: bool,
+    acquire_fence_fd: i32,
+    planes: [ui_dmabuf.DmabufPlane; 4],
+    primary_fd: i32,
+    primary_stride: u32,
+    primary_offset: u32,
+    primary_modifier: u64,
+}
+
+// Maps Linux DRM fourcc codes to matching Vulkan color and multi-planar formats.
+@no_drop_alloc
+pub fn drm_fourcc_to_vk_format(drm_fourcc: u32) -> i32 {
+    if (drm_fourcc == vk_dmabuf.DRM_FORMAT_ARGB8888) or (drm_fourcc == vk_dmabuf.DRM_FORMAT_XRGB8888) {
+        return vk_en.VK_FORMAT_B8G8R8A8_UNORM
+    }
+    if (drm_fourcc == vk_dmabuf.DRM_FORMAT_ABGR8888) or (drm_fourcc == vk_dmabuf.DRM_FORMAT_XBGR8888) {
+        return vk_en.VK_FORMAT_R8G8B8A8_UNORM
+    }
+    if drm_fourcc == ui_dmabuf.DRM_FORMAT_NV12 {
+        return vk_en.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+    }
+    vk_en.VK_FORMAT_UNDEFINED
+}
+
+// Sniffs PNG, JPEG, or WebP magic headers and decodes to RGBA8.
+pub fn decode_image_auto(data: view [u8]) -> cmedia.ImageRgba8 needs Alloc fails rerr.RuntimeError {
+    let n = Slice.len(data)
+    if n < 8usize {
+        fail rerr.RuntimeError.UnsupportedFormat
+    }
+    // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    if (data[0usize] == 0x89u8) and (data[1usize] == 0x50u8) and (data[2usize] == 0x4Eu8) and (data[3usize] == 0x47u8) {
+        let img = png_dec.decode_png_rgba8(data) catch |_| {
+            fail rerr.RuntimeError.CodecDecodeFailed
+        }
+        return move img
+    }
+    // JPEG SOI marker: FF D8
+    if (data[0usize] == 0xFFu8) and (data[1usize] == 0xD8u8) {
+        let img = jpeg_dec.decode_jpeg_rgba8(data) catch |_| {
+            fail rerr.RuntimeError.CodecDecodeFailed
+        }
+        return move img
+    }
+    // WebP RIFF....WEBP
+    if (n >= 12usize) and
+        (data[0usize] == 'R') and (data[1usize] == 'I') and (data[2usize] == 'F') and (data[3usize] == 'F') and
+        (data[8usize] == 'W') and (data[9usize] == 'E') and (data[10usize] == 'B') and (data[11usize] == 'P') {
+        let img = webp_dec.decode_webp_rgba8(data) catch |_| {
+            fail rerr.RuntimeError.CodecDecodeFailed
+        }
+        return move img
+    }
+    fail rerr.RuntimeError.UnsupportedFormat
+}
+
+// Unified runtime asset manager owning decoded textures, SVG scenes, fonts, atlases, DMA-BUF leases, shader cache, and audio FFT.
+pub struct RuntimeAssets {
+    textures: Vec[DecodedTexture],
+    vectors: Vec[svg_vec.VectorScene],
+    next_texture_id: u64,
+    font_catalog: font_cat.FontCatalog,
+    loaded_fonts: Vec[font_outline.Font],
+    glyph_atlas: font_atlas.FontAtlas,
+    leases: ui_dmabuf.LeaseTracker,
+    shader_cache: ui_scache.ShaderCache,
+    audio_feed: spectrum.AudioSpectrumFeed,
+    audio_uniforms: spectrum.SpectrumUniforms,
+    audio_texture_row: spectrum.SpectrumTextureRow,
+}
+
+impl RuntimeAssets {
+    pub fn new() -> Self needs Alloc fails rerr.RuntimeError {
+        let lim = font_err.FontLimits.default_limits()
+        let atlas = font_atlas.FontAtlas.new_lcd(
+            256u32,
+            256u32,
+            font_types.SubpixelOrder.Rgb,
+            font_types.LcdFilter.binomial(),
+            1u32,
+            in lim,
+        ) catch |_| {
+            fail rerr.RuntimeError.FontFailed
+        }
+        Self.{
+            textures: Vec.[DecodedTexture].with_capacity(16usize),
+            vectors: Vec.[svg_vec.VectorScene].with_capacity(8usize),
+            next_texture_id: 1u64,
+            font_catalog: font_cat.FontCatalog.new(),
+            loaded_fonts: Vec.[font_outline.Font].new(),
+            glyph_atlas: move atlas,
+            leases: ui_dmabuf.LeaseTracker.with_capacity(32usize),
+            shader_cache: ui_scache.ShaderCache.memory_only(),
+            audio_feed: spectrum.AudioSpectrumFeed.default_feed(),
+            audio_uniforms: spectrum.SpectrumUniforms.{ ..zeroed },
+            audio_texture_row: spectrum.SpectrumTextureRow.{ ..zeroed },
+        }
+    }
+
+    pub fn with_shader_cache_dir(cache_dir: Str, max_entries: usize) -> Self needs Alloc fails rerr.RuntimeError {
+        var assets = Self.new()?
+        let sc = ui_scache.ShaderCache.with_disk_dir(cache_dir, max_entries) catch |_| {
+            fail rerr.RuntimeError.ShaderCacheFailed
+        }
+        assets.shader_cache = move sc
+        move assets
+    }
+
+    // Decodes a PNG, JPEG, or WebP buffer and registers it as a texture handle.
+    pub fn load_encoded_image(inout self: Self, data: view [u8]) -> u64 needs Alloc fails rerr.RuntimeError {
+        let cmedia.ImageRgba8 { width, height, pixels } = decode_image_auto(data)?
+        let tid = self.next_texture_id
+        self.next_texture_id = self.next_texture_id +% 1u64
+        Vec.push(
+            inout self.textures,
+            DecodedTexture.{
+                texture_id: tid,
+                width: width,
+                height: height,
+                pixels: move pixels,
+            },
+        )
+        tid
+    }
+
+    // Parses and rasterizes an SVG document into a managed RGBA8 texture handle.
+    pub fn load_svg_raster(inout self: Self, xml_src: Str, in opts: svg_types.RenderOptions) -> u64 needs Alloc fails rerr.RuntimeError {
+        let doc = svg_dom.parse_svg_str(xml_src) catch |_| {
+            fail rerr.RuntimeError.SvgFailed
+        }
+        let svg_types.SvgImage { width, height, pixels } = svg_raster.render_svg(in doc, in opts) catch |_| {
+            fail rerr.RuntimeError.SvgFailed
+        }
+        let tid = self.next_texture_id
+        self.next_texture_id = self.next_texture_id +% 1u64
+        Vec.push(
+            inout self.textures,
+            DecodedTexture.{
+                texture_id: tid,
+                width: width,
+                height: height,
+                pixels: move pixels,
+            },
+        )
+        tid
+    }
+
+    // Parses an SVG document and extracts GPU-ready quadratic Bezier curves for StrokeInst encoding.
+    pub fn load_svg_vectors(inout self: Self, xml_src: Str, in opts: svg_types.RenderOptions) -> usize needs Alloc fails rerr.RuntimeError {
+        let doc = svg_dom.parse_svg_str(xml_src) catch |_| {
+            fail rerr.RuntimeError.SvgFailed
+        }
+        let scene = svg_vec.extract_vectors(in doc, in opts) catch |_| {
+            fail rerr.RuntimeError.SvgFailed
+        }
+        let idx = Vec.len(self.vectors)
+        Vec.push(inout self.vectors, move scene)
+        idx
+    }
+
+    pub fn load_font_bytes(inout self: Self, label: Str, bytes: view [u8]) -> usize needs Alloc fails rerr.RuntimeError {
+        let f = font_outline.Font.from_bytes(bytes) catch |_| {
+            fail rerr.RuntimeError.FontFailed
+        }
+        let _ = font_cat.FontCatalog.index_font_bytes(inout self.font_catalog, label, bytes)
+        let idx = Vec.len(self.loaded_fonts)
+        Vec.push(inout self.loaded_fonts, move f)
+        idx
+    }
+
+    pub fn texture_count(in self: Self) -> usize {
+        Vec.len(self.textures)
+    }
+
+    pub fn vector_scene_count(in self: Self) -> usize {
+        Vec.len(self.vectors)
+    }
+
+    pub fn find_texture_dims(in self: Self, texture_id: u64) -> Option[(u32, u32)] {
+        let n = Vec.len(self.textures)
+        for i in 0usize..n {
+            if self.textures[i].texture_id == texture_id {
+                return Option.[(u32, u32)].Some((self.textures[i].width, self.textures[i].height))
+            }
+        }
+        Option.[(u32, u32)].None
+    }
+
+    // Leases a zero-copy foreign DMA-BUF frame into the asset manager.
+    pub fn lease_dmabuf(inout self: Self, desc: ui_dmabuf.DmabufFrameDesc) -> ui_dmabuf.ExternalImageId needs Alloc fails rerr.RuntimeError {
+        let id = ui_dmabuf.LeaseTracker.lease_frame(inout self.leases, desc) catch |_| {
+            fail rerr.RuntimeError.LeaseFailed
+        }
+        id
+    }
+
+    // Atomically swaps an active DMA-BUF lease to a newer foreign frame.
+    pub fn swap_dmabuf(
+        inout self: Self,
+        id: ui_dmabuf.ExternalImageId,
+        next_desc: ui_dmabuf.DmabufFrameDesc,
+        release_fence_fd: i32,
+    ) -> ui_dmabuf.ExternalImageId needs Alloc fails rerr.RuntimeError {
+        let next_id = ui_dmabuf.LeaseTracker.swap_frame(inout self.leases, id, next_desc, release_fence_fd) catch |_| {
+            fail rerr.RuntimeError.LeaseFailed
+        }
+        next_id
+    }
+
+    pub fn release_dmabuf(inout self: Self, id: ui_dmabuf.ExternalImageId, release_fence_fd: i32) needs Alloc fails rerr.RuntimeError {
+        ui_dmabuf.LeaseTracker.release_lease(inout self.leases, id, release_fence_fd) catch |_| {
+            fail rerr.RuntimeError.LeaseFailed
+        }
+    }
+
+    // Resolves a live ExternalImageId into Vulkan-ready external texture descriptor metadata.
+    pub fn resolve_external_texture(in self: Self, id: ui_dmabuf.ExternalImageId) -> Option[ExternalTextureDescriptor] {
+        match ui_dmabuf.LeaseTracker.get(self.leases, id) {
+            .Some(desc) => {
+                Option.[ExternalTextureDescriptor].Some(ExternalTextureDescriptor.{
+                    image_id: id,
+                    width: desc.width,
+                    height: desc.height,
+                    drm_fourcc: desc.drm_fourcc,
+                    vk_format: drm_fourcc_to_vk_format(desc.drm_fourcc),
+                    plane_count: desc.plane_count,
+                    y_inverted: desc.y_inverted,
+                    has_alpha: desc.has_alpha,
+                    acquire_fence_fd: desc.acquire_fence_fd,
+                    planes: desc.planes,
+                    primary_fd: desc.planes[0usize].fd,
+                    primary_stride: desc.planes[0usize].stride,
+                    primary_offset: desc.planes[0usize].offset,
+                    primary_modifier: desc.planes[0usize].modifier,
+                })
+            }
+            .None => Option.[ExternalTextureDescriptor].None,
+        }
+    }
+
+    // Validates and caches a SPIR-V shader pass in the two-tier ShaderCache.
+    pub fn register_shader(inout self: Self, spirv_words: view [u32], in pass: ui_se.ShaderPassSpec) -> u64 needs Alloc fails rerr.RuntimeError {
+        let key = ui_scache.ShaderCache.put(inout self.shader_cache, spirv_words, in pass) catch |e| {
+            match e {
+                .IoFailed | .CorruptCacheFile => {
+                    fail rerr.RuntimeError.ShaderCacheFailed
+                }
+                _ => {
+                    fail rerr.RuntimeError.ShaderValidationFailed
+                }
+            }
+        }
+        key
+    }
+
+    pub fn lookup_shader(inout self: Self, key: u64) -> Option[view [u32]] needs Alloc {
+        ui_scache.ShaderCache.get(inout self.shader_cache, key)
+    }
+
+    pub fn lookup_shader_for_kind(inout self: Self, key: u64, expected_kind: ui_se.SpirvSourceKind) -> Option[view [u32]] needs Alloc {
+        ui_scache.ShaderCache.get_for_kind(inout self.shader_cache, key, expected_kind)
+    }
+
+    // Pushes PCM audio samples, runs the zero-alloc FFT, and updates the uniform and texture row snapshots.
+    @no_drop_alloc
+    pub fn update_audio_spectrum(inout self: Self, pcm: view [f32], dt_sec: f32) {
+        let _ = spectrum.AudioSpectrumFeed.push_pcm_samples(inout self.audio_feed, pcm)
+        spectrum.AudioSpectrumFeed.publish(inout self.audio_feed, dt_sec)
+        var u = spectrum.SpectrumUniforms.{ ..zeroed }
+        var row = spectrum.SpectrumTextureRow.{ ..zeroed }
+        spectrum.AudioSpectrumFeed.snapshot_uniforms(self.audio_feed, inout u.bands)
+        spectrum.AudioSpectrumFeed.snapshot_texture_row(self.audio_feed, inout row.bytes)
+        self.audio_uniforms = u
+        self.audio_texture_row = row
+    }
+
+    // Measures a rich text string using the first loaded font or a deterministic fallback.
+    pub fn layout_rich_text_line(in self: Self, text: Str, px_size: f32) -> font_rich.RichLayout needs Alloc {
+        var rt = font_rich.RichText.new()
+        font_rich.RichText.push_span(inout rt, text, 0usize, px_size, font_types.ColorRgba8.white())
+        let opts = font_rich.RichLayoutOptions.default_options()
+        font_rich.layout_rich_text(Vec.as_slice(self.loaded_fonts), in rt, in opts)
+    }
+
+    pub fn shutdown(inout self: Self, close_os_fds: bool) needs Alloc {
+        ui_dmabuf.LeaseTracker.drop_all(inout self.leases, close_os_fds)
+    }
+}
+
+test "runtime assets decodes png svg vectors dmabuf mapping shader cache and audio fft" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta {
+        var assets = RuntimeAssets.new() catch |_| {
+            assert(false)
+            return
+        }
+
+        // 1. SVG raster + vector extraction.
+        let icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect x=\"1\" y=\"1\" width=\"14\" height=\"14\" fill=\"#2288ff\" stroke=\"#ffffff\" stroke-width=\"2\"/></svg>"
+        let opts = svg_types.RenderOptions.default_options()
+        let tid = RuntimeAssets.load_svg_raster(inout assets, icon, in opts) catch |_| {
+            assert(false)
+            0u64
+        }
+        assert(tid == 1u64)
+        match RuntimeAssets.find_texture_dims(assets, tid) {
+            .Some((w, h)) => assert((w == 16u32) and (h == 16u32)),
+            .None => assert(false),
+        }
+        let vidx = RuntimeAssets.load_svg_vectors(inout assets, icon, in opts) catch |_| {
+            assert(false)
+            999usize
+        }
+        assert(vidx == 0usize)
+        assert(Vec.len(assets.vectors[0usize].strokes) >= 1usize)
+
+        // 1b. Encoded PNG image round trip via load_encoded_image.
+        let png_opts = png_enc.PngEncodeOptions.rgba8()
+        let raw_px: [u8; 16] = [
+            255u8, 0u8, 0u8, 255u8,
+            0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8,
+            255u8, 255u8, 255u8, 255u8,
+        ]
+        let png_bytes = png_enc.encode_png(2u32, 2u32, Slice.as_view(raw_px), in png_opts) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let png_tid = RuntimeAssets.load_encoded_image(inout assets, Vec.as_slice(png_bytes)) catch |_| {
+            assert(false)
+            0u64
+        }
+        assert(png_tid == 2u64)
+        match RuntimeAssets.find_texture_dims(assets, png_tid) {
+            .Some((w, h)) => assert((w == 2u32) and (h == 2u32)),
+            .None => assert(false),
+        }
+
+        // 2. DMA-BUF lease, swap, release, and multi-plane NV12 Vulkan descriptor mapping.
+        let frame = ui_dmabuf.DmabufFrameDesc.single_plane(1280u32, 720u32, ui_dmabuf.DRM_FORMAT_ARGB8888, 12, 0u32, 5120u32, 0u64, false, true, 5)
+        let eid = RuntimeAssets.lease_dmabuf(inout assets, frame) catch |_| {
+            assert(false)
+            ui_dmabuf.ExternalImageId.invalid()
+        }
+        match RuntimeAssets.resolve_external_texture(assets, eid) {
+            .Some(desc) => {
+                assert(desc.vk_format == vk_en.VK_FORMAT_B8G8R8A8_UNORM)
+                assert((desc.width == 1280u32) and (desc.height == 720u32))
+                assert(desc.acquire_fence_fd == 5)
+            }
+            .None => assert(false),
+        }
+        let nv12 = ui_dmabuf.DmabufFrameDesc.dual_plane(
+            640u32,
+            360u32,
+            ui_dmabuf.DRM_FORMAT_NV12,
+            ui_dmabuf.DmabufPlane.{ fd: 14, offset: 0u32, stride: 640u32, modifier: 0u64 },
+            ui_dmabuf.DmabufPlane.{ fd: 14, offset: 230400u32, stride: 640u32, modifier: 0u64 },
+            true,
+            false,
+            9,
+        )
+        let eid2 = RuntimeAssets.swap_dmabuf(inout assets, eid, nv12, 10) catch |_| {
+            assert(false)
+            ui_dmabuf.ExternalImageId.invalid()
+        }
+        assert(ui_dmabuf.ExternalImageId.is_valid(eid2))
+        match RuntimeAssets.resolve_external_texture(assets, eid2) {
+            .Some(desc) => {
+                assert(desc.vk_format == vk_en.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+                assert(desc.plane_count == 2u8)
+                assert((desc.planes[0usize].fd == 14) and (desc.planes[1usize].offset == 230400u32))
+                assert(desc.acquire_fence_fd == 9)
+                assert(desc.y_inverted)
+            }
+            .None => assert(false),
+        }
+        RuntimeAssets.release_dmabuf(inout assets, eid2, -1) catch |_| {
+            assert(false)
+        }
+        match RuntimeAssets.resolve_external_texture(assets, eid2) {
+            .Some(_) => assert(false),
+            .None => {}
+        }
+
+        // 3. Shader registration and cache lookup round trip.
+        let frag_spv: [u32; 12] = [
+            ui_scache.SPIRV_MAGIC,
+            0x00010300u32,
+            0u32,
+            4u32,
+            0u32,
+            (2u32 << 16u32) | 17u32,
+            1u32,
+            (5u32 << 16u32) | 15u32,
+            4u32,
+            1u32,
+            0x6E69616Du32,
+            0u32,
+        ]
+        let pass = ui_se.ShaderPassSpec.new(100u64, ui_se.SpirvSourceKind.RuntimeSpirv)
+        let skey = RuntimeAssets.register_shader(inout assets, Slice.as_view(frag_spv), in pass) catch |_| {
+            assert(false)
+            0u64
+        }
+        assert(skey != 0u64)
+        match RuntimeAssets.lookup_shader(inout assets, skey) {
+            .Some(words) => assert(Slice.len(words) == 12usize),
+            .None => assert(false),
+        }
+
+        // 4. Invalid font bytes fail before polluting font_catalog, and layout_rich_text_line runs cleanly with empty fonts.
+        let bad_font: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        var font_failed = false
+        let _ = RuntimeAssets.load_font_bytes(inout assets, "broken", Slice.as_view(bad_font)) catch |_| {
+            font_failed = true
+            0usize
+        }
+        assert(font_failed)
+        assert(Vec.len(assets.loaded_fonts) == 0usize)
+        let layout = RuntimeAssets.layout_rich_text_line(assets, "Hello", 14.0f32)
+        assert(Vec.len(layout.lines) == 0usize)
+
+        // 5. Audio spectrum update produces non-zero mid-band sine energy in uniforms and texture row.
+        var sine = Vec.[f32].with_capacity(256usize)
+        for i in 0usize..256usize {
+            Vec.push(inout sine, math.sin_f32((6.2831853f32 * 16.0f32 * f32.from(i)) / 256.0f32))
+        }
+        for _ in 0usize..12usize {
+            RuntimeAssets.update_audio_spectrum(inout assets, Vec.as_slice(sine), 1.0f32 / 60.0f32)
+        }
+        assert(spectrum.AudioSpectrumFeed.generation(assets.audio_feed) == 12u64)
+        let dom = spectrum.AudioSpectrumFeed.dominant_band(assets.audio_feed)
+        assert(assets.audio_uniforms.bands[dom] > 0.7f32)
+        assert(assets.audio_texture_row.bytes[dom * 4usize] > 180u8)
+
+        RuntimeAssets.shutdown(inout assets, false)
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+}

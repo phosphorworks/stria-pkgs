@@ -28,6 +28,16 @@ pub const STROKE_LINE: u32 = 0u32
 pub const STROKE_QUAD_BEZIER: u32 = 1u32
 pub const STROKE_ARC: u32 = 2u32
 
+// External image quad flags (packed in ExternalImageQuadCmd.flags).
+pub const EXT_IMG_FLAG_Y_INVERTED: u32 = 1u32 << 0u32
+pub const EXT_IMG_FLAG_HAS_ALPHA: u32 = 1u32 << 1u32
+
+// Shader effect flags (packed in ShaderEffectCmd.effect_flags).
+pub const EFFECT_FLAG_CAPTURE_SOURCE: u32 = 1u32 << 0u32
+pub const EFFECT_FLAG_HIDE_SOURCE: u32 = 1u32 << 1u32
+pub const EFFECT_FLAG_PING_PONG: u32 = 1u32 << 2u32
+pub const EFFECT_PASS_COUNT_SHIFT: u32 = 8u32
+
 // Primitive ranks within a single draw band (quad -> tri -> image -> stroke -> blur -> text/glyph).
 pub const RANK_QUAD: u8 = 0u8
 pub const RANK_TRI: u8 = 1u8
@@ -146,6 +156,50 @@ pub struct BlurCmd {
     flags: u32,
 }
 
+// 64-byte zero-copy external DMA-BUF textured quad command.
+@flat @repr(C)
+pub struct ExternalImageQuadCmd {
+    rect: f32x4,
+    uv: f32x4,
+    tint: u32x2,
+    radii: u32x2,
+    image_slot: u32,
+    image_gen: u32,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 64-byte multi-pass custom shader effect region command.
+@flat @repr(C)
+pub struct ShaderEffectCmd {
+    rect: f32x4,
+    radii: u32x2,
+    effect_id: u64,
+    effect_idx: u32,
+    source_quad_start: u32,
+    source_quad_end: u32,
+    source_text_start: u32,
+    source_text_end: u32,
+    effect_flags: u32,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 40-byte auxiliary source range and DFS interval metadata paired 1:1 with ShaderEffectCmd.
+@flat @repr(C)
+pub struct EffectSourceRange {
+    image_start: u32,
+    image_end: u32,
+    ext_image_start: u32,
+    ext_image_end: u32,
+    stroke_start: u32,
+    stroke_end: u32,
+    blur_start: u32,
+    blur_end: u32,
+    decl_start: u32,
+    decl_end: u32,
+}
+
 static_assert(size_of.[QuadCmd]() == 80usize)
 static_assert(size_of.[StrokeCmd]() == 64usize)
 static_assert(size_of.[TriCmd]() == 64usize)
@@ -154,6 +208,9 @@ static_assert(size_of.[GlyphCmd]() == 32usize)
 static_assert(size_of.[ClipCmd]() == 32usize)
 static_assert(size_of.[TextCmd]() == 64usize)
 static_assert(size_of.[BlurCmd]() == 48usize)
+static_assert(size_of.[ExternalImageQuadCmd]() == 64usize)
+static_assert(size_of.[ShaderEffectCmd]() == 64usize)
+static_assert(size_of.[EffectSourceRange]() == 40usize)
 
 // Per-layer band overlap tracker: advances draw band only when a lower-rank
 // primitive overlaps a higher-rank primitive already emitted in the current band.
@@ -237,6 +294,9 @@ pub struct DrawList {
     strokes: Vec[StrokeCmd],
     tris: Vec[TriCmd],
     images: Vec[ImageCmd],
+    external_images: Vec[ExternalImageQuadCmd],
+    shader_effects: Vec[ShaderEffectCmd],
+    shader_effect_ranges: Vec[EffectSourceRange],
     glyphs: Vec[GlyphCmd],
     clips: Vec[ClipCmd],
     texts: Vec[TextCmd],
@@ -271,6 +331,9 @@ impl DrawList {
             strokes: Vec.[StrokeCmd].new(),
             tris: Vec.[TriCmd].new(),
             images: Vec.[ImageCmd].new(),
+            external_images: Vec.[ExternalImageQuadCmd].new(),
+            shader_effects: Vec.[ShaderEffectCmd].new(),
+            shader_effect_ranges: Vec.[EffectSourceRange].new(),
             glyphs: Vec.[GlyphCmd].new(),
             clips: Vec.[ClipCmd].new(),
             texts: Vec.[TextCmd].new(),
@@ -288,6 +351,9 @@ impl DrawList {
             strokes: Vec.[StrokeCmd].with_capacity(capacity / 4usize + 16usize),
             tris: Vec.[TriCmd].with_capacity(capacity / 4usize + 16usize),
             images: Vec.[ImageCmd].with_capacity(capacity / 8usize + 16usize),
+            external_images: Vec.[ExternalImageQuadCmd].with_capacity(16usize),
+            shader_effects: Vec.[ShaderEffectCmd].with_capacity(16usize),
+            shader_effect_ranges: Vec.[EffectSourceRange].with_capacity(16usize),
             glyphs: Vec.[GlyphCmd].with_capacity(capacity),
             clips: Vec.[ClipCmd].with_capacity(64usize),
             texts: Vec.[TextCmd].with_capacity(capacity / 2usize + 16usize),
@@ -315,6 +381,9 @@ impl DrawList {
         Vec.clear(inout self.strokes)
         Vec.clear(inout self.tris)
         Vec.clear(inout self.images)
+        Vec.clear(inout self.external_images)
+        Vec.clear(inout self.shader_effects)
+        Vec.clear(inout self.shader_effect_ranges)
         Vec.clear(inout self.glyphs)
         Vec.clear(inout self.clips)
         Vec.clear(inout self.texts)
@@ -555,6 +624,104 @@ impl DrawList {
         })
     }
 
+    pub fn push_external_image(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        uv: f32x4,
+        tint: color.Color,
+        radii: geom.CornerRadii,
+        image_slot: u32,
+        image_gen: u32,
+        y_inverted: bool,
+        has_alpha: bool,
+        clip_slot: u32,
+    ) needs Alloc {
+        let band = Self.place_in_layer(inout self, layer, RANK_IMAGE, rect)
+        let y_bit = if y_inverted { EXT_IMG_FLAG_Y_INVERTED } else { 0u32 }
+        let a_bit = if has_alpha { EXT_IMG_FLAG_HAS_ALPHA } else { 0u32 }
+        let flags = y_bit | a_bit | (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.external_images, ExternalImageQuadCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            uv: uv,
+            tint: color.Color.pack_premul_f16x4(tint),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            image_slot: image_slot,
+            image_gen: image_gen,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_shader_effect(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        effect_id: u64,
+        effect_idx: u32,
+        source_quad_start: u32,
+        source_quad_end: u32,
+        source_text_start: u32,
+        source_text_end: u32,
+        pass_count: u8,
+        capture_source: bool,
+        hide_source: bool,
+        ping_pong: bool,
+        clip_slot: u32,
+    ) -> u32 needs Alloc {
+        let band = Self.place_in_layer(inout self, layer, RANK_BLUR, rect)
+        var eflags: u32 = u32.from(pass_count) << EFFECT_PASS_COUNT_SHIFT
+        if capture_source {
+            eflags = eflags | EFFECT_FLAG_CAPTURE_SOURCE
+        }
+        if hide_source {
+            eflags = eflags | EFFECT_FLAG_HIDE_SOURCE
+        }
+        if ping_pong {
+            eflags = eflags | EFFECT_FLAG_PING_PONG
+        }
+        let flags = (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        let idx = u32.trunc(Vec.len(self.shader_effects))
+        Vec.push(inout self.shader_effects, ShaderEffectCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            effect_id: effect_id,
+            effect_idx: effect_idx,
+            source_quad_start: source_quad_start,
+            source_quad_end: source_quad_end,
+            source_text_start: source_text_start,
+            source_text_end: source_text_end,
+            effect_flags: eflags,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+        let img_n = u32.trunc(Vec.len(self.images))
+        let ext_n = u32.trunc(Vec.len(self.external_images))
+        let str_n = u32.trunc(Vec.len(self.strokes))
+        let blur_n = u32.trunc(Vec.len(self.blurs))
+        Vec.push(inout self.shader_effect_ranges, EffectSourceRange.{
+            image_start: img_n,
+            image_end: img_n,
+            ext_image_start: ext_n,
+            ext_image_end: ext_n,
+            stroke_start: str_n,
+            stroke_end: str_n,
+            blur_start: blur_n,
+            blur_end: blur_n,
+            decl_start: idx,
+            decl_end: idx + 1u32,
+        })
+        idx
+    }
+
+    pub fn set_shader_effect_range(inout self: Self, cmd_idx: u32, range: EffectSourceRange) {
+        let i = usize.from(cmd_idx)
+        if i < Vec.len(self.shader_effect_ranges) {
+            self.shader_effect_ranges[i] = range
+        }
+    }
+
     pub fn quad_count(in self: Self) -> usize {
         Vec.len(self.quads)
     }
@@ -569,6 +736,14 @@ impl DrawList {
 
     pub fn image_count(in self: Self) -> usize {
         Vec.len(self.images)
+    }
+
+    pub fn external_image_count(in self: Self) -> usize {
+        Vec.len(self.external_images)
+    }
+
+    pub fn shader_effect_count(in self: Self) -> usize {
+        Vec.len(self.shader_effects)
     }
 
     pub fn text_count(in self: Self) -> usize {
@@ -589,6 +764,46 @@ impl DrawList {
 
     pub fn overlay_band_count(in self: Self) -> usize {
         usize.from(self.overlay_band.band) + 1usize
+    }
+
+    pub fn quads_slice(in self: Self) -> view [QuadCmd] {
+        Vec.as_slice(self.quads)
+    }
+
+    pub fn strokes_slice(in self: Self) -> view [StrokeCmd] {
+        Vec.as_slice(self.strokes)
+    }
+
+    pub fn images_slice(in self: Self) -> view [ImageCmd] {
+        Vec.as_slice(self.images)
+    }
+
+    pub fn external_images_slice(in self: Self) -> view [ExternalImageQuadCmd] {
+        Vec.as_slice(self.external_images)
+    }
+
+    pub fn shader_effects_slice(in self: Self) -> view [ShaderEffectCmd] {
+        Vec.as_slice(self.shader_effects)
+    }
+
+    pub fn shader_effect_ranges_slice(in self: Self) -> view [EffectSourceRange] {
+        Vec.as_slice(self.shader_effect_ranges)
+    }
+
+    pub fn texts_slice(in self: Self) -> view [TextCmd] {
+        Vec.as_slice(self.texts)
+    }
+
+    pub fn blurs_slice(in self: Self) -> view [BlurCmd] {
+        Vec.as_slice(self.blurs)
+    }
+
+    pub fn clips_slice(in self: Self) -> view [ClipCmd] {
+        Vec.as_slice(self.clips)
+    }
+
+    pub fn text_bytes_slice(in self: Self) -> view [u8] {
+        Vec.as_slice(self.text_bytes)
     }
 }
 

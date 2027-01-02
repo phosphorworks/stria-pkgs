@@ -12,8 +12,11 @@ import input/events as events
 import layout/slab as slab
 import layout/solver as solver
 import layout/text_measure as tm
+import media/dmabuf as dmabuf
+import media/shader_effect as se
 import motion/spring as spring
 import motion/tracks as tracks
+import scene/render_plan as rp
 import signal/graph as signal
 import std/core as core
 import std/math as math
@@ -44,16 +47,23 @@ impl SceneStats {
     }
 }
 
+@flat
+struct PendingEffectCapture {
+    cmd_idx: u32,
+    end_decl_idx: u32,
+}
+
 // Top-level 4-Phase SoA UI Frame Engine:
 //   Phase 1: DeclSlab (declarative pre-order node table + interned styles)
 //   Phase 2: LaidSlab (flat pre-order 4-sweep O(N) layout)
 //   Phase 3: ShownSlab (closed-form springs, FLIP, ghosts, clip stack, state bits)
-//   Phase 4: DrawList (80B/64B/32B banded commands) + A11yTree diff
+//   Phase 4: DrawList (80B/64B/32B banded commands) + RenderPlan + A11yTree diff
 pub struct Scene {
     decl: slab.DeclSlab,
     laid: slab.LaidSlab,
     shown: slab.ShownSlab,
     draw_list: draw.DrawList,
+    render_plan: rp.RenderPlan,
     layout_scratch: solver.LayoutScratch,
     tracks: tracks.TrackBook,
     signals: signal.SignalGraph,
@@ -71,6 +81,7 @@ pub struct Scene {
     clip_stack_rect: Vec[geom.Rect],
     clip_stack_slot: Vec[u32],
     clip_stack_end: Vec[u32],
+    effect_stack: Vec[PendingEffectCapture],
     snap_entries: Vec[tracks.PrevRectEntry],
     stats: SceneStats,
 }
@@ -84,6 +95,7 @@ impl Scene {
             laid: slab.LaidSlab.with_capacity(256usize),
             shown: slab.ShownSlab.with_capacity(256usize),
             draw_list: draw.DrawList.with_capacity(256usize),
+            render_plan: rp.RenderPlan.with_capacity(64usize),
             layout_scratch: solver.LayoutScratch.with_capacity(64usize),
             tracks: tracks.TrackBook.with_capacity(128usize),
             signals: signals,
@@ -100,6 +112,7 @@ impl Scene {
             clip_stack_rect: Vec.[geom.Rect].with_capacity(32usize),
             clip_stack_slot: Vec.[u32].with_capacity(32usize),
             clip_stack_end: Vec.[u32].with_capacity(32usize),
+            effect_stack: Vec.[PendingEffectCapture].with_capacity(16usize),
             snap_entries: Vec.[tracks.PrevRectEntry].with_capacity(256usize),
             stats: SceneStats.zero(),
         }
@@ -458,18 +471,51 @@ impl Scene {
         }
     }
 
-    // Phase 4a: Encodes ShownSlab + active fade-exit ghosts into banded 2-layer DrawList.
+    // Phase 4a: Encodes ShownSlab + active fade-exit ghosts into banded 2-layer DrawList and RenderPlan.
     fn encode_draw_list(inout self: Self, now_ns: u64, include_ghosts: bool) needs Alloc {
         // Swap draw_list out (0 allocs) so encoding can borrow self.decl/self.laid/self.shown cleanly.
         var dl = core.replace(inout self.draw_list, draw.DrawList.empty())
+        Vec.clear(inout self.effect_stack)
         let n = slab.ShownSlab.len(self.shown)
+        var skip_decl_end: u32 = 0u32
         for i in 0usize..n {
-            let alpha = self.shown.alpha[i]
-            if alpha <= 0.001f32 {
+            let di = usize.from(self.shown.decl_idx[i])
+            let di_u32 = u32.trunc(di)
+            loop {
+                let en = Vec.len(self.effect_stack)
+                if en == 0usize {
+                    break
+                }
+                let top = self.effect_stack[en - 1usize]
+                if di_u32 >= top.end_decl_idx {
+                    let cidx = usize.from(top.cmd_idx)
+                    dl.shader_effects[cidx].source_quad_end = u32.trunc(Vec.len(dl.quads))
+                    dl.shader_effects[cidx].source_text_end = u32.trunc(Vec.len(dl.texts))
+                    dl.shader_effect_ranges[cidx].image_end = u32.trunc(Vec.len(dl.images))
+                    dl.shader_effect_ranges[cidx].ext_image_end = u32.trunc(Vec.len(dl.external_images))
+                    dl.shader_effect_ranges[cidx].stroke_end = u32.trunc(Vec.len(dl.strokes))
+                    dl.shader_effect_ranges[cidx].blur_end = u32.trunc(Vec.len(dl.blurs))
+                    let _ = Vec.pop(inout self.effect_stack)
+                } else {
+                    break
+                }
+            }
+            if di_u32 < skip_decl_end {
                 continue
             }
+            let alpha = self.shown.alpha[i]
             let rect = slab.ShownSlab.rect_of(self.shown, i)
-            if geom.Rect.is_empty(rect) {
+            if (alpha <= 0.001f32) or geom.Rect.is_empty(rect) {
+                if self.shown.kind[i] == slab.NodeKind.ShaderEffect {
+                    let meta_skip = self.decl.cold_meta[di]
+                    let eidx_skip = usize.from(meta_skip.shader_effect_idx)
+                    if eidx_skip < slab.DeclSlab.shader_effect_count(self.decl) {
+                        let desc_skip = slab.DeclSlab.shader_effect_at(self.decl, eidx_skip)
+                        if desc_skip.hide_source and (self.decl.end[di] > skip_decl_end) {
+                            skip_decl_end = self.decl.end[di]
+                        }
+                    }
+                }
                 continue
             }
             let sid = self.shown.style_id[i]
@@ -483,6 +529,14 @@ impl Scene {
                 draw.DrawLayer.Base
             }
             let cslot = self.shown.clip_slot[i]
+
+            // Capture starting indices before emitting this node's own visual so ShaderEffect includes it.
+            let pre_quad_start = u32.trunc(Vec.len(dl.quads))
+            let pre_text_start = u32.trunc(Vec.len(dl.texts))
+            let pre_img_start = u32.trunc(Vec.len(dl.images))
+            let pre_ext_start = u32.trunc(Vec.len(dl.external_images))
+            let pre_stroke_start = u32.trunc(Vec.len(dl.strokes))
+            let pre_blur_start = u32.trunc(Vec.len(dl.blurs))
 
             if st.backdrop_blur > 0.01f32 {
                 draw.DrawList.push_blur(inout dl, layer, rect, st.bg, st.radii, st.backdrop_blur, 1.2f32, cslot)
@@ -523,7 +577,6 @@ impl Scene {
                 )
             }
 
-            let di = usize.from(self.shown.decl_idx[i])
             let meta = self.decl.cold_meta[di]
             match self.shown.kind[i] {
                 .Text => {
@@ -559,7 +612,95 @@ impl Scene {
                         cslot,
                     )
                 }
+                .ExternalImage => {
+                    let tint = color.Color.with_alpha(color.Color.white(), alpha)
+                    let uv = if meta.ext_y_inverted {
+                        f32x4.new(0.0f32, 1.0f32, 1.0f32, 0.0f32)
+                    } else {
+                        f32x4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+                    }
+                    draw.DrawList.push_external_image(
+                        inout dl,
+                        layer,
+                        rect,
+                        uv,
+                        tint,
+                        st.radii,
+                        meta.ext_image_id.slot,
+                        meta.ext_image_id.gen,
+                        meta.ext_y_inverted,
+                        meta.ext_has_alpha,
+                        cslot,
+                    )
+                }
+                .ShaderEffect => {
+                    let eidx = usize.from(meta.shader_effect_idx)
+                    if eidx < slab.DeclSlab.shader_effect_count(self.decl) {
+                        let desc = slab.DeclSlab.shader_effect_at(self.decl, eidx)
+                        var eff_ping_pong = desc.ping_pong
+                        let p_lim = if usize.from(desc.pass_count) > se.MAX_SHADER_PASSES {
+                            se.MAX_SHADER_PASSES
+                        } else {
+                            usize.from(desc.pass_count)
+                        }
+                        for pi in 0usize..p_lim {
+                            if desc.passes[pi].ping_pong {
+                                eff_ping_pong = true
+                            }
+                        }
+                        let cmd_idx = draw.DrawList.push_shader_effect(
+                            inout dl,
+                            layer,
+                            rect,
+                            st.radii,
+                            desc.effect_id,
+                            meta.shader_effect_idx,
+                            pre_quad_start,
+                            pre_quad_start,
+                            pre_text_start,
+                            pre_text_start,
+                            desc.pass_count,
+                            desc.capture_source,
+                            desc.hide_source,
+                            eff_ping_pong,
+                            cslot,
+                        )
+                        draw.DrawList.set_shader_effect_range(inout dl, cmd_idx, draw.EffectSourceRange.{
+                            image_start: pre_img_start,
+                            image_end: pre_img_start,
+                            ext_image_start: pre_ext_start,
+                            ext_image_end: pre_ext_start,
+                            stroke_start: pre_stroke_start,
+                            stroke_end: pre_stroke_start,
+                            blur_start: pre_blur_start,
+                            blur_end: pre_blur_start,
+                            decl_start: di_u32,
+                            decl_end: self.decl.end[di],
+                        })
+                        Vec.push(inout self.effect_stack, PendingEffectCapture.{
+                            cmd_idx: cmd_idx,
+                            end_decl_idx: self.decl.end[di],
+                        })
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        loop {
+            match Vec.pop(inout self.effect_stack) {
+                .Some(top) => {
+                    let cidx = usize.from(top.cmd_idx)
+                    dl.shader_effects[cidx].source_quad_end = u32.trunc(Vec.len(dl.quads))
+                    dl.shader_effects[cidx].source_text_end = u32.trunc(Vec.len(dl.texts))
+                    dl.shader_effect_ranges[cidx].image_end = u32.trunc(Vec.len(dl.images))
+                    dl.shader_effect_ranges[cidx].ext_image_end = u32.trunc(Vec.len(dl.external_images))
+                    dl.shader_effect_ranges[cidx].stroke_end = u32.trunc(Vec.len(dl.strokes))
+                    dl.shader_effect_ranges[cidx].blur_end = u32.trunc(Vec.len(dl.blurs))
+                }
+                .None => {
+                    break
+                }
             }
         }
 
@@ -598,6 +739,9 @@ impl Scene {
             }
         }
 
+        var plan = core.replace(inout self.render_plan, rp.RenderPlan.empty())
+        rp.compile_render_plan(in dl, in self.decl, inout plan)
+        self.render_plan = move plan
         self.draw_list = move dl
     }
 
@@ -962,4 +1106,75 @@ test "scene flip repeated retarget same-frame hero handoff fade_enter hover_opac
         assert(math.approx_eq_f32(sc2.shown.y0[3usize], 0.0f32, 0.5f32))
     }
     let _ = card_id
+}
+
+test "scene shader effect multi-pass render plan source capture hide_source and external image quad" {
+    var sc = Scene.new(800.0f32, 600.0f32)
+    let ext_id = dmabuf.ExternalImageId.new(3u32, 7u32)
+    let p0 = se.ShaderPassSpec.new(0xAAAAu64, se.SpirvSourceKind.AotSpirv)
+    |> se.ShaderPassSpec.with_binding("source", se.TextureBinding.SourceSubtree)
+    |> se.ShaderPassSpec.with_ping_pong(true)
+    let p1 = se.ShaderPassSpec.new(0xBBBBu64, se.SpirvSourceKind.RuntimeSpirv)
+    |> se.ShaderPassSpec.with_binding("prev", se.TextureBinding.PreviousPass)
+    |> se.ShaderPassSpec.with_binding("audio", se.TextureBinding.AudioSpectrum)
+    let eff_desc = se.ShaderEffectDesc.single_pass(42u64, p0)
+    |> se.ShaderEffectDesc.add_pass(p1)
+    |> se.ShaderEffectDesc.with_capture_source(true, true)
+
+    var cb_calls: u32 = 0u32
+    var cb = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        cb_calls = cb_calls + 1u32
+        let bg_st = style.Style.plain() |> style.Style.with_bg(t.colors.bg) |> slab.DeclSlab.intern_style(inout d, _)
+        let child_st = style.Style.plain() |> style.Style.with_bg(t.colors.accent) |> slab.DeclSlab.intern_style(inout d, _)
+        let txt_st = style.Style.plain() |> style.Style.with_text_color(t.colors.text) |> slab.DeclSlab.intern_style(inout d, _)
+
+        let g_root = slab.DeclSlab.open_container(inout d, "root", slab.NodeKind.Column, slab.BoxSpec.fill() |> slab.BoxSpec.with_style(bg_st))
+        let g_eff = slab.DeclSlab.open_shader_effect(inout d, "fx", eff_desc, slab.BoxSpec.fixed(300.0f32, 120.0f32))
+        let _ = slab.DeclSlab.box_node(inout d, "src_card", slab.BoxSpec.fixed(200.0f32, 80.0f32) |> slab.BoxSpec.with_style(child_st))
+        let _ = slab.DeclSlab.text(inout d, "src_txt", "Glow", t.types.label, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(txt_st))
+        slab.DeclSlab.end_group(inout d, move g_eff)
+        let _ = slab.DeclSlab.external_image(inout d, "win_preview", ext_id, true, true, slab.BoxSpec.fixed(160.0f32, 90.0f32))
+        slab.DeclSlab.end_group(inout d, move g_root)
+    }
+
+    with tm.TextMeasure.MonoFallback() {
+        let k = Scene.step(inout sc, 0u64, inout cb)
+        assert(k == geom.FrameKind.Full)
+    }
+
+    // Verify DrawList captured 1 shader effect, 1 external image quad, and exact source subtree ranges.
+    assert(draw.DrawList.shader_effect_count(sc.draw_list) == 1usize)
+    assert(draw.DrawList.external_image_count(sc.draw_list) == 1usize)
+    let effs = draw.DrawList.shader_effects_slice(sc.draw_list)
+    assert(effs[0usize].effect_id == 42u64)
+    assert(effs[0usize].source_quad_start == 1u32)
+    assert(effs[0usize].source_quad_end == 2u32)
+    assert(effs[0usize].source_text_start == 0u32)
+    assert(effs[0usize].source_text_end == 1u32)
+
+    let exts = draw.DrawList.external_images_slice(sc.draw_list)
+    assert((exts[0usize].image_slot == 3u32) and (exts[0usize].image_gen == 7u32))
+    assert((exts[0usize].flags & draw.EXT_IMG_FLAG_Y_INVERTED) != 0u32)
+
+    // Verify RenderPlan emits offscreen capture, pass 0, pass 1, and interleaved main pass ops in document order.
+    assert(rp.RenderPlan.source_capture_count(sc.render_plan) == 1u32)
+    assert(rp.RenderPlan.shader_pass_count(sc.render_plan) == 2u32)
+    assert(rp.RenderPlan.external_image_count(sc.render_plan) == 1u32)
+    assert(!rp.RenderPlan.is_quad_hidden(sc.render_plan, 0usize))
+    assert(rp.RenderPlan.is_quad_hidden(sc.render_plan, 1usize))
+    assert(rp.RenderPlan.is_text_hidden(sc.render_plan, 0usize))
+
+    let ops = rp.RenderPlan.ops_slice(sc.render_plan)
+    assert(Slice.len(ops) == 11usize)
+    assert(rp.RenderPlanOp.kind_tag(ops[0usize]) == 1u8) // CaptureSourceBegin
+    assert(rp.RenderPlanOp.kind_tag(ops[1usize]) == 2u8) // CaptureSourceQuads
+    assert(rp.RenderPlanOp.kind_tag(ops[2usize]) == 3u8) // CaptureSourceTexts
+    assert(rp.RenderPlanOp.kind_tag(ops[3usize]) == 4u8) // CaptureSourceEnd
+    assert(rp.RenderPlanOp.kind_tag(ops[4usize]) == 5u8) // ExecuteShaderPass(0, 0)
+    assert(rp.RenderPlanOp.kind_tag(ops[5usize]) == 5u8) // ExecuteShaderPass(0, 1)
+    assert(rp.RenderPlanOp.kind_tag(ops[6usize]) == 6u8) // BeginMainPass
+    assert(rp.RenderPlanOp.kind_tag(ops[7usize]) == 7u8) // DrawMainQuads (only root bg)
+    assert(rp.RenderPlanOp.kind_tag(ops[8usize]) == 10u8) // CompositeShaderEffect(0) in document order
+    assert(rp.RenderPlanOp.kind_tag(ops[9usize]) == 9u8) // DrawExternalImage(0) after fx
+    assert(rp.RenderPlanOp.kind_tag(ops[10usize]) == 12u8) // EndMainPass
 }

@@ -1,0 +1,647 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-copy DMA-BUF and ext-image-copy-capture-v1 external image lease tracker.
+
+module media/dmabuf
+
+import std/mem as mem
+import std/os/posix as posix
+import std/traits as traits
+
+pub const MAX_DMABUF_PLANES: usize = 4usize
+pub const MAX_DMABUF_DIM: u32 = 16384u32
+
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241u32
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258u32
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241u32
+pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258u32
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564Eu32
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0u64
+
+@flat
+pub enum LeaseError : u8 {
+    InvalidFrame,
+    InvalidPlaneCount,
+    InvalidDimensions,
+    InvalidStride,
+    StaleLease,
+    CapacityExceeded,
+}
+
+impl traits.Eq for LeaseError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        lease_error_code(a) == lease_error_code(b)
+    }
+}
+
+fn lease_error_code(e: LeaseError) -> u8 {
+    match e {
+        .InvalidFrame => 1u8,
+        .InvalidPlaneCount => 2u8,
+        .InvalidDimensions => 3u8,
+        .InvalidStride => 4u8,
+        .StaleLease => 5u8,
+        .CapacityExceeded => 6u8,
+    }
+}
+
+// Generational handle identifying a leased foreign DMA-BUF frame.
+@flat @zero_pad
+pub struct ExternalImageId {
+    slot: u32,
+    gen: u32,
+}
+
+impl ExternalImageId {
+    @no_drop_alloc
+    pub fn invalid() -> Self {
+        Self.{ slot: 0u32, gen: 0u32 }
+    }
+
+    @no_drop_alloc
+    pub fn new(slot: u32, gen: u32) -> Self {
+        Self.{ slot: slot, gen: gen }
+    }
+
+    @no_drop_alloc
+    pub fn is_valid(id: Self) -> bool {
+        id.gen != 0u32
+    }
+
+    @no_drop_alloc
+    pub fn pack_u64(id: Self) -> u64 {
+        u64.from(id.slot) | (u64.from(id.gen) << 32u64)
+    }
+
+    @no_drop_alloc
+    pub fn unpack_u64(raw: u64) -> Self {
+        Self.{
+            slot: u32.trunc(raw & 0xFFFF_FFFFu64),
+            gen: u32.trunc(raw >> 32u64),
+        }
+    }
+}
+
+impl traits.Eq for ExternalImageId {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.slot == b.slot) and (a.gen == b.gen)
+    }
+}
+
+// Single memory plane of an exported DMA-BUF frame.
+@flat @zero_pad
+pub struct DmabufPlane {
+    fd: i32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+impl DmabufPlane {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        Self.{
+            fd: -1,
+            offset: 0u32,
+            stride: 0u32,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn new(fd: i32, offset: u32, stride: u32, modifier: u64) -> Self {
+        Self.{
+            fd: fd,
+            offset: offset,
+            stride: stride,
+            modifier: modifier,
+        }
+    }
+}
+
+// Descriptor for a zero-copy multi-plane foreign DMA-BUF frame.
+@flat
+pub struct DmabufFrameDesc {
+    width: u32,
+    height: u32,
+    drm_fourcc: u32,
+    plane_count: u8,
+    y_inverted: bool,
+    has_alpha: bool,
+    acquire_fence_fd: i32,
+    planes: [DmabufPlane; 4],
+}
+
+fn min_stride_for_plane(drm_fourcc: u32, width: u32, plane_idx: usize) -> u32 {
+    if (drm_fourcc == DRM_FORMAT_ARGB8888) or
+        (drm_fourcc == DRM_FORMAT_XRGB8888) or
+        (drm_fourcc == DRM_FORMAT_ABGR8888) or
+        (drm_fourcc == DRM_FORMAT_XBGR8888) {
+        if plane_idx == 0usize {
+            return width * 4u32
+        }
+    }
+    if drm_fourcc == DRM_FORMAT_NV12 {
+        if (plane_idx == 0usize) or (plane_idx == 1usize) {
+            return width
+        }
+    }
+    1u32
+}
+
+impl DmabufFrameDesc {
+    @no_drop_alloc
+    pub fn empty() -> Self {
+        let p = DmabufPlane.empty()
+        Self.{
+            width: 0u32,
+            height: 0u32,
+            drm_fourcc: 0u32,
+            plane_count: 0u8,
+            y_inverted: false,
+            has_alpha: true,
+            acquire_fence_fd: -1,
+            planes: [p, p, p, p],
+        }
+    }
+
+    @no_drop_alloc
+    pub fn single_plane(
+        width: u32,
+        height: u32,
+        drm_fourcc: u32,
+        fd: i32,
+        offset: u32,
+        stride: u32,
+        modifier: u64,
+        y_inverted: bool,
+        has_alpha: bool,
+        acquire_fence_fd: i32,
+    ) -> Self {
+        let e = DmabufPlane.empty()
+        let p0 = DmabufPlane.new(fd, offset, stride, modifier)
+        Self.{
+            width: width,
+            height: height,
+            drm_fourcc: drm_fourcc,
+            plane_count: 1u8,
+            y_inverted: y_inverted,
+            has_alpha: has_alpha,
+            acquire_fence_fd: acquire_fence_fd,
+            planes: [p0, e, e, e],
+        }
+    }
+
+    @no_drop_alloc
+    pub fn dual_plane(
+        width: u32,
+        height: u32,
+        drm_fourcc: u32,
+        p0: DmabufPlane,
+        p1: DmabufPlane,
+        y_inverted: bool,
+        has_alpha: bool,
+        acquire_fence_fd: i32,
+    ) -> Self {
+        let e = DmabufPlane.empty()
+        Self.{
+            width: width,
+            height: height,
+            drm_fourcc: drm_fourcc,
+            plane_count: 2u8,
+            y_inverted: y_inverted,
+            has_alpha: has_alpha,
+            acquire_fence_fd: acquire_fence_fd,
+            planes: [p0, p1, e, e],
+        }
+    }
+
+    pub fn validate(in desc: Self) fails LeaseError {
+        if (desc.width == 0u32) or (desc.height == 0u32) or (desc.width > MAX_DMABUF_DIM) or (desc.height > MAX_DMABUF_DIM) {
+            fail LeaseError.InvalidDimensions
+        }
+        if (desc.drm_fourcc == 0u32) or (desc.acquire_fence_fd < -1) {
+            fail LeaseError.InvalidFrame
+        }
+        if (desc.plane_count == 0u8) or (usize.from(desc.plane_count) > MAX_DMABUF_PLANES) {
+            fail LeaseError.InvalidPlaneCount
+        }
+        if (desc.drm_fourcc == DRM_FORMAT_NV12) and (desc.plane_count < 2u8) {
+            fail LeaseError.InvalidPlaneCount
+        }
+        let n = usize.from(desc.plane_count)
+        for i in 0usize..n {
+            if desc.planes[i].fd < 0 {
+                fail LeaseError.InvalidFrame
+            }
+            let min_st = min_stride_for_plane(desc.drm_fourcc, desc.width, i)
+            if (desc.planes[i].stride == 0u32) or (desc.planes[i].stride < min_st) {
+                fail LeaseError.InvalidStride
+            }
+        }
+    }
+}
+
+// Retired frame entry waiting for host release-fence completion and descriptor cleanup.
+@flat
+pub struct DmabufReleaseTicket {
+    id: ExternalImageId,
+    release_fence_fd: i32,
+    plane_count: u8,
+    plane_fds: [i32; 4],
+    acquire_fence_fd: i32,
+}
+
+@flat
+struct LeaseSlot {
+    alive: bool,
+    gen: u32,
+    frame_seq: u64,
+    desc: DmabufFrameDesc,
+}
+
+fn next_generation(g: u32) -> u32 {
+    let nxt = g +% 1u32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+fn make_release_ticket(id: ExternalImageId, in desc: DmabufFrameDesc, release_fence_fd: i32) -> DmabufReleaseTicket {
+    DmabufReleaseTicket.{
+        id: id,
+        release_fence_fd: release_fence_fd,
+        plane_count: desc.plane_count,
+        plane_fds: [
+            desc.planes[0usize].fd,
+            desc.planes[1usize].fd,
+            desc.planes[2usize].fd,
+            desc.planes[3usize].fd,
+        ],
+        acquire_fence_fd: desc.acquire_fence_fd,
+    }
+}
+
+// Clears every occurrence of target_fd across all ticket slots to prevent FD double-close.
+@no_drop_alloc
+fn clear_matching_ticket_fd(inout ticket: DmabufReleaseTicket, lim: usize, target_fd: i32) {
+    for j in 0usize..lim {
+        if ticket.plane_fds[j] == target_fd {
+            ticket.plane_fds[j] = -1
+        }
+    }
+    if ticket.acquire_fence_fd == target_fd {
+        ticket.acquire_fence_fd = -1
+    }
+    if ticket.release_fence_fd == target_fd {
+        ticket.release_fence_fd = -1
+    }
+}
+
+// Deduplicates shared multi-plane and fence FDs, optionally closes OS descriptors, and returns unique FD count.
+pub fn close_unique_ticket_fds(inout ticket: DmabufReleaseTicket, close_os_fds: bool) -> usize {
+    let n = usize.from(ticket.plane_count)
+    let lim = if n > MAX_DMABUF_PLANES { MAX_DMABUF_PLANES } else { n }
+    var closed_unique: usize = 0usize
+    for i in 0usize..lim {
+        let fd = ticket.plane_fds[i]
+        if fd >= 0 {
+            if close_os_fds {
+                let _ = posix.close_fd(fd)
+            }
+            clear_matching_ticket_fd(inout ticket, lim, fd)
+            closed_unique = closed_unique + 1usize
+        }
+    }
+    let acq = ticket.acquire_fence_fd
+    if acq >= 0 {
+        if close_os_fds {
+            let _ = posix.close_fd(acq)
+        }
+        clear_matching_ticket_fd(inout ticket, lim, acq)
+        closed_unique = closed_unique + 1usize
+    }
+    let rel = ticket.release_fence_fd
+    if rel >= 0 {
+        if close_os_fds {
+            let _ = posix.close_fd(rel)
+        }
+        clear_matching_ticket_fd(inout ticket, lim, rel)
+        closed_unique = closed_unique + 1usize
+    }
+    closed_unique
+}
+
+// Tracks leased foreign DMA-BUF frames by generation with atomic swap and bounded retirement queue.
+pub struct LeaseTracker {
+    slots: Vec[LeaseSlot],
+    free_slots: Vec[u32],
+    retired: Vec[DmabufReleaseTicket],
+    max_slots: usize,
+    max_retired: usize,
+    live_count: usize,
+    total_leases: u64,
+    total_swaps: u64,
+    total_releases: u64,
+}
+
+impl LeaseTracker {
+    pub fn with_capacity(max_slots: usize) -> Self needs Alloc {
+        let cap_slots = if max_slots < 4usize { 4usize } else { max_slots }
+        let cap_retired = cap_slots * 4usize
+        Self.{
+            slots: Vec.[LeaseSlot].with_capacity(cap_slots),
+            free_slots: Vec.[u32].with_capacity(cap_slots),
+            retired: Vec.[DmabufReleaseTicket].with_capacity(cap_retired),
+            max_slots: cap_slots,
+            max_retired: cap_retired,
+            live_count: 0usize,
+            total_leases: 0u64,
+            total_swaps: 0u64,
+            total_releases: 0u64,
+        }
+    }
+
+    pub fn live_count(in self: Self) -> usize {
+        self.live_count
+    }
+
+    pub fn retired_count(in self: Self) -> usize {
+        Vec.len(self.retired)
+    }
+
+    pub fn is_live(in self: Self, id: ExternalImageId) -> bool {
+        if !ExternalImageId.is_valid(id) {
+            return false
+        }
+        let idx = usize.from(id.slot)
+        if idx >= Vec.len(self.slots) {
+            return false
+        }
+        let s = self.slots[idx]
+        s.alive and (s.gen == id.gen)
+    }
+
+    pub fn get(in self: Self, id: ExternalImageId) -> Option[DmabufFrameDesc] {
+        if !Self.is_live(self, id) {
+            return Option.[DmabufFrameDesc].None
+        }
+        Option.[DmabufFrameDesc].Some(self.slots[usize.from(id.slot)].desc)
+    }
+
+    pub fn frame_sequence(in self: Self, id: ExternalImageId) -> Option[u64] {
+        if !Self.is_live(self, id) {
+            return Option.[u64].None
+        }
+        Option.[u64].Some(self.slots[usize.from(id.slot)].frame_seq)
+    }
+
+    // Registers a new foreign DMA-BUF frame lease without CPU pixel readback.
+    pub fn lease_frame(inout self: Self, desc: DmabufFrameDesc) -> ExternalImageId needs Alloc fails LeaseError {
+        DmabufFrameDesc.validate(in desc)?
+        match Vec.pop(inout self.free_slots) {
+            .Some(slot_idx) => {
+                let idx = usize.from(slot_idx)
+                let gen = self.slots[idx].gen
+                self.slots[idx].alive = true
+                self.slots[idx].frame_seq = self.slots[idx].frame_seq +% 1u64
+                self.slots[idx].desc = desc
+                self.live_count = self.live_count + 1usize
+                self.total_leases = self.total_leases +% 1u64
+                return ExternalImageId.new(slot_idx, gen)
+            }
+            .None => {}
+        }
+        if Vec.len(self.slots) >= self.max_slots {
+            fail LeaseError.CapacityExceeded
+        }
+        let slot_idx = u32.trunc(Vec.len(self.slots))
+        Vec.push(
+            inout self.slots,
+            LeaseSlot.{
+                alive: true,
+                gen: 1u32,
+                frame_seq: 1u64,
+                desc: desc,
+            },
+        )
+        self.live_count = self.live_count + 1usize
+        self.total_leases = self.total_leases +% 1u64
+        ExternalImageId.new(slot_idx, 1u32)
+    }
+
+    // Atomically swaps a live lease to a new frame, retires the previous frame, and bumps generation.
+    pub fn swap_frame(
+        inout self: Self,
+        id: ExternalImageId,
+        next_desc: DmabufFrameDesc,
+        release_fence_fd: i32,
+    ) -> ExternalImageId needs Alloc fails LeaseError {
+        DmabufFrameDesc.validate(in next_desc)?
+        if release_fence_fd < -1 {
+            fail LeaseError.InvalidFrame
+        }
+        if !Self.is_live(self, id) {
+            fail LeaseError.StaleLease
+        }
+        if Vec.len(self.retired) >= self.max_retired {
+            fail LeaseError.CapacityExceeded
+        }
+        let idx = usize.from(id.slot)
+        let old_desc = self.slots[idx].desc
+        Vec.push(inout self.retired, make_release_ticket(id, in old_desc, release_fence_fd))
+        let next_gen = next_generation(self.slots[idx].gen)
+        self.slots[idx].gen = next_gen
+        self.slots[idx].frame_seq = self.slots[idx].frame_seq +% 1u64
+        self.slots[idx].desc = next_desc
+        self.total_swaps = self.total_swaps +% 1u64
+        ExternalImageId.new(id.slot, next_gen)
+    }
+
+    // Releases a live lease, enqueues its release-fence retirement ticket, and invalidates stale handles.
+    pub fn release_lease(inout self: Self, id: ExternalImageId, release_fence_fd: i32) needs Alloc fails LeaseError {
+        if release_fence_fd < -1 {
+            fail LeaseError.InvalidFrame
+        }
+        if !Self.is_live(self, id) {
+            fail LeaseError.StaleLease
+        }
+        if Vec.len(self.retired) >= self.max_retired {
+            fail LeaseError.CapacityExceeded
+        }
+        let idx = usize.from(id.slot)
+        let old_desc = self.slots[idx].desc
+        Vec.push(inout self.retired, make_release_ticket(id, in old_desc, release_fence_fd))
+        self.slots[idx].alive = false
+        self.slots[idx].gen = next_generation(self.slots[idx].gen)
+        self.slots[idx].desc = DmabufFrameDesc.empty()
+        Vec.push(inout self.free_slots, id.slot)
+        if self.live_count > 0usize {
+            self.live_count = self.live_count - 1usize
+        }
+        self.total_releases = self.total_releases +% 1u64
+    }
+
+    // Drains all retired release-fence tickets into caller storage.
+    pub fn drain_retired(inout self: Self, inout out: Vec[DmabufReleaseTicket]) needs Alloc {
+        let n = Vec.len(self.retired)
+        for i in 0usize..n {
+            Vec.push(inout out, self.retired[i])
+        }
+        Vec.clear(inout self.retired)
+    }
+
+    // Retires all active leases. When close_os_fds is true, closes deduplicated FDs and clears retired tickets.
+    // When close_os_fds is false, keeps retired tickets queued so the caller can drain and close them explicitly.
+    pub fn drop_all(inout self: Self, close_os_fds: bool) needs Alloc {
+        let n = Vec.len(self.slots)
+        for i in 0usize..n {
+            if self.slots[i].alive {
+                let id = ExternalImageId.new(u32.trunc(i), self.slots[i].gen)
+                let old_desc = self.slots[i].desc
+                Vec.push(inout self.retired, make_release_ticket(id, in old_desc, -1))
+                self.slots[i].alive = false
+                self.slots[i].gen = next_generation(self.slots[i].gen)
+                self.slots[i].desc = DmabufFrameDesc.empty()
+                Vec.push(inout self.free_slots, u32.trunc(i))
+            }
+        }
+        self.live_count = 0usize
+        if close_os_fds {
+            let rn = Vec.len(self.retired)
+            for i in 0usize..rn {
+                var t = self.retired[i]
+                let _ = close_unique_ticket_fds(inout t, true)
+                self.retired[i] = t
+            }
+            Vec.clear(inout self.retired)
+        }
+    }
+}
+
+test "dmabuf lease tracker generational swap release and stale rejection" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 512usize)
+    with Alloc = ta {
+        var tracker = LeaseTracker.with_capacity(8usize)
+        let f1 = DmabufFrameDesc.single_plane(1920u32, 1080u32, DRM_FORMAT_ARGB8888, 10, 0u32, 7680u32, DRM_FORMAT_MOD_LINEAR, false, true, 11)
+        let id1 = LeaseTracker.lease_frame(inout tracker, f1) catch |_| {
+            assert(false)
+            ExternalImageId.invalid()
+        }
+        assert(ExternalImageId.is_valid(id1))
+        assert(LeaseTracker.live_count(tracker) == 1usize)
+        assert(ExternalImageId.unpack_u64(ExternalImageId.pack_u64(id1)) == id1)
+
+        // Atomic swap retires frame 1 and invalidates id1.
+        let f2 = DmabufFrameDesc.single_plane(1920u32, 1080u32, DRM_FORMAT_ARGB8888, 20, 0u32, 7680u32, DRM_FORMAT_MOD_LINEAR, true, true, 21)
+        let id2 = LeaseTracker.swap_frame(inout tracker, id1, f2, 99) catch |_| {
+            assert(false)
+            ExternalImageId.invalid()
+        }
+        assert(id2.slot == id1.slot)
+        assert(id2.gen != id1.gen)
+        assert(!LeaseTracker.is_live(tracker, id1))
+        assert(LeaseTracker.is_live(tracker, id2))
+        assert(LeaseTracker.retired_count(tracker) == 1usize)
+
+        // Stale lease lookup and swap both fail cleanly.
+        match LeaseTracker.get(tracker, id1) {
+            .None => {}
+            .Some(_) => assert(false),
+        }
+        var stale_rejected = false
+        let _ = LeaseTracker.swap_frame(inout tracker, id1, f2, -1) catch |e| {
+            stale_rejected = e == LeaseError.StaleLease
+            ExternalImageId.invalid()
+        }
+        assert(stale_rejected)
+
+        // Active lease reports swapped metadata.
+        match LeaseTracker.get(tracker, id2) {
+            .Some(d) => {
+                assert(d.y_inverted)
+                assert(d.planes[0usize].fd == 20)
+            }
+            .None => assert(false),
+        }
+
+        // Release retires frame 2 and recycles slot with incremented generation.
+        LeaseTracker.release_lease(inout tracker, id2, 101) catch |_| {
+            assert(false)
+        }
+        assert(LeaseTracker.live_count(tracker) == 0usize)
+        assert(!LeaseTracker.is_live(tracker, id2))
+
+        var tickets = Vec.[DmabufReleaseTicket].with_capacity(4usize)
+        LeaseTracker.drain_retired(inout tracker, inout tickets)
+        assert(Vec.len(tickets) == 2usize)
+        assert(tickets[0usize].release_fence_fd == 99)
+        assert(tickets[0usize].plane_fds[0usize] == 10)
+        assert(tickets[1usize].release_fence_fd == 101)
+        assert(tickets[1usize].plane_fds[0usize] == 20)
+
+        let id3 = LeaseTracker.lease_frame(inout tracker, f1) catch |_| {
+            assert(false)
+            ExternalImageId.invalid()
+        }
+        assert(id3.slot == id1.slot)
+        assert(id3.gen != id2.gen)
+
+        // drop_all(_, false) retires active leases while preserving tickets for caller drain.
+        LeaseTracker.drop_all(inout tracker, false)
+        assert(LeaseTracker.live_count(tracker) == 0usize)
+        assert(LeaseTracker.retired_count(tracker) == 1usize)
+        LeaseTracker.drain_retired(inout tracker, inout tickets)
+        assert(Vec.len(tickets) == 3usize)
+        assert(LeaseTracker.retired_count(tracker) == 0usize)
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+}
+
+test "dmabuf shared-fd deduplication and frame descriptor validation guards" {
+    // Multi-plane NV12 sharing FD 42 across plane 0 and plane 1 closes unique FD 42 only once.
+    let nv12 = DmabufFrameDesc.dual_plane(
+        640u32,
+        480u32,
+        DRM_FORMAT_NV12,
+        DmabufPlane.new(42, 0u32, 640u32, DRM_FORMAT_MOD_LINEAR),
+        DmabufPlane.new(42, 307200u32, 640u32, DRM_FORMAT_MOD_LINEAR),
+        false,
+        false,
+        43,
+    )
+    DmabufFrameDesc.validate(in nv12) catch |_| {
+        assert(false)
+    }
+    var ticket = make_release_ticket(ExternalImageId.new(0u32, 1u32), in nv12, 43)
+    let unique_closed = close_unique_ticket_fds(inout ticket, false)
+    assert(unique_closed == 2usize)
+    assert((ticket.plane_fds[0usize] == -1) and (ticket.plane_fds[1usize] == -1))
+    assert((ticket.acquire_fence_fd == -1) and (ticket.release_fence_fd == -1))
+
+    // Validate all DmabufFrameDesc error variants.
+    let bad_dim = DmabufFrameDesc.single_plane(MAX_DMABUF_DIM + 1u32, 64u32, DRM_FORMAT_ARGB8888, 5, 0u32, 65540u32, 0u64, false, true, -1)
+    var saw_dim = false
+    DmabufFrameDesc.validate(in bad_dim) catch |e| { saw_dim = e == LeaseError.InvalidDimensions }
+    assert(saw_dim)
+
+    var bad_planes = nv12
+    bad_planes.plane_count = 5u8
+    var saw_planes = false
+    DmabufFrameDesc.validate(in bad_planes) catch |e| { saw_planes = e == LeaseError.InvalidPlaneCount }
+    assert(saw_planes)
+
+    let bad_nv12_single = DmabufFrameDesc.single_plane(640u32, 480u32, DRM_FORMAT_NV12, 5, 0u32, 640u32, 0u64, false, false, -1)
+    var saw_nv12_planes = false
+    DmabufFrameDesc.validate(in bad_nv12_single) catch |e| { saw_nv12_planes = e == LeaseError.InvalidPlaneCount }
+    assert(saw_nv12_planes)
+
+    let bad_stride = DmabufFrameDesc.single_plane(100u32, 100u32, DRM_FORMAT_ARGB8888, 5, 0u32, 200u32, 0u64, false, true, -1)
+    var saw_stride = false
+    DmabufFrameDesc.validate(in bad_stride) catch |e| { saw_stride = e == LeaseError.InvalidStride }
+    assert(saw_stride)
+
+    let bad_fence = DmabufFrameDesc.single_plane(100u32, 100u32, DRM_FORMAT_ARGB8888, 5, 0u32, 400u32, 0u64, false, true, -2)
+    var saw_fence = false
+    DmabufFrameDesc.validate(in bad_fence) catch |e| { saw_fence = e == LeaseError.InvalidFrame }
+    assert(saw_fence)
+}

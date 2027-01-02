@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// End-to-end integration tests across stria_ui, stria_2d, stria_vulkan, stria_platform,
+// stria_svg, stria_codecs, stria_dbus, and stria_ui_dsl with TestingAllocator leak verification.
+
+module tests/integration
+
+import a11y/atspi as atspi
+import codecs/png/encoder as png_enc
+import core/error as rerr
+import dbus/wire/decoder as dbus_dec
+import dbus/wire/encoder as dbus_enc
+import dbus/wire/message as dbus_msg
+import host/session as session_mod
+import media/assets as assets_mod
+import platform/core/surface as csurf
+import render/bridge as bridge_mod
+import std/mem as mem
+import stria_ui_dsl/core/capability as dsl_caps
+import stria_ui_dsl/vm/expr_vm as dsl_vm
+import stria_ui_dsl/vm/hot_reload as dsl_hr
+import svg/core/types as svg_types
+import ui/core/color as ui_col
+import ui/core/draw as ui_draw
+import ui/core/geom as ui_geom
+import ui/core/id as ui_id
+import ui/core/style as ui_style
+import ui/layout/slab as ui_slab
+import ui/layout/text_measure as ui_tm
+import ui/media/dmabuf as ui_dmabuf
+import ui/media/shader_effect as ui_se
+import ui/scene/scene as ui_scene
+import ui/theme/a11y as ui_a11y
+import ui/theme/tokens as ui_tokens
+import vulkan/raw/enums as vk_en
+
+pub const INTEGRATION_TAG: u32 = 1u32
+
+const LOCK_GOOD_SUI: Str = "requires capability clock, pam_auth, theme\nimport ui.kit as Kit\nLockSurface {\n    id: lock\n    Column {\n        background: #111116ff\n        Text { id: lock_clock; text: clock.format(\"%H:%M\"); color: #ffffffff }\n        Kit.PasswordField { id: pw; secret_sink: pam_auth.password_sink; on submit => pam_auth.authenticate() }\n    }\n}\n"
+const LOCK_SECRET_LEAK_SUI: Str = "requires capability clock, pam_auth, theme\nimport ui.kit as Kit\nLockSurface {\n    id: lock\n    Column {\n        Text { id: leak; text: pam_auth.password_sink; color: #ffffffff }\n    }\n}\n"
+
+fn build_integration_scene(
+    inout d: ui_slab.DeclSlab,
+    in t: ui_tokens.ThemeTokens,
+    eff_desc: ui_se.ShaderEffectDesc,
+    img_tid: u64,
+    ext_id: ui_dmabuf.ExternalImageId,
+) needs Alloc {
+    let bg_st = ui_style.Style.plain() |> ui_style.Style.with_bg(t.colors.bg) |> ui_slab.DeclSlab.intern_style(inout d, _)
+    let card_st = ui_style.Style.plain() |> ui_style.Style.with_bg(t.colors.accent) |> ui_style.Style.with_radius(8.0f32) |> ui_slab.DeclSlab.intern_style(inout d, _)
+    let btn_st = ui_style.Style.plain() |> ui_style.Style.with_bg(t.colors.surface) |> ui_style.Style.with_flag(ui_style.STYLE_INTERACTIVE | ui_style.STYLE_FOCUSABLE, true) |> ui_slab.DeclSlab.intern_style(inout d, _)
+    let txt_st = ui_style.Style.plain() |> ui_style.Style.with_text_color(t.colors.text) |> ui_slab.DeclSlab.intern_style(inout d, _)
+
+    let g_root = ui_slab.DeclSlab.open_container(inout d, "root", ui_slab.NodeKind.Column, ui_slab.BoxSpec.fill() |> ui_slab.BoxSpec.with_style(bg_st))
+    let g_fx = ui_slab.DeclSlab.open_shader_effect(inout d, "fx", eff_desc, ui_slab.BoxSpec.fixed(300.0f32, 120.0f32))
+    let _ = ui_slab.DeclSlab.box_node(inout d, "fx_src", ui_slab.BoxSpec.fixed(200.0f32, 80.0f32) |> ui_slab.BoxSpec.with_style(card_st))
+    ui_slab.DeclSlab.end_group(inout d, move g_fx)
+    let _ = ui_slab.DeclSlab.image(inout d, "png_icon", img_tid, ui_slab.BoxSpec.fixed(32.0f32, 32.0f32))
+    let _ = ui_slab.DeclSlab.external_image(inout d, "live_thumb", ext_id, true, true, ui_slab.BoxSpec.fixed(160.0f32, 90.0f32))
+    let g_btn = ui_slab.DeclSlab.open_container(
+        inout d,
+        "action_btn",
+        ui_slab.NodeKind.Row,
+        ui_slab.BoxSpec.fixed(120.0f32, 36.0f32)
+        |> ui_slab.BoxSpec.with_style(btn_st)
+        |> ui_slab.BoxSpec.with_a11y(ui_a11y.A11yRole.Button, ui_a11y.A11Y_STATE_FOCUSABLE, ui_a11y.A11Y_ACTION_CLICK),
+    )
+    ui_slab.DeclSlab.set_a11y_label(inout d, g_btn.node, "Launch")
+    let _ = ui_slab.DeclSlab.text(inout d, "btn_lbl", "Launch", t.types.label, ui_slab.BoxSpec.fit() |> ui_slab.BoxSpec.with_style(txt_st))
+    ui_slab.DeclSlab.end_group(inout d, move g_btn)
+    ui_slab.DeclSlab.end_group(inout d, move g_root)
+}
+
+fn run_end_to_end_pipeline() needs Alloc {
+    var assets = assets_mod.RuntimeAssets.new() catch |_| {
+        assert(false)
+        return
+    }
+
+    // 1. Decode an encoded PNG asset through codecs into RuntimeAssets.
+    let px: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    let png_bytes = png_enc.encode_png_rgba8(2u32, 2u32, Slice.as_view(px)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let img_tid = assets_mod.RuntimeAssets.load_encoded_image(inout assets, Vec.as_slice(png_bytes)) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert(img_tid == 1u64)
+
+    // 2. Extract vector Bezier strokes from an SVG icon.
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M 2 12 Q 12 2 22 12\" fill=\"none\" stroke=\"#89b4fa\" stroke-width=\"2\"/></svg>"
+    let svg_opts = svg_types.RenderOptions.default_options()
+    let _ = assets_mod.RuntimeAssets.load_svg_vectors(inout assets, svg_src, in svg_opts) catch |_| {
+        assert(false)
+        0usize
+    }
+
+    // 3. Lease a zero-copy foreign DMA-BUF frame.
+    let dmabuf_desc = ui_dmabuf.DmabufFrameDesc.single_plane(1280u32, 720u32, ui_dmabuf.DRM_FORMAT_ARGB8888, 22, 0u32, 5120u32, 0u64, true, true, -1)
+    let ext_id = assets_mod.RuntimeAssets.lease_dmabuf(inout assets, dmabuf_desc) catch |_| {
+        assert(false)
+        ui_dmabuf.ExternalImageId.invalid()
+    }
+
+    // 4. Register AOT SPIR-V passes in the 2-tier ShaderCache.
+    let p0_base = ui_se.ShaderPassSpec.new(0u64, ui_se.SpirvSourceKind.AotSpirv)
+    |> ui_se.ShaderPassSpec.with_binding("source", ui_se.TextureBinding.SourceSubtree)
+    |> ui_se.ShaderPassSpec.with_ping_pong(true)
+    let h0 = assets_mod.RuntimeAssets.register_shader(inout assets, bridge_mod.spirv_frag_effect_gradient(), in p0_base) catch |_| {
+        assert(false)
+        0u64
+    }
+    let p1_base = ui_se.ShaderPassSpec.new(0u64, ui_se.SpirvSourceKind.AotSpirv)
+    |> ui_se.ShaderPassSpec.with_binding("prev", ui_se.TextureBinding.PreviousPass)
+    |> ui_se.ShaderPassSpec.with_binding("audio", ui_se.TextureBinding.AudioSpectrum)
+    let h1 = assets_mod.RuntimeAssets.register_shader(inout assets, bridge_mod.spirv_frag_effect_composite(), in p1_base) catch |_| {
+        assert(false)
+        0u64
+    }
+    var p0 = p0_base
+    p0.shader_hash = h0
+    var p1 = p1_base
+    p1.shader_hash = h1
+    let eff_desc = ui_se.ShaderEffectDesc.single_pass(77u64, p0)
+    |> ui_se.ShaderEffectDesc.add_pass(p1)
+    |> ui_se.ShaderEffectDesc.with_capture_source(true, true)
+
+    // 5. Build a full Scene containing root bg, captured multi-pass ShaderEffect subtree, PNG image, DMA-BUF quad, and accessible button.
+    var sc = ui_scene.Scene.new(800.0f32, 600.0f32)
+    var builds: u32 = 0u32
+    var build_cb = |inout d: ui_slab.DeclSlab, in t: ui_tokens.ThemeTokens| needs Alloc {
+        builds = builds + 1u32
+        build_integration_scene(inout d, in t, eff_desc, img_tid, ext_id)
+    }
+
+    with ui_tm.TextMeasure.MonoFallback() {
+        let fk = ui_scene.Scene.step(inout sc, 0u64, inout build_cb)
+        assert(fk == ui_geom.FrameKind.Full)
+    }
+
+    // 6. Translate DrawList + RenderPlan in OwnedDevice mode.
+    var owned_bridge = bridge_mod.RenderBridge.owned_device()
+    bridge_mod.RenderBridge.encode_frame(inout owned_bridge, in sc.draw_list, in sc.render_plan, in assets) catch |_| {
+        assert(false)
+        return
+    }
+    let st_owned = bridge_mod.RenderBridge.stats(owned_bridge)
+    assert(st_owned.quads_encoded >= 4usize)
+    assert(st_owned.strokes_encoded >= 1usize)
+    assert(st_owned.sdf_runs >= 1usize)
+    assert(st_owned.source_captures == 1u32)
+    assert(st_owned.shader_passes == 2u32)
+    assert(st_owned.external_quads == 1u32)
+    assert(!st_owned.borrowed_single_pass)
+
+    // Verify schedule order: OffscreenSourceCapture -> ShaderEffectPass(0) -> ShaderEffectPass(1) -> MainSdfPass -> ShaderEffectComposite -> ExternalDmabufQuad.
+    let sched = bridge_mod.RenderBridge.schedule_slice(owned_bridge)
+    assert(Slice.len(sched) >= 6usize)
+    assert(sched[0usize].kind == bridge_mod.ScheduledPassKind.OffscreenSourceCapture)
+    assert((sched[1usize].kind == bridge_mod.ScheduledPassKind.ShaderEffectPass) and (sched[1usize].pass_index == 0u8) and sched[1usize].uses_ping_pong)
+    assert((sched[2usize].kind == bridge_mod.ScheduledPassKind.ShaderEffectPass) and (sched[2usize].pass_index == 1u8))
+    assert(sched[3usize].kind == bridge_mod.ScheduledPassKind.MainSdfPass)
+    assert(sched[4usize].kind == bridge_mod.ScheduledPassKind.ShaderEffectComposite)
+    assert((sched[5usize].kind == bridge_mod.ScheduledPassKind.ExternalDmabufQuad) and (sched[5usize].external_vk_format == vk_en.VK_FORMAT_B8G8R8A8_UNORM))
+
+    // 7. Translate identical DrawList in BorrowedVulkan single-pass embedding mode.
+    let bctx = bridge_mod.BorrowedVulkanContext.new(0x1001u64, 0x2002u64, 0x3003u64, vk_en.VK_FORMAT_B8G8R8A8_UNORM, 800u32, 600u32, 0u32)
+    var borrowed_bridge = bridge_mod.RenderBridge.borrowed_vulkan(bctx) catch |_| {
+        assert(false)
+        return
+    }
+    bridge_mod.RenderBridge.encode_frame(inout borrowed_bridge, in sc.draw_list, in sc.render_plan, in assets) catch |_| {
+        assert(false)
+        return
+    }
+    let st_bor = bridge_mod.RenderBridge.stats(borrowed_bridge)
+    assert(st_bor.borrowed_single_pass)
+    assert(bridge_mod.RenderBridge.schedule_len(borrowed_bridge) == 1usize)
+    assert(bridge_mod.RenderBridge.schedule_slice(borrowed_bridge)[0usize].kind == bridge_mod.ScheduledPassKind.BorrowedHostSubpass)
+
+    // 8. Bridge live Scene.a11y_tree over AT-SPI2 D-Bus wire encoding and round-trip decode.
+    var atspi_bridge = atspi.AtspiBridge.new(":1.99")
+    let btn_uid = ui_id.UiId.child(ui_id.UiId.child(ui_id.UiId.root(), "root"), "action_btn")
+    let btn_path = atspi.object_path_for_id(btn_uid)
+    var req = dbus_msg.Message.method_call(Option.[Str].None, String.as_str(btn_path), Option.[Str].Some(atspi.IFACE_ACCESSIBLE), "GetName")
+    req.serial = 5u32
+    let (rep, _) = atspi.AtspiBridge.handle_method_call(inout atspi_bridge, in sc.a11y_tree, in req) catch |_| {
+        assert(false)
+        return
+    }
+    let wire = dbus_msg.Message.encode(in rep) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let dec_msg = dbus_msg.Message.decode(Vec.as_slice(wire), Vec.[i32].new()) catch |_| {
+        assert(false)
+        return
+    }
+    var d = dbus_msg.Message.body_decoder(in dec_msg)
+    let got_launch = dbus_dec.Decoder.get_str(inout d) catch |_| {
+        assert(false)
+        ""
+    }
+    assert(got_launch == "Launch")
+
+    // 9. Verify lockscreen strict .sui HotReloader rejects SecretSink reads and fails closed to fallback.
+    var sess = session_mod.RuntimeSession.new() catch |_| {
+        assert(false)
+        return
+    }
+    defer session_mod.RuntimeSession.close(inout sess)
+    let lock_sid = session_mod.RuntimeSession.add_surface(inout sess, csurf.SurfaceRole.Lock, 1920, 1080, false)
+    var lhost = dsl_vm.HostEnv.new()
+    dsl_vm.HostEnv.set_clock_display(inout lhost, "09:15")
+    let lst = session_mod.RuntimeSession.attach_dsl_source(
+        inout sess,
+        lock_sid,
+        LOCK_GOOD_SUI,
+        LOCK_GOOD_SUI,
+        dsl_caps.CapabilityPolicy.lockscreen_policy(),
+        dsl_caps.CapabilityPolicy.lockscreen_policy(),
+        dsl_caps.HostRegistry.standard_desktop(),
+        dsl_hr.HotReloadConfig.lockscreen_strict(),
+        move lhost,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert(lst == dsl_hr.ReloadStatus.Loaded)
+    let leak_status = session_mod.RuntimeSession.reload_dsl_source(inout sess, lock_sid, LOCK_SECRET_LEAK_SUI) catch |_| {
+        assert(false)
+        dsl_hr.ReloadStatus.Loaded
+    }
+    assert(leak_status == dsl_hr.ReloadStatus.RevertedToFallback)
+
+    assets_mod.RuntimeAssets.shutdown(inout assets, false)
+}
+
+test "end-to-end draw list to sdf encoder multi-pass shader effect dmabuf quad svg png and borrowed vulkan" {
+    var ta = mem.TestingAllocator.with_capacity(16777216usize, 16384usize)
+    with Alloc = ta {
+        run_end_to_end_pipeline()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}

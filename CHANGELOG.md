@@ -50,6 +50,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/2d`: Native SDF and glass renderer with `QuadInst`, `StrokeInst`, `ClipRect`, `SdfFrameEncoder`, `SdfRenderer`, dual-pass Kawase backdrop blur, and offscreen opacity layers.
 - `pkgs/ui`: Pure-Stria zero-FFI UI core engine with four-phase SoA frames, linear `Group` pairing, `SignalGraph`, four-sweep O(N) layout, and Fenwick virtual lists.
 - `pkgs/ui`: Analytical springs, FLIP transitions, fade-exit ghosts, SIMD 4-wide hit-testing, focus scopes, chorded shortcuts, undo stack, reactive themes, and accessibility diffing.
+- `pkgs/ui`: Multi-pass `ShaderEffect` nodes with 256-byte std140 uniforms, ordered `RenderPlan` source capture, 2-tier 512-entry SPIR-V cache, DMA-BUF `LeaseTracker`, and zero-alloc FFT `AudioSpectrumFeed`.
 - `pkgs/ui_inspect`: Headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, 18-rule layout linter, `DrawList` frame audits, and zero-alloc checks.
 - `pkgs/dbus`: Pure-Stria zero-FFI D-Bus v0.43 wire codec, SIMD validators, `AF_UNIX` and `SCM_RIGHTS` transport, and SASL `EXTERNAL` auth. Also adds match rules, XML introspection via `pkgs/xml`, and a client/service `Connection`.
 - `pkgs/ui_dsl`: Pure-Stria `.sui` declarative UI frontend, SIMD lexer, static typechecker, capability and write-only `SecretSink` validator, and flat SoA `SuiIr`.
@@ -61,6 +62,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui_kit`: Headless `ui_inspect` verification across Dark, Light, and HighContrast themes, three densities, and RTL with zero lint findings and zero warm-frame heap allocations.
 - `pkgs/ui_storybook`: Pure-Stria UI storybook (`stria_ui_storybook`) with 456 addressable stories across 9 categories, interactive gallery shell, live `.sui` hot-reloader, and inline 18-rule `lint_layout` overlay inspector.
 - `pkgs/ui_storybook`: Headless CLI (`--list`, `--story`, `--shot`, `--tour`) with Vulkan offscreen rendering, software SDF fallback, and verified `stria_codecs` PNG capture.
+- `pkgs/ui_runtime`: Full-stack UI runtime bridge connecting `stria_ui`, `stria_2d`, `stria_vulkan`, `stria_platform`, `stria_font`, `stria_svg`, `stria_codecs`, `stria_dbus`, and `stria_ui_dsl`.
+- `pkgs/ui_runtime`: Owned-device and borrowed-Vulkan `RenderBridge`, headless multi-pass Vulkan `PingPongTargets` execution, AT-SPI2 D-Bus bridge, multi-surface `RuntimeSession`, and unified `RuntimeAssets`.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

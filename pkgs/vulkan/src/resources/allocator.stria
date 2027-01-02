@@ -1,0 +1,1260 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Slab + coalescing free-list GPU memory sub-allocator over VkDeviceMemory.
+// Avoids hitting driver maxMemoryAllocationCount limits when UI apps allocate
+// hundreds of icons, glyph atlases, dynamic buffers, and offscreen layers.
+// Separates Linear (buffers) and Optimal (images) domains to honor
+// VkPhysicalDeviceLimits.bufferImageGranularity without wasted padding, and
+// persistently maps host-visible chunks for zero-syscall uploads.
+
+module resources/allocator
+
+import device/device as dev_mod
+import loader/dispatch as disp
+import loader/error as vk_err
+import raw/enums as raw_en
+import raw/handles as raw_h
+import raw/structs as raw_st
+import resources/buffer as buf_mod
+import resources/image as img_mod
+import std/mem as mem
+
+pub const SLAB_CLASS_COUNT: usize = 11usize
+pub const SLAB_MIN_BYTES: u64 = 256u64
+pub const SLAB_MAX_BYTES: u64 = 262_144u64 // 256 KiB
+
+const ALLOC_KIND_NONE: u8 = 0u8
+const ALLOC_KIND_SLAB: u8 = 1u8
+const ALLOC_KIND_BLOCK: u8 = 2u8
+const ALLOC_KIND_DEDICATED: u8 = 3u8
+
+@flat
+pub enum MemoryDomain {
+    Linear,
+    Optimal,
+}
+
+@flat
+pub struct GpuAllocatorConfig {
+    slab_chunk_bytes: u64,
+    block_chunk_bytes: u64,
+    max_dedicated_threshold: u64,
+}
+
+impl GpuAllocatorConfig {
+    @no_drop_alloc
+    pub fn default() -> GpuAllocatorConfig {
+        GpuAllocatorConfig.{
+            slab_chunk_bytes: 2u64 * 1024u64 * 1024u64, // 2 MiB per slab chunk
+            block_chunk_bytes: 16u64 * 1024u64 * 1024u64, // 16 MiB per free-list chunk
+            max_dedicated_threshold: 8u64 * 1024u64 * 1024u64, // > 8 MiB goes dedicated
+        }
+    }
+
+    @no_drop_alloc
+    pub fn compact() -> GpuAllocatorConfig {
+        GpuAllocatorConfig.{
+            slab_chunk_bytes: 512u64 * 1024u64, // 512 KiB
+            block_chunk_bytes: 4u64 * 1024u64 * 1024u64, // 4 MiB
+            max_dedicated_threshold: 2u64 * 1024u64 * 1024u64,
+        }
+    }
+}
+
+@flat
+pub struct GpuAllocatorStats {
+    vk_alloc_count: u64,
+    vk_active_blocks: u64,
+    live_suballocs: u64,
+    total_reserved_bytes: u64,
+    live_used_bytes: u64,
+    peak_used_bytes: u64,
+    slab_allocs: u64,
+    block_allocs: u64,
+    dedicated_allocs: u64,
+}
+
+@flat
+pub struct GpuAllocation {
+    memory: raw_h.VkDeviceMemory,
+    offset: u64,
+    size: u64,
+    mapped_addr: u64,
+    memory_type_index: u32,
+    block_index: u32,
+    slot_or_gen: u32,
+    chunk_gen: u32,
+    kind: u8,
+    domain: MemoryDomain,
+    mappable: bool,
+}
+
+impl GpuAllocation {
+    @no_drop_alloc
+    pub fn empty() -> GpuAllocation {
+        GpuAllocation.{
+            memory: 0u64,
+            offset: 0u64,
+            size: 0u64,
+            mapped_addr: 0u64,
+            memory_type_index: 0u32,
+            block_index: 0u32,
+            slot_or_gen: 0u32,
+            chunk_gen: 0u32,
+            kind: ALLOC_KIND_NONE,
+            domain: MemoryDomain.Linear,
+            mappable: false,
+        }
+    }
+
+    @no_drop_alloc
+    pub fn is_valid(a: GpuAllocation) -> bool {
+        (a.kind != ALLOC_KIND_NONE) and (a.memory != 0u64) and (a.size > 0u64)
+    }
+}
+
+// ---- Pure CPU-testable slab & coalescing free-list cores ----
+
+@no_drop_alloc
+pub fn is_power_of_two_u64(v: u64) -> bool {
+    (v != 0u64) and ((v & (v - 1u64)) == 0u64)
+}
+
+@no_drop_alloc
+pub fn align_up_u64(val: u64, align: u64) -> Option[u64] {
+    let eff = if align == 0u64 { 1u64 } else { align }
+    if is_power_of_two_u64(eff) {
+        let mask = eff - 1u64
+        if val > (u64.MAX - mask) {
+            return .None
+        }
+        return .Some((val + mask) & (~mask))
+    }
+    let rem = val % eff
+    if rem == 0u64 {
+        return .Some(val)
+    }
+    let add = eff - rem
+    if val > (u64.MAX - add) {
+        return .None
+    }
+    .Some(val + add)
+}
+
+@no_drop_alloc
+pub fn slab_class_size(class_idx: usize) -> u64 {
+    if class_idx >= SLAB_CLASS_COUNT {
+        return 0u64
+    }
+    SLAB_MIN_BYTES << u64.from(class_idx)
+}
+
+@no_drop_alloc
+fn next_gen_u32(g: u32) -> u32 {
+    let nxt = g +% 1u32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+@no_drop_alloc
+fn next_gen_u16(g: u32) -> u32 {
+    let nxt = (g +% 1u32) & 0xFFFFu32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+// Returns the slab class index [0..SLAB_CLASS_COUNT) if size and alignment fit a power-of-two slab.
+@no_drop_alloc
+pub fn pick_slab_class(size: u64, alignment: u64) -> Option[usize] {
+    if (size == 0u64) or (size > SLAB_MAX_BYTES) {
+        return .None
+    }
+    let eff_align = if alignment == 0u64 { 1u64 } else { alignment }
+    if (!is_power_of_two_u64(eff_align)) or (eff_align > SLAB_MAX_BYTES) {
+        return .None
+    }
+    let need = if size >= eff_align { size } else { eff_align }
+    for i in 0usize..SLAB_CLASS_COUNT {
+        if slab_class_size(i) >= need {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@flat
+struct FreeSpan {
+    offset: u64,
+    size: u64,
+}
+
+struct SlabChunk {
+    alive: bool,
+    generation: u32,
+    memory: raw_h.VkDeviceMemory,
+    mapped_addr: u64,
+    memory_type_index: u32,
+    domain: MemoryDomain,
+    mappable: bool,
+    class_idx: usize,
+    slot_size: u64,
+    slot_count: u32,
+    chunk_bytes: u64,
+    bump_cursor: u32,
+    live_count: u32,
+    free_slots: Vec[u32],
+    used_bits: Vec[u64],
+    slot_gens: Vec[u32],
+}
+
+impl SlabChunk {
+    fn new(
+        memory: raw_h.VkDeviceMemory,
+        mapped_addr: u64,
+        memory_type_index: u32,
+        domain: MemoryDomain,
+        mappable: bool,
+        class_idx: usize,
+        chunk_bytes: u64,
+        generation: u32,
+    ) -> SlabChunk needs Alloc {
+        let slot_size = slab_class_size(class_idx)
+        let raw_slots = chunk_bytes / slot_size
+        let slot_count = u32.trunc(raw_slots)
+        let word_count = (usize.from(slot_count) + 63usize) / 64usize
+        var used_bits = Vec.[u64].with_capacity(word_count)
+        for _ in 0usize..word_count {
+            Vec.push(inout used_bits, 0u64)
+        }
+        var slot_gens = Vec.[u32].with_capacity(usize.from(slot_count))
+        for _ in 0usize..usize.from(slot_count) {
+            Vec.push(inout slot_gens, 1u32)
+        }
+        let eff_gen = generation & 0xFFFFu32
+        SlabChunk.{
+            alive: true,
+            generation: if eff_gen == 0u32 { 1u32 } else { eff_gen },
+            memory: memory,
+            mapped_addr: mapped_addr,
+            memory_type_index: memory_type_index,
+            domain: domain,
+            mappable: mappable,
+            class_idx: class_idx,
+            slot_size: slot_size,
+            slot_count: slot_count,
+            chunk_bytes: chunk_bytes,
+            bump_cursor: 0u32,
+            live_count: 0u32,
+            free_slots: Vec.[u32].new(),
+            used_bits: move used_bits,
+            slot_gens: move slot_gens,
+        }
+    }
+
+    // Returns (slot_index, offset, slot_generation).
+    fn alloc_slot(inout self: SlabChunk) -> Option[(u32, u64, u32)] {
+        if !self.alive {
+            return .None
+        }
+        var slot: u32 = 0u32
+        match Vec.pop(inout self.free_slots) {
+            .Some(reused) => {
+                slot = reused
+            }
+            .None => {
+                if self.bump_cursor >= self.slot_count {
+                    return .None
+                }
+                slot = self.bump_cursor
+                self.bump_cursor = self.bump_cursor + 1u32
+            }
+        }
+        let w = usize.from(slot) / 64usize
+        let b = u64.from(slot & 63u32)
+        self.used_bits[w] = self.used_bits[w] | (1u64 << b)
+        self.live_count = self.live_count + 1u32
+        let sgen = self.slot_gens[usize.from(slot)]
+        .Some((slot, u64.from(slot) * self.slot_size, sgen))
+    }
+
+    // Returns true if the slot was live with matching generation and is now freed; false on stale/double-free.
+    fn free_slot(inout self: SlabChunk, slot: u32, expected_slot_gen: u32) -> bool needs Alloc {
+        if (!self.alive) or (slot >= self.slot_count) {
+            return false
+        }
+        if self.slot_gens[usize.from(slot)] != expected_slot_gen {
+            return false
+        }
+        let w = usize.from(slot) / 64usize
+        let b = u64.from(slot & 63u32)
+        let mask = 1u64 << b
+        if (self.used_bits[w] & mask) == 0u64 {
+            return false
+        }
+        self.used_bits[w] = self.used_bits[w] & (~mask)
+        self.slot_gens[usize.from(slot)] = next_gen_u16(expected_slot_gen)
+        self.live_count = self.live_count - 1u32
+        Vec.push(inout self.free_slots, slot)
+        true
+    }
+}
+
+struct FreeListChunk {
+    alive: bool,
+    generation: u32,
+    memory: raw_h.VkDeviceMemory,
+    mapped_addr: u64,
+    memory_type_index: u32,
+    domain: MemoryDomain,
+    mappable: bool,
+    chunk_bytes: u64,
+    live_count: u32,
+    free_spans: Vec[FreeSpan],
+}
+
+impl FreeListChunk {
+    fn new(
+        memory: raw_h.VkDeviceMemory,
+        mapped_addr: u64,
+        memory_type_index: u32,
+        domain: MemoryDomain,
+        mappable: bool,
+        chunk_bytes: u64,
+        generation: u32,
+    ) -> FreeListChunk needs Alloc {
+        var spans = Vec.[FreeSpan].with_capacity(16usize)
+        Vec.push(inout spans, FreeSpan.{ offset: 0u64, size: chunk_bytes })
+        FreeListChunk.{
+            alive: true,
+            generation: if generation == 0u32 { 1u32 } else { generation },
+            memory: memory,
+            mapped_addr: mapped_addr,
+            memory_type_index: memory_type_index,
+            domain: domain,
+            mappable: mappable,
+            chunk_bytes: chunk_bytes,
+            live_count: 0u32,
+            free_spans: move spans,
+        }
+    }
+
+    // Best-fit allocation with alignment splitting.
+    fn alloc_range(inout self: FreeListChunk, size: u64, alignment: u64) -> Option[u64] needs Alloc {
+        if (!self.alive) or (size == 0u64) {
+            return .None
+        }
+        let n = Vec.len(self.free_spans)
+        var best_idx: usize = n
+        var best_waste: u64 = u64.MAX
+        var best_aligned: u64 = 0u64
+        for i in 0usize..n {
+            let sp = self.free_spans[i]
+            let aligned = match align_up_u64(sp.offset, alignment) {
+                .Some(a) => a,
+                .None => { continue }
+            }
+            let end_sp = sp.offset + sp.size
+            if (aligned > end_sp) or (size > (end_sp - aligned)) {
+                continue
+            }
+            let waste = sp.size - size
+            if waste < best_waste {
+                best_waste = waste
+                best_idx = i
+                best_aligned = aligned
+            }
+        }
+        if best_idx >= n {
+            return .None
+        }
+
+        let sp = self.free_spans[best_idx]
+        let lead = best_aligned - sp.offset
+        let end_alloc = best_aligned + size
+        let end_sp = sp.offset + sp.size
+        let trail = end_sp - end_alloc
+
+        if (lead > 0u64) and (trail > 0u64) {
+            // Split into two spans: keep leading at best_idx, insert trailing at best_idx + 1.
+            self.free_spans[best_idx] = FreeSpan.{ offset: sp.offset, size: lead }
+            Vec.push(inout self.free_spans, FreeSpan.{ offset: 0u64, size: 0u64 })
+            let new_len = Vec.len(self.free_spans)
+            var j = new_len - 1usize
+            loop {
+                if j <= (best_idx + 1usize) {
+                    break
+                }
+                self.free_spans[j] = self.free_spans[j - 1usize]
+                j = j - 1usize
+            }
+            self.free_spans[best_idx + 1usize] = FreeSpan.{ offset: end_alloc, size: trail }
+        } else if lead > 0u64 {
+            self.free_spans[best_idx] = FreeSpan.{ offset: sp.offset, size: lead }
+        } else if trail > 0u64 {
+            self.free_spans[best_idx] = FreeSpan.{ offset: end_alloc, size: trail }
+        } else {
+            // Exact fit: remove best_idx preserving sorted order.
+            for j in best_idx..(n - 1usize) {
+                self.free_spans[j] = self.free_spans[j + 1usize]
+            }
+            let _ = Vec.pop(inout self.free_spans)
+        }
+        self.live_count = self.live_count + 1u32
+        .Some(best_aligned)
+    }
+
+    // Frees [offset, offset + size) and immediately coalesces with adjacent free spans.
+    // Returns false if out of bounds or overlapping an existing free span (double-free).
+    fn free_range(inout self: FreeListChunk, offset: u64, size: u64) -> bool needs Alloc {
+        if (!self.alive) or (size == 0u64) or (offset > self.chunk_bytes) or (size > (self.chunk_bytes - offset)) {
+            return false
+        }
+        if self.live_count == 0u32 {
+            return false
+        }
+        let end_off = offset + size
+        let n = Vec.len(self.free_spans)
+
+        // Find sorted insertion position by offset and check for overlap (double-free).
+        var pos: usize = 0usize
+        for i in 0usize..n {
+            let sp = self.free_spans[i]
+            let sp_end = sp.offset + sp.size
+            if end_off <= sp.offset {
+                pos = i
+                break
+            }
+            if offset < sp_end {
+                // Overlap with an already-free span!
+                return false
+            }
+            pos = i + 1usize
+        }
+
+        let merge_left = (pos > 0usize) and ((self.free_spans[pos - 1usize].offset + self.free_spans[pos - 1usize].size) == offset)
+        let merge_right = (pos < n) and (end_off == self.free_spans[pos].offset)
+
+        if merge_left and merge_right {
+            self.free_spans[pos - 1usize].size = self.free_spans[pos - 1usize].size + size + self.free_spans[pos].size
+            for j in pos..(n - 1usize) {
+                self.free_spans[j] = self.free_spans[j + 1usize]
+            }
+            let _ = Vec.pop(inout self.free_spans)
+        } else if merge_left {
+            self.free_spans[pos - 1usize].size = self.free_spans[pos - 1usize].size + size
+        } else if merge_right {
+            self.free_spans[pos].offset = offset
+            self.free_spans[pos].size = self.free_spans[pos].size + size
+        } else {
+            Vec.push(inout self.free_spans, FreeSpan.{ offset: 0u64, size: 0u64 })
+            let new_len = Vec.len(self.free_spans)
+            var j = new_len - 1usize
+            loop {
+                if j <= pos {
+                    break
+                }
+                self.free_spans[j] = self.free_spans[j - 1usize]
+                j = j - 1usize
+            }
+            self.free_spans[pos] = FreeSpan.{ offset: offset, size: size }
+        }
+        self.live_count = self.live_count - 1u32
+        true
+    }
+}
+
+struct DedicatedRecord {
+    alive: bool,
+    memory: raw_h.VkDeviceMemory,
+    mapped_addr: u64,
+    size: u64,
+    generation: u32,
+}
+
+@no_drop_alloc
+fn domain_eq(a: MemoryDomain, b: MemoryDomain) -> bool {
+    match (a, b) {
+        (.Linear, .Linear) | (.Optimal, .Optimal) => true,
+        _ => false,
+    }
+}
+
+// Sub-allocator owning pooled VkDeviceMemory chunks across slab, free-list, and dedicated tiers.
+pub struct GpuAllocator {
+    config: GpuAllocatorConfig,
+    slabs: Vec[SlabChunk],
+    blocks: Vec[FreeListChunk],
+    dedicated: Vec[DedicatedRecord],
+    stats: GpuAllocatorStats,
+}
+
+impl GpuAllocator {
+    pub fn create(config: GpuAllocatorConfig) -> GpuAllocator needs Alloc {
+        var cfg = config
+        if cfg.slab_chunk_bytes < SLAB_MAX_BYTES {
+            cfg.slab_chunk_bytes = SLAB_MAX_BYTES
+        }
+        if cfg.block_chunk_bytes < (1024u64 * 1024u64) {
+            cfg.block_chunk_bytes = 1024u64 * 1024u64
+        }
+        if cfg.max_dedicated_threshold > cfg.block_chunk_bytes {
+            cfg.max_dedicated_threshold = cfg.block_chunk_bytes
+        }
+        GpuAllocator.{
+            config: cfg,
+            slabs: Vec.[SlabChunk].with_capacity(16usize),
+            blocks: Vec.[FreeListChunk].with_capacity(8usize),
+            dedicated: Vec.[DedicatedRecord].with_capacity(8usize),
+            stats: GpuAllocatorStats.{
+                vk_alloc_count: 0u64,
+                vk_active_blocks: 0u64,
+                live_suballocs: 0u64,
+                total_reserved_bytes: 0u64,
+                live_used_bytes: 0u64,
+                peak_used_bytes: 0u64,
+                slab_allocs: 0u64,
+                block_allocs: 0u64,
+                dedicated_allocs: 0u64,
+            },
+        }
+    }
+
+    pub fn default() -> GpuAllocator needs Alloc {
+        GpuAllocator.create(GpuAllocatorConfig.default())
+    }
+
+    @no_drop_alloc
+    pub fn stats(in self: GpuAllocator) -> GpuAllocatorStats {
+        self.stats
+    }
+
+    fn record_used_bump(inout self: GpuAllocator, delta: u64) {
+        self.stats.live_suballocs = self.stats.live_suballocs + 1u64
+        self.stats.live_used_bytes = self.stats.live_used_bytes + delta
+        if self.stats.live_used_bytes > self.stats.peak_used_bytes {
+            self.stats.peak_used_bytes = self.stats.live_used_bytes
+        }
+    }
+
+    fn alloc_vk_chunk(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        bytes: u64,
+        mem_type_idx: u32,
+        mappable: bool,
+    ) -> (raw_h.VkDeviceMemory, u64) fails vk_err.VkError {
+        let mem = disp.DeviceDispatch.allocate_memory(in dev.dispatch, dev.handle, bytes, mem_type_idx, 0u32, 0u64)?
+        var mapped: u64 = 0u64
+        if mappable {
+            mapped = disp.DeviceDispatch.map_memory(in dev.dispatch, dev.handle, mem, 0u64, bytes) catch |e| {
+                disp.DeviceDispatch.free_memory(in dev.dispatch, dev.handle, mem)
+                fail e
+            }
+        }
+        self.stats.vk_alloc_count = self.stats.vk_alloc_count + 1u64
+        self.stats.vk_active_blocks = self.stats.vk_active_blocks + 1u64
+        self.stats.total_reserved_bytes = self.stats.total_reserved_bytes + bytes
+        (mem, mapped)
+    }
+
+    fn free_vk_chunk(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        mem: raw_h.VkDeviceMemory,
+        mapped: u64,
+        bytes: u64,
+    ) {
+        if mapped != 0u64 {
+            disp.DeviceDispatch.unmap_memory(in dev.dispatch, dev.handle, mem)
+        }
+        if mem != 0u64 {
+            disp.DeviceDispatch.free_memory(in dev.dispatch, dev.handle, mem)
+            if self.stats.vk_active_blocks > 0u64 {
+                self.stats.vk_active_blocks = self.stats.vk_active_blocks - 1u64
+            }
+            if self.stats.total_reserved_bytes >= bytes {
+                self.stats.total_reserved_bytes = self.stats.total_reserved_bytes - bytes
+            } else {
+                self.stats.total_reserved_bytes = 0u64
+            }
+        }
+    }
+
+    pub fn allocate(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        reqs: raw_st.VkMemoryRequirements,
+        required_flags: u32,
+        domain: MemoryDomain,
+    ) -> GpuAllocation needs Alloc fails vk_err.VkError {
+        if reqs.size == 0u64 {
+            fail vk_err.VkError.InvalidArgument(String.from_str("GPU allocation size must be greater than zero"))
+        }
+        let mem_type_idx = dev_mod.Device.find_memory_type(in dev, reqs.memoryTypeBits, required_flags)?
+        let mappable = (required_flags & raw_en.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u32
+        let align = if reqs.alignment == 0u64 { 1u64 } else { reqs.alignment }
+
+        // Tier 1: Slab allocator for small/medium power-of-two aligned allocations.
+        match pick_slab_class(reqs.size, align) {
+            .Some(cls) => {
+                // Search existing slab chunks of matching (mem_type, domain, mappable, class).
+                for i in 0usize..Vec.len(self.slabs) {
+                    if self.slabs[i].alive and
+                        (self.slabs[i].memory_type_index == mem_type_idx) and
+                        domain_eq(self.slabs[i].domain, domain) and
+                        (self.slabs[i].mappable == mappable) and
+                        (self.slabs[i].class_idx == cls) {
+                        match SlabChunk.alloc_slot(inout self.slabs[i]) {
+                            .Some((slot, off, sgen)) => {
+                                let slot_sz = self.slabs[i].slot_size
+                                let mem_h = self.slabs[i].memory
+                                let map_base = self.slabs[i].mapped_addr
+                                let cgen = self.slabs[i].generation
+                                self.stats.slab_allocs = self.stats.slab_allocs + 1u64
+                                GpuAllocator.record_used_bump(inout self, slot_sz)
+                                return GpuAllocation.{
+                                    memory: mem_h,
+                                    offset: off,
+                                    size: slot_sz,
+                                    mapped_addr: if map_base != 0u64 { map_base + off } else { 0u64 },
+                                    memory_type_index: mem_type_idx,
+                                    block_index: u32.trunc(i),
+                                    slot_or_gen: slot,
+                                    chunk_gen: (cgen << 16u32) | (sgen & 0xFFFFu32),
+                                    kind: ALLOC_KIND_SLAB,
+                                    domain: domain,
+                                    mappable: mappable,
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                // Spawn a new slab chunk.
+                let slot_sz = slab_class_size(cls)
+                let min_chunk = slot_sz * 4u64
+                let chunk_sz = if self.config.slab_chunk_bytes >= min_chunk { self.config.slab_chunk_bytes } else { min_chunk }
+                let (mem_h, map_base) = GpuAllocator.alloc_vk_chunk(inout self, in dev, chunk_sz, mem_type_idx, mappable)?
+                var idx = Vec.len(self.slabs)
+                var reused = false
+                var cgen: u32 = 1u32
+                for i in 0usize..Vec.len(self.slabs) {
+                    if !self.slabs[i].alive {
+                        idx = i
+                        cgen = next_gen_u16(self.slabs[i].generation)
+                        reused = true
+                        break
+                    }
+                }
+                var chunk = SlabChunk.new(mem_h, map_base, mem_type_idx, domain, mappable, cls, chunk_sz, cgen)
+                let (slot, off, sgen) = match SlabChunk.alloc_slot(inout chunk) {
+                    .Some(triple) => triple,
+                    .None => {
+                        GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_base, chunk_sz)
+                        fail vk_err.VkError.OutOfDeviceMemory
+                    }
+                }
+                if reused {
+                    self.slabs[idx] = move chunk
+                } else {
+                    Vec.push(inout self.slabs, move chunk)
+                }
+                self.stats.slab_allocs = self.stats.slab_allocs + 1u64
+                GpuAllocator.record_used_bump(inout self, slot_sz)
+                return GpuAllocation.{
+                    memory: mem_h,
+                    offset: off,
+                    size: slot_sz,
+                    mapped_addr: if map_base != 0u64 { map_base + off } else { 0u64 },
+                    memory_type_index: mem_type_idx,
+                    block_index: u32.trunc(idx),
+                    slot_or_gen: slot,
+                    chunk_gen: (cgen << 16u32) | (sgen & 0xFFFFu32),
+                    kind: ALLOC_KIND_SLAB,
+                    domain: domain,
+                    mappable: mappable,
+                }
+            }
+            .None => {}
+        }
+
+        // Tier 2: Coalescing free-list block allocator for medium/large allocations.
+        if reqs.size <= self.config.max_dedicated_threshold {
+            for i in 0usize..Vec.len(self.blocks) {
+                if self.blocks[i].alive and
+                    (self.blocks[i].memory_type_index == mem_type_idx) and
+                    domain_eq(self.blocks[i].domain, domain) and
+                    (self.blocks[i].mappable == mappable) {
+                    match FreeListChunk.alloc_range(inout self.blocks[i], reqs.size, align) {
+                        .Some(off) => {
+                            let mem_h = self.blocks[i].memory
+                            let map_base = self.blocks[i].mapped_addr
+                            let bgen = self.blocks[i].generation
+                            self.stats.block_allocs = self.stats.block_allocs + 1u64
+                            GpuAllocator.record_used_bump(inout self, reqs.size)
+                            return GpuAllocation.{
+                                memory: mem_h,
+                                offset: off,
+                                size: reqs.size,
+                                mapped_addr: if map_base != 0u64 { map_base + off } else { 0u64 },
+                                memory_type_index: mem_type_idx,
+                                block_index: u32.trunc(i),
+                                slot_or_gen: bgen,
+                                chunk_gen: bgen,
+                                kind: ALLOC_KIND_BLOCK,
+                                domain: domain,
+                                mappable: mappable,
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            // Spawn a new free-list block.
+            let chunk_sz = if self.config.block_chunk_bytes >= reqs.size { self.config.block_chunk_bytes } else { reqs.size }
+            let (mem_h, map_base) = GpuAllocator.alloc_vk_chunk(inout self, in dev, chunk_sz, mem_type_idx, mappable)?
+            var idx = Vec.len(self.blocks)
+            var reused = false
+            var bgen: u32 = 1u32
+            for i in 0usize..Vec.len(self.blocks) {
+                if !self.blocks[i].alive {
+                    idx = i
+                    bgen = next_gen_u32(self.blocks[i].generation)
+                    reused = true
+                    break
+                }
+            }
+            var blk = FreeListChunk.new(mem_h, map_base, mem_type_idx, domain, mappable, chunk_sz, bgen)
+            let off = match FreeListChunk.alloc_range(inout blk, reqs.size, align) {
+                .Some(o) => o,
+                .None => {
+                    GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_base, chunk_sz)
+                    fail vk_err.VkError.OutOfDeviceMemory
+                }
+            }
+            if reused {
+                self.blocks[idx] = move blk
+            } else {
+                Vec.push(inout self.blocks, move blk)
+            }
+            self.stats.block_allocs = self.stats.block_allocs + 1u64
+            GpuAllocator.record_used_bump(inout self, reqs.size)
+            return GpuAllocation.{
+                memory: mem_h,
+                offset: off,
+                size: reqs.size,
+                mapped_addr: if map_base != 0u64 { map_base + off } else { 0u64 },
+                memory_type_index: mem_type_idx,
+                block_index: u32.trunc(idx),
+                slot_or_gen: bgen,
+                chunk_gen: bgen,
+                kind: ALLOC_KIND_BLOCK,
+                domain: domain,
+                mappable: mappable,
+            }
+        }
+
+        // Tier 3: Dedicated allocation for huge buffers/images.
+        let (mem_h, map_base) = GpuAllocator.alloc_vk_chunk(inout self, in dev, reqs.size, mem_type_idx, mappable)?
+        var idx = Vec.len(self.dedicated)
+        var gen: u32 = 1u32
+        var reused = false
+        for i in 0usize..Vec.len(self.dedicated) {
+            if !self.dedicated[i].alive {
+                idx = i
+                let nxt = self.dedicated[i].generation +% 1u32
+                gen = if nxt == 0u32 { 1u32 } else { nxt }
+                self.dedicated[i] = DedicatedRecord.{
+                    alive: true,
+                    memory: mem_h,
+                    mapped_addr: map_base,
+                    size: reqs.size,
+                    generation: gen,
+                }
+                reused = true
+                break
+            }
+        }
+        if !reused {
+            Vec.push(inout self.dedicated, DedicatedRecord.{
+                alive: true,
+                memory: mem_h,
+                mapped_addr: map_base,
+                size: reqs.size,
+                generation: gen,
+            })
+        }
+        self.stats.dedicated_allocs = self.stats.dedicated_allocs + 1u64
+        GpuAllocator.record_used_bump(inout self, reqs.size)
+        GpuAllocation.{
+            memory: mem_h,
+            offset: 0u64,
+            size: reqs.size,
+            mapped_addr: map_base,
+            memory_type_index: mem_type_idx,
+            block_index: u32.trunc(idx),
+            slot_or_gen: gen,
+            chunk_gen: gen,
+            kind: ALLOC_KIND_DEDICATED,
+            domain: domain,
+            mappable: mappable,
+        }
+    }
+
+    // Frees a sub-allocation (reclaiming excess empty chunks cleanly). Returns true if freed.
+    pub fn free(inout self: GpuAllocator, in dev: dev_mod.Device, inout alloc: GpuAllocation) -> bool needs Alloc {
+        if !GpuAllocation.is_valid(alloc) {
+            return false
+        }
+        let kind = alloc.kind
+        let idx = usize.from(alloc.block_index)
+        let sz = alloc.size
+        var freed = false
+
+        if kind == ALLOC_KIND_SLAB {
+            let expected_cgen = (alloc.chunk_gen >> 16u32) & 0xFFFFu32
+            let expected_sgen = alloc.chunk_gen & 0xFFFFu32
+            if (idx < Vec.len(self.slabs)) and
+                self.slabs[idx].alive and
+                (self.slabs[idx].memory == alloc.memory) and
+                ((self.slabs[idx].generation & 0xFFFFu32) == expected_cgen) {
+                freed = SlabChunk.free_slot(inout self.slabs[idx], alloc.slot_or_gen, expected_sgen)
+                // Reclaim chunk if empty and another chunk of the same pool exists.
+                if freed and (self.slabs[idx].live_count == 0u32) {
+                    let cls = self.slabs[idx].class_idx
+                    let mt = self.slabs[idx].memory_type_index
+                    let dom = self.slabs[idx].domain
+                    let mp = self.slabs[idx].mappable
+                    var peers: usize = 0usize
+                    for j in 0usize..Vec.len(self.slabs) {
+                        if (j != idx) and self.slabs[j].alive and
+                            (self.slabs[j].class_idx == cls) and
+                            (self.slabs[j].memory_type_index == mt) and
+                            domain_eq(self.slabs[j].domain, dom) and
+                            (self.slabs[j].mappable == mp) {
+                            peers = peers + 1usize
+                        }
+                    }
+                    if peers > 0usize {
+                        let mem_h = self.slabs[idx].memory
+                        let map_b = self.slabs[idx].mapped_addr
+                        let cb = self.slabs[idx].chunk_bytes
+                        self.slabs[idx].alive = false
+                        self.slabs[idx].memory = 0u64
+                        self.slabs[idx].mapped_addr = 0u64
+                        Vec.clear(inout self.slabs[idx].free_slots)
+                        GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, cb)
+                    }
+                }
+            }
+        } else if kind == ALLOC_KIND_BLOCK {
+            if (idx < Vec.len(self.blocks)) and
+                self.blocks[idx].alive and
+                (self.blocks[idx].memory == alloc.memory) and
+                (self.blocks[idx].generation == alloc.chunk_gen) {
+                freed = FreeListChunk.free_range(inout self.blocks[idx], alloc.offset, alloc.size)
+                if freed and (self.blocks[idx].live_count == 0u32) {
+                    let mt = self.blocks[idx].memory_type_index
+                    let dom = self.blocks[idx].domain
+                    let mp = self.blocks[idx].mappable
+                    var peers: usize = 0usize
+                    for j in 0usize..Vec.len(self.blocks) {
+                        if (j != idx) and self.blocks[j].alive and
+                            (self.blocks[j].memory_type_index == mt) and
+                            domain_eq(self.blocks[j].domain, dom) and
+                            (self.blocks[j].mappable == mp) {
+                            peers = peers + 1usize
+                        }
+                    }
+                    if peers > 0usize {
+                        let mem_h = self.blocks[idx].memory
+                        let map_b = self.blocks[idx].mapped_addr
+                        let cb = self.blocks[idx].chunk_bytes
+                        self.blocks[idx].alive = false
+                        self.blocks[idx].memory = 0u64
+                        self.blocks[idx].mapped_addr = 0u64
+                        Vec.clear(inout self.blocks[idx].free_spans)
+                        GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, cb)
+                    }
+                }
+            }
+        } else if kind == ALLOC_KIND_DEDICATED {
+            if (idx < Vec.len(self.dedicated)) and
+                self.dedicated[idx].alive and
+                (self.dedicated[idx].memory == alloc.memory) and
+                (self.dedicated[idx].generation == alloc.slot_or_gen) {
+                let mem_h = self.dedicated[idx].memory
+                let map_b = self.dedicated[idx].mapped_addr
+                let ds = self.dedicated[idx].size
+                self.dedicated[idx].alive = false
+                self.dedicated[idx].memory = 0u64
+                self.dedicated[idx].mapped_addr = 0u64
+                GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, ds)
+                freed = true
+            }
+        }
+
+        if freed {
+            if self.stats.live_suballocs > 0u64 {
+                self.stats.live_suballocs = self.stats.live_suballocs - 1u64
+            }
+            if self.stats.live_used_bytes >= sz {
+                self.stats.live_used_bytes = self.stats.live_used_bytes - sz
+            } else {
+                self.stats.live_used_bytes = 0u64
+            }
+            alloc = GpuAllocation.empty()
+        }
+        freed
+    }
+
+    // Creates a sub-allocated GPU buffer (with persistent mapping when host-visible).
+    pub fn create_buffer(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        desc: buf_mod.BufferDesc,
+    ) -> SubBuffer needs Alloc fails vk_err.VkError {
+        if desc.size == 0u64 {
+            fail vk_err.VkError.InvalidArgument(String.from_str("buffer size must be greater than zero"))
+        }
+        let ci = raw_st.VkBufferCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            size: desc.size,
+            usage: desc.usage,
+            sharingMode: raw_en.VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0u32,
+            pQueueFamilyIndices: 0u64,
+        }
+        let handle = disp.DeviceDispatch.create_buffer(in dev.dispatch, dev.handle, ci)?
+        let reqs = disp.DeviceDispatch.get_buffer_memory_requirements(in dev.dispatch, dev.handle, handle) catch |e| {
+            disp.DeviceDispatch.destroy_buffer(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        var allocation = GpuAllocator.allocate(inout self, in dev, reqs, desc.memory_properties, MemoryDomain.Linear) catch |e| {
+            disp.DeviceDispatch.destroy_buffer(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        disp.DeviceDispatch.bind_buffer_memory(in dev.dispatch, dev.handle, handle, allocation.memory, allocation.offset) catch |e| {
+            let _ = GpuAllocator.free(inout self, in dev, inout allocation)
+            disp.DeviceDispatch.destroy_buffer(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        SubBuffer.{
+            handle: handle,
+            allocation: allocation,
+            size: desc.size,
+            usage: desc.usage,
+        }
+    }
+
+    pub fn destroy_buffer(inout self: GpuAllocator, in dev: dev_mod.Device, inout buf: SubBuffer) needs Alloc {
+        if buf.handle != 0u64 {
+            disp.DeviceDispatch.destroy_buffer(in dev.dispatch, dev.handle, buf.handle)
+            buf.handle = 0u64
+        }
+        let _ = GpuAllocator.free(inout self, in dev, inout buf.allocation)
+        buf.size = 0u64
+    }
+
+    // Creates a sub-allocated GPU 2D/2D-array image (optionally MSAA).
+    pub fn create_image_msaa(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        desc: img_mod.ImageDesc,
+        sample_count: u32,
+    ) -> SubImage needs Alloc fails vk_err.VkError {
+        if (desc.width == 0u32) or (desc.height == 0u32) or (desc.array_layers == 0u32) or (desc.mip_levels == 0u32) {
+            fail vk_err.VkError.InvalidArgument(String.from_str("image dimensions, mip levels, and array layers must be non-zero"))
+        }
+        let eff_samples = if sample_count == 0u32 { raw_en.VK_SAMPLE_COUNT_1_BIT } else { sample_count }
+        let ci = raw_st.VkImageCreateInfo.{
+            sType: raw_en.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: 0u64,
+            flags: 0u32,
+            imageType: raw_en.VK_IMAGE_TYPE_2D,
+            format: desc.format,
+            extent: raw_st.VkExtent3D.{
+                width: desc.width,
+                height: desc.height,
+                depth: 1u32,
+            },
+            mipLevels: desc.mip_levels,
+            arrayLayers: desc.array_layers,
+            samples: eff_samples,
+            tiling: desc.tiling,
+            usage: desc.usage,
+            sharingMode: raw_en.VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0u32,
+            pQueueFamilyIndices: 0u64,
+            initialLayout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
+        }
+        let empty_mods = Vec.[u64].new()
+        let handle = disp.DeviceDispatch.create_image(in dev.dispatch, dev.handle, ci, 0u32, Vec.as_slice(empty_mods))?
+        let reqs = disp.DeviceDispatch.get_image_memory_requirements(in dev.dispatch, dev.handle, handle) catch |e| {
+            disp.DeviceDispatch.destroy_image(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        let domain = if desc.tiling == raw_en.VK_IMAGE_TILING_LINEAR {
+            MemoryDomain.Linear
+        } else {
+            MemoryDomain.Optimal
+        }
+        var allocation = GpuAllocator.allocate(inout self, in dev, reqs, desc.memory_properties, domain) catch |e| {
+            disp.DeviceDispatch.destroy_image(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        disp.DeviceDispatch.bind_image_memory(in dev.dispatch, dev.handle, handle, allocation.memory, allocation.offset) catch |e| {
+            let _ = GpuAllocator.free(inout self, in dev, inout allocation)
+            disp.DeviceDispatch.destroy_image(in dev.dispatch, dev.handle, handle)
+            fail e
+        }
+        SubImage.{
+            handle: handle,
+            allocation: allocation,
+            width: desc.width,
+            height: desc.height,
+            mip_levels: desc.mip_levels,
+            array_layers: desc.array_layers,
+            format: desc.format,
+            sample_count: eff_samples,
+        }
+    }
+
+    pub fn create_image(
+        inout self: GpuAllocator,
+        in dev: dev_mod.Device,
+        desc: img_mod.ImageDesc,
+    ) -> SubImage needs Alloc fails vk_err.VkError {
+        GpuAllocator.create_image_msaa(inout self, in dev, desc, raw_en.VK_SAMPLE_COUNT_1_BIT)?
+    }
+
+    pub fn destroy_image(inout self: GpuAllocator, in dev: dev_mod.Device, inout img: SubImage) needs Alloc {
+        if img.handle != 0u64 {
+            disp.DeviceDispatch.destroy_image(in dev.dispatch, dev.handle, img.handle)
+            img.handle = 0u64
+        }
+        let _ = GpuAllocator.free(inout self, in dev, inout img.allocation)
+    }
+
+    // Frees all underlying VkDeviceMemory chunks owned by this sub-allocator.
+    pub fn destroy(inout self: GpuAllocator, in dev: dev_mod.Device) {
+        for i in 0usize..Vec.len(self.slabs) {
+            if self.slabs[i].alive {
+                let mem_h = self.slabs[i].memory
+                let map_b = self.slabs[i].mapped_addr
+                let cb = self.slabs[i].chunk_bytes
+                self.slabs[i].alive = false
+                self.slabs[i].memory = 0u64
+                self.slabs[i].mapped_addr = 0u64
+                GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, cb)
+            }
+        }
+        Vec.clear(inout self.slabs)
+
+        for i in 0usize..Vec.len(self.blocks) {
+            if self.blocks[i].alive {
+                let mem_h = self.blocks[i].memory
+                let map_b = self.blocks[i].mapped_addr
+                let cb = self.blocks[i].chunk_bytes
+                self.blocks[i].alive = false
+                self.blocks[i].memory = 0u64
+                self.blocks[i].mapped_addr = 0u64
+                GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, cb)
+            }
+        }
+        Vec.clear(inout self.blocks)
+
+        for i in 0usize..Vec.len(self.dedicated) {
+            if self.dedicated[i].alive {
+                let mem_h = self.dedicated[i].memory
+                let map_b = self.dedicated[i].mapped_addr
+                let ds = self.dedicated[i].size
+                self.dedicated[i].alive = false
+                self.dedicated[i].memory = 0u64
+                self.dedicated[i].mapped_addr = 0u64
+                GpuAllocator.free_vk_chunk(inout self, in dev, mem_h, map_b, ds)
+            }
+        }
+        Vec.clear(inout self.dedicated)
+        self.stats.live_suballocs = 0u64
+        self.stats.live_used_bytes = 0u64
+    }
+}
+
+// Sub-allocated GPU buffer with zero-syscall persistently mapped upload/readback.
+@flat
+pub struct SubBuffer {
+    handle: raw_h.VkBuffer,
+    allocation: GpuAllocation,
+    size: u64,
+    usage: u32,
+}
+
+impl SubBuffer {
+    @no_drop_alloc
+    pub fn empty() -> SubBuffer {
+        SubBuffer.{
+            handle: 0u64,
+            allocation: GpuAllocation.empty(),
+            size: 0u64,
+            usage: 0u32,
+        }
+    }
+
+    pub fn upload_bytes(in buf: SubBuffer, offset: u64, data: view [u8]) fails vk_err.VkError {
+        let byte_len = u64.from(Slice.len(data))
+        if (offset > buf.size) or (byte_len > (buf.size - offset)) {
+            fail vk_err.VkError.OutOfRange
+        }
+        disp.DeviceDispatch.write_mapped_bytes(buf.allocation.mapped_addr, offset, data)?
+    }
+
+    pub fn readback_bytes(in buf: SubBuffer, offset: u64, byte_len: usize) -> Vec[u8] needs Alloc fails vk_err.VkError {
+        let req_bytes = u64.from(byte_len)
+        if (offset > buf.size) or (req_bytes > (buf.size - offset)) {
+            fail vk_err.VkError.OutOfRange
+        }
+        var out = Vec.[u8].with_capacity(byte_len)
+        for _ in 0usize..byte_len {
+            Vec.push(inout out, 0u8)
+        }
+        var view_mut = Vec.as_mut_slice(inout out)
+        disp.DeviceDispatch.read_mapped_bytes(buf.allocation.mapped_addr, offset, inout view_mut)?
+        move out
+    }
+}
+
+// Sub-allocated GPU 2D/2D-array image (optionally MSAA).
+@flat
+pub struct SubImage {
+    handle: raw_h.VkImage,
+    allocation: GpuAllocation,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    format: i32,
+    sample_count: u32,
+}
+
+impl SubImage {
+    @no_drop_alloc
+    pub fn empty() -> SubImage {
+        SubImage.{
+            handle: 0u64,
+            allocation: GpuAllocation.empty(),
+            width: 0u32,
+            height: 0u32,
+            mip_levels: 0u32,
+            array_layers: 0u32,
+            format: 0,
+            sample_count: 0u32,
+        }
+    }
+}
+
+test "gpu sub-allocator slab and coalescing free-list unit tests with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 512usize)
+    with Alloc = ta {
+        // Alignment & slab class checks (including out-of-bounds slab_class_size guard).
+        assert(slab_class_size(SLAB_CLASS_COUNT) == 0u64)
+        assert(slab_class_size(99usize) == 0u64)
+        assert(match align_up_u64(0u64, 256u64) { .Some(v) => v == 0u64, .None => false })
+        assert(match align_up_u64(1u64, 256u64) { .Some(v) => v == 256u64, .None => false })
+        assert(match align_up_u64(300u64, 48u64) { .Some(v) => v == 336u64, .None => false })
+        assert(match align_up_u64(u64.MAX, 16u64) { .None => true, .Some(_) => false })
+        assert(match pick_slab_class(64u64, 16u64) { .Some(c) => c == 0usize, .None => false })
+        assert(match pick_slab_class(64u64, 1024u64) { .Some(c) => c == 2usize, .None => false })
+        assert(match pick_slab_class(SLAB_MAX_BYTES, 4096u64) { .Some(c) => c == 10usize, .None => false })
+        assert(match pick_slab_class(SLAB_MAX_BYTES + 1u64, 64u64) { .None => true, .Some(_) => false })
+
+        // SlabChunk full fill, exhaustion, ABA generation rejection, and slot reuse.
+        var slab = SlabChunk.new(1u64, 0u64, 0u32, MemoryDomain.Linear, false, 0usize, 4096u64, 1u32)
+        assert(slab.slot_count == 16u32)
+        var slots = Vec.[u32].with_capacity(16usize)
+        var sgens = Vec.[u32].with_capacity(16usize)
+        for i in 0usize..16usize {
+            match SlabChunk.alloc_slot(inout slab) {
+                .Some((s, off, g)) => {
+                    assert(off == (u64.from(s) * 256u64))
+                    Vec.push(inout slots, s)
+                    Vec.push(inout sgens, g)
+                }
+                .None => { assert(false) }
+            }
+        }
+        assert(match SlabChunk.alloc_slot(inout slab) { .None => true, .Some(_) => false })
+        let old_slot = slots[5usize]
+        let old_gen = sgens[5usize]
+        assert(SlabChunk.free_slot(inout slab, old_slot, old_gen))
+        // Double-free with stale generation must be rejected cleanly.
+        assert(!SlabChunk.free_slot(inout slab, old_slot, old_gen))
+        // Reuse freed slot 5 -> must receive a bumped generation, and freeing with old_gen must NOT free the new live slot!
+        match SlabChunk.alloc_slot(inout slab) {
+            .Some((s, _, new_gen)) => {
+                assert(s == old_slot)
+                assert(new_gen != old_gen)
+                assert(!SlabChunk.free_slot(inout slab, old_slot, old_gen))
+                sgens[5usize] = new_gen
+            }
+            .None => { assert(false) }
+        }
+        for i in 0usize..16usize {
+            assert(SlabChunk.free_slot(inout slab, slots[i], sgens[i]))
+        }
+        assert(slab.live_count == 0u32)
+
+        // Verify 16-bit non-zero generation wrap-around (65535 -> 1) frees cleanly without truncation mismatch.
+        assert(next_gen_u16(65535u32) == 1u32)
+        assert(next_gen_u16(0u32) == 1u32)
+        var wrap_slab = SlabChunk.new(3u64, 0u64, 0u32, MemoryDomain.Linear, false, 0usize, 1024u64, 65535u32)
+        assert(wrap_slab.generation == 65535u32)
+        wrap_slab.slot_gens[0usize] = 65535u32
+        match SlabChunk.alloc_slot(inout wrap_slab) {
+            .Some((ws, _, wg)) => {
+                assert((ws == 0u32) and (wg == 65535u32))
+                let packed = (wrap_slab.generation << 16u32) | (wg & 0xFFFFu32)
+                assert(SlabChunk.free_slot(inout wrap_slab, ws, packed & 0xFFFFu32))
+                assert(wrap_slab.slot_gens[0usize] == 1u32)
+            }
+            .None => { assert(false) }
+        }
+        match SlabChunk.alloc_slot(inout wrap_slab) {
+            .Some((ws2, _, wg2)) => {
+                assert((ws2 == 0u32) and (wg2 == 1u32))
+                assert(!SlabChunk.free_slot(inout wrap_slab, ws2, 65535u32))
+                let packed2 = (wrap_slab.generation << 16u32) | (wg2 & 0xFFFFu32)
+                assert(SlabChunk.free_slot(inout wrap_slab, ws2, packed2 & 0xFFFFu32))
+                assert(wrap_slab.slot_gens[0usize] == 2u32)
+            }
+            .None => { assert(false) }
+        }
+        assert(wrap_slab.live_count == 0u32)
+
+        // FreeListChunk arbitrary alignment, splitting, double-free guard, and full coalescing.
+        var blk = FreeListChunk.new(2u64, 0u64, 0u32, MemoryDomain.Optimal, false, 1024u64 * 1024u64, 1u32)
+        let o0 = match FreeListChunk.alloc_range(inout blk, 1000u64, 256u64) { .Some(v) => v, .None => 9999999u64 }
+        let o1 = match FreeListChunk.alloc_range(inout blk, 4096u64, 4096u64) { .Some(v) => v, .None => 9999999u64 }
+        let o2 = match FreeListChunk.alloc_range(inout blk, 3000u64, 512u64) { .Some(v) => v, .None => 9999999u64 }
+        let o3 = match FreeListChunk.alloc_range(inout blk, 8192u64, 1024u64) { .Some(v) => v, .None => 9999999u64 }
+        assert((o0 % 256u64) == 0u64)
+        assert((o1 % 4096u64) == 0u64)
+        assert((o2 % 512u64) == 0u64)
+        assert((o3 % 1024u64) == 0u64)
+        assert(blk.live_count == 4u32)
+
+        // Free middle spans out-of-order and verify double-free rejection and full merge back to 1 span.
+        assert(FreeListChunk.free_range(inout blk, o1, 4096u64))
+        assert(!FreeListChunk.free_range(inout blk, o1, 4096u64))
+        assert(FreeListChunk.free_range(inout blk, o3, 8192u64))
+        assert(FreeListChunk.free_range(inout blk, o2, 3000u64))
+        assert(FreeListChunk.free_range(inout blk, o0, 1000u64))
+        assert(blk.live_count == 0u32)
+        assert(Vec.len(blk.free_spans) == 1usize)
+        assert((blk.free_spans[0usize].offset == 0u64) and (blk.free_spans[0usize].size == (1024u64 * 1024u64)))
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}

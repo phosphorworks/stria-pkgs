@@ -1,0 +1,1099 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Inline Stria SPIR-V 1.5 shaders for the UI SDF & Glass GPU renderer:
+// - vert_ui_quad / frag_ui_quad: 80B QuadInst SSBO renderer (sharp-edge fast path,
+//   per-corner radii, Apple p=2.7 squircles, crisp AA borders, Wallace analytical
+//   Gaussian erf drop shadows, 2-stop linear/radial/conic gradients with inverse-sRGB-OETF
+//   IGN dithering, Liquid Glass backdrop refraction + rim lighting, textured/glyph quads,
+//   and CSG 4-corner rounded ClipRect table).
+// - frag_ui_glyph_dual_src: dual-source (@index(0|1)) LCD subpixel text fragment shader.
+// - vert_ui_stroke / frag_ui_stroke: 64B StrokeInst SSBO renderer (analytical line,
+//   exact cubic-root quadratic Bezier, and circular arc with caps, dashes, and arc windows).
+// - vert_ui_fullscreen / frag_kawase_down / frag_kawase_up: Dual-pass Kawase backdrop blur.
+// - frag_opacity_blit: offscreen opacity layer composite shader.
+
+module shaders/ui_sdf
+
+import core/math as m2
+import core/ui_types as uit
+import std/encoding/bin as bin
+
+const PI_F32: f32 = 3.14159265358979323846f32
+const TAU_F32: f32 = 6.28318530717958647692f32
+const INV_SQRT2_F32: f32 = 0.70710678118654752440f32
+
+@flat @layout(std140)
+pub struct UiUniforms {
+    viewport: f32x4,   // (width, height, inv_width, inv_height) in logical px
+    scale_time: f32x4, // (dpi_scale, inv_dpi_scale, time_sec, 0)
+}
+
+static_assert(size_of.[UiUniforms]() == 32usize)
+
+pub const UI_UNIFORMS_BYTES: usize = 32usize
+
+@flat
+pub struct UiUniformsBytes {
+    bytes: [u8; 32],
+}
+
+@no_drop_alloc
+pub fn pack_ui_uniforms(
+    inout out: UiUniformsBytes,
+    viewport_w: f32,
+    viewport_h: f32,
+    dpi_scale: f32,
+    time_sec: f32,
+) {
+    let vw = m2.max_f32(m2.sanitize_f32(viewport_w, 1.0f32), 1.0f32)
+    let vh = m2.max_f32(m2.sanitize_f32(viewport_h, 1.0f32), 1.0f32)
+    let sc = m2.max_f32(m2.sanitize_f32(dpi_scale, 1.0f32), 0.25f32)
+    let t = m2.sanitize_f32(time_sec, 0.0f32)
+    var m = Slice.as_mut(inout out.bytes)
+    u8x16.store(inout m, 0usize, bitcast.[u8x16](f32x4.new(vw, vh, 1.0f32 / vw, 1.0f32 / vh)))
+    u8x16.store(inout m, 16usize, bitcast.[u8x16](f32x4.new(sc, 1.0f32 / sc, t, 0.0f32)))
+}
+
+@flat @layout(std430)
+pub struct KawasePush {
+    texel_x: f32,
+    texel_y: f32,
+    offset: f32,
+    opacity: f32,
+}
+
+static_assert(size_of.[KawasePush]() == 16usize)
+
+@no_drop_alloc
+pub fn pack_kawase_push(texel_x: f32, texel_y: f32, offset: f32, opacity: f32) -> [u8; 16] {
+    bitcast.[[u8; 16]](f32x4.new(texel_x, texel_y, offset, opacity))
+}
+
+// ---- Shared GPU math helpers (lowered to OpFunctionCall in SPIR-V) ----
+
+// Abramowitz & Stegun 7.1.26 polynomial approximation of erf(x), max error < 1.5e-7.
+fn eval_erf_as(x: f32) -> f32 {
+    let ax = gpu.abs(x)
+    let t = 1.0f32 / (1.0f32 + (0.3275911f32 * ax))
+    let poly = t * (0.254829592f32 + (t * (-0.284496736f32 + (t * (1.421413741f32 + (t * (-1.453152027f32 + (t * 1.061405429f32))))))))
+    let y = 1.0f32 - (poly * gpu.exp(-(ax * ax)))
+    if x < 0.0f32 { -y } else { y }
+}
+
+// Evaluates horizontal rounded-box half-width at local y coordinate.
+fn rrect_slice_half_w(y: f32, half_sz: f32x2, r: f32) -> f32 {
+    let ay = gpu.abs(y)
+    let straight_y = half_sz.y - r
+    if ay <= straight_y {
+        return half_sz.x
+    }
+    let dy = gpu.min(ay - straight_y, r)
+    let corner_x = gpu.sqrt(gpu.max((r * r) - (dy * dy), 0.0f32))
+    (half_sz.x - r) + corner_x
+}
+
+// Wallace analytical Gaussian rounded-rect drop shadow (zero blur passes).
+// Exact separable erf integral on sharp boxes; 4-slab exact-weight Gauss-erf
+// vertical integration on rounded boxes.
+fn shadow_rounded_box(p_rel: f32x2, half_sz: f32x2, radius: f32, sigma: f32) -> f32 {
+    let s = gpu.max(sigma, 0.25f32)
+    let inv_s = INV_SQRT2_F32 / s
+    let r = gpu.clamp(radius, 0.0f32, gpu.min(half_sz.x, half_sz.y))
+
+    if r <= 0.01f32 {
+        let ix = 0.5f32 * (eval_erf_as((p_rel.x + half_sz.x) * inv_s) - eval_erf_as((p_rel.x - half_sz.x) * inv_s))
+        let iy = 0.5f32 * (eval_erf_as((p_rel.y + half_sz.y) * inv_s) - eval_erf_as((p_rel.y - half_sz.y) * inv_s))
+        return gpu.clamp(ix * iy, 0.0f32, 1.0f32)
+    }
+
+    let y_lo = gpu.max(-half_sz.y, p_rel.y - (3.0f32 * s))
+    let y_hi = gpu.min(half_sz.y, p_rel.y + (3.0f32 * s))
+    if y_hi <= y_lo {
+        return 0.0f32
+    }
+    let step_h = (y_hi - y_lo) * 0.25f32
+    var acc: f32 = 0.0f32
+    var ya = y_lo
+    for step in 0u32..4u32 {
+        let _ = step
+        let yb = ya + step_h
+        let ym = 0.5f32 * (ya + yb)
+        let wy = 0.5f32 * (eval_erf_as((p_rel.y - ya) * inv_s) - eval_erf_as((p_rel.y - yb) * inv_s))
+        let hw = rrect_slice_half_w(ym, half_sz, r)
+        let ix = 0.5f32 * (eval_erf_as((p_rel.x + hw) * inv_s) - eval_erf_as((p_rel.x - hw) * inv_s))
+        acc = acc + (wy * ix)
+        ya = yb
+    }
+    gpu.clamp(acc, 0.0f32, 1.0f32)
+}
+
+// Per-corner rounded rectangle / Apple-style p=2.7 squircle SDF.
+// radii = (r_tl, r_tr, r_br, r_bl).
+fn sdf_rrect(p_rel: f32x2, half_sz: f32x2, radii: f32x4, is_squircle: bool) -> f32 {
+    let r_top = if p_rel.x < 0.0f32 { radii.x } else { radii.y }
+    let r_bot = if p_rel.x < 0.0f32 { radii.w } else { radii.z }
+    let r_raw = if p_rel.y < 0.0f32 { r_top } else { r_bot }
+    let min_half = gpu.max(gpu.min(half_sz.x, half_sz.y), 0.0001f32)
+    let r = gpu.clamp(r_raw, 0.0f32, min_half)
+
+    let q = gpu.abs(p_rel) - (half_sz - f32x2.splat(r))
+    if (!is_squircle) or (r <= 0.01f32) {
+        let outside = gpu.length(gpu.max(q, f32x2.splat(0.0f32)))
+        let inside = gpu.min(gpu.max(q.x, q.y), 0.0f32)
+        return (outside + inside) - r
+    }
+
+    if (q.x > 0.0f32) and (q.y > 0.0f32) {
+        // Blend superellipse p from Apple-style 2.7 down to 2.0 as r approaches pill/circle limit.
+        let ratio = gpu.clamp(r / min_half, 0.0f32, 1.0f32)
+        let p_exp = gpu.mix(2.7f32, 2.0f32, gpu.smoothstep(0.65f32, 1.0f32, ratio))
+        let qx = gpu.max(q.x, 1.0e-5f32)
+        let qy = gpu.max(q.y, 1.0e-5f32)
+        let xp = gpu.pow(qx, p_exp)
+        let yp = gpu.pow(qy, p_exp)
+        let sum_p = xp + yp
+        let lp = gpu.pow(sum_p, 1.0f32 / p_exp)
+        // First-order gradient normalization keeps AA band 1px wide across the entire corner arc.
+        let gx = gpu.pow(qx, p_exp - 1.0f32)
+        let gy = gpu.pow(qy, p_exp - 1.0f32)
+        let grad_norm = gpu.sqrt((gx * gx) + (gy * gy)) / gpu.pow(sum_p, (p_exp - 1.0f32) / p_exp)
+        return (lp - r) / gpu.max(grad_norm, 0.5f32)
+    }
+    gpu.max(q.x, q.y) - r
+}
+
+// Half-open [x0, x1) x [y0, y1) exact 1D pixel-interval overlap coverage for sharp rectangles.
+fn sharp_fill_cov(frag_pt: f32x2, bounds: f32x4, aa: f32) -> f32 {
+    if (bounds.z <= 0.0f32) or (bounds.w <= 0.0f32) {
+        return 0.0f32
+    }
+    let x0 = bounds.x
+    let y0 = bounds.y
+    let x1 = bounds.x + bounds.z
+    let y1 = bounds.y + bounds.w
+    let half_aa = 0.5f32 * aa
+    let inv_aa = 1.0f32 / gpu.max(aa, 0.001f32)
+    let cx = gpu.clamp(
+        (gpu.min(x1, frag_pt.x + half_aa) - gpu.max(x0, frag_pt.x - half_aa)) * inv_aa,
+        0.0f32,
+        1.0f32,
+    )
+    let cy = gpu.clamp(
+        (gpu.min(y1, frag_pt.y + half_aa) - gpu.max(y0, frag_pt.y - half_aa)) * inv_aa,
+        0.0f32,
+        1.0f32,
+    )
+    cx * cy
+}
+
+// Exact CSG 4-corner rounded ClipRect coverage evaluation.
+fn eval_clip_coverage(frag_pt: f32x2, clip: uit.ClipRect, aa: f32) -> f32 {
+    let w = clip.bounds.z
+    let h = clip.bounds.w
+    if (w <= 0.0f32) or (h <= 0.0f32) {
+        return 0.0f32
+    }
+    let max_r = gpu.max(gpu.max(clip.radii.x, clip.radii.y), gpu.max(clip.radii.z, clip.radii.w))
+    if max_r <= 0.01f32 {
+        return sharp_fill_cov(frag_pt, clip.bounds, aa)
+    }
+    let half_sz = f32x2.new(w * 0.5f32, h * 0.5f32)
+    let center = f32x2.new(clip.bounds.x + half_sz.x, clip.bounds.y + half_sz.y)
+    let d = sdf_rrect(frag_pt - center, half_sz, clip.radii, false)
+    gpu.clamp(0.5f32 - (d / gpu.max(aa, 0.001f32)), 0.0f32, 1.0f32)
+}
+
+// Inverse-sRGB-OETF Interleaved Gradient Noise (IGN) dithering to prevent 8-bit banding.
+fn srgb_oetf_inv_slope(c: f32) -> f32 {
+    let cl = gpu.clamp(c, 0.0f32, 1.0f32)
+    if cl <= 0.0031308f32 {
+        return 1.0f32 / 12.92f32
+    }
+    let e = (1.055f32 * gpu.pow(cl, 1.0f32 / 2.4f32)) - 0.055f32
+    2.4f32 * (1.0f32 / 1.055f32) * gpu.pow(gpu.max((e + 0.055f32) / 1.055f32, 1.0e-5f32), 1.4f32)
+}
+
+fn ign_noise_unit(frag_xy: f32x2) -> f32 {
+    let magic = gpu.dot(frag_xy, f32x2.new(0.06711056f32, 0.00583715f32))
+    gpu.fract(52.9829189f32 * gpu.fract(magic)) - 0.5f32
+}
+
+fn apply_ign_dither(frag_xy: f32x2, rgb: f32x3, is_linear: bool) -> f32x3 {
+    let step = ign_noise_unit(frag_xy) / 255.0f32
+    if !is_linear {
+        return gpu.clamp(rgb + f32x3.splat(step), f32x3.splat(0.0f32), f32x3.splat(1.0f32))
+    }
+    let dr = step * srgb_oetf_inv_slope(rgb.x)
+    let dg = step * srgb_oetf_inv_slope(rgb.y)
+    let db = step * srgb_oetf_inv_slope(rgb.z)
+    gpu.clamp(rgb + f32x3.new(dr, dg, db), f32x3.splat(0.0f32), f32x3.splat(1.0f32))
+}
+
+fn unpack_color_from_pair(rg_bits: u32, ba_bits: u32) -> f32x4 {
+    let rg = gpu.unpack_half2x16(rg_bits)
+    let ba = gpu.unpack_half2x16(ba_bits)
+    f32x4.new(rg.x, rg.y, ba.x, ba.y)
+}
+
+// ---- QuadInst Vertex & Fragment Shaders ----
+
+@flat
+pub struct UiQuadVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+    @location(0) @interp(flat)
+    inst_idx: u32,
+}
+
+@vertex
+pub fn vert_ui_quad(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+    @binding(set = 0, binding = 0) ubo: Uniform[UiUniforms],
+    @binding(set = 0, binding = 1) quads: view [uit.QuadInst],
+) -> UiQuadVertOut {
+    let u = Uniform.get(ubo)
+    let q = quads[iid]
+    let kind = q.meta.x & uit.QUAD_KIND_MASK
+
+    var x0 = q.bounds.x
+    var y0 = q.bounds.y
+    var x1 = x0 + q.bounds.z
+    var y1 = y0 + q.bounds.w
+
+    if kind == uit.QUAD_KIND_SHADOW {
+        let pad = (q.params.x * 3.2f32) + gpu.max(q.params.w, 0.0f32) + 2.0f32
+        let dx = q.params.y
+        let dy = q.params.z
+        x0 = (x0 + dx) - pad
+        y0 = (y0 + dy) - pad
+        x1 = (x1 + dx) + pad
+        y1 = (y1 + dy) + pad
+    } else {
+        // 1.5 logical px AA apron so outer edge anti-aliasing is never clipped by triangle bounds.
+        let apron = 1.5f32 * u.scale_time.y
+        x0 = x0 - apron
+        y0 = y0 - apron
+        x1 = x1 + apron
+        y1 = y1 + apron
+    }
+
+    // 6-vertex quad: (0,1,2) and (2,1,3) -> TL, TR, BL, BR
+    let corner_x = if (vid == 1u32) or (vid == 4u32) or (vid == 5u32) { x1 } else { x0 }
+    let corner_y = if (vid == 2u32) or (vid == 3u32) or (vid == 5u32) { y1 } else { y0 }
+
+    let ndc_x = (corner_x * u.viewport.z * 2.0f32) - 1.0f32
+    let ndc_y = (corner_y * u.viewport.w * 2.0f32) - 1.0f32
+    UiQuadVertOut.{
+        clip_pos: f32x4.new(ndc_x, ndc_y, 0.0f32, 1.0f32),
+        inst_idx: iid,
+    }
+}
+
+// Outputs premultiplied RGBA color (paired with BlendMode.PremultipliedAlpha).
+@fragment
+pub fn frag_ui_quad(
+    @location(0) @interp(flat) inst_idx: u32,
+    @builtin(frag_coord) fc: f32x4,
+    @binding(set = 0, binding = 0) ubo: Uniform[UiUniforms],
+    @binding(set = 0, binding = 1) quads: view [uit.QuadInst],
+    @binding(set = 0, binding = 2) clips: view [uit.ClipRect],
+    @binding(set = 0, binding = 3) in tex: Sampler2D,
+    @binding(set = 0, binding = 4) in backdrop: Sampler2D,
+) -> f32x4 {
+    let u = Uniform.get(ubo)
+    let q = quads[inst_idx]
+    let flags = q.meta.x
+    let kind = flags & uit.QUAD_KIND_MASK
+    let aa = u.scale_time.y
+
+    // Fragment-derived logical coordinates (seam-free across adjacent primitives).
+    let frag_pt = f32x2.new(fc.x * u.scale_time.y, fc.y * u.scale_time.y)
+
+    // Evaluate CSG 4-corner rounded clip if clip_index != 0.
+    var clip_cov: f32 = 1.0f32
+    if q.meta.y != 0u32 {
+        clip_cov = eval_clip_coverage(frag_pt, clips[q.meta.y], aa)
+        if clip_cov <= 0.0005f32 {
+            gpu.discard()
+        }
+    }
+
+    let c0 = unpack_color_from_pair(q.colors.x, q.colors.y)
+    let c1 = unpack_color_from_pair(q.colors.z, q.colors.w)
+    let bcol = unpack_color_from_pair(q.border_radii.x, q.border_radii.y)
+    let r_hi = gpu.unpack_half2x16(q.border_radii.z)
+    let r_lo = gpu.unpack_half2x16(q.border_radii.w)
+    let radii = f32x4.new(r_hi.x, r_hi.y, r_lo.x, r_lo.y)
+    let b_ext = gpu.unpack_half2x16(q.meta.z)
+    let border_w = b_ext.x
+
+    let half_sz = f32x2.new(q.bounds.z * 0.5f32, q.bounds.w * 0.5f32)
+    let center = f32x2.new(q.bounds.x + half_sz.x, q.bounds.y + half_sz.y)
+    let p_rel = frag_pt - center
+    let is_squircle = (flags & uit.QUAD_FLAG_SQUIRCLE) != 0u32
+    let is_linear = (flags & uit.QUAD_FLAG_LINEAR_SPACE) != 0u32
+    let want_dither = (flags & uit.QUAD_FLAG_DITHER_IGN) != 0u32
+
+    // ---- 1. Wallace analytical Gaussian rounded-rect drop shadow ----
+    if kind == uit.QUAD_KIND_SHADOW {
+        let sigma = q.params.x
+        let shift = f32x2.new(q.params.y, q.params.z)
+        let spread = q.params.w
+        let eff_half = gpu.max(half_sz + f32x2.splat(spread), f32x2.splat(0.5f32))
+        let max_r = gpu.max(gpu.max(radii.x, radii.y), gpu.max(radii.z, radii.w))
+        let eff_r = if max_r <= 0.01f32 { 0.0f32 } else { gpu.max(max_r + spread, 0.0f32) }
+        let sh = shadow_rounded_box(p_rel - shift, eff_half, eff_r, sigma)
+        var a = c0.a * sh * clip_cov
+        if a <= 0.0005f32 {
+            gpu.discard()
+        }
+        if want_dither {
+            a = gpu.clamp(a + (ign_noise_unit(fc.xy) / 255.0f32), 0.0f32, 1.0f32)
+            if a <= 0.0005f32 {
+                gpu.discard()
+            }
+            let d_rgb = apply_ign_dither(fc.xy, c0.rgb * a, is_linear)
+            let clamped = gpu.clamp(d_rgb, f32x3.splat(0.0f32), f32x3.splat(a))
+            return f32x4.new(clamped.x, clamped.y, clamped.z, a)
+        }
+        return f32x4.new(c0.r * a, c0.g * a, c0.b * a, a)
+    }
+
+    // Discard zero-width or zero-height non-shadow quads cleanly.
+    if (q.bounds.z <= 0.0f32) or (q.bounds.w <= 0.0f32) {
+        gpu.discard()
+    }
+
+    // ---- 2. Compute fill shape SDF & coverage ----
+    let max_r = gpu.max(gpu.max(radii.x, radii.y), gpu.max(radii.z, radii.w))
+    let sharp_fast = ((flags & uit.QUAD_FLAG_SHARP_FAST) != 0u32) or ((max_r <= 0.01f32) and (!is_squircle))
+    var dist: f32 = 0.0f32
+    var fill_cov: f32 = 1.0f32
+    if sharp_fast and ((flags & uit.QUAD_FLAG_HAS_BORDER) == 0u32) and (kind != uit.QUAD_KIND_GLASS) {
+        fill_cov = sharp_fill_cov(frag_pt, q.bounds, aa)
+    } else {
+        dist = sdf_rrect(p_rel, half_sz, radii, is_squircle)
+        fill_cov = gpu.clamp(0.5f32 - (dist / gpu.max(aa, 0.001f32)), 0.0f32, 1.0f32)
+    }
+    if fill_cov <= 0.0005f32 {
+        gpu.discard()
+    }
+
+    // Local normalized UV [0..1] across quad bounds (clamped for atlas sampling on AA apron).
+    let inv_w = 1.0f32 / gpu.max(q.bounds.z, 0.0001f32)
+    let inv_h = 1.0f32 / gpu.max(q.bounds.w, 0.0001f32)
+    let local_uv = f32x2.new((frag_pt.x - q.bounds.x) * inv_w, (frag_pt.y - q.bounds.y) * inv_h)
+    let clamped_uv = gpu.clamp(local_uv, f32x2.splat(0.0f32), f32x2.splat(1.0f32))
+
+    // ---- 3. Evaluate interior fill color by quad kind ----
+    var fill_col = c0
+    if kind == uit.QUAD_KIND_GRAD_LINEAR {
+        let ang = q.params.x
+        let dir = f32x2.new(gpu.cos(ang), gpu.sin(ang))
+        let centered = local_uv - f32x2.splat(0.5f32)
+        let span = gpu.abs(dir.x) + gpu.abs(dir.y)
+        let t = gpu.clamp((gpu.dot(centered, dir) / gpu.max(span, 0.0001f32)) + 0.5f32, 0.0f32, 1.0f32)
+        fill_col = gpu.mix(c0, c1, t)
+    } else if kind == uit.QUAD_KIND_GRAD_RADIAL {
+        let d_norm = f32x2.new(
+            (local_uv.x - q.params.x) / gpu.max(q.params.z, 0.0001f32),
+            (local_uv.y - q.params.y) / gpu.max(q.params.w, 0.0001f32),
+        )
+        let t = gpu.clamp(gpu.length(d_norm), 0.0f32, 1.0f32)
+        fill_col = gpu.mix(c0, c1, t)
+    } else if kind == uit.QUAD_KIND_GRAD_CONIC {
+        let dx = local_uv.x - q.params.x
+        let dy = local_uv.y - q.params.y
+        let raw_ang = if ((dx * dx) + (dy * dy)) > 1.0e-12f32 {
+            gpu.atan2(dy, dx) - q.params.z
+        } else {
+            -q.params.z
+        }
+        let t = gpu.fract((raw_ang / TAU_F32) + 1.0f32)
+        fill_col = gpu.mix(c0, c1, t)
+    } else if kind == uit.QUAD_KIND_TEXTURED {
+        let uv = f32x2.new(
+            q.params.x + (clamped_uv.x * q.params.z),
+            q.params.y + (clamped_uv.y * q.params.w),
+        )
+        let s = Sampler2D.sample_lod(tex, uv, 0.0f32)
+        fill_col = s * c0
+    } else if kind == uit.QUAD_KIND_GLYPH_ALPHA {
+        let uv = f32x2.new(
+            q.params.x + (clamped_uv.x * q.params.z),
+            q.params.y + (clamped_uv.y * q.params.w),
+        )
+        let g = Sampler2D.sample_lod(tex, uv, 0.0f32).r
+        fill_col = f32x4.new(c0.r, c0.g, c0.b, c0.a * g)
+    } else if kind == uit.QUAD_KIND_GLYPH_DUAL_SRC {
+        // Grayscale coverage fallback when device lacks dualSrcBlend.
+        let uv = f32x2.new(
+            q.params.x + (clamped_uv.x * q.params.z),
+            q.params.y + (clamped_uv.y * q.params.w),
+        )
+        let s = Sampler2D.sample_lod(tex, uv, 0.0f32)
+        let cov = (s.r + s.g + s.b) * (1.0f32 / 3.0f32)
+        fill_col = f32x4.new(c0.r, c0.g, c0.b, c0.a * cov)
+    } else if kind == uit.QUAD_KIND_GLASS {
+        // Liquid Glass: sample blurred backdrop with subtle edge refraction + tint + Fresnel specular rim.
+        let refr_px = q.params.x
+        let rim_str = q.params.y
+        let rim_ang = q.params.z
+        let blur_mix = q.params.w
+        var screen_uv = f32x2.new(frag_pt.x * u.viewport.z, frag_pt.y * u.viewport.w)
+
+        // Approximate outward SDF normal for refractive bevel and directional rim highlight.
+        let edge_band = gpu.clamp(1.0f32 + (dist / gpu.max(max_r * 0.65f32, 6.0f32)), 0.0f32, 1.0f32)
+        let eps = gpu.max(aa, 0.5f32)
+        let gx = sdf_rrect(p_rel + f32x2.new(eps, 0.0f32), half_sz, radii, is_squircle) - dist
+        let gy = sdf_rrect(p_rel + f32x2.new(0.0f32, eps), half_sz, radii, is_squircle) - dist
+        let nrm = gpu.normalize(f32x2.new(gx, gy) + f32x2.new(1.0e-5f32, 0.0f32))
+
+        if refr_px > 0.01f32 {
+            let offset_px = nrm * (refr_px * edge_band * edge_band)
+            screen_uv = gpu.clamp(
+                screen_uv - f32x2.new(offset_px.x * u.viewport.z, offset_px.y * u.viewport.w),
+                f32x2.splat(0.0f32),
+                f32x2.splat(1.0f32),
+            )
+        }
+        let bg = Sampler2D.sample_lod(backdrop, screen_uv, 0.0f32)
+        // Composite straight glass tint over premultiplied blurred backdrop, preserving transparent backdrop alpha.
+        let tinted_a = c0.a + (bg.a * (1.0f32 - c0.a))
+        let tinted_premul = (c0.rgb * c0.a) + (bg.rgb * (1.0f32 - c0.a))
+        let tinted_rgb = if tinted_a > 1.0e-5f32 { tinted_premul * (1.0f32 / tinted_a) } else { c0.rgb }
+        var glass_rgb = gpu.mix(c0.rgb, tinted_rgb, blur_mix)
+        var glass_a = gpu.mix(c0.a, tinted_a, blur_mix)
+
+        if (flags & uit.QUAD_FLAG_GLASS_RIM) != 0u32 {
+            let light_dir = f32x2.new(gpu.cos(rim_ang), gpu.sin(rim_ang))
+            let ndl = gpu.dot(nrm, light_dir)
+            // Primary top-left highlight + subtle opposite bounce rim (uses c1 so with_border stays independent).
+            let spec = (gpu.max(ndl, 0.0f32) * 0.85f32) + (gpu.max(-ndl, 0.0f32) * 0.25f32) + 0.15f32
+            let rim_width = gpu.max(border_w, 1.5f32)
+            let rim_mask = gpu.smoothstep(-(rim_width * 2.0f32), 0.0f32, dist) * rim_str * spec
+            let rim_k = gpu.clamp(rim_mask * c1.a, 0.0f32, 1.0f32)
+            let rim_out_a = rim_k + (glass_a * (1.0f32 - rim_k))
+            let rim_out_rgb = (c1.rgb * rim_k) + (glass_rgb * glass_a * (1.0f32 - rim_k))
+            glass_a = rim_out_a
+            glass_rgb = if rim_out_a > 1.0e-5f32 { rim_out_rgb * (1.0f32 / rim_out_a) } else { f32x3.splat(0.0f32) }
+        }
+        fill_col = f32x4.new(glass_rgb.x, glass_rgb.y, glass_rgb.z, glass_a)
+    }
+
+    // ---- 4. Crisp anti-aliased inner border compositing ----
+    var out_rgb = fill_col.rgb
+    var out_a = fill_col.a
+    if ((flags & uit.QUAD_FLAG_HAS_BORDER) != 0u32) and (border_w > 0.001f32) {
+        let inner_d = dist + border_w
+        let inner_cov = gpu.clamp(0.5f32 - (inner_d / gpu.max(aa, 0.001f32)), 0.0f32, 1.0f32)
+        let border_mix = 1.0f32 - inner_cov
+        // Porter-Duff source-over of border over full underlying fill (prevents inner-edge alpha dip).
+        let ba = bcol.a * border_mix
+        let fa = out_a
+        let comp_a = ba + (fa * (1.0f32 - ba))
+        let comp_rgb = (bcol.rgb * ba) + (out_rgb * fa * (1.0f32 - ba))
+        out_a = comp_a
+        out_rgb = if comp_a > 1.0e-5f32 { comp_rgb * (1.0f32 / comp_a) } else { f32x3.splat(0.0f32) }
+    }
+
+    let final_a = out_a * fill_cov * clip_cov
+    if final_a <= 0.0005f32 {
+        gpu.discard()
+    }
+    var premul_rgb = out_rgb * final_a
+    if want_dither {
+        premul_rgb = gpu.clamp(
+            apply_ign_dither(fc.xy, premul_rgb, is_linear),
+            f32x3.splat(0.0f32),
+            f32x3.splat(final_a),
+        )
+    }
+    f32x4.new(premul_rgb.x, premul_rgb.y, premul_rgb.z, final_a)
+}
+
+// ---- Dual-source LCD subpixel glyph fragment shader (@index(0) and @index(1)) ----
+// Paired with BlendMode.DualSourceAlpha (SRC1_COLOR / ONE_MINUS_SRC1_COLOR).
+
+@flat
+pub struct DualSrcGlyphOut {
+    @location(0) @index(0)
+    color0: f32x4,
+    @location(0) @index(1)
+    color1: f32x4,
+}
+
+@fragment
+pub fn frag_ui_glyph_dual_src(
+    @location(0) @interp(flat) inst_idx: u32,
+    @builtin(frag_coord) fc: f32x4,
+    @binding(set = 0, binding = 0) ubo: Uniform[UiUniforms],
+    @binding(set = 0, binding = 1) quads: view [uit.QuadInst],
+    @binding(set = 0, binding = 2) clips: view [uit.ClipRect],
+    @binding(set = 0, binding = 3) in tex: Sampler2D,
+) -> DualSrcGlyphOut {
+    let u = Uniform.get(ubo)
+    let q = quads[inst_idx]
+    let aa = u.scale_time.y
+    let frag_pt = f32x2.new(fc.x * u.scale_time.y, fc.y * u.scale_time.y)
+
+    var clip_cov: f32 = 1.0f32
+    if q.meta.y != 0u32 {
+        clip_cov = eval_clip_coverage(frag_pt, clips[q.meta.y], aa)
+        if clip_cov <= 0.0005f32 {
+            gpu.discard()
+        }
+    }
+
+    if (q.bounds.z <= 0.0f32) or (q.bounds.w <= 0.0f32) {
+        gpu.discard()
+    }
+    let box_cov = sharp_fill_cov(frag_pt, q.bounds, aa)
+    let inv_w = 1.0f32 / gpu.max(q.bounds.z, 0.0001f32)
+    let inv_h = 1.0f32 / gpu.max(q.bounds.w, 0.0001f32)
+    let local_uv = gpu.clamp(
+        f32x2.new((frag_pt.x - q.bounds.x) * inv_w, (frag_pt.y - q.bounds.y) * inv_h),
+        f32x2.splat(0.0f32),
+        f32x2.splat(1.0f32),
+    )
+    let uv = f32x2.new(
+        q.params.x + (local_uv.x * q.params.z),
+        q.params.y + (local_uv.y * q.params.w),
+    )
+
+    let fg = unpack_color_from_pair(q.colors.x, q.colors.y)
+    let cov_rgb = Sampler2D.sample_lod(tex, uv, 0.0f32).rgb * (fg.a * clip_cov * box_cov)
+    let max_cov = gpu.max(cov_rgb.x, gpu.max(cov_rgb.y, cov_rgb.z))
+    if max_cov <= 0.0005f32 {
+        gpu.discard()
+    }
+    DualSrcGlyphOut.{
+        color0: f32x4.new(fg.r, fg.g, fg.b, max_cov),
+        color1: f32x4.new(cov_rgb.x, cov_rgb.y, cov_rgb.z, max_cov),
+    }
+}
+
+// ---- 64-byte StrokeInst Analytical SDF Shaders (Line, Quadratic Bezier, Circular Arc) ----
+
+@flat
+pub struct UiStrokeVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+    @location(0) @interp(flat)
+    inst_idx: u32,
+}
+
+@vertex
+pub fn vert_ui_stroke(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+    @binding(set = 0, binding = 0) ubo: Uniform[UiUniforms],
+    @binding(set = 0, binding = 1) strokes: view [uit.StrokeInst],
+) -> UiStrokeVertOut {
+    let u = Uniform.get(ubo)
+    let s = strokes[iid]
+    let kind = s.meta.z & uit.STROKE_KIND_MASK
+    let cap_style = (s.meta.z >> uit.STROKE_CAP_SHIFT) & uit.STROKE_CAP_MASK
+    let cap_scale = if cap_style == uit.STROKE_CAP_SQUARE { 1.4142136f32 } else { 1.0f32 }
+    let pad = (s.style.x * 0.5f32 * cap_scale) + s.style.y + (2.5f32 * u.scale_time.y)
+
+    var x0: f32 = 0.0f32
+    var y0: f32 = 0.0f32
+    var x1: f32 = 0.0f32
+    var y1: f32 = 0.0f32
+
+    if kind == uit.STROKE_KIND_ARC {
+        let r = s.geom0.z + pad
+        x0 = s.geom0.x - r
+        y0 = s.geom0.y - r
+        x1 = s.geom0.x + r
+        y1 = s.geom0.y + r
+    } else if kind == uit.STROKE_KIND_QUAD_BEZIER {
+        x0 = gpu.min(gpu.min(s.geom0.x, s.geom0.z), s.geom1.x) - pad
+        y0 = gpu.min(gpu.min(s.geom0.y, s.geom0.w), s.geom1.y) - pad
+        x1 = gpu.max(gpu.max(s.geom0.x, s.geom0.z), s.geom1.x) + pad
+        y1 = gpu.max(gpu.max(s.geom0.y, s.geom0.w), s.geom1.y) + pad
+    } else {
+        x0 = gpu.min(s.geom0.x, s.geom0.z) - pad
+        y0 = gpu.min(s.geom0.y, s.geom0.w) - pad
+        x1 = gpu.max(s.geom0.x, s.geom0.z) + pad
+        y1 = gpu.max(s.geom0.y, s.geom0.w) + pad
+    }
+
+    let cx = if (vid == 1u32) or (vid == 4u32) or (vid == 5u32) { x1 } else { x0 }
+    let cy = if (vid == 2u32) or (vid == 3u32) or (vid == 5u32) { y1 } else { y0 }
+    let ndc_x = (cx * u.viewport.z * 2.0f32) - 1.0f32
+    let ndc_y = (cy * u.viewport.w * 2.0f32) - 1.0f32
+    UiStrokeVertOut.{
+        clip_pos: f32x4.new(ndc_x, ndc_y, 0.0f32, 1.0f32),
+        inst_idx: iid,
+    }
+}
+
+// Analytical line segment SDF returning (unsigned_dist, param_t, seg_len).
+fn eval_line_sdf(p: f32x2, a: f32x2, b: f32x2, cap_style: u32, half_w: f32) -> f32x3 {
+    let ba = b - a
+    let pa = p - a
+    let len_sq = gpu.dot(ba, ba)
+    if len_sq <= 1.0e-8f32 {
+        return f32x3.new(gpu.length(pa), 0.0f32, 0.0f32)
+    }
+    let seg_len = gpu.sqrt(len_sq)
+    let t_raw = gpu.dot(pa, ba) / len_sq
+    let t = gpu.clamp(t_raw, 0.0f32, 1.0f32)
+    if cap_style == uit.STROKE_CAP_ROUND {
+        let d = gpu.length(pa - (ba * t))
+        return f32x3.new(d, t, seg_len)
+    }
+    // Butt or square cap: evaluate oriented box SDF in segment local frame.
+    let dir = ba * (1.0f32 / seg_len)
+    let along = gpu.dot(pa, dir)
+    let perp = gpu.abs((pa.x * (-dir.y)) + (pa.y * dir.x))
+    let ext = if cap_style == uit.STROKE_CAP_SQUARE { half_w } else { 0.0f32 }
+    let dx = gpu.max(-ext - along, along - (seg_len + ext))
+    let dy = perp - half_w
+    let box_d = gpu.length(f32x2.new(gpu.max(dx, 0.0f32), gpu.max(dy, 0.0f32))) + gpu.min(gpu.max(dx, dy), 0.0f32)
+    // Return signed_dist + half_w so caller's `dist - half_w` recovers exact signed box_d!
+    f32x3.new(box_d + half_w, t, seg_len)
+}
+
+fn cbrt_signed(x: f32) -> f32 {
+    if x < 0.0f32 {
+        -gpu.pow(-x, 1.0f32 / 3.0f32)
+    } else {
+        gpu.pow(x, 1.0f32 / 3.0f32)
+    }
+}
+
+// Oriented cap SDF at a curve endpoint with outward tangent out_dir.
+// Returns signed_dist + half_w so caller's `res.x - half_w` recovers exact signed cap distance.
+fn eval_endpoint_cap_dist(p: f32x2, ep: f32x2, out_dir: f32x2, cap_style: u32, half_w: f32) -> f32 {
+    let v = p - ep
+    let dir_len = gpu.length(out_dir)
+    if (cap_style == uit.STROKE_CAP_ROUND) or (dir_len <= 1.0e-5f32) {
+        return gpu.length(v)
+    }
+    let d = out_dir * (1.0f32 / dir_len)
+    let along = gpu.dot(v, d)
+    let perp = gpu.abs((v.x * (-d.y)) + (v.y * d.x))
+    let ext = if cap_style == uit.STROKE_CAP_SQUARE { half_w } else { 0.0f32 }
+    let dx = along - ext
+    let dy = perp - half_w
+    let box_d = gpu.length(f32x2.new(gpu.max(dx, 0.0f32), gpu.max(dy, 0.0f32))) + gpu.min(gpu.max(dx, dy), 0.0f32)
+    box_d + half_w
+}
+
+// Exact analytical quadratic Bezier SDF (Inigo Quilez cubic-root solver) with ROUND/BUTT/SQUARE caps.
+// Returns (dist_plus_half_w_for_caps_or_unsigned_dist, closest_t, approx_arc_len).
+fn eval_quad_bezier_sdf(
+    pos: f32x2,
+    p0: f32x2,
+    p1: f32x2,
+    p2: f32x2,
+    cap_style: u32,
+    half_w: f32,
+) -> f32x3 {
+    let a = p1 - p0
+    let b = (p0 - (p1 * 2.0f32)) + p2
+    let c = a * 2.0f32
+    let d = p0 - pos
+
+    let approx_len = (gpu.length(p1 - p0) + gpu.length(p2 - p1) + gpu.length(p2 - p0)) * 0.5f32
+    let bb = gpu.dot(b, b)
+    // Collinear / near-linear Bezier -> exact line segment fallback (zero division by zero).
+    if bb <= 1.0e-5f32 {
+        let seg = eval_line_sdf(pos, p0, p2, cap_style, half_w)
+        return f32x3.new(seg.x, seg.y, seg.z)
+    }
+
+    let kk = 1.0f32 / bb
+    let kx = kk * gpu.dot(a, b)
+    let ky = kk * ((2.0f32 * gpu.dot(a, a)) + gpu.dot(d, b)) / 3.0f32
+    let kz = kk * gpu.dot(d, a)
+
+    let p = ky - (kx * kx)
+    let p3 = p * p * p
+    let q = (kx * ((2.0f32 * kx * kx) - (3.0f32 * ky))) + kz
+    let h = (q * q) + (4.0f32 * p3)
+
+    var best_d2: f32 = 1.0e20f32
+    var best_t: f32 = 0.0f32
+
+    if h >= 0.0f32 {
+        let sh = gpu.sqrt(h)
+        let u_val = cbrt_signed((sh - q) * 0.5f32)
+        let v_val = cbrt_signed((-sh - q) * 0.5f32)
+        let t = gpu.clamp((u_val + v_val) - kx, 0.0f32, 1.0f32)
+        let qv = d + ((c + (b * t)) * t)
+        best_d2 = gpu.dot(qv, qv)
+        best_t = t
+    } else {
+        let z = gpu.sqrt(-p)
+        let v_ang = gpu.acos(gpu.clamp(q / (p * z * 2.0f32), -1.0f32, 1.0f32)) / 3.0f32
+        let m = gpu.cos(v_ang)
+        let n = gpu.sin(v_ang) * 1.732050808f32
+
+        let t0 = gpu.clamp(((m + m) * z) - kx, 0.0f32, 1.0f32)
+        let t1 = gpu.clamp((((-n) - m) * z) - kx, 0.0f32, 1.0f32)
+        let t2 = gpu.clamp(((n - m) * z) - kx, 0.0f32, 1.0f32)
+
+        let q0 = d + ((c + (b * t0)) * t0)
+        let q1 = d + ((c + (b * t1)) * t1)
+        let q2 = d + ((c + (b * t2)) * t2)
+
+        let d0 = gpu.dot(q0, q0)
+        let d1 = gpu.dot(q1, q1)
+        let d2 = gpu.dot(q2, q2)
+        best_d2 = d0
+        best_t = t0
+        if d1 < best_d2 {
+            best_d2 = d1
+            best_t = t1
+        }
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = t2
+        }
+    }
+    var out_dist = gpu.sqrt(gpu.max(best_d2, 0.0f32))
+    if cap_style != uit.STROKE_CAP_ROUND {
+        let raw_s = p0 - p1
+        let out_s = if gpu.dot(raw_s, raw_s) > 1.0e-8f32 { raw_s } else { p0 - p2 }
+        let raw_e = p2 - p1
+        let out_e = if gpu.dot(raw_e, raw_e) > 1.0e-8f32 { raw_e } else { p2 - p0 }
+        if best_t <= 1.0e-5f32 {
+            out_dist = eval_endpoint_cap_dist(pos, p0, out_s, cap_style, half_w)
+        } else if best_t >= (1.0f32 - 1.0e-5f32) {
+            out_dist = eval_endpoint_cap_dist(pos, p2, out_e, cap_style, half_w)
+        } else if cap_style == uit.STROKE_CAP_BUTT {
+            // Keep symmetric AA right at the interior side of butt cap planes.
+            if gpu.length(pos - p0) < (half_w + 1.0f32) {
+                let ls = gpu.length(out_s)
+                if ls > 1.0e-5f32 {
+                    let sd_plane = gpu.dot(pos - p0, out_s * (1.0f32 / ls))
+                    out_dist = gpu.max(out_dist, sd_plane + half_w)
+                }
+            }
+            if gpu.length(pos - p2) < (half_w + 1.0f32) {
+                let le = gpu.length(out_e)
+                if le > 1.0e-5f32 {
+                    let sd_plane = gpu.dot(pos - p2, out_e * (1.0f32 / le))
+                    out_dist = gpu.max(out_dist, sd_plane + half_w)
+                }
+            }
+        }
+    }
+    f32x3.new(out_dist, best_t, approx_len)
+}
+
+// Analytical circular arc SDF with ROUND/BUTT/SQUARE caps, guarded atan2, and clamped sweep.
+// Returns (dist_plus_half_w_for_caps_or_unsigned_dist, norm_t, arc_len).
+fn eval_arc_sdf(
+    p: f32x2,
+    center: f32x2,
+    radius: f32,
+    a0: f32,
+    sweep: f32,
+    cap_style: u32,
+    half_w: f32,
+) -> f32x3 {
+    let rel = p - center
+    let eff_sweep = gpu.clamp(sweep, -TAU_F32, TAU_F32)
+    let abs_sweep = gpu.abs(eff_sweep)
+    let arc_len = radius * abs_sweep
+    if abs_sweep <= 1.0e-5f32 {
+        let ep = center + f32x2.new(gpu.cos(a0) * radius, gpu.sin(a0) * radius)
+        return f32x3.new(gpu.length(p - ep), 0.0f32, 0.0f32)
+    }
+
+    let mid_ang = a0 + (eff_sweep * 0.5f32)
+    let half_sw = abs_sweep * 0.5f32
+    let ang = if gpu.dot(rel, rel) > 1.0e-12f32 {
+        gpu.atan2(rel.y, rel.x)
+    } else {
+        mid_ang
+    }
+    // Wrap signed angular delta into [-pi, pi].
+    var delta = ang - mid_ang
+    delta = delta - (TAU_F32 * gpu.floor((delta + PI_F32) / TAU_F32))
+
+    let t_raw = if eff_sweep >= 0.0f32 {
+        (delta + half_sw) / abs_sweep
+    } else {
+        (half_sw - delta) / abs_sweep
+    }
+    let t_clamped = gpu.clamp(t_raw, 0.0f32, 1.0f32)
+
+    let p_start = center + f32x2.new(gpu.cos(a0) * radius, gpu.sin(a0) * radius)
+    let a1 = a0 + eff_sweep
+    let p_end = center + f32x2.new(gpu.cos(a1) * radius, gpu.sin(a1) * radius)
+    let sgn = if eff_sweep >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    // Outward unit tangents at start (a0) and end (a1).
+    let out_s = f32x2.new(gpu.sin(a0) * sgn, (-gpu.cos(a0)) * sgn)
+    let out_e = f32x2.new((-gpu.sin(a1)) * sgn, gpu.cos(a1) * sgn)
+
+    if gpu.abs(delta) <= half_sw {
+        var d = gpu.abs(gpu.length(rel) - radius)
+        if (cap_style == uit.STROKE_CAP_BUTT) and (abs_sweep < (TAU_F32 - 1.0e-3f32)) {
+            if gpu.length(p - p_start) < (half_w + 1.0f32) {
+                d = gpu.max(d, gpu.dot(p - p_start, out_s) + half_w)
+            }
+            if gpu.length(p - p_end) < (half_w + 1.0f32) {
+                d = gpu.max(d, gpu.dot(p - p_end, out_e) + half_w)
+            }
+        }
+        return f32x3.new(d, t_clamped, arc_len)
+    }
+
+    let ds = gpu.length(p - p_start)
+    let de = gpu.length(p - p_end)
+    if ds <= de {
+        let cap_d = eval_endpoint_cap_dist(p, p_start, out_s, cap_style, half_w)
+        f32x3.new(cap_d, 0.0f32, arc_len)
+    } else {
+        let cap_d = eval_endpoint_cap_dist(p, p_end, out_e, cap_style, half_w)
+        f32x3.new(cap_d, 1.0f32, arc_len)
+    }
+}
+
+@fragment
+pub fn frag_ui_stroke(
+    @location(0) @interp(flat) inst_idx: u32,
+    @builtin(frag_coord) fc: f32x4,
+    @binding(set = 0, binding = 0) ubo: Uniform[UiUniforms],
+    @binding(set = 0, binding = 1) strokes: view [uit.StrokeInst],
+    @binding(set = 0, binding = 2) clips: view [uit.ClipRect],
+) -> f32x4 {
+    let u = Uniform.get(ubo)
+    let s = strokes[inst_idx]
+    let aa = u.scale_time.y
+    let frag_pt = f32x2.new(fc.x * u.scale_time.y, fc.y * u.scale_time.y)
+
+    var clip_cov: f32 = 1.0f32
+    if s.meta.w != 0u32 {
+        clip_cov = eval_clip_coverage(frag_pt, clips[s.meta.w], aa)
+        if clip_cov <= 0.0005f32 {
+            gpu.discard()
+        }
+    }
+
+    let flags = s.meta.z
+    let kind = flags & uit.STROKE_KIND_MASK
+    let cap_style = (flags >> uit.STROKE_CAP_SHIFT) & uit.STROKE_CAP_MASK
+    let half_w = s.style.x * 0.5f32
+    let feather = s.style.y
+
+    var res = f32x3.splat(0.0f32)
+    if kind == uit.STROKE_KIND_QUAD_BEZIER {
+        res = eval_quad_bezier_sdf(
+            frag_pt,
+            f32x2.new(s.geom0.x, s.geom0.y),
+            f32x2.new(s.geom0.z, s.geom0.w),
+            f32x2.new(s.geom1.x, s.geom1.y),
+            cap_style,
+            half_w,
+        )
+    } else if kind == uit.STROKE_KIND_ARC {
+        res = eval_arc_sdf(
+            frag_pt,
+            f32x2.new(s.geom0.x, s.geom0.y),
+            s.geom0.z,
+            s.geom0.w,
+            s.geom1.x,
+            cap_style,
+            half_w,
+        )
+    } else {
+        res = eval_line_sdf(
+            frag_pt,
+            f32x2.new(s.geom0.x, s.geom0.y),
+            f32x2.new(s.geom0.z, s.geom0.w),
+            cap_style,
+            half_w,
+        )
+    }
+
+    let sd = res.x - half_w
+    let t_param = res.y
+    let arc_len = res.z
+    let eff_aa = gpu.max(aa + feather, 0.001f32)
+    var cov = gpu.clamp(0.5f32 - (sd / eff_aa), 0.0f32, 1.0f32)
+
+    // Optional arc-length window [s0, s1].
+    if (flags & uit.STROKE_FLAG_WINDOW) != 0u32 {
+        let s0 = s.geom1.z
+        let s1 = s.geom1.w
+        if s1 <= s0 {
+            cov = 0.0f32
+        } else {
+            let win_aa = eff_aa / gpu.max(arc_len, 1.0f32)
+            let w_lo = if s0 > 0.0f32 { gpu.smoothstep(s0 - win_aa, s0 + win_aa, t_param) } else { 1.0f32 }
+            let w_hi = if s1 < 1.0f32 { 1.0f32 - gpu.smoothstep(s1 - win_aa, s1 + win_aa, t_param) } else { 1.0f32 }
+            cov = cov * w_lo * w_hi
+        }
+    }
+
+    // Optional dash modulation along arc length (periodic centered wrap avoids phase=0 seam).
+    if ((flags & uit.STROKE_FLAG_DASHED) != 0u32) and (s.style.z > 0.5f32) {
+        let period = s.style.z
+        let duty = s.style.w
+        if duty <= 0.0f32 {
+            cov = 0.0f32
+        } else if duty < 1.0f32 {
+            let dist_along = t_param * arc_len
+            let on_len = period * duty
+            let half_on = 0.5f32 * on_len
+            let p_rel = (gpu.fract(((dist_along - half_on) / period) + 0.5f32) - 0.5f32) * period
+            let d_dash = gpu.abs(p_rel) - half_on
+            let dash_cov = gpu.clamp(0.5f32 - (d_dash / gpu.max(aa, 0.001f32)), 0.0f32, 1.0f32)
+            cov = cov * dash_cov
+        }
+    }
+
+    let col = unpack_color_from_pair(s.meta.x, s.meta.y)
+    let final_a = col.a * cov * clip_cov
+    if final_a <= 0.0005f32 {
+        gpu.discard()
+    }
+    f32x4.new(col.r * final_a, col.g * final_a, col.b * final_a, final_a)
+}
+
+// ---- Dual-Pass Kawase Backdrop Blur & Opacity Layer Blit Shaders ----
+
+@flat
+pub struct FullscreenVertOut {
+    @builtin(position)
+    clip_pos: f32x4,
+    @location(0)
+    uv: f32x2,
+}
+
+@vertex
+pub fn vert_ui_fullscreen(@builtin(vertex_index) vid: u32) -> FullscreenVertOut {
+    let uv = if vid == 0u32 {
+        f32x2.new(0.0f32, 0.0f32)
+    } else if vid == 1u32 {
+        f32x2.new(2.0f32, 0.0f32)
+    } else {
+        f32x2.new(0.0f32, 2.0f32)
+    }
+    FullscreenVertOut.{
+        clip_pos: f32x4.new((uv.x * 2.0f32) - 1.0f32, (uv.y * 2.0f32) - 1.0f32, 0.0f32, 1.0f32),
+        uv: uv,
+    }
+}
+
+// 5-tap Dual Kawase Downsample filter.
+@fragment
+pub fn frag_kawase_down(
+    @location(0) uv: f32x2,
+    in push: KawasePush,
+    @binding(set = 0, binding = 0) in src_tex: Sampler2D,
+) -> f32x4 {
+    let hp = f32x2.new(push.texel_x * (0.5f32 + push.offset), push.texel_y * (0.5f32 + push.offset))
+    var sum = Sampler2D.sample(src_tex, uv) * 4.0f32
+    sum = sum + Sampler2D.sample(src_tex, uv - hp)
+    sum = sum + Sampler2D.sample(src_tex, uv + hp)
+    sum = sum + Sampler2D.sample(src_tex, uv + f32x2.new(hp.x, -hp.y))
+    sum = sum + Sampler2D.sample(src_tex, uv + f32x2.new(-hp.x, hp.y))
+    sum * 0.125f32
+}
+
+// 8-tap Dual Kawase Upsample tent filter.
+@fragment
+pub fn frag_kawase_up(
+    @location(0) uv: f32x2,
+    in push: KawasePush,
+    @binding(set = 0, binding = 0) in src_tex: Sampler2D,
+) -> f32x4 {
+    let hp = f32x2.new(push.texel_x * (0.5f32 + push.offset), push.texel_y * (0.5f32 + push.offset))
+    let two_x = f32x2.new(hp.x * 2.0f32, 0.0f32)
+    let two_y = f32x2.new(0.0f32, hp.y * 2.0f32)
+
+    var sum = Sampler2D.sample(src_tex, uv - two_x)
+    sum = sum + Sampler2D.sample(src_tex, uv + two_x)
+    sum = sum + Sampler2D.sample(src_tex, uv - two_y)
+    sum = sum + Sampler2D.sample(src_tex, uv + two_y)
+    sum = sum + (Sampler2D.sample(src_tex, uv + f32x2.new(-hp.x, hp.y)) * 2.0f32)
+    sum = sum + (Sampler2D.sample(src_tex, uv + f32x2.new(hp.x, hp.y)) * 2.0f32)
+    sum = sum + (Sampler2D.sample(src_tex, uv + f32x2.new(hp.x, -hp.y)) * 2.0f32)
+    sum = sum + (Sampler2D.sample(src_tex, uv + f32x2.new(-hp.x, -hp.y)) * 2.0f32)
+    sum * (1.0f32 / 12.0f32)
+}
+
+// Premultiplied offscreen opacity-layer composite shader.
+@fragment
+pub fn frag_opacity_blit(
+    @location(0) uv: f32x2,
+    in push: KawasePush,
+    @binding(set = 0, binding = 0) in src_tex: Sampler2D,
+) -> f32x4 {
+    let s = Sampler2D.sample(src_tex, uv)
+    s * push.opacity
+}
+
+// ---- SPIR-V word slice accessors ----
+
+pub fn spirv_vert_ui_quad() -> view [u32] {
+    Shader.spirv(vert_ui_quad)
+}
+
+pub fn spirv_frag_ui_quad() -> view [u32] {
+    Shader.spirv(frag_ui_quad)
+}
+
+pub fn spirv_frag_ui_glyph_dual_src() -> view [u32] {
+    Shader.spirv(frag_ui_glyph_dual_src)
+}
+
+pub fn spirv_vert_ui_stroke() -> view [u32] {
+    Shader.spirv(vert_ui_stroke)
+}
+
+pub fn spirv_frag_ui_stroke() -> view [u32] {
+    Shader.spirv(frag_ui_stroke)
+}
+
+pub fn spirv_vert_ui_fullscreen() -> view [u32] {
+    Shader.spirv(vert_ui_fullscreen)
+}
+
+pub fn spirv_frag_kawase_down() -> view [u32] {
+    Shader.spirv(frag_kawase_down)
+}
+
+pub fn spirv_frag_kawase_up() -> view [u32] {
+    Shader.spirv(frag_kawase_up)
+}
+
+pub fn spirv_frag_opacity_blit() -> view [u32] {
+    Shader.spirv(frag_opacity_blit)
+}
+
+test "shaders/ui_sdf emits valid SPIR-V 1.5 modules for all 9 UI SDF Glass and Kawase shaders" {
+    let spvs: [view [u32]; 9] = [
+        spirv_vert_ui_quad(),
+        spirv_frag_ui_quad(),
+        spirv_frag_ui_glyph_dual_src(),
+        spirv_vert_ui_stroke(),
+        spirv_frag_ui_stroke(),
+        spirv_vert_ui_fullscreen(),
+        spirv_frag_kawase_down(),
+        spirv_frag_kawase_up(),
+        spirv_frag_opacity_blit(),
+    ]
+    for i in 0usize..9usize {
+        assert(Slice.len(spvs[i]) >= 16usize)
+        assert(spvs[i][0usize] == 0x07230203u32)
+    }
+
+    var ub = UiUniformsBytes.{ ..zeroed }
+    pack_ui_uniforms(inout ub, 1280.0f32, 720.0f32, 2.0f32, 3.5f32)
+    let raw = Slice.as_view(ub.bytes)
+    assert(m2.abs_f32(bin.read_f32_le(raw, 0usize) - 1280.0f32) < 1.0e-5f32)
+    assert(m2.abs_f32(bin.read_f32_le(raw, 16usize) - 2.0f32) < 1.0e-5f32)
+    assert(m2.abs_f32(bin.read_f32_le(raw, 20usize) - 0.5f32) < 1.0e-5f32)
+    assert(m2.abs_f32(bin.read_f32_le(raw, 24usize) - 3.5f32) < 1.0e-5f32)
+}

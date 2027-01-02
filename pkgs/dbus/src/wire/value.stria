@@ -1,0 +1,1387 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Flat arena-backed dynamic D-Bus ValueTree and SingleValue supporting all 17 D-Bus types,
+// arbitrarily nested containers (a{sv}, (ua{sv}as), a{oa{sa{sv}}}, av), zero-copy inspection,
+// and exact Little-Endian / Big-Endian wire encoding and decoding.
+
+module wire/value
+
+import wire/decoder as dec
+import wire/encoder as enc
+import wire/types as wt
+import wire/validate as val
+
+@flat
+pub enum ValueKind {
+    Byte,
+    Bool,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Int64,
+    Uint64,
+    Double,
+    UnixFd,
+    Str,
+    ObjectPath,
+    Signature,
+    ByteArray,
+    Array,
+    Struct,
+    Dict,
+    Variant,
+}
+
+impl ValueKind {
+    pub fn tag(k: ValueKind) -> u8 {
+        match k {
+            .Byte => 1u8,
+            .Bool => 2u8,
+            .Int16 => 3u8,
+            .Uint16 => 4u8,
+            .Int32 => 5u8,
+            .Uint32 => 6u8,
+            .Int64 => 7u8,
+            .Uint64 => 8u8,
+            .Double => 9u8,
+            .UnixFd => 10u8,
+            .Str => 11u8,
+            .ObjectPath => 12u8,
+            .Signature => 13u8,
+            .ByteArray => 14u8,
+            .Array => 15u8,
+            .Struct => 16u8,
+            .Dict => 17u8,
+            .Variant => 18u8,
+        }
+    }
+}
+
+@flat
+pub struct ValueNode {
+    kind: ValueKind,
+    scalar: u64,
+    str_start: u32,
+    str_len: u32,
+    aux_start: u32,
+    aux_len: u32,
+    child_start: u32,
+    child_count: u32,
+}
+
+// Flat arena storing arbitrarily nested D-Bus values with zero per-node heap allocations.
+pub struct ValueTree {
+    nodes: Vec[ValueNode],
+    children: Vec[u32],
+    pool: Vec[u8],
+    roots: Vec[u32],
+}
+
+// Self-contained owned single D-Bus value backed by a compact ValueTree.
+pub struct SingleValue {
+    tree: ValueTree,
+    root: u32,
+}
+
+// Key/value pair used for D-Bus a{sv} property dictionaries.
+pub struct PropertyEntry {
+    name: String,
+    value: SingleValue,
+}
+
+fn intern_bytes(inout pool: Vec[u8], data: view [u8]) -> (u32, u32) needs Alloc {
+    let n = Slice.len(data)
+    if n == 0usize {
+        return (0u32, 0u32)
+    }
+    let start = Vec.len(pool)
+    Vec.extend_from_slice(inout pool, data)
+    (u32.trunc(start), u32.trunc(n))
+}
+
+fn pool_slice(in pool: Vec[u8], start: u32, len: u32) -> view [u8] {
+    if len == 0u32 {
+        return Slice.sub(Vec.as_slice(pool), 0usize, 0usize)
+    }
+    let s = usize.from(start)
+    let l = usize.from(len)
+    Slice.sub(Vec.as_slice(pool), s, s + l)
+}
+
+fn push_node(inout t: ValueTree, node: ValueNode) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(t.nodes))
+    Vec.push(inout t.nodes, node)
+    id
+}
+
+impl ValueTree {
+    pub fn new() -> ValueTree needs Alloc {
+        ValueTree.{
+            nodes: Vec.[ValueNode].new(),
+            children: Vec.[u32].new(),
+            pool: Vec.[u8].new(),
+            roots: Vec.[u32].new(),
+        }
+    }
+
+    pub fn with_capacity(node_cap: usize, child_cap: usize, pool_cap: usize) -> ValueTree needs Alloc {
+        ValueTree.{
+            nodes: Vec.[ValueNode].with_capacity(node_cap),
+            children: Vec.[u32].with_capacity(child_cap),
+            pool: Vec.[u8].with_capacity(pool_cap),
+            roots: Vec.[u32].new(),
+        }
+    }
+
+    pub fn clear(inout t: ValueTree) {
+        Vec.clear(inout t.nodes)
+        Vec.clear(inout t.children)
+        Vec.clear(inout t.pool)
+        Vec.clear(inout t.roots)
+    }
+
+    pub fn clone(in t: ValueTree) -> ValueTree needs Alloc {
+        var nodes = Vec.[ValueNode].with_capacity(Vec.len(t.nodes))
+        for i in 0usize..Vec.len(t.nodes) {
+            Vec.push(inout nodes, t.nodes[i])
+        }
+        var children = Vec.[u32].with_capacity(Vec.len(t.children))
+        for i in 0usize..Vec.len(t.children) {
+            Vec.push(inout children, t.children[i])
+        }
+        var pool = Vec.[u8].with_capacity(Vec.len(t.pool))
+        Vec.extend_from_slice(inout pool, Vec.as_slice(t.pool))
+        var roots = Vec.[u32].with_capacity(Vec.len(t.roots))
+        for i in 0usize..Vec.len(t.roots) {
+            Vec.push(inout roots, t.roots[i])
+        }
+        ValueTree.{
+            nodes: move nodes,
+            children: move children,
+            pool: move pool,
+            roots: move roots,
+        }
+    }
+
+    pub fn root_count(in t: ValueTree) -> usize {
+        Vec.len(t.roots)
+    }
+
+    pub fn root_at(in t: ValueTree, idx: usize) -> u32 {
+        t.roots[idx]
+    }
+
+    pub fn push_root(inout t: ValueTree, id: u32) needs Alloc {
+        Vec.push(inout t.roots, id)
+    }
+
+    pub fn add_byte(inout t: ValueTree, v: u8) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Byte,
+                scalar: u64.from(v),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_bool(inout t: ValueTree, v: bool) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Bool,
+                scalar: if v { 1u64 } else { 0u64 },
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_i16(inout t: ValueTree, v: i16) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Int16,
+                scalar: u64.from(bitcast.[u16](v)),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_u16(inout t: ValueTree, v: u16) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Uint16,
+                scalar: u64.from(v),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_i32(inout t: ValueTree, v: i32) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Int32,
+                scalar: u64.from(bitcast.[u32](v)),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_u32(inout t: ValueTree, v: u32) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Uint32,
+                scalar: u64.from(v),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_i64(inout t: ValueTree, v: i64) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Int64,
+                scalar: bitcast.[u64](v),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_u64(inout t: ValueTree, v: u64) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Uint64,
+                scalar: v,
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_f64(inout t: ValueTree, v: f64) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Double,
+                scalar: bitcast.[u64](v),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_unix_fd(inout t: ValueTree, idx: u32) -> u32 needs Alloc {
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.UnixFd,
+                scalar: u64.from(idx),
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_str(inout t: ValueTree, s: Str) -> u32 needs Alloc {
+        let (st, ln) = intern_bytes(inout t.pool, s)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Str,
+                scalar: 0u64,
+                str_start: st,
+                str_len: ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_object_path(inout t: ValueTree, p: Str) -> u32 needs Alloc {
+        let (st, ln) = intern_bytes(inout t.pool, p)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.ObjectPath,
+                scalar: 0u64,
+                str_start: st,
+                str_len: ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_signature(inout t: ValueTree, g: Str) -> u32 needs Alloc {
+        let (st, ln) = intern_bytes(inout t.pool, g)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Signature,
+                scalar: 0u64,
+                str_start: st,
+                str_len: ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_byte_array(inout t: ValueTree, bytes: view [u8]) -> u32 needs Alloc {
+        let (st, ln) = intern_bytes(inout t.pool, bytes)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.ByteArray,
+                scalar: 0u64,
+                str_start: st,
+                str_len: ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_variant(inout t: ValueTree, inner_id: u32) -> u32 needs Alloc {
+        let cs = u32.trunc(Vec.len(t.children))
+        Vec.push(inout t.children, inner_id)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Variant,
+                scalar: 0u64,
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: cs,
+                child_count: 1u32,
+            },
+        )
+    }
+
+    pub fn add_array(inout t: ValueTree, elem_sig: Str, item_ids: view [u32]) -> u32 needs Alloc {
+        let (es_st, es_ln) = intern_bytes(inout t.pool, elem_sig)
+        let cs = u32.trunc(Vec.len(t.children))
+        let n = Slice.len(item_ids)
+        for i in 0usize..n {
+            Vec.push(inout t.children, item_ids[i])
+        }
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Array,
+                scalar: 0u64,
+                str_start: es_st,
+                str_len: es_ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: cs,
+                child_count: u32.trunc(n),
+            },
+        )
+    }
+
+    pub fn add_empty_array(inout t: ValueTree, elem_sig: Str) -> u32 needs Alloc {
+        let (es_st, es_ln) = intern_bytes(inout t.pool, elem_sig)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Array,
+                scalar: 0u64,
+                str_start: es_st,
+                str_len: es_ln,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    pub fn add_struct(inout t: ValueTree, field_ids: view [u32]) -> u32 needs Alloc {
+        let cs = u32.trunc(Vec.len(t.children))
+        let n = Slice.len(field_ids)
+        for i in 0usize..n {
+            Vec.push(inout t.children, field_ids[i])
+        }
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Struct,
+                scalar: 0u64,
+                str_start: 0u32,
+                str_len: 0u32,
+                aux_start: 0u32,
+                aux_len: 0u32,
+                child_start: cs,
+                child_count: u32.trunc(n),
+            },
+        )
+    }
+
+    // Adds a D-Bus dict a{kv} where kv_ids holds interleaved [k0, v0, k1, v1, ...].
+    pub fn add_dict(inout t: ValueTree, key_sig: Str, val_sig: Str, kv_ids: view [u32]) -> u32 needs Alloc {
+        let (ks_st, ks_ln) = intern_bytes(inout t.pool, key_sig)
+        let (vs_st, vs_ln) = intern_bytes(inout t.pool, val_sig)
+        let cs = u32.trunc(Vec.len(t.children))
+        let n = Slice.len(kv_ids)
+        for i in 0usize..n {
+            Vec.push(inout t.children, kv_ids[i])
+        }
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Dict,
+                scalar: 0u64,
+                str_start: ks_st,
+                str_len: ks_ln,
+                aux_start: vs_st,
+                aux_len: vs_ln,
+                child_start: cs,
+                child_count: u32.trunc(n),
+            },
+        )
+    }
+
+    pub fn add_empty_dict(inout t: ValueTree, key_sig: Str, val_sig: Str) -> u32 needs Alloc {
+        let (ks_st, ks_ln) = intern_bytes(inout t.pool, key_sig)
+        let (vs_st, vs_ln) = intern_bytes(inout t.pool, val_sig)
+        push_node(
+            inout t,
+            ValueNode.{
+                kind: ValueKind.Dict,
+                scalar: 0u64,
+                str_start: ks_st,
+                str_len: ks_ln,
+                aux_start: vs_st,
+                aux_len: vs_ln,
+                child_start: 0u32,
+                child_count: 0u32,
+            },
+        )
+    }
+
+    // ---- Zero-copy inspection ----
+
+    pub fn kind(in t: ValueTree, id: u32) -> ValueKind {
+        t.nodes[usize.from(id)].kind
+    }
+
+    pub fn as_byte(in t: ValueTree, id: u32) -> u8 {
+        u8.trunc(t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_bool(in t: ValueTree, id: u32) -> bool {
+        t.nodes[usize.from(id)].scalar != 0u64
+    }
+
+    pub fn as_i16(in t: ValueTree, id: u32) -> i16 {
+        bitcast.[i16](u16.trunc(t.nodes[usize.from(id)].scalar))
+    }
+
+    pub fn as_u16(in t: ValueTree, id: u32) -> u16 {
+        u16.trunc(t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_i32(in t: ValueTree, id: u32) -> i32 {
+        bitcast.[i32](u32.trunc(t.nodes[usize.from(id)].scalar))
+    }
+
+    pub fn as_u32(in t: ValueTree, id: u32) -> u32 {
+        u32.trunc(t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_i64(in t: ValueTree, id: u32) -> i64 {
+        bitcast.[i64](t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_u64(in t: ValueTree, id: u32) -> u64 {
+        t.nodes[usize.from(id)].scalar
+    }
+
+    pub fn as_f64(in t: ValueTree, id: u32) -> f64 {
+        bitcast.[f64](t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_unix_fd(in t: ValueTree, id: u32) -> u32 {
+        u32.trunc(t.nodes[usize.from(id)].scalar)
+    }
+
+    pub fn as_str(in t: ValueTree, id: u32) -> Str {
+        let nd = t.nodes[usize.from(id)]
+        pool_slice(in t.pool, nd.str_start, nd.str_len)
+    }
+
+    pub fn as_bytes(in t: ValueTree, id: u32) -> view [u8] {
+        let nd = t.nodes[usize.from(id)]
+        pool_slice(in t.pool, nd.str_start, nd.str_len)
+    }
+
+    pub fn aux_str(in t: ValueTree, id: u32) -> Str {
+        let nd = t.nodes[usize.from(id)]
+        pool_slice(in t.pool, nd.aux_start, nd.aux_len)
+    }
+
+    pub fn child_count(in t: ValueTree, id: u32) -> usize {
+        usize.from(t.nodes[usize.from(id)].child_count)
+    }
+
+    pub fn child_at(in t: ValueTree, id: u32, idx: usize) -> u32 {
+        let base = usize.from(t.nodes[usize.from(id)].child_start)
+        t.children[base + idx]
+    }
+
+    pub fn variant_inner(in t: ValueTree, id: u32) -> u32 {
+        t.children[usize.from(t.nodes[usize.from(id)].child_start)]
+    }
+
+    pub fn dict_len(in t: ValueTree, id: u32) -> usize {
+        usize.from(t.nodes[usize.from(id)].child_count) / 2usize
+    }
+
+    pub fn dict_key(in t: ValueTree, id: u32, entry_idx: usize) -> u32 {
+        let base = usize.from(t.nodes[usize.from(id)].child_start)
+        t.children[base + (entry_idx * 2usize)]
+    }
+
+    pub fn dict_val(in t: ValueTree, id: u32, entry_idx: usize) -> u32 {
+        let base = usize.from(t.nodes[usize.from(id)].child_start)
+        t.children[base + (entry_idx * 2usize) + 1usize]
+    }
+
+    pub fn dict_lookup_str(in t: ValueTree, dict_id: u32, key: Str) -> Option[u32] {
+        let n = ValueTree.dict_len(in t, dict_id)
+        for i in 0usize..n {
+            let kid = ValueTree.dict_key(in t, dict_id, i)
+            if ValueTree.as_str(in t, kid) == key {
+                return .Some(ValueTree.dict_val(in t, dict_id, i))
+            }
+        }
+        .None
+    }
+
+    // Copies a subtree rooted at src_id from src into dst and returns the new node ID in dst.
+    pub fn copy_node_from(inout dst: ValueTree, in src: ValueTree, src_id: u32) -> u32 needs Alloc {
+        let nd = src.nodes[usize.from(src_id)]
+        match nd.kind {
+            .Byte => ValueTree.add_byte(inout dst, u8.trunc(nd.scalar)),
+            .Bool => ValueTree.add_bool(inout dst, nd.scalar != 0u64),
+            .Int16 => ValueTree.add_i16(inout dst, bitcast.[i16](u16.trunc(nd.scalar))),
+            .Uint16 => ValueTree.add_u16(inout dst, u16.trunc(nd.scalar)),
+            .Int32 => ValueTree.add_i32(inout dst, bitcast.[i32](u32.trunc(nd.scalar))),
+            .Uint32 => ValueTree.add_u32(inout dst, u32.trunc(nd.scalar)),
+            .Int64 => ValueTree.add_i64(inout dst, bitcast.[i64](nd.scalar)),
+            .Uint64 => ValueTree.add_u64(inout dst, nd.scalar),
+            .Double => ValueTree.add_f64(inout dst, bitcast.[f64](nd.scalar)),
+            .UnixFd => ValueTree.add_unix_fd(inout dst, u32.trunc(nd.scalar)),
+            .Str => ValueTree.add_str(inout dst, ValueTree.as_str(in src, src_id)),
+            .ObjectPath => ValueTree.add_object_path(inout dst, ValueTree.as_str(in src, src_id)),
+            .Signature => ValueTree.add_signature(inout dst, ValueTree.as_str(in src, src_id)),
+            .ByteArray => ValueTree.add_byte_array(inout dst, ValueTree.as_bytes(in src, src_id)),
+            .Variant => {
+                let inner = ValueTree.copy_node_from(inout dst, in src, ValueTree.variant_inner(in src, src_id))
+                ValueTree.add_variant(inout dst, inner)
+            }
+            .Array => {
+                let n = ValueTree.child_count(in src, src_id)
+                var kids = Vec.[u32].with_capacity(n)
+                for i in 0usize..n {
+                    let cid = ValueTree.copy_node_from(inout dst, in src, ValueTree.child_at(in src, src_id, i))
+                    Vec.push(inout kids, cid)
+                }
+                ValueTree.add_array(inout dst, ValueTree.as_str(in src, src_id), Vec.as_slice(kids))
+            }
+            .Struct => {
+                let n = ValueTree.child_count(in src, src_id)
+                var kids = Vec.[u32].with_capacity(n)
+                for i in 0usize..n {
+                    let cid = ValueTree.copy_node_from(inout dst, in src, ValueTree.child_at(in src, src_id, i))
+                    Vec.push(inout kids, cid)
+                }
+                ValueTree.add_struct(inout dst, Vec.as_slice(kids))
+            }
+            .Dict => {
+                let n = ValueTree.child_count(in src, src_id)
+                var kids = Vec.[u32].with_capacity(n)
+                for i in 0usize..n {
+                    let cid = ValueTree.copy_node_from(inout dst, in src, ValueTree.child_at(in src, src_id, i))
+                    Vec.push(inout kids, cid)
+                }
+                ValueTree.add_dict(
+                    inout dst,
+                    ValueTree.as_str(in src, src_id),
+                    ValueTree.aux_str(in src, src_id),
+                    Vec.as_slice(kids),
+                )
+            }
+        }
+    }
+
+    pub fn append_node_signature(in t: ValueTree, id: u32, inout out: String) needs Alloc fails wt.WireError {
+        let nd = t.nodes[usize.from(id)]
+        match nd.kind {
+            .Byte => String.push_str(inout out, "y"),
+            .Bool => String.push_str(inout out, "b"),
+            .Int16 => String.push_str(inout out, "n"),
+            .Uint16 => String.push_str(inout out, "q"),
+            .Int32 => String.push_str(inout out, "i"),
+            .Uint32 => String.push_str(inout out, "u"),
+            .Int64 => String.push_str(inout out, "x"),
+            .Uint64 => String.push_str(inout out, "t"),
+            .Double => String.push_str(inout out, "d"),
+            .UnixFd => String.push_str(inout out, "h"),
+            .Str => String.push_str(inout out, "s"),
+            .ObjectPath => String.push_str(inout out, "o"),
+            .Signature => String.push_str(inout out, "g"),
+            .ByteArray => String.push_str(inout out, "ay"),
+            .Array => {
+                let es = ValueTree.as_str(in t, id)
+                val.validate_single_complete_type(es)?
+                String.push_str(inout out, "a")
+                String.push_str(inout out, es)
+            }
+            .Struct => {
+                let nf = ValueTree.child_count(in t, id)
+                if nf == 0usize {
+                    fail wt.WireError.InvalidSignature
+                }
+                String.push_str(inout out, "(")
+                for i in 0usize..nf {
+                    ValueTree.append_node_signature(in t, ValueTree.child_at(in t, id, i), inout out)?
+                }
+                String.push_str(inout out, ")")
+            }
+            .Dict => {
+                let ks = ValueTree.as_str(in t, id)
+                let vs = ValueTree.aux_str(in t, id)
+                if (Slice.len(ks) != 1usize) or (!wt.is_basic_type(ks[0usize])) {
+                    fail wt.WireError.InvalidSignature
+                }
+                val.validate_single_complete_type(vs)?
+                String.push_str(inout out, "a{")
+                String.push_str(inout out, ks)
+                String.push_str(inout out, vs)
+                String.push_str(inout out, "}")
+            }
+            .Variant => String.push_str(inout out, "v"),
+        }
+    }
+
+    pub fn node_signature(in t: ValueTree, id: u32) -> String needs Alloc fails wt.WireError {
+        var out = String.new()
+        ValueTree.append_node_signature(in t, id, inout out)?
+        val.validate_single_complete_type(String.as_str(out))?
+        move out
+    }
+
+    pub fn node_eq(in a: ValueTree, aid: u32, in b: ValueTree, bid: u32) -> bool {
+        let na = a.nodes[usize.from(aid)]
+        let nb = b.nodes[usize.from(bid)]
+        if ValueKind.tag(na.kind) != ValueKind.tag(nb.kind) {
+            return false
+        }
+        match na.kind {
+            .Byte | .Bool | .Int16 | .Uint16 | .Int32 | .Uint32 | .Int64 | .Uint64 | .Double | .UnixFd => {
+                na.scalar == nb.scalar
+            }
+            .Str | .ObjectPath | .Signature | .ByteArray => {
+                ValueTree.as_bytes(in a, aid) == ValueTree.as_bytes(in b, bid)
+            }
+            .Variant => ValueTree.node_eq(in a, ValueTree.variant_inner(in a, aid), in b, ValueTree.variant_inner(in b, bid)),
+            .Array => {
+                if ValueTree.as_str(in a, aid) != ValueTree.as_str(in b, bid) {
+                    return false
+                }
+                let n = ValueTree.child_count(in a, aid)
+                if n != ValueTree.child_count(in b, bid) {
+                    return false
+                }
+                for i in 0usize..n {
+                    if !ValueTree.node_eq(in a, ValueTree.child_at(in a, aid, i), in b, ValueTree.child_at(in b, bid, i)) {
+                        return false
+                    }
+                }
+                true
+            }
+            .Struct => {
+                let n = ValueTree.child_count(in a, aid)
+                if n != ValueTree.child_count(in b, bid) {
+                    return false
+                }
+                for i in 0usize..n {
+                    if !ValueTree.node_eq(in a, ValueTree.child_at(in a, aid, i), in b, ValueTree.child_at(in b, bid, i)) {
+                        return false
+                    }
+                }
+                true
+            }
+            .Dict => {
+                if (ValueTree.as_str(in a, aid) != ValueTree.as_str(in b, bid)) or
+                    (ValueTree.aux_str(in a, aid) != ValueTree.aux_str(in b, bid)) {
+                    return false
+                }
+                let n = ValueTree.child_count(in a, aid)
+                if n != ValueTree.child_count(in b, bid) {
+                    return false
+                }
+                for i in 0usize..n {
+                    if !ValueTree.node_eq(in a, ValueTree.child_at(in a, aid, i), in b, ValueTree.child_at(in b, bid, i)) {
+                        return false
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub fn eq(in a: ValueTree, in b: ValueTree) -> bool {
+        let nr = ValueTree.root_count(in a)
+        if nr != ValueTree.root_count(in b) {
+            return false
+        }
+        for i in 0usize..nr {
+            if !ValueTree.node_eq(in a, ValueTree.root_at(in a, i), in b, ValueTree.root_at(in b, i)) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl SingleValue {
+    pub fn from_tree(move tree: ValueTree, root: u32) -> SingleValue {
+        SingleValue.{ tree: move tree, root: root }
+    }
+
+    pub fn from_node(in src: ValueTree, src_id: u32) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let root = ValueTree.copy_node_from(inout t, in src, src_id)
+        ValueTree.push_root(inout t, root)
+        SingleValue.{ tree: move t, root: root }
+    }
+
+    pub fn byte(v: u8) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_byte(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn bool_val(v: bool) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_bool(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn i32_val(v: i32) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_i32(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn u32_val(v: u32) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_u32(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn u64_val(v: u64) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_u64(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn f64_val(v: f64) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_f64(inout t, v)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn str(s: Str) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_str(inout t, s)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn object_path(p: Str) -> SingleValue needs Alloc {
+        var t = ValueTree.new()
+        let r = ValueTree.add_object_path(inout t, p)
+        ValueTree.push_root(inout t, r)
+        SingleValue.{ tree: move t, root: r }
+    }
+
+    pub fn clone(in v: SingleValue) -> SingleValue needs Alloc {
+        SingleValue.{
+            tree: ValueTree.clone(in v.tree),
+            root: v.root,
+        }
+    }
+
+    pub fn kind(in v: SingleValue) -> ValueKind {
+        ValueTree.kind(in v.tree, v.root)
+    }
+
+    pub fn as_str(in v: SingleValue) -> Str {
+        ValueTree.as_str(in v.tree, v.root)
+    }
+
+    pub fn as_bool(in v: SingleValue) -> bool {
+        ValueTree.as_bool(in v.tree, v.root)
+    }
+
+    pub fn as_u32(in v: SingleValue) -> u32 {
+        ValueTree.as_u32(in v.tree, v.root)
+    }
+
+    pub fn as_u64(in v: SingleValue) -> u64 {
+        ValueTree.as_u64(in v.tree, v.root)
+    }
+
+    pub fn signature(in v: SingleValue) -> String needs Alloc fails wt.WireError {
+        ValueTree.node_signature(in v.tree, v.root)?
+    }
+
+    pub fn eq(in a: SingleValue, in b: SingleValue) -> bool {
+        ValueTree.node_eq(in a.tree, a.root, in b.tree, b.root)
+    }
+
+    pub fn contains_unix_fd(in v: SingleValue) -> bool {
+        node_contains_unix_fd(in v.tree, v.root)
+    }
+}
+
+pub fn node_contains_unix_fd(in t: ValueTree, id: u32) -> bool {
+    let idx = usize.from(id)
+    if idx >= Vec.len(t.nodes) {
+        return false
+    }
+    let nd = t.nodes[idx]
+    match nd.kind {
+        .UnixFd => true,
+        .Array => {
+            let n = ValueTree.child_count(in t, id)
+            for i in 0usize..n {
+                if node_contains_unix_fd(in t, ValueTree.child_at(in t, id, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Struct => {
+            let n = ValueTree.child_count(in t, id)
+            for i in 0usize..n {
+                if node_contains_unix_fd(in t, ValueTree.child_at(in t, id, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Dict => {
+            let n = ValueTree.child_count(in t, id)
+            for i in 0usize..n {
+                if node_contains_unix_fd(in t, ValueTree.child_at(in t, id, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Variant => {
+            let n = ValueTree.child_count(in t, id)
+            for i in 0usize..n {
+                if node_contains_unix_fd(in t, ValueTree.child_at(in t, id, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Encodes one ValueTree node onto e.
+pub fn encode_node(inout e: enc.Encoder, in t: ValueTree, id: u32) needs Alloc fails wt.WireError {
+    encode_node_depth(inout e, in t, id, 0usize, 0usize, 0usize)?
+}
+
+// Encodes a SingleValue wrapped inside a D-Bus VARIANT ("v").
+pub fn encode_single_as_variant(inout e: enc.Encoder, in v: SingleValue) needs Alloc fails wt.WireError {
+    let sig = SingleValue.signature(in v)?
+    enc.Encoder.begin_variant(inout e, String.as_str(sig))?
+    encode_node_depth(inout e, in v.tree, v.root, 0usize, 0usize, 1usize)?
+}
+
+// Encodes all root values of ValueTree onto e and returns the complete body signature.
+pub fn encode_tree(inout e: enc.Encoder, in t: ValueTree) -> String needs Alloc fails wt.WireError {
+    var sig = String.new()
+    let nr = ValueTree.root_count(in t)
+    for i in 0usize..nr {
+        ValueTree.append_node_signature(in t, ValueTree.root_at(in t, i), inout sig)?
+    }
+    val.validate_signature(String.as_str(sig))?
+    for i in 0usize..nr {
+        encode_node(inout e, in t, ValueTree.root_at(in t, i))?
+    }
+    move sig
+}
+
+fn encode_node_depth(
+    inout e: enc.Encoder,
+    in t: ValueTree,
+    id: u32,
+    array_depth: usize,
+    struct_depth: usize,
+    variant_depth: usize,
+) needs Alloc fails wt.WireError {
+    let nd = t.nodes[usize.from(id)]
+    match nd.kind {
+        .Byte => enc.Encoder.put_byte(inout e, u8.trunc(nd.scalar)),
+        .Bool => enc.Encoder.put_bool(inout e, nd.scalar != 0u64),
+        .Int16 => enc.Encoder.put_i16(inout e, bitcast.[i16](u16.trunc(nd.scalar))),
+        .Uint16 => enc.Encoder.put_u16(inout e, u16.trunc(nd.scalar)),
+        .Int32 => enc.Encoder.put_i32(inout e, bitcast.[i32](u32.trunc(nd.scalar))),
+        .Uint32 => enc.Encoder.put_u32(inout e, u32.trunc(nd.scalar)),
+        .Int64 => enc.Encoder.put_i64(inout e, bitcast.[i64](nd.scalar)),
+        .Uint64 => enc.Encoder.put_u64(inout e, nd.scalar),
+        .Double => enc.Encoder.put_f64(inout e, bitcast.[f64](nd.scalar)),
+        .UnixFd => enc.Encoder.put_unix_fd_index(inout e, u32.trunc(nd.scalar)),
+        .Str => enc.Encoder.put_str(inout e, ValueTree.as_str(in t, id))?,
+        .ObjectPath => enc.Encoder.put_object_path(inout e, ValueTree.as_str(in t, id))?,
+        .Signature => enc.Encoder.put_signature(inout e, ValueTree.as_str(in t, id))?,
+        .ByteArray => {
+            let next_ad = array_depth + 1usize
+            if (next_ad > wt.MAX_ARRAY_DEPTH) or ((next_ad + struct_depth + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            enc.Encoder.put_byte_array(inout e, ValueTree.as_bytes(in t, id))?
+        }
+        .Array => {
+            let next_ad = array_depth + 1usize
+            if (next_ad > wt.MAX_ARRAY_DEPTH) or ((next_ad + struct_depth + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            let es = ValueTree.as_str(in t, id)
+            let es_end = val.next_complete_type_at_depth(es, 0usize, next_ad, struct_depth, variant_depth)?
+            if es_end != Slice.len(es) {
+                fail wt.WireError.InvalidSignature
+            }
+            let elem_align = val.signature_alignment(es, 0usize)?
+            let mark = enc.Encoder.begin_array(inout e, elem_align)
+            let n = ValueTree.child_count(in t, id)
+            for i in 0usize..n {
+                let cid = ValueTree.child_at(in t, id, i)
+                let item_sig = ValueTree.node_signature(in t, cid)?
+                if String.as_str(item_sig) != es {
+                    fail wt.WireError.TypeMismatch
+                }
+                encode_node_depth(inout e, in t, cid, next_ad, struct_depth, variant_depth)?
+            }
+            enc.Encoder.end_array(inout e, mark)?
+        }
+        .Struct => {
+            let next_sd = struct_depth + 1usize
+            if (next_sd > wt.MAX_STRUCT_DEPTH) or ((array_depth + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            let nf = ValueTree.child_count(in t, id)
+            if nf == 0usize {
+                fail wt.WireError.InvalidSignature
+            }
+            enc.Encoder.begin_struct(inout e)
+            for i in 0usize..nf {
+                encode_node_depth(inout e, in t, ValueTree.child_at(in t, id, i), array_depth, next_sd, variant_depth)?
+            }
+            enc.Encoder.end_struct(inout e)
+        }
+        .Dict => {
+            let next_ad = array_depth + 1usize
+            let next_sd = struct_depth + 1usize
+            if (next_ad > wt.MAX_ARRAY_DEPTH) or
+                (next_sd > wt.MAX_STRUCT_DEPTH) or
+                ((next_ad + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            if (ValueTree.child_count(in t, id) % 2usize) != 0usize {
+                fail wt.WireError.InvalidContainerState
+            }
+            let ks = ValueTree.as_str(in t, id)
+            let vs = ValueTree.aux_str(in t, id)
+            if (Slice.len(ks) != 1usize) or (!wt.is_basic_type(ks[0usize])) {
+                fail wt.WireError.InvalidSignature
+            }
+            let vs_end = val.next_complete_type_at_depth(vs, 0usize, next_ad, next_sd, variant_depth)?
+            if vs_end != Slice.len(vs) {
+                fail wt.WireError.InvalidSignature
+            }
+            let mark = enc.Encoder.begin_array(inout e, 8usize)
+            let n = ValueTree.dict_len(in t, id)
+            for i in 0usize..n {
+                let kid = ValueTree.dict_key(in t, id, i)
+                let vid = ValueTree.dict_val(in t, id, i)
+                let k_actual = ValueTree.node_signature(in t, kid)?
+                let v_actual = ValueTree.node_signature(in t, vid)?
+                if (String.as_str(k_actual) != ks) or (String.as_str(v_actual) != vs) {
+                    fail wt.WireError.TypeMismatch
+                }
+                enc.Encoder.begin_dict_entry(inout e)
+                encode_node_depth(inout e, in t, kid, next_ad, next_sd, variant_depth)?
+                encode_node_depth(inout e, in t, vid, next_ad, next_sd, variant_depth)?
+                enc.Encoder.end_dict_entry(inout e)
+            }
+            enc.Encoder.end_array(inout e, mark)?
+        }
+        .Variant => {
+            if ValueTree.child_count(in t, id) != 1usize {
+                fail wt.WireError.InvalidContainerState
+            }
+            let next_vd = variant_depth + 1usize
+            if (array_depth + struct_depth + next_vd) > wt.MAX_CONTAINER_DEPTH {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            let inner = ValueTree.variant_inner(in t, id)
+            let inner_sig = ValueTree.node_signature(in t, inner)?
+            enc.Encoder.begin_variant(inout e, String.as_str(inner_sig))?
+            encode_node_depth(inout e, in t, inner, array_depth, struct_depth, next_vd)?
+        }
+    }
+}
+
+// Decodes one complete D-Bus value at sig[start] into t and returns (node_id, next_sig_offset).
+pub fn decode_node(
+    inout d: dec.Decoder,
+    inout t: ValueTree,
+    sig: Str,
+    start: usize,
+) -> (u32, usize) needs Alloc fails wt.WireError {
+    decode_node_depth(inout d, inout t, sig, start, 0usize, 0usize, 0usize)?
+}
+
+// Decodes a D-Bus VARIANT ("v") and returns its unwrapped inner SingleValue.
+pub fn decode_variant_unwrapped(inout d: dec.Decoder) -> SingleValue needs Alloc fails wt.WireError {
+    var t = ValueTree.new()
+    let (vid, _) = decode_node(inout d, inout t, "v", 0usize)?
+    let inner = ValueTree.variant_inner(in t, vid)
+    ValueTree.push_root(inout t, inner)
+    SingleValue.{ tree: move t, root: inner }
+}
+
+// Decodes all arguments matching a complete body signature into a ValueTree and asserts full consumption.
+pub fn decode_tree(inout d: dec.Decoder, sig: Str) -> ValueTree needs Alloc fails wt.WireError {
+    val.validate_signature(sig)?
+    let n = Slice.len(sig)
+    var t = ValueTree.new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let (id, next_pos) = decode_node(inout d, inout t, sig, pos)?
+        ValueTree.push_root(inout t, id)
+        pos = next_pos
+    }
+    dec.Decoder.assert_consumed(in d)?
+    move t
+}
+
+fn decode_node_depth(
+    inout d: dec.Decoder,
+    inout t: ValueTree,
+    sig: Str,
+    pos: usize,
+    array_depth: usize,
+    struct_depth: usize,
+    variant_depth: usize,
+) -> (u32, usize) needs Alloc fails wt.WireError {
+    let n = Slice.len(sig)
+    if pos >= n {
+        fail wt.WireError.InvalidSignature
+    }
+    let code = sig[pos]
+    if code == wt.TYPE_BYTE {
+        return (ValueTree.add_byte(inout t, dec.Decoder.get_byte(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_BOOLEAN {
+        return (ValueTree.add_bool(inout t, dec.Decoder.get_bool(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_INT16 {
+        return (ValueTree.add_i16(inout t, dec.Decoder.get_i16(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_UINT16 {
+        return (ValueTree.add_u16(inout t, dec.Decoder.get_u16(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_INT32 {
+        return (ValueTree.add_i32(inout t, dec.Decoder.get_i32(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_UINT32 {
+        return (ValueTree.add_u32(inout t, dec.Decoder.get_u32(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_INT64 {
+        return (ValueTree.add_i64(inout t, dec.Decoder.get_i64(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_UINT64 {
+        return (ValueTree.add_u64(inout t, dec.Decoder.get_u64(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_DOUBLE {
+        return (ValueTree.add_f64(inout t, dec.Decoder.get_f64(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_UNIX_FD {
+        return (ValueTree.add_unix_fd(inout t, dec.Decoder.get_unix_fd_index(inout d)?), pos + 1usize)
+    }
+    if code == wt.TYPE_STRING {
+        let sp = dec.Decoder.get_str_span(inout d)?
+        return (ValueTree.add_str(inout t, Slice.sub(d.data, sp.start, sp.end)), pos + 1usize)
+    }
+    if code == wt.TYPE_OBJECT_PATH {
+        let sp = dec.Decoder.get_object_path_span(inout d)?
+        return (ValueTree.add_object_path(inout t, Slice.sub(d.data, sp.start, sp.end)), pos + 1usize)
+    }
+    if code == wt.TYPE_SIGNATURE {
+        let sp = dec.Decoder.get_signature_span(inout d)?
+        return (ValueTree.add_signature(inout t, Slice.sub(d.data, sp.start, sp.end)), pos + 1usize)
+    }
+    if code == wt.TYPE_VARIANT {
+        let next_vd = variant_depth + 1usize
+        if (array_depth + struct_depth + next_vd) > wt.MAX_CONTAINER_DEPTH {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        let vsp = dec.Decoder.enter_variant_span(inout d)?
+        let vsig = String.from_str(Slice.sub(d.data, vsp.start, vsp.end))
+        let (inner, _) = decode_node_depth(
+            inout d,
+            inout t,
+            String.as_str(vsig),
+            0usize,
+            array_depth,
+            struct_depth,
+            next_vd,
+        )?
+        return (ValueTree.add_variant(inout t, inner), pos + 1usize)
+    }
+    if code == wt.TYPE_ARRAY {
+        let next_ad = array_depth + 1usize
+        if (next_ad > wt.MAX_ARRAY_DEPTH) or ((next_ad + struct_depth + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        let elem_pos = pos + 1usize
+        if elem_pos >= n {
+            fail wt.WireError.InvalidSignature
+        }
+        let elem_code = sig[elem_pos]
+        if elem_code == wt.TYPE_BYTE {
+            let bsp = dec.Decoder.get_byte_array_span(inout d)?
+            let bytes = Slice.sub(d.data, bsp.start, bsp.end)
+            return (ValueTree.add_byte_array(inout t, bytes), elem_pos + 1usize)
+        }
+        let elem_align = wt.type_alignment(elem_code)?
+        let arr_end = dec.Decoder.enter_array(inout d, elem_align)?
+        if elem_code == wt.TYPE_DICT_OPEN {
+            let next_sd = struct_depth + 1usize
+            if (next_sd > wt.MAX_STRUCT_DEPTH) or ((next_ad + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            let key_pos = elem_pos + 1usize
+            if (key_pos >= n) or (!wt.is_basic_type(sig[key_pos])) {
+                fail wt.WireError.InvalidSignature
+            }
+            let val_pos = key_pos + 1usize
+            let val_end = val.next_complete_type_at_depth(sig, val_pos, next_ad, next_sd, variant_depth)?
+            if (val_end >= n) or (sig[val_end] != wt.TYPE_DICT_CLOSE) {
+                fail wt.WireError.InvalidSignature
+            }
+            var kv_ids = Vec.[u32].new()
+            loop {
+                if dec.Decoder.pos(in d) >= arr_end {
+                    break
+                }
+                dec.Decoder.enter_dict_entry(inout d)?
+                let (kv, _) = decode_node_depth(inout d, inout t, sig, key_pos, next_ad, next_sd, variant_depth)?
+                let (vv, _) = decode_node_depth(inout d, inout t, sig, val_pos, next_ad, next_sd, variant_depth)?
+                Vec.push(inout kv_ids, kv)
+                Vec.push(inout kv_ids, vv)
+            }
+            if dec.Decoder.pos(in d) != arr_end {
+                fail wt.WireError.Truncated
+            }
+            let ks = Slice.sub(sig, key_pos, key_pos + 1usize)
+            let vs = Slice.sub(sig, val_pos, val_end)
+            return (ValueTree.add_dict(inout t, ks, vs, Vec.as_slice(kv_ids)), val_end + 1usize)
+        }
+        let elem_end = val.next_complete_type_at_depth(sig, elem_pos, next_ad, struct_depth, variant_depth)?
+        var item_ids = Vec.[u32].new()
+        loop {
+            if dec.Decoder.pos(in d) >= arr_end {
+                break
+            }
+            let (iv, _) = decode_node_depth(inout d, inout t, sig, elem_pos, next_ad, struct_depth, variant_depth)?
+            Vec.push(inout item_ids, iv)
+        }
+        if dec.Decoder.pos(in d) != arr_end {
+            fail wt.WireError.Truncated
+        }
+        let es = Slice.sub(sig, elem_pos, elem_end)
+        return (ValueTree.add_array(inout t, es, Vec.as_slice(item_ids)), elem_end)
+    }
+    if code == wt.TYPE_STRUCT_OPEN {
+        let next_sd = struct_depth + 1usize
+        if (next_sd > wt.MAX_STRUCT_DEPTH) or ((array_depth + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        dec.Decoder.enter_struct(inout d)?
+        var cur = pos + 1usize
+        if (cur >= n) or (sig[cur] == wt.TYPE_STRUCT_CLOSE) {
+            fail wt.WireError.InvalidSignature
+        }
+        var field_ids = Vec.[u32].new()
+        loop {
+            if cur >= n {
+                fail wt.WireError.InvalidSignature
+            }
+            if sig[cur] == wt.TYPE_STRUCT_CLOSE {
+                return (ValueTree.add_struct(inout t, Vec.as_slice(field_ids)), cur + 1usize)
+            }
+            let (fv, next_cur) = decode_node_depth(inout d, inout t, sig, cur, array_depth, next_sd, variant_depth)?
+            Vec.push(inout field_ids, fv)
+            cur = next_cur
+        }
+    }
+    fail wt.WireError.InvalidSignature
+}
+
+test "value tree roundtrip complex nested containers in LE and BE" {
+    for mode in 0usize..2usize {
+        let endian = if mode == 0usize { wt.Endian.Little } else { wt.Endian.Big }
+
+        var t = ValueTree.new()
+        let k_title = ValueTree.add_str(inout t, "title")
+        let v_title = ValueTree.add_variant(inout t, ValueTree.add_str(inout t, "SampleTitle"))
+        let k_count = ValueTree.add_str(inout t, "count")
+        let v_count = ValueTree.add_variant(inout t, ValueTree.add_u64(inout t, 9999999999u64))
+        let inner_bytes: [u8; 3] = [0xDEu8, 0xADu8, 0xFFu8]
+        let k_raw = ValueTree.add_str(inout t, "raw")
+        let v_raw = ValueTree.add_variant(inout t, ValueTree.add_byte_array(inout t, Slice.as_view(inner_bytes)))
+        let k_empty = ValueTree.add_str(inout t, "empty_u64")
+        let v_empty = ValueTree.add_variant(inout t, ValueTree.add_empty_array(inout t, "t"))
+        let kv_arr: [u32; 8] = [k_title, v_title, k_count, v_count, k_raw, v_raw, k_empty, v_empty]
+        let dict_id = ValueTree.add_dict(inout t, "s", "v", Slice.as_view(kv_arr))
+
+        let s1 = ValueTree.add_str(inout t, "one")
+        let s2 = ValueTree.add_str(inout t, "two")
+        let str_arr_ids: [u32; 2] = [s1, s2]
+        let str_arr = ValueTree.add_array(inout t, "s", Slice.as_view(str_arr_ids))
+
+        let u_id = ValueTree.add_u32(inout t, 42u32)
+        let st_fields: [u32; 3] = [u_id, dict_id, str_arr]
+        let complex_id = ValueTree.add_struct(inout t, Slice.as_view(st_fields))
+
+        let expected_sig = ValueTree.node_signature(in t, complex_id) catch |_| String.new()
+        assert(String.as_str(expected_sig) == "(ua{sv}as)")
+
+        ValueTree.push_root(inout t, ValueTree.add_byte(inout t, 7u8))
+        ValueTree.push_root(inout t, complex_id)
+        ValueTree.push_root(inout t, ValueTree.add_empty_dict(inout t, "s", "v"))
+
+        var e = enc.Encoder.with_endian(endian)
+        let body_sig = encode_tree(inout e, in t) catch |_| String.new()
+        assert(String.as_str(body_sig) == "y(ua{sv}as)a{sv}")
+
+        var d = dec.Decoder.new(enc.Encoder.as_bytes(in e), endian, 0usize)
+        let decoded = decode_tree(inout d, String.as_str(body_sig)) catch |_| ValueTree.new()
+        assert(ValueTree.root_count(in decoded) == 3usize)
+        assert(ValueTree.eq(in t, in decoded))
+
+        // Verify zero-copy lookup in decoded dict.
+        let dec_struct = ValueTree.root_at(in decoded, 1usize)
+        let dec_dict = ValueTree.child_at(in decoded, dec_struct, 1usize)
+        match ValueTree.dict_lookup_str(in decoded, dec_dict, "title") {
+            .Some(var_id) => {
+                let inner_id = ValueTree.variant_inner(in decoded, var_id)
+                assert(ValueTree.as_str(in decoded, inner_id) == "SampleTitle")
+            }
+            .None => assert(false),
+        }
+
+        // Also test skip_value across the entire encoded stream.
+        var d2 = dec.Decoder.new(enc.Encoder.as_bytes(in e), endian, 0usize)
+        let bs = String.as_str(body_sig)
+        var spos: usize = 0usize
+        loop {
+            if spos >= Slice.len(bs) {
+                break
+            }
+            spos = dec.Decoder.skip_value(inout d2, bs, spos) catch |_| 9999usize
+        }
+        assert(spos == Slice.len(bs))
+        dec.Decoder.assert_consumed(in d2) catch |_| {
+            assert(false)
+        }
+    }
+}

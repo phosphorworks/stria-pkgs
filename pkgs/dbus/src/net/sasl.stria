@@ -1,0 +1,535 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// D-Bus SASL EXTERNAL authentication handshake (client & server) with NEGOTIATE_UNIX_FD.
+
+module net/sasl
+
+import net/address as addr
+import net/transport as tr
+import std/text/strconv as strconv
+import std/time/duration as duration
+import std/time/instant as instant
+
+pub const DEFAULT_AUTH_TIMEOUT_MS: i32 = 5000
+pub const MAX_SERVER_SASL_COMMANDS: usize = 16usize
+
+pub enum AuthError {
+    Transport(tr.TransportError),
+    Rejected(String),
+    ProtocolError(String),
+    GuidMismatch,
+    InvalidHex,
+}
+
+pub struct AuthResult {
+    server_guid: String,
+    unix_fd_enabled: bool,
+}
+
+pub struct ServerAuthResult {
+    client_identity: String,
+    unix_fd_enabled: bool,
+}
+
+fn nibble_to_hex(v: u8) -> u8 {
+    let n = v & 0x0Fu8
+    if n < 10u8 { '0' + n } else { ('a' + (n - 10u8)) }
+}
+
+fn hex_to_nibble(b: u8) -> Option[u8] {
+    if (b >= '0') and (b <= '9') {
+        return .Some(b - '0')
+    }
+    if (b >= 'a') and (b <= 'f') {
+        return .Some((b - 'a') + 10u8)
+    }
+    if (b >= 'A') and (b <= 'F') {
+        return .Some((b - 'A') + 10u8)
+    }
+    .None
+}
+
+// Appends lowercase hexadecimal ASCII of bytes into caller-supplied Scratch TempVec (zero heap alloc).
+pub fn hex_encode_into_scratch(bytes: view [u8], inout out: TempVec[u8]) needs Scratch {
+    let n = Slice.len(bytes)
+    for i in 0usize..n {
+        let b = bytes[i]
+        TempVec.push(inout out, nibble_to_hex(b >> 4u8))
+        TempVec.push(inout out, nibble_to_hex(b & 0x0Fu8))
+    }
+}
+
+// Encodes arbitrary bytes into lowercase hexadecimal ASCII.
+pub fn hex_encode(bytes: view [u8]) -> String needs Alloc {
+    let n = Slice.len(bytes)
+    var buf = Vec.[u8].with_capacity(n * 2usize)
+    for i in 0usize..n {
+        let b = bytes[i]
+        Vec.push(inout buf, nibble_to_hex(b >> 4u8))
+        Vec.push(inout buf, nibble_to_hex(b & 0x0Fu8))
+    }
+    String.from_str(Vec.as_slice(buf))
+}
+
+// Decodes hexadecimal ASCII into raw bytes.
+pub fn hex_decode(hex: Str) -> Vec[u8] needs Alloc fails AuthError {
+    let n = Slice.len(hex)
+    if (n % 2usize) != 0usize {
+        fail AuthError.InvalidHex
+    }
+    var out = Vec.[u8].with_capacity(n / 2usize)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let hi = match hex_to_nibble(hex[i]) {
+            .Some(v) => v,
+            .None => fail AuthError.InvalidHex,
+        }
+        let lo = match hex_to_nibble(hex[i + 1usize]) {
+            .Some(v) => v,
+            .None => fail AuthError.InvalidHex,
+        }
+        Vec.push(inout out, (hi << 4u8) | lo)
+        i = i + 2usize
+    }
+    move out
+}
+
+// Encodes a numeric UID into D-Bus SASL EXTERNAL hex-encoded ASCII decimal (e.g. 1000 -> "31303030").
+pub fn encode_uid_hex(uid: u32) -> String needs Alloc {
+    let dec_str = strconv.format_u64_radix(u64.from(uid), 10u32)
+    hex_encode(String.as_str(dec_str))
+}
+
+fn starts_with(s: Str, prefix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(prefix)
+    if sn < pn {
+        return false
+    }
+    Slice.sub(s, 0usize, pn) == prefix
+}
+
+fn remaining_timeout_ms(start: instant.Instant, timeout_ms: i32) -> i32 {
+    if timeout_ms < 0 {
+        return -1
+    }
+    let elapsed_ms = duration.Duration.as_millis(instant.Instant.elapsed(start))
+    let limit = u64.from(u32.trunc(timeout_ms))
+    if elapsed_ms >= limit {
+        return 0
+    }
+    let rem = limit - elapsed_ms
+    if rem > 2_147_483_647u64 { 2_147_483_647 } else { i32.trunc(rem) }
+}
+
+fn send_raw_bytes(inout sock: tr.Transport, bytes: view [u8], timeout_ms: i32) needs Alloc fails AuthError {
+    let empty_fds: [i32; 1] = [0]
+    tr.Transport.enqueue_raw(inout sock, bytes, Slice.sub(Slice.as_view(empty_fds), 0usize, 0usize)) catch |e| {
+        fail AuthError.Transport(e)
+    }
+    tr.Transport.flush_timeout(inout sock, timeout_ms) catch |e| {
+        fail AuthError.Transport(e)
+    }
+}
+
+// Performs client-side D-Bus SASL EXTERNAL authentication with an optional UID:
+// 1. Sends NUL credentials byte + "AUTH EXTERNAL <hex-uid>\r\n" (or "AUTH EXTERNAL\r\n" when uid_opt is .None)
+// 2. Handles OK <32-hex-guid> / DATA / REJECTED
+// 3. Optionally sends "NEGOTIATE_UNIX_FD\r\n" and checks for "AGREE_UNIX_FD"
+// 4. Sends "BEGIN\r\n"
+pub fn authenticate_client_external(
+    inout sock: tr.Transport,
+    uid_opt: Option[u32],
+    negotiate_unix_fd: bool,
+    expected_guid: Option[Str],
+    timeout_ms: i32,
+) -> AuthResult needs Alloc fails AuthError {
+    let start = instant.Instant.now()
+    let has_uid = match uid_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let uid_hex = match uid_opt {
+        .Some(uid) => encode_uid_hex(uid),
+        .None => String.new(),
+    }
+    var init_buf = Vec.[u8].with_capacity(32usize + Slice.len(String.as_str(uid_hex)))
+    Vec.push(inout init_buf, 0u8)
+    if has_uid {
+        Vec.extend_from_slice(inout init_buf, "AUTH EXTERNAL ")
+        Vec.extend_from_slice(inout init_buf, String.as_str(uid_hex))
+        Vec.extend_from_slice(inout init_buf, "\r\n")
+    } else {
+        Vec.extend_from_slice(inout init_buf, "AUTH EXTERNAL\r\n")
+    }
+    send_raw_bytes(inout sock, Vec.as_slice(init_buf), remaining_timeout_ms(start, timeout_ms))?
+
+    var server_guid = String.new()
+    var sent_data = false
+    loop {
+        let line = tr.Transport.read_crlf_line_timeout(inout sock, remaining_timeout_ms(start, timeout_ms)) catch |e| {
+            fail AuthError.Transport(e)
+        }
+        let ls = String.as_str(line)
+        if starts_with(ls, "OK ") {
+            let g = Slice.sub(ls, 3usize, Slice.len(ls))
+            if !addr.is_valid_guid(g) {
+                fail AuthError.ProtocolError(String.from_str("invalid server GUID in OK response"))
+            }
+            server_guid = String.from_str(g)
+            break
+        } else if (ls == "DATA") or starts_with(ls, "DATA ") {
+            if sent_data {
+                fail AuthError.ProtocolError(String.from_str("unexpected repeated SASL DATA challenge"))
+            }
+            sent_data = true
+            var resp = Vec.[u8].with_capacity(16usize + Slice.len(String.as_str(uid_hex)))
+            if has_uid {
+                Vec.extend_from_slice(inout resp, "DATA ")
+                Vec.extend_from_slice(inout resp, String.as_str(uid_hex))
+                Vec.extend_from_slice(inout resp, "\r\n")
+            } else {
+                Vec.extend_from_slice(inout resp, "DATA\r\n")
+            }
+            send_raw_bytes(inout sock, Vec.as_slice(resp), remaining_timeout_ms(start, timeout_ms))?
+        } else if (ls == "REJECTED") or starts_with(ls, "REJECTED ") {
+            fail AuthError.Rejected(move line)
+        } else {
+            fail AuthError.ProtocolError(move line)
+        }
+    }
+
+    match expected_guid {
+        .Some(eg) => {
+            if String.as_str(server_guid) != eg {
+                fail AuthError.GuidMismatch
+            }
+        }
+        .None => {}
+    }
+
+    var unix_fd_enabled = false
+    if negotiate_unix_fd {
+        send_raw_bytes(inout sock, "NEGOTIATE_UNIX_FD\r\n", remaining_timeout_ms(start, timeout_ms))?
+        let fd_line = tr.Transport.read_crlf_line_timeout(inout sock, remaining_timeout_ms(start, timeout_ms)) catch |e| {
+            fail AuthError.Transport(e)
+        }
+        let fls = String.as_str(fd_line)
+        if fls == "AGREE_UNIX_FD" {
+            unix_fd_enabled = true
+        } else if (fls == "ERROR") or starts_with(fls, "ERROR ") {
+            unix_fd_enabled = false
+        } else {
+            fail AuthError.ProtocolError(move fd_line)
+        }
+    }
+
+    send_raw_bytes(inout sock, "BEGIN\r\n", remaining_timeout_ms(start, timeout_ms))?
+    AuthResult.{
+        server_guid: move server_guid,
+        unix_fd_enabled: unix_fd_enabled,
+    }
+}
+
+pub fn authenticate_client_with_uid(
+    inout sock: tr.Transport,
+    uid: u32,
+    negotiate_unix_fd: bool,
+    expected_guid: Option[Str],
+    timeout_ms: i32,
+) -> AuthResult needs Alloc fails AuthError {
+    authenticate_client_external(inout sock, .Some(uid), negotiate_unix_fd, expected_guid, timeout_ms)?
+}
+
+pub fn authenticate_client(
+    inout sock: tr.Transport,
+    negotiate_unix_fd: bool,
+    expected_guid: Option[Str],
+) -> AuthResult needs Alloc fails AuthError {
+    authenticate_client_external(
+        inout sock,
+        addr.current_euid(),
+        negotiate_unix_fd,
+        expected_guid,
+        DEFAULT_AUTH_TIMEOUT_MS,
+    )?
+}
+
+// Performs server-side D-Bus SASL EXTERNAL authentication (for peer-to-peer services and mock bus tests).
+// Note: kernel SO_PEERCRED / LOCAL_PEERCRED verification awaits std/os/linux support;
+// client_identity reflects the SASL EXTERNAL payload only and is NOT kernel-verified.
+pub fn authenticate_server(
+    inout sock: tr.Transport,
+    server_guid: Str,
+    allow_unix_fd: bool,
+    timeout_ms: i32,
+) -> ServerAuthResult needs Alloc fails AuthError {
+    let start = instant.Instant.now()
+    let nul = tr.Transport.read_byte_timeout(inout sock, remaining_timeout_ms(start, timeout_ms)) catch |e| {
+        fail AuthError.Transport(e)
+    }
+    if nul != 0u8 {
+        fail AuthError.ProtocolError(String.from_str("missing leading NUL credentials byte"))
+    }
+
+    var authenticated = false
+    var unix_fd_enabled = false
+    var client_identity = String.new()
+    var waiting_data = false
+    var cmd_count: usize = 0usize
+
+    loop {
+        cmd_count = cmd_count + 1usize
+        if cmd_count > MAX_SERVER_SASL_COMMANDS {
+            fail AuthError.ProtocolError(String.from_str("too many SASL commands"))
+        }
+        let line = tr.Transport.read_crlf_line_timeout(inout sock, remaining_timeout_ms(start, timeout_ms)) catch |e| {
+            fail AuthError.Transport(e)
+        }
+        let ls = String.as_str(line)
+
+        if ls == "BEGIN" {
+            if !authenticated {
+                fail AuthError.ProtocolError(String.from_str("BEGIN before authentication"))
+            }
+            return ServerAuthResult.{
+                client_identity: move client_identity,
+                unix_fd_enabled: unix_fd_enabled,
+            }
+        } else if ls == "NEGOTIATE_UNIX_FD" {
+            if !authenticated {
+                send_raw_bytes(inout sock, "ERROR Not authenticated\r\n", remaining_timeout_ms(start, timeout_ms))?
+            } else if allow_unix_fd {
+                unix_fd_enabled = true
+                send_raw_bytes(inout sock, "AGREE_UNIX_FD\r\n", remaining_timeout_ms(start, timeout_ms))?
+            } else {
+                send_raw_bytes(inout sock, "ERROR Unix FD passing not supported\r\n", remaining_timeout_ms(start, timeout_ms))?
+            }
+        } else if ls == "CANCEL" {
+            authenticated = false
+            waiting_data = false
+            send_raw_bytes(inout sock, "REJECTED EXTERNAL\r\n", remaining_timeout_ms(start, timeout_ms))?
+        } else if ls == "AUTH EXTERNAL" {
+            waiting_data = true
+            send_raw_bytes(inout sock, "DATA\r\n", remaining_timeout_ms(start, timeout_ms))?
+        } else if starts_with(ls, "AUTH EXTERNAL ") {
+            let hex_part = Slice.sub(ls, 14usize, Slice.len(ls))
+            let id_bytes = hex_decode(hex_part)?
+            client_identity = String.from_str(Vec.as_slice(id_bytes))
+            authenticated = true
+            waiting_data = false
+            var ok_line = Vec.[u8].with_capacity(8usize + Slice.len(server_guid))
+            Vec.extend_from_slice(inout ok_line, "OK ")
+            Vec.extend_from_slice(inout ok_line, server_guid)
+            Vec.extend_from_slice(inout ok_line, "\r\n")
+            send_raw_bytes(inout sock, Vec.as_slice(ok_line), remaining_timeout_ms(start, timeout_ms))?
+        } else if (ls == "DATA") and waiting_data {
+            client_identity = String.new()
+            authenticated = true
+            waiting_data = false
+            var ok_line = Vec.[u8].with_capacity(8usize + Slice.len(server_guid))
+            Vec.extend_from_slice(inout ok_line, "OK ")
+            Vec.extend_from_slice(inout ok_line, server_guid)
+            Vec.extend_from_slice(inout ok_line, "\r\n")
+            send_raw_bytes(inout sock, Vec.as_slice(ok_line), remaining_timeout_ms(start, timeout_ms))?
+        } else if starts_with(ls, "DATA ") and waiting_data {
+            let hex_part = Slice.sub(ls, 5usize, Slice.len(ls))
+            let id_bytes = hex_decode(hex_part)?
+            client_identity = String.from_str(Vec.as_slice(id_bytes))
+            authenticated = true
+            waiting_data = false
+            var ok_line = Vec.[u8].with_capacity(8usize + Slice.len(server_guid))
+            Vec.extend_from_slice(inout ok_line, "OK ")
+            Vec.extend_from_slice(inout ok_line, server_guid)
+            Vec.extend_from_slice(inout ok_line, "\r\n")
+            send_raw_bytes(inout sock, Vec.as_slice(ok_line), remaining_timeout_ms(start, timeout_ms))?
+        } else if starts_with(ls, "AUTH ") or (ls == "AUTH") {
+            send_raw_bytes(inout sock, "REJECTED EXTERNAL\r\n", remaining_timeout_ms(start, timeout_ms))?
+        } else {
+            send_raw_bytes(inout sock, "ERROR Unknown command\r\n", remaining_timeout_ms(start, timeout_ms))?
+        }
+    }
+}
+
+test "sasl hex uid encoding and authenticate_client / authenticate_server flows and errors" {
+    let h = encode_uid_hex(1000u32)
+    assert(String.as_str(h) == "31303030")
+    let decoded = hex_decode(String.as_str(h)) catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(decoded) == "1000")
+
+    let empty_fds: [i32; 1] = [0]
+    let no_fds = Slice.sub(Slice.as_view(empty_fds), 0usize, 0usize)
+    let guid = "0123456789abcdef0123456789abcdef"
+
+    // 1. Real authenticate_client_with_uid with DATA challenge + AGREE_UNIX_FD.
+    let (c1, s1) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli1 = move c1
+    var srv1 = move s1
+    defer tr.Transport.close(inout cli1)
+    defer tr.Transport.close(inout srv1)
+    tr.Transport.enqueue_raw(inout srv1, "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\nAGREE_UNIX_FD\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout srv1) catch |_| {
+        assert(false)
+    }
+    let res1 = authenticate_client_with_uid(inout cli1, 1000u32, true, .Some(guid), 1000) catch |_| {
+        assert(false)
+        AuthResult.{ server_guid: String.new(), unix_fd_enabled: false }
+    }
+    assert((String.as_str(res1.server_guid) == guid) and res1.unix_fd_enabled)
+    assert((tr.Transport.read_byte_timeout(inout srv1, 1000) catch |_| 99u8) == 0u8)
+    let sl1 = tr.Transport.read_crlf_line_timeout(inout srv1, 1000) catch |_| String.new()
+    let sl2 = tr.Transport.read_crlf_line_timeout(inout srv1, 1000) catch |_| String.new()
+    let sl3 = tr.Transport.read_crlf_line_timeout(inout srv1, 1000) catch |_| String.new()
+    let sl4 = tr.Transport.read_crlf_line_timeout(inout srv1, 1000) catch |_| String.new()
+    assert(String.as_str(sl1) == "AUTH EXTERNAL 31303030")
+    assert(String.as_str(sl2) == "DATA 31303030")
+    assert(String.as_str(sl3) == "NEGOTIATE_UNIX_FD")
+    assert(String.as_str(sl4) == "BEGIN")
+
+    // 2. Real authenticate_server with empty DATA response (AUTH EXTERNAL -> DATA -> DATA -> OK -> BEGIN).
+    let (c2, s2) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli2 = move c2
+    var srv2 = move s2
+    defer tr.Transport.close(inout cli2)
+    defer tr.Transport.close(inout srv2)
+    tr.Transport.enqueue_raw(inout cli2, "\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout cli2) catch |_| {
+        assert(false)
+    }
+    let sres2 = authenticate_server(inout srv2, guid, true, 1000) catch |_| {
+        assert(false)
+        ServerAuthResult.{ client_identity: String.new(), unix_fd_enabled: false }
+    }
+    assert((Slice.len(String.as_str(sres2.client_identity)) == 0usize) and sres2.unix_fd_enabled)
+    let cl1 = tr.Transport.read_crlf_line_timeout(inout cli2, 1000) catch |_| String.new()
+    let cl2 = tr.Transport.read_crlf_line_timeout(inout cli2, 1000) catch |_| String.new()
+    let cl3 = tr.Transport.read_crlf_line_timeout(inout cli2, 1000) catch |_| String.new()
+    assert(String.as_str(cl1) == "DATA")
+    assert(String.as_str(cl2) == "OK 0123456789abcdef0123456789abcdef")
+    assert(String.as_str(cl3) == "AGREE_UNIX_FD")
+
+    // 3. Client rejects non-32-hex server GUID and GuidMismatch and Rejected.
+    let (c3, s3) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli3 = move c3
+    var srv3 = move s3
+    defer tr.Transport.close(inout cli3)
+    defer tr.Transport.close(inout srv3)
+    tr.Transport.enqueue_raw(inout srv3, "OK not-a-valid-guid\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout srv3) catch |_| {
+        assert(false)
+    }
+    var bad_guid_err = false
+    let _ = authenticate_client_with_uid(inout cli3, 1000u32, false, .None, 1000) catch |e| {
+        match e {
+            .ProtocolError(_) => {
+                bad_guid_err = true
+            }
+            _ => {}
+        }
+        AuthResult.{ server_guid: String.new(), unix_fd_enabled: false }
+    }
+    assert(bad_guid_err)
+
+    let (c4, s4) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli4 = move c4
+    var srv4 = move s4
+    defer tr.Transport.close(inout cli4)
+    defer tr.Transport.close(inout srv4)
+    tr.Transport.enqueue_raw(inout srv4, "OK ffffffffffffffffffffffffffffffff\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout srv4) catch |_| {
+        assert(false)
+    }
+    var mismatch_err = false
+    let _ = authenticate_client_with_uid(inout cli4, 1000u32, false, .Some(guid), 1000) catch |e| {
+        match e {
+            .GuidMismatch => {
+                mismatch_err = true
+            }
+            _ => {}
+        }
+        AuthResult.{ server_guid: String.new(), unix_fd_enabled: false }
+    }
+    assert(mismatch_err)
+
+    let (c5, s5) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli5 = move c5
+    var srv5 = move s5
+    defer tr.Transport.close(inout cli5)
+    defer tr.Transport.close(inout srv5)
+    tr.Transport.enqueue_raw(inout srv5, "REJECTED EXTERNAL\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout srv5) catch |_| {
+        assert(false)
+    }
+    var rej_err = false
+    let _ = authenticate_client_with_uid(inout cli5, 1000u32, false, .None, 1000) catch |e| {
+        match e {
+            .Rejected(_) => {
+                rej_err = true
+            }
+            _ => {}
+        }
+        AuthResult.{ server_guid: String.new(), unix_fd_enabled: false }
+    }
+    assert(rej_err)
+
+    // 4. Server enforces MAX_SERVER_SASL_COMMANDS DoS cap.
+    let (c6, s6) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli6 = move c6
+    var srv6 = move s6
+    defer tr.Transport.close(inout cli6)
+    defer tr.Transport.close(inout srv6)
+    var flood = Vec.[u8].new()
+    Vec.push(inout flood, 0u8)
+    for _ in 0usize..20usize {
+        Vec.extend_from_slice(inout flood, "NOOP\r\n")
+    }
+    tr.Transport.enqueue_raw(inout cli6, Vec.as_slice(flood), no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout cli6) catch |_| {
+        assert(false)
+    }
+    var too_many_cmds = false
+    let _ = authenticate_server(inout srv6, guid, true, 1000) catch |e| {
+        match e {
+            .ProtocolError(_) => {
+                too_many_cmds = true
+            }
+            _ => {}
+        }
+        ServerAuthResult.{ client_identity: String.new(), unix_fd_enabled: false }
+    }
+    assert(too_many_cmds)
+}

@@ -1,0 +1,676 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// D-Bus Specification v0.43 complete Message framing (header fields a(yv),
+// 8-byte header-to-body alignment, required-field enforcement, and FD ownership).
+
+module wire/message
+
+import std/os/posix as posix
+import wire/decoder as dec
+import wire/encoder as enc
+import wire/types as wt
+import wire/validate as val
+import wire/value as val_mod
+
+@flat
+struct SigBuf256 {
+    bytes: [u8; 256],
+}
+
+// Parsed D-Bus message header fields.
+// Per D-Bus Specification v0.43, non-signature string header fields (path, interface, member,
+// error_name, destination, sender) can never be empty, so empty string denotes absence.
+pub struct HeaderFields {
+    path: String,
+    interface_name: String,
+    member: String,
+    error_name: String,
+    has_reply_serial: bool,
+    reply_serial: u32,
+    destination: String,
+    sender: String,
+    signature: String,
+    has_unix_fds: bool,
+    unix_fds: u32,
+}
+
+impl HeaderFields {
+    pub fn empty() -> HeaderFields {
+        HeaderFields.{
+            path: String.new(),
+            interface_name: String.new(),
+            member: String.new(),
+            error_name: String.new(),
+            has_reply_serial: false,
+            reply_serial: 0u32,
+            destination: String.new(),
+            sender: String.new(),
+            signature: String.new(),
+            has_unix_fds: false,
+            unix_fds: 0u32,
+        }
+    }
+}
+
+pub struct Message {
+    endian: wt.Endian,
+    msg_type: wt.MessageType,
+    flags: u8,
+    serial: u32,
+    fields: HeaderFields,
+    body: Vec[u8],
+    fds: Vec[i32],
+}
+
+fn non_empty(in s: String) -> bool {
+    Slice.len(String.as_str(s)) > 0usize
+}
+
+fn put_header_field_str(inout e: enc.Encoder, code: wt.HeaderFieldCode, sig: Str, s: Str) needs Alloc fails wt.WireError {
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_byte(inout e, wt.HeaderFieldCode.to_byte(code))
+    enc.Encoder.begin_variant(inout e, sig)?
+    if sig == "o" {
+        enc.Encoder.put_object_path(inout e, s)?
+    } else if sig == "g" {
+        enc.Encoder.put_signature(inout e, s)?
+    } else {
+        enc.Encoder.put_str(inout e, s)?
+    }
+    enc.Encoder.end_struct(inout e)
+}
+
+fn put_header_field_u32(inout e: enc.Encoder, code: wt.HeaderFieldCode, v: u32) needs Alloc fails wt.WireError {
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_byte(inout e, wt.HeaderFieldCode.to_byte(code))
+    enc.Encoder.begin_variant(inout e, "u")?
+    enc.Encoder.put_u32(inout e, v)
+    enc.Encoder.end_struct(inout e)
+}
+
+fn validate_required_fields(msg_type: wt.MessageType, in f: HeaderFields) fails wt.WireError {
+    match msg_type {
+        .MethodCall => {
+            if !non_empty(in f.path) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.Path))
+            }
+            if !non_empty(in f.member) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.Member))
+            }
+        }
+        .MethodReturn => {
+            if !f.has_reply_serial {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.ReplySerial))
+            }
+        }
+        .Error => {
+            if !non_empty(in f.error_name) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.ErrorName))
+            }
+            if !f.has_reply_serial {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.ReplySerial))
+            }
+        }
+        .Signal => {
+            if !non_empty(in f.path) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.Path))
+            }
+            if !non_empty(in f.interface_name) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.Interface))
+            }
+            if !non_empty(in f.member) {
+                fail wt.WireError.MissingRequiredHeader(wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.Member))
+            }
+        }
+    }
+    if non_empty(in f.path) {
+        val.validate_object_path(String.as_str(f.path))?
+    }
+    if non_empty(in f.interface_name) {
+        val.validate_interface_name(String.as_str(f.interface_name))?
+    }
+    if non_empty(in f.member) {
+        val.validate_member_name(String.as_str(f.member))?
+    }
+    if non_empty(in f.error_name) {
+        val.validate_error_name(String.as_str(f.error_name))?
+    }
+    if f.has_reply_serial and (f.reply_serial == 0u32) {
+        fail wt.WireError.ZeroSerial
+    }
+    if non_empty(in f.destination) {
+        val.validate_bus_name(String.as_str(f.destination))?
+    }
+    if non_empty(in f.sender) {
+        val.validate_bus_name(String.as_str(f.sender))?
+    }
+    if non_empty(in f.signature) {
+        val.validate_signature(String.as_str(f.signature))?
+    }
+}
+
+impl Message {
+    // Returns an empty zero-allocation sentinel Message for slot replacement.
+    pub fn empty_sentinel() -> Message {
+        Message.{
+            endian: wt.Endian.native(),
+            msg_type: wt.MessageType.Signal,
+            flags: wt.FLAG_NONE,
+            serial: 0u32,
+            fields: HeaderFields.empty(),
+            body: Vec.[u8].new(),
+            fds: Vec.[i32].new(),
+        }
+    }
+    pub fn method_call(
+        destination: Option[Str],
+        path: Str,
+        interface_name: Option[Str],
+        member: Str,
+    ) -> Message needs Alloc {
+        var f = HeaderFields.empty()
+        f.path = String.from_str(path)
+        f.member = String.from_str(member)
+        match interface_name {
+            .Some(iface) => {
+                f.interface_name = String.from_str(iface)
+            }
+            .None => {}
+        }
+        match destination {
+            .Some(dest) => {
+                f.destination = String.from_str(dest)
+            }
+            .None => {}
+        }
+        Message.{
+            endian: wt.Endian.native(),
+            msg_type: wt.MessageType.MethodCall,
+            flags: wt.FLAG_NONE,
+            serial: 0u32,
+            fields: move f,
+            body: Vec.[u8].new(),
+            fds: Vec.[i32].new(),
+        }
+    }
+
+    pub fn method_return(reply_serial: u32, destination: Option[Str]) -> Message needs Alloc {
+        var f = HeaderFields.empty()
+        f.has_reply_serial = true
+        f.reply_serial = reply_serial
+        match destination {
+            .Some(dest) => {
+                f.destination = String.from_str(dest)
+            }
+            .None => {}
+        }
+        Message.{
+            endian: wt.Endian.native(),
+            msg_type: wt.MessageType.MethodReturn,
+            flags: wt.FLAG_NONE,
+            serial: 0u32,
+            fields: move f,
+            body: Vec.[u8].new(),
+            fds: Vec.[i32].new(),
+        }
+    }
+
+    pub fn error_reply(
+        reply_serial: u32,
+        error_name: Str,
+        destination: Option[Str],
+        error_text: Str,
+    ) -> Message needs Alloc fails wt.WireError {
+        var f = HeaderFields.empty()
+        f.has_reply_serial = true
+        f.reply_serial = reply_serial
+        f.error_name = String.from_str(error_name)
+        match destination {
+            .Some(dest) => {
+                f.destination = String.from_str(dest)
+            }
+            .None => {}
+        }
+        var m = Message.{
+            endian: wt.Endian.native(),
+            msg_type: wt.MessageType.Error,
+            flags: wt.FLAG_NONE,
+            serial: 0u32,
+            fields: move f,
+            body: Vec.[u8].new(),
+            fds: Vec.[i32].new(),
+        }
+        if Slice.len(error_text) > 0usize {
+            var e = enc.Encoder.with_endian(m.endian)
+            enc.Encoder.put_str(inout e, error_text)?
+            Message.set_body_from_encoder(inout m, "s", move e)
+        }
+        move m
+    }
+
+    pub fn signal(path: Str, interface_name: Str, member: Str) -> Message needs Alloc {
+        var f = HeaderFields.empty()
+        f.path = String.from_str(path)
+        f.interface_name = String.from_str(interface_name)
+        f.member = String.from_str(member)
+        Message.{
+            endian: wt.Endian.native(),
+            msg_type: wt.MessageType.Signal,
+            flags: wt.FLAG_NONE,
+            serial: 0u32,
+            fields: move f,
+            body: Vec.[u8].new(),
+            fds: Vec.[i32].new(),
+        }
+    }
+
+    pub fn set_body(inout m: Message, sig: Str, move body: Vec[u8], move fds: Vec[i32]) needs Alloc {
+        m.fields.signature = String.from_str(sig)
+        let nfds = Vec.len(fds)
+        if nfds > 0usize {
+            m.fields.has_unix_fds = true
+            m.fields.unix_fds = u32.trunc(nfds)
+        } else {
+            m.fields.has_unix_fds = false
+            m.fields.unix_fds = 0u32
+        }
+        m.body = move body
+        m.fds = move fds
+    }
+
+    pub fn set_body_from_encoder(inout m: Message, sig: Str, move e: enc.Encoder) needs Alloc {
+        m.endian = enc.Encoder.endian(in e)
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        Message.set_body(inout m, sig, move body, move fds)
+    }
+
+    pub fn set_body_tree(inout m: Message, in tree: val_mod.ValueTree) needs Alloc fails wt.WireError {
+        var e = enc.Encoder.with_endian(m.endian)
+        let sig = val_mod.encode_tree(inout e, in tree)?
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        Message.set_body(inout m, String.as_str(sig), move body, move fds)
+    }
+
+    pub fn signature_str(in m: Message) -> Str {
+        String.as_str(m.fields.signature)
+    }
+
+    pub fn path_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.path) { .Some(String.as_str(m.fields.path)) } else { .None }
+    }
+
+    pub fn interface_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.interface_name) { .Some(String.as_str(m.fields.interface_name)) } else { .None }
+    }
+
+    pub fn member_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.member) { .Some(String.as_str(m.fields.member)) } else { .None }
+    }
+
+    pub fn error_name_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.error_name) { .Some(String.as_str(m.fields.error_name)) } else { .None }
+    }
+
+    pub fn destination_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.destination) { .Some(String.as_str(m.fields.destination)) } else { .None }
+    }
+
+    pub fn sender_str(in m: Message) -> Option[Str] {
+        if non_empty(in m.fields.sender) { .Some(String.as_str(m.fields.sender)) } else { .None }
+    }
+
+    // Returns a zero-copy Decoder positioned at byte 0 of the message body.
+    pub fn body_decoder(in m: Message) -> dec.Decoder {
+        dec.Decoder.new(Vec.as_slice(m.body), m.endian, Vec.len(m.fds))
+    }
+
+    pub fn decode_body_tree(in m: Message) -> val_mod.ValueTree needs Alloc fails wt.WireError {
+        let raw_sig = String.as_str(m.fields.signature)
+        let sig_len = Slice.len(raw_sig)
+        if sig_len > wt.MAX_SIGNATURE_LEN {
+            fail wt.WireError.InvalidSignature
+        }
+        var sig_buf = SigBuf256.{ ..zeroed }
+        for i in 0usize..sig_len {
+            sig_buf.bytes[i] = raw_sig[i]
+        }
+        let sig = Slice.sub(Slice.as_view(sig_buf.bytes), 0usize, sig_len)
+        var d = dec.Decoder.new(Vec.as_slice(m.body), m.endian, Vec.len(m.fds))
+        val_mod.decode_tree(inout d, sig)?
+    }
+
+    // Closes all file descriptors held by m and clears m.fds.
+    pub fn close_fds(inout m: Message) {
+        let n = Vec.len(m.fds)
+        for i in 0usize..n {
+            if m.fds[i] >= 0 {
+                let _ = posix.close_fd(m.fds[i])
+            }
+        }
+        Vec.clear(inout m.fds)
+    }
+
+    // Takes ownership of FD at index idx as a linear OwnedFd (marking slot as -1).
+    pub fn take_fd(inout m: Message, idx: usize) -> wt.OwnedFd fails wt.WireError {
+        if idx >= Vec.len(m.fds) {
+            fail wt.WireError.FdIndexOutOfBounds(u32.trunc(idx))
+        }
+        let fd = m.fds[idx]
+        if fd < 0 {
+            fail wt.WireError.BadFd
+        }
+        m.fds[idx] = -1
+        wt.OwnedFd.from_raw(fd)?
+    }
+
+    // Encodes the complete D-Bus wire message frame (fixed header + a(yv) + pad8 + body).
+    pub fn encode(in m: Message) -> Vec[u8] needs Alloc fails wt.WireError {
+        if m.serial == 0u32 {
+            fail wt.WireError.ZeroSerial
+        }
+        validate_required_fields(m.msg_type, in m.fields)?
+        let body_len = Vec.len(m.body)
+        if body_len > wt.MAX_MESSAGE_SIZE {
+            fail wt.WireError.MessageTooLarge
+        }
+        let sig_str = String.as_str(m.fields.signature)
+        if (Slice.len(sig_str) == 0usize) and (body_len > 0usize) {
+            fail wt.WireError.TrailingBytes
+        }
+        if (Slice.len(sig_str) > 0usize) and (body_len == 0usize) {
+            fail wt.WireError.Truncated
+        }
+        let nfds = Vec.len(m.fds)
+        if m.fields.has_unix_fds and (usize.from(m.fields.unix_fds) != nfds) {
+            if nfds < usize.from(m.fields.unix_fds) {
+                fail wt.WireError.MissingFd
+            }
+            fail wt.WireError.InvalidContainerState
+        }
+
+        var e = enc.Encoder.with_capacity(64usize + body_len, m.endian)
+        enc.Encoder.put_byte(inout e, wt.Endian.to_byte(m.endian))
+        enc.Encoder.put_byte(inout e, wt.MessageType.to_byte(m.msg_type))
+        enc.Encoder.put_byte(inout e, m.flags)
+        enc.Encoder.put_byte(inout e, wt.PROTOCOL_VERSION)
+        enc.Encoder.put_u32(inout e, u32.trunc(body_len))
+        enc.Encoder.put_u32(inout e, m.serial)
+
+        // Header fields array a(yv) begins at offset 12 (u32 length) and elements at offset 16 (8-aligned).
+        let fields_mark = enc.Encoder.begin_array(inout e, 8usize)
+        if non_empty(in m.fields.path) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Path, "o", String.as_str(m.fields.path))?
+        }
+        if non_empty(in m.fields.interface_name) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Interface, "s", String.as_str(m.fields.interface_name))?
+        }
+        if non_empty(in m.fields.member) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Member, "s", String.as_str(m.fields.member))?
+        }
+        if non_empty(in m.fields.error_name) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.ErrorName, "s", String.as_str(m.fields.error_name))?
+        }
+        if m.fields.has_reply_serial {
+            put_header_field_u32(inout e, wt.HeaderFieldCode.ReplySerial, m.fields.reply_serial)?
+        }
+        if non_empty(in m.fields.destination) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Destination, "s", String.as_str(m.fields.destination))?
+        }
+        if non_empty(in m.fields.sender) {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Sender, "s", String.as_str(m.fields.sender))?
+        }
+        if Slice.len(sig_str) > 0usize {
+            put_header_field_str(inout e, wt.HeaderFieldCode.Signature, "g", sig_str)?
+        }
+        if nfds > 0usize {
+            put_header_field_u32(inout e, wt.HeaderFieldCode.UnixFds, u32.trunc(nfds))?
+        }
+        enc.Encoder.end_array(inout e, fields_mark)?
+
+        // Pad header end to an 8-byte boundary before the body.
+        enc.Encoder.pad_to(inout e, 8usize)
+        if (enc.Encoder.len(in e) + body_len) > wt.MAX_MESSAGE_SIZE {
+            fail wt.WireError.MessageTooLarge
+        }
+        if body_len > 0usize {
+            enc.Encoder.put_raw_bytes(inout e, Vec.as_slice(m.body))
+        }
+        let (out_bytes, _) = enc.Encoder.into_parts(move e)
+        move out_bytes
+    }
+
+    // Decodes a complete framed D-Bus wire message and associates its received Unix FDs.
+    // Closes all owned FDs automatically if decoding fails on any error path.
+    pub fn decode(raw: view [u8], move fds: Vec[i32]) -> Message needs Alloc fails wt.WireError {
+        var owned_fds = move fds
+        let (hdr, fields, body) = decode_inner(raw, Vec.len(owned_fds)) catch |we| {
+            for i in 0usize..Vec.len(owned_fds) {
+                if owned_fds[i] >= 0 {
+                    let _ = posix.close_fd(owned_fds[i])
+                }
+            }
+            fail we
+        }
+        Message.{
+            endian: hdr.endian,
+            msg_type: hdr.msg_type,
+            flags: hdr.flags,
+            serial: hdr.serial,
+            fields: move fields,
+            body: move body,
+            fds: move owned_fds,
+        }
+    }
+}
+
+fn decode_inner(
+    raw: view [u8],
+    fd_count: usize,
+) -> (wt.FixedHeader, HeaderFields, Vec[u8]) needs Alloc fails wt.WireError {
+    let hdr = dec.decode_fixed_header(raw)?
+    let header_total = wt.FixedHeader.header_total_len(in hdr)?
+    let total_len = wt.FixedHeader.total_message_len(in hdr)?
+    if Slice.len(raw) < total_len {
+        fail wt.WireError.Truncated
+    }
+    if Slice.len(raw) > total_len {
+        fail wt.WireError.TrailingBytes
+    }
+
+    var d = dec.Decoder.new(Slice.sub(raw, 0usize, header_total), hdr.endian, fd_count)
+    dec.Decoder.set_pos(inout d, wt.FIXED_HEADER_SIZE)?
+    let fields_end = dec.Decoder.enter_array(inout d, 8usize)?
+
+    var fields = HeaderFields.empty()
+    var seen_mask: u32 = 0u32
+    loop {
+        if dec.Decoder.pos(in d) >= fields_end {
+            break
+        }
+        dec.Decoder.enter_struct(inout d)?
+        let code_byte = dec.Decoder.get_byte(inout d)?
+        if code_byte == 0u8 {
+            fail wt.WireError.InvalidHeaderField(0u8)
+        }
+        let vsp = dec.Decoder.enter_variant_span(inout d)?
+        var vsig_buf = SigBuf256.{ ..zeroed }
+        let vlen = vsp.end - vsp.start
+        for i in 0usize..vlen {
+            vsig_buf.bytes[i] = raw[vsp.start + i]
+        }
+        let vsig = Slice.sub(Slice.as_view(vsig_buf.bytes), 0usize, vlen)
+
+        match wt.HeaderFieldCode.from_byte(code_byte) {
+            .Some(fc) => {
+                let bit = 1u32 << u32.from(code_byte)
+                if (seen_mask & bit) != 0u32 {
+                    fail wt.WireError.DuplicateHeaderField(code_byte)
+                }
+                seen_mask = seen_mask | bit
+                if vsig != wt.HeaderFieldCode.expected_signature(fc) {
+                    fail wt.WireError.HeaderFieldTypeMismatch(code_byte)
+                }
+                match fc {
+                    .Path => {
+                        fields.path = dec.Decoder.get_object_path_string(inout d)?
+                    }
+                    .Interface => {
+                        let s = dec.Decoder.get_string(inout d)?
+                        val.validate_interface_name(String.as_str(s))?
+                        fields.interface_name = move s
+                    }
+                    .Member => {
+                        let s = dec.Decoder.get_string(inout d)?
+                        val.validate_member_name(String.as_str(s))?
+                        fields.member = move s
+                    }
+                    .ErrorName => {
+                        let s = dec.Decoder.get_string(inout d)?
+                        val.validate_error_name(String.as_str(s))?
+                        fields.error_name = move s
+                    }
+                    .ReplySerial => {
+                        let rs = dec.Decoder.get_u32(inout d)?
+                        if rs == 0u32 {
+                            fail wt.WireError.ZeroSerial
+                        }
+                        fields.has_reply_serial = true
+                        fields.reply_serial = rs
+                    }
+                    .Destination => {
+                        let s = dec.Decoder.get_string(inout d)?
+                        val.validate_bus_name(String.as_str(s))?
+                        fields.destination = move s
+                    }
+                    .Sender => {
+                        let s = dec.Decoder.get_string(inout d)?
+                        val.validate_bus_name(String.as_str(s))?
+                        fields.sender = move s
+                    }
+                    .Signature => {
+                        fields.signature = dec.Decoder.get_signature_string(inout d)?
+                    }
+                    .UnixFds => {
+                        fields.has_unix_fds = true
+                        fields.unix_fds = dec.Decoder.get_u32(inout d)?
+                    }
+                }
+            }
+            .None => {
+                // Per D-Bus spec, unknown header fields live inside a(yv) (depth 1 array, 1 struct, 1 variant).
+                let _ = dec.Decoder.skip_value_at_depth(inout d, vsig, 0usize, 1usize, 1usize, 1usize)?
+            }
+        }
+    }
+    if dec.Decoder.pos(in d) != fields_end {
+        fail wt.WireError.Truncated
+    }
+    // Verify zero padding between header fields array and body start.
+    dec.Decoder.align_to(inout d, 8usize)?
+    dec.Decoder.assert_consumed(in d)?
+
+    validate_required_fields(hdr.msg_type, in fields)?
+    if fields.has_unix_fds {
+        if fd_count < usize.from(fields.unix_fds) {
+            fail wt.WireError.MissingFd
+        }
+    }
+
+    let body_len = usize.from(hdr.body_len)
+    let has_sig = non_empty(in fields.signature)
+    if (!has_sig) and (body_len > 0usize) {
+        fail wt.WireError.TrailingBytes
+    }
+    if has_sig and (body_len == 0usize) {
+        fail wt.WireError.Truncated
+    }
+
+    var body = Vec.[u8].with_capacity(body_len)
+    if body_len > 0usize {
+        Vec.extend_from_slice(inout body, Slice.sub(raw, header_total, total_len))
+    }
+    (hdr, move fields, move body)
+}
+
+test "message encode and decode roundtrip for all 4 message types in LE and BE" {
+    for mode in 0usize..2usize {
+        let endian = if mode == 0usize { wt.Endian.Little } else { wt.Endian.Big }
+
+        // 1. METHOD_CALL
+        var call = Message.method_call(
+            .Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            .Some("org.freedesktop.DBus"),
+            "RequestName",
+        )
+        call.endian = endian
+        call.serial = 7u32
+        call.flags = wt.FLAG_NO_AUTO_START
+        var e = enc.Encoder.with_endian(endian)
+        enc.Encoder.put_str(inout e, "org.example.Service") catch |_| {
+            assert(false)
+        }
+        enc.Encoder.put_u32(inout e, wt.REQUEST_NAME_DO_NOT_QUEUE)
+        Message.set_body_from_encoder(inout call, "su", move e)
+
+        let raw_call = Message.encode(in call) catch |_| Vec.[u8].new()
+        assert(Vec.len(raw_call) > wt.HEADER_PREFIX_SIZE)
+        let dec_call = Message.decode(Vec.as_slice(raw_call), Vec.[i32].new()) catch |_| {
+            assert(false)
+            return
+        }
+        assert(dec_call.serial == 7u32)
+        assert(dec_call.flags == wt.FLAG_NO_AUTO_START)
+        assert(Message.signature_str(in dec_call) == "su")
+        var bd = Message.body_decoder(in dec_call)
+        assert((dec.Decoder.get_str(inout bd) catch |_| "") == "org.example.Service")
+        assert((dec.Decoder.get_u32(inout bd) catch |_| 0u32) == wt.REQUEST_NAME_DO_NOT_QUEUE)
+        dec.Decoder.assert_consumed(in bd) catch |_| {
+            assert(false)
+        }
+
+        // 2. METHOD_RETURN
+        var ret = Message.method_return(7u32, .Some(":1.42"))
+        ret.endian = endian
+        ret.serial = 8u32
+        var re = enc.Encoder.with_endian(endian)
+        enc.Encoder.put_u32(inout re, wt.REQUEST_NAME_REPLY_PRIMARY_OWNER)
+        Message.set_body_from_encoder(inout ret, "u", move re)
+        let raw_ret = Message.encode(in ret) catch |_| Vec.[u8].new()
+        let dec_ret = Message.decode(Vec.as_slice(raw_ret), Vec.[i32].new()) catch |_| {
+            assert(false)
+            return
+        }
+        assert(dec_ret.fields.has_reply_serial and (dec_ret.fields.reply_serial == 7u32))
+
+        // 3. ERROR
+        var err_msg = Message.error_reply(7u32, "org.freedesktop.DBus.Error.Failed", .Some(":1.42"), "nope") catch |_| {
+            assert(false)
+            return
+        }
+        err_msg.endian = endian
+        err_msg.serial = 9u32
+        let raw_err = Message.encode(in err_msg) catch |_| Vec.[u8].new()
+        let dec_err = Message.decode(Vec.as_slice(raw_err), Vec.[i32].new()) catch |_| {
+            assert(false)
+            return
+        }
+        assert(match Message.error_name_str(in dec_err) {
+            .Some(s) => s == "org.freedesktop.DBus.Error.Failed",
+            .None => false,
+        })
+
+        // 4. SIGNAL
+        var sig = Message.signal("/org/example/Obj", "org.example.Iface", "Changed")
+        sig.endian = endian
+        sig.serial = 10u32
+        sig.fields.sender = String.from_str(":1.1")
+        let raw_sig = Message.encode(in sig) catch |_| Vec.[u8].new()
+        let dec_sig = Message.decode(Vec.as_slice(raw_sig), Vec.[i32].new()) catch |_| {
+            assert(false)
+            return
+        }
+        assert(match Message.member_str(in dec_sig) { .Some(s) => s == "Changed", .None => false })
+    }
+}

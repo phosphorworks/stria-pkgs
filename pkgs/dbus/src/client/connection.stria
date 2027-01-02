@@ -1,0 +1,2485 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// High-level D-Bus client and service Connection:
+// - Session/system/address connection + SASL EXTERNAL + Hello + unique name tracking
+// - Generational SoA pending-call table and signal match-rule table with O(1) slot recycling
+// - Blocking calls with monotonic deadlines (0% busy spin)
+// - Exported object paths with automatic org.freedesktop.DBus.{Peer,Introspectable,Properties,ObjectManager}
+// - Typed Freedesktop client helpers and std/sys/poller integration.
+
+module client/connection
+
+import client/introspect as intro
+import client/match_rule as mr
+import net/address as addr
+import net/sasl as sasl
+import net/transport as tr
+import std/core as core
+import std/env/vars as env_vars
+import std/os/posix as posix
+import std/sys/poller as poller
+import std/time/duration as duration
+import std/time/instant as instant
+import wire/decoder as dec
+import wire/encoder as enc
+import wire/message as msg_mod
+import wire/types as wt
+import wire/validate as val
+import wire/value as val_mod
+
+pub const DEFAULT_CALL_TIMEOUT_MS: i32 = 25000
+const QUEUE_COMPACT_THRESHOLD: usize = 64usize
+const MAX_IO_DRAIN_BYTES: usize = 1_048_576usize
+
+// Generational 64-bit handles (slot + gen, gen == 0 denotes NULL, immune to ABA reuse).
+@flat @zero_pad
+pub struct PendingCallId {
+    slot: u32,
+    gen: u32,
+}
+
+impl PendingCallId {
+    pub fn null() -> PendingCallId {
+        PendingCallId.{ slot: 0u32, gen: 0u32 }
+    }
+
+    pub fn is_null(id: PendingCallId) -> bool {
+        id.gen == 0u32
+    }
+}
+
+@flat @zero_pad
+pub struct MatchSubId {
+    slot: u32,
+    gen: u32,
+}
+
+impl MatchSubId {
+    pub fn null() -> MatchSubId {
+        MatchSubId.{ slot: 0u32, gen: 0u32 }
+    }
+
+    pub fn is_null(id: MatchSubId) -> bool {
+        id.gen == 0u32
+    }
+}
+
+@flat @zero_pad
+pub struct ObjectId {
+    slot: u32,
+    gen: u32,
+}
+
+impl ObjectId {
+    pub fn null() -> ObjectId {
+        ObjectId.{ slot: 0u32, gen: 0u32 }
+    }
+
+    pub fn is_null(id: ObjectId) -> bool {
+        id.gen == 0u32
+    }
+}
+
+pub enum DbusError {
+    Address(addr.AddressError),
+    Transport(tr.TransportError),
+    Auth(sasl.AuthError),
+    Wire(wt.WireError),
+    Introspect(intro.IntrospectError),
+    RemoteError(String, String),
+    Timeout,
+    InvalidHandle,
+    UnexpectedReply,
+    ObjectNotFound,
+    PropertyNotFound,
+    PropertyReadOnly,
+    PropertyWriteOnly,
+    UnixFdUnsupported,
+    InvalidArgument,
+    DuplicateObject,
+}
+
+// Result of a completed D-Bus method call (either METHOD_RETURN or ERROR).
+pub struct ReplyResult {
+    is_error: bool,
+    error_name: String,
+    error_text: String,
+    message: msg_mod.Message,
+}
+
+impl ReplyResult {
+    fn empty() -> ReplyResult needs Alloc {
+        ReplyResult.{
+            is_error: false,
+            error_name: String.new(),
+            error_text: String.new(),
+            message: msg_mod.Message.empty_sentinel(),
+        }
+    }
+
+    pub fn close_fds(inout r: ReplyResult) {
+        msg_mod.Message.close_fds(inout r.message)
+    }
+}
+
+struct StoredProperty {
+    interface_name: String,
+    name: String,
+    value: val_mod.SingleValue,
+    access: intro.PropertyAccess,
+}
+
+struct ExportedObject {
+    path: String,
+    node: intro.NodeInfo,
+    properties: Vec[StoredProperty],
+    has_object_manager: bool,
+}
+
+impl ExportedObject {
+    fn empty() -> ExportedObject needs Alloc {
+        ExportedObject.{
+            path: String.new(),
+            node: intro.NodeInfo.new(""),
+            properties: Vec.[StoredProperty].new(),
+            has_object_manager: false,
+        }
+    }
+}
+
+pub struct MatchedSignal {
+    sub_id: MatchSubId,
+    user_tag: u64,
+    message: msg_mod.Message,
+}
+
+pub struct InterfaceProperties {
+    name: String,
+    properties: Vec[val_mod.PropertyEntry],
+}
+
+pub struct ManagedObject {
+    path: String,
+    interfaces: Vec[InterfaceProperties],
+}
+
+// Decoded result of org.freedesktop.DBus.GetConnectionCredentials (a{sv}, D-Bus v0.42+ ProcessFD).
+// Owns any SCM_RIGHTS file descriptors referenced by UNIX_FD entries; call close_fds when finished.
+pub struct ConnectionCredentials {
+    tree: val_mod.ValueTree,
+    fds: Vec[i32],
+}
+
+impl ConnectionCredentials {
+    pub fn dict_root(in creds: ConnectionCredentials) -> u32 {
+        val_mod.ValueTree.root_at(in creds.tree, 0usize)
+    }
+
+    pub fn unix_user_id(in creds: ConnectionCredentials) -> Option[u32] {
+        let root = ConnectionCredentials.dict_root(in creds)
+        match val_mod.ValueTree.dict_lookup_str(in creds.tree, root, "UnixUserID") {
+            .Some(vid) => {
+                let inner = val_mod.ValueTree.variant_inner(in creds.tree, vid)
+                match val_mod.ValueTree.kind(in creds.tree, inner) {
+                    .Uint32 => .Some(val_mod.ValueTree.as_u32(in creds.tree, inner)),
+                    _ => .None,
+                }
+            }
+            .None => .None,
+        }
+    }
+
+    pub fn process_id(in creds: ConnectionCredentials) -> Option[u32] {
+        let root = ConnectionCredentials.dict_root(in creds)
+        match val_mod.ValueTree.dict_lookup_str(in creds.tree, root, "ProcessID") {
+            .Some(vid) => {
+                let inner = val_mod.ValueTree.variant_inner(in creds.tree, vid)
+                match val_mod.ValueTree.kind(in creds.tree, inner) {
+                    .Uint32 => .Some(val_mod.ValueTree.as_u32(in creds.tree, inner)),
+                    _ => .None,
+                }
+            }
+            .None => .None,
+        }
+    }
+
+    // Takes ownership of the SCM_RIGHTS file descriptor at index idx as a linear OwnedFd.
+    pub fn take_fd(inout creds: ConnectionCredentials, idx: usize) -> wt.OwnedFd fails wt.WireError {
+        if idx >= Vec.len(creds.fds) {
+            fail wt.WireError.FdIndexOutOfBounds(u32.trunc(idx))
+        }
+        let fd = creds.fds[idx]
+        if fd < 0 {
+            fail wt.WireError.BadFd
+        }
+        creds.fds[idx] = -1
+        wt.OwnedFd.from_raw(fd)?
+    }
+
+    // Takes ownership of the D-Bus v0.42+ "ProcessFD" (UNIX_FD) credential entry if present.
+    pub fn take_process_fd(inout creds: ConnectionCredentials) -> Option[wt.OwnedFd] fails wt.WireError {
+        let root = ConnectionCredentials.dict_root(in creds)
+        match val_mod.ValueTree.dict_lookup_str(in creds.tree, root, "ProcessFD") {
+            .Some(vid) => {
+                let inner = val_mod.ValueTree.variant_inner(in creds.tree, vid)
+                match val_mod.ValueTree.kind(in creds.tree, inner) {
+                    .UnixFd => {
+                        let idx = usize.from(val_mod.ValueTree.as_unix_fd(in creds.tree, inner))
+                        .Some(ConnectionCredentials.take_fd(inout creds, idx)?)
+                    }
+                    _ => .None,
+                }
+            }
+            .None => .None,
+        }
+    }
+
+    pub fn close_fds(inout creds: ConnectionCredentials) {
+        let n = Vec.len(creds.fds)
+        for i in 0usize..n {
+            if creds.fds[i] >= 0 {
+                let _ = posix.close_fd(creds.fds[i])
+            }
+        }
+        Vec.clear(inout creds.fds)
+    }
+}
+
+pub struct Connection {
+    sock: tr.Transport,
+    unique_name: String,
+    server_guid: String,
+    machine_id: String,
+    unix_fd_enabled: bool,
+    auto_reply_unknown: bool,
+    serial_counter: u32,
+
+    // SoA generational table for pending async calls.
+    pending_alive: Vec[bool],
+    pending_gens: Vec[u32],
+    pending_serials: Vec[u32],
+    pending_tags: Vec[u64],
+    pending_ready: Vec[bool],
+    pending_replies: Vec[ReplyResult],
+    pending_free: Vec[u32],
+    pending_live: usize,
+
+    // SoA generational table for signal match subscriptions.
+    match_alive: Vec[bool],
+    match_gens: Vec[u32],
+    match_tags: Vec[u64],
+    match_rules: Vec[mr.MatchRule],
+    match_free: Vec[u32],
+    match_live: usize,
+
+    // SoA generational table for exported service objects.
+    obj_alive: Vec[bool],
+    obj_gens: Vec[u32],
+    obj_slots: Vec[ExportedObject],
+    obj_free: Vec[u32],
+    obj_live: usize,
+
+    queued_signals: Vec[MatchedSignal],
+    queued_signal_pos: usize,
+    incoming_calls: Vec[msg_mod.Message],
+    incoming_call_pos: usize,
+}
+
+fn next_gen(g: u32) -> u32 {
+    let n = g +% 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+fn remaining_timeout_ms(start: instant.Instant, timeout_ms: i32) -> i32 {
+    if timeout_ms < 0 {
+        return -1
+    }
+    let elapsed_ms = duration.Duration.as_millis(instant.Instant.elapsed(start))
+    let limit = u64.from(u32.trunc(timeout_ms))
+    if elapsed_ms >= limit {
+        return 0
+    }
+    let rem = limit - elapsed_ms
+    if rem > 2_147_483_647u64 { 2_147_483_647 } else { i32.trunc(rem) }
+}
+
+fn extract_error_text(in msg: msg_mod.Message) -> String needs Alloc {
+    let sig = msg_mod.Message.signature_str(in msg)
+    if (Slice.len(sig) > 0usize) and (sig[0usize] == wt.TYPE_STRING) {
+        var d = msg_mod.Message.body_decoder(in msg)
+        let s = dec.Decoder.get_string(inout d) catch |_| String.new()
+        return move s
+    }
+    String.new()
+}
+
+fn is_descendant_path(manager_path: Str, child_path: Str) -> bool {
+    if manager_path == "/" {
+        return (Slice.len(child_path) > 1usize) and (child_path[0usize] == '/')
+    }
+    let mn = Slice.len(manager_path)
+    let cn = Slice.len(child_path)
+    if cn <= mn {
+        return false
+    }
+    (Slice.sub(child_path, 0usize, mn) == manager_path) and (child_path[mn] == '/')
+}
+
+fn child_segment_for(parent_path: Str, obj_path: Str) -> Option[Str] {
+    if parent_path == "/" {
+        if (Slice.len(obj_path) <= 1usize) or (obj_path[0usize] != '/') {
+            return .None
+        }
+        var end = Slice.len(obj_path)
+        for i in 1usize..Slice.len(obj_path) {
+            if obj_path[i] == '/' {
+                end = i
+                break
+            }
+        }
+        return .Some(Slice.sub(obj_path, 1usize, end))
+    }
+    let pn = Slice.len(parent_path)
+    let on = Slice.len(obj_path)
+    if (on <= (pn + 1usize)) or (Slice.sub(obj_path, 0usize, pn) != parent_path) or (obj_path[pn] != '/') {
+        return .None
+    }
+    let start = pn + 1usize
+    var end = on
+    for i in start..on {
+        if obj_path[i] == '/' {
+            end = i
+            break
+        }
+    }
+    .Some(Slice.sub(obj_path, start, end))
+}
+
+fn vec_contains_str(in items: Vec[String], target: Str) -> bool {
+    for i in 0usize..Vec.len(items) {
+        if String.as_str(items[i]) == target {
+            return true
+        }
+    }
+    false
+}
+
+fn has_interface_named(in node: intro.NodeInfo, iface: Str) -> bool {
+    for i in 0usize..Vec.len(node.interfaces) {
+        if String.as_str(node.interfaces[i].name) == iface {
+            return true
+        }
+    }
+    false
+}
+
+fn clone_message(in src: msg_mod.Message) -> msg_mod.Message needs Alloc {
+    var body = Vec.[u8].with_capacity(Vec.len(src.body))
+    Vec.extend_from_slice(inout body, Vec.as_slice(src.body))
+    var fds = Vec.[i32].with_capacity(Vec.len(src.fds))
+    for i in 0usize..Vec.len(src.fds) {
+        let fd = src.fds[i]
+        if fd >= 0 {
+            let d = wt.dup_fd_cloexec(fd)
+            Vec.push(inout fds, if d >= 0 { d } else { -1 })
+        } else {
+            Vec.push(inout fds, -1)
+        }
+    }
+    msg_mod.Message.{
+        endian: src.endian,
+        msg_type: src.msg_type,
+        flags: src.flags,
+        serial: src.serial,
+        fields: msg_mod.HeaderFields.{
+            path: String.from_str(String.as_str(src.fields.path)),
+            interface_name: String.from_str(String.as_str(src.fields.interface_name)),
+            member: String.from_str(String.as_str(src.fields.member)),
+            error_name: String.from_str(String.as_str(src.fields.error_name)),
+            has_reply_serial: src.fields.has_reply_serial,
+            reply_serial: src.fields.reply_serial,
+            destination: String.from_str(String.as_str(src.fields.destination)),
+            sender: String.from_str(String.as_str(src.fields.sender)),
+            signature: String.from_str(String.as_str(src.fields.signature)),
+            has_unix_fds: src.fields.has_unix_fds,
+            unix_fds: src.fields.unix_fds,
+        },
+        body: move body,
+        fds: move fds,
+    }
+}
+
+fn replace_reply(inout vec: Vec[ReplyResult], idx: usize, move replacement: ReplyResult) -> ReplyResult {
+    var tmp = move replacement
+    core.swap(inout vec[idx], inout tmp)
+    move tmp
+}
+
+fn replace_signal(inout vec: Vec[MatchedSignal], idx: usize, move replacement: MatchedSignal) -> MatchedSignal {
+    var tmp = move replacement
+    core.swap(inout vec[idx], inout tmp)
+    move tmp
+}
+
+fn replace_msg(inout vec: Vec[msg_mod.Message], idx: usize, move replacement: msg_mod.Message) -> msg_mod.Message {
+    var tmp = move replacement
+    core.swap(inout vec[idx], inout tmp)
+    move tmp
+}
+
+fn find_object_slot_idx(in c: Connection, path: Str) -> Option[usize] {
+    let n = Vec.len(c.obj_alive)
+    for i in 0usize..n {
+        if c.obj_alive[i] and (String.as_str(c.obj_slots[i].path) == path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+impl Connection {
+    // Constructs a Connection over an already-authenticated Transport.
+    pub fn from_transport_raw(
+        move sock: tr.Transport,
+        unique_name: Str,
+        server_guid: Str,
+        unix_fd_enabled: bool,
+    ) -> Connection needs Alloc {
+        Connection.{
+            sock: move sock,
+            unique_name: String.from_str(unique_name),
+            server_guid: String.from_str(server_guid),
+            machine_id: String.from_str("00000000000000000000000000000000"),
+            unix_fd_enabled: unix_fd_enabled,
+            auto_reply_unknown: false,
+            serial_counter: 0u32,
+
+            pending_alive: Vec.[bool].new(),
+            pending_gens: Vec.[u32].new(),
+            pending_serials: Vec.[u32].new(),
+            pending_tags: Vec.[u64].new(),
+            pending_ready: Vec.[bool].new(),
+            pending_replies: Vec.[ReplyResult].new(),
+            pending_free: Vec.[u32].new(),
+            pending_live: 0usize,
+
+            match_alive: Vec.[bool].new(),
+            match_gens: Vec.[u32].new(),
+            match_tags: Vec.[u64].new(),
+            match_rules: Vec.[mr.MatchRule].new(),
+            match_free: Vec.[u32].new(),
+            match_live: 0usize,
+
+            obj_alive: Vec.[bool].new(),
+            obj_gens: Vec.[u32].new(),
+            obj_slots: Vec.[ExportedObject].new(),
+            obj_free: Vec.[u32].new(),
+            obj_live: 0usize,
+
+            queued_signals: Vec.[MatchedSignal].new(),
+            queued_signal_pos: 0usize,
+            incoming_calls: Vec.[msg_mod.Message].new(),
+            incoming_call_pos: 0usize,
+        }
+    }
+
+    // Authenticates sock as a D-Bus client (SASL EXTERNAL + optional NEGOTIATE_UNIX_FD) and optionally calls Hello.
+    pub fn from_transport_client(
+        move sock: tr.Transport,
+        negotiate_unix_fd: bool,
+        expected_guid: Option[Str],
+        call_hello: bool,
+    ) -> Connection needs Alloc fails DbusError {
+        var s = move sock
+        let auth = sasl.authenticate_client(inout s, negotiate_unix_fd, expected_guid) catch |ae| {
+            tr.Transport.close(inout s)
+            fail DbusError.Auth(ae)
+        }
+        var conn = Connection.from_transport_raw(
+            move s,
+            "",
+            String.as_str(auth.server_guid),
+            auth.unix_fd_enabled,
+        )
+        if call_hello {
+            let _ = Connection.hello(inout conn) catch |e| {
+                Connection.close(inout conn)
+                fail e
+            }
+        }
+        move conn
+    }
+
+    // Authenticates sock as a D-Bus server (SASL EXTERNAL responder).
+    pub fn from_transport_server(
+        move sock: tr.Transport,
+        server_guid: Str,
+        allow_unix_fd: bool,
+        timeout_ms: i32,
+    ) -> Connection needs Alloc fails DbusError {
+        var s = move sock
+        let auth = sasl.authenticate_server(inout s, server_guid, allow_unix_fd, timeout_ms) catch |ae| {
+            tr.Transport.close(inout s)
+            fail DbusError.Auth(ae)
+        }
+        Connection.from_transport_raw(move s, "org.freedesktop.DBus", server_guid, auth.unix_fd_enabled)
+    }
+
+    fn connect_from_addresses(addrs: view [addr.BusAddress]) -> Connection needs Alloc fails DbusError {
+        let (sock, guid_opt) = tr.Transport.connect_addresses(addrs) catch |e| {
+            fail DbusError.Transport(e)
+        }
+        var expected_guid_owned = String.new()
+        var has_expected_guid = false
+        match guid_opt {
+            .Some(g) => {
+                expected_guid_owned = move g
+                has_expected_guid = true
+            }
+            .None => {}
+        }
+        let guid_view: Option[Str] = if has_expected_guid { .Some(String.as_str(expected_guid_owned)) } else { .None }
+        Connection.from_transport_client(move sock, true, guid_view, true)?
+    }
+
+    pub fn connect_address(raw_addr: Str) -> Connection needs Alloc fails DbusError {
+        var xdg_owned = String.new()
+        var has_xdg = false
+        match env_vars.get("XDG_RUNTIME_DIR") {
+            .Some(v) => {
+                xdg_owned = move v
+                has_xdg = true
+            }
+            .None => {}
+        }
+        let xdg_opt: Option[Str] = if has_xdg { .Some(String.as_str(xdg_owned)) } else { .None }
+        let addrs = addr.parse_address_list(raw_addr, xdg_opt) catch |e| {
+            fail DbusError.Address(e)
+        }
+        Connection.connect_from_addresses(Vec.as_slice(addrs))?
+    }
+
+    pub fn connect_session() -> Connection needs Alloc fails DbusError {
+        let addrs = addr.discover_session_addresses() catch |e| {
+            fail DbusError.Address(e)
+        }
+        Connection.connect_from_addresses(Vec.as_slice(addrs))?
+    }
+
+    pub fn connect_system() -> Connection needs Alloc fails DbusError {
+        let addrs = addr.discover_system_addresses() catch |e| {
+            fail DbusError.Address(e)
+        }
+        Connection.connect_from_addresses(Vec.as_slice(addrs))?
+    }
+
+    pub fn raw_fd(in c: Connection) -> i32 {
+        tr.Transport.raw_fd(in c.sock)
+    }
+
+    pub fn wants_write(in c: Connection) -> bool {
+        tr.Transport.wants_write(in c.sock)
+    }
+
+    pub fn poll_interest(in c: Connection) -> poller.Interest {
+        tr.Transport.poll_interest(in c.sock)
+    }
+
+    pub fn unique_name(in c: Connection) -> Str {
+        String.as_str(c.unique_name)
+    }
+
+    pub fn server_guid(in c: Connection) -> Str {
+        String.as_str(c.server_guid)
+    }
+
+    pub fn unix_fd_enabled(in c: Connection) -> bool {
+        c.unix_fd_enabled
+    }
+
+    pub fn machine_id(in c: Connection) -> Str {
+        String.as_str(c.machine_id)
+    }
+
+    pub fn set_machine_id(inout c: Connection, id: Str) needs Alloc {
+        c.machine_id = String.from_str(id)
+    }
+
+    pub fn set_auto_reply_unknown(inout c: Connection, enable: bool) {
+        c.auto_reply_unknown = enable
+    }
+
+    pub fn pending_call_count(in c: Connection) -> usize {
+        c.pending_live
+    }
+
+    pub fn match_count(in c: Connection) -> usize {
+        c.match_live
+    }
+
+    pub fn object_count(in c: Connection) -> usize {
+        c.obj_live
+    }
+
+    // Allocates the next non-zero D-Bus message serial number.
+    pub fn next_serial(inout c: Connection) -> u32 {
+        c.serial_counter = c.serial_counter +% 1u32
+        if c.serial_counter == 0u32 {
+            c.serial_counter = 1u32
+        }
+        c.serial_counter
+    }
+
+    // Stamps a serial if zero and enqueues msg onto the outgoing socket buffer.
+    pub fn send_message(inout c: Connection, inout msg: msg_mod.Message) -> u32 needs Alloc fails DbusError {
+        if (!c.unix_fd_enabled) and
+            ((Vec.len(msg.fds) > 0usize) or (msg.fields.has_unix_fds and (msg.fields.unix_fds > 0u32))) {
+            fail DbusError.UnixFdUnsupported
+        }
+        if msg.serial == 0u32 {
+            msg.serial = Connection.next_serial(inout c)
+        }
+        tr.Transport.enqueue_message(inout c.sock, in msg) catch |e| {
+            fail DbusError.Transport(e)
+        }
+        msg.serial
+    }
+
+    pub fn flush_timeout(inout c: Connection, timeout_ms: i32) fails DbusError {
+        tr.Transport.flush_timeout(inout c.sock, timeout_ms) catch |e| {
+            match e {
+                .Timeout => fail DbusError.Timeout,
+                _ => fail DbusError.Transport(e),
+            }
+        }
+    }
+
+    pub fn flush(inout c: Connection) fails DbusError {
+        tr.Transport.flush(inout c.sock) catch |e| {
+            fail DbusError.Transport(e)
+        }
+    }
+
+    pub fn flush_nonblocking(inout c: Connection) -> bool fails DbusError {
+        tr.Transport.flush_nonblocking(inout c.sock) catch |e| {
+            fail DbusError.Transport(e)
+        }
+    }
+
+    pub fn read_nonblocking(inout c: Connection) -> usize needs Alloc fails DbusError {
+        tr.Transport.read_nonblocking(inout c.sock) catch |e| {
+            fail DbusError.Transport(e)
+        }
+    }
+
+    pub fn poll_and_read(inout c: Connection, timeout_ms: i32) -> usize needs Alloc fails DbusError {
+        tr.Transport.poll_and_read(inout c.sock, timeout_ms) catch |e| {
+            fail DbusError.Transport(e)
+        }
+    }
+
+    // Processes non-blocking I/O after a Poller wakeup: flushes outgoing data and reads bounded incoming data.
+    pub fn process_io(inout c: Connection, readable: bool, writable: bool) -> usize needs Alloc fails DbusError {
+        if writable or Connection.wants_write(in c) {
+            let _ = Connection.flush_nonblocking(inout c)?
+        }
+        var total: usize = 0usize
+        if readable {
+            loop {
+                if total >= MAX_IO_DRAIN_BYTES {
+                    break
+                }
+                let n = Connection.read_nonblocking(inout c)?
+                if n == 0usize {
+                    break
+                }
+                total = total + n
+            }
+        }
+        total
+    }
+
+    fn has_live_pending_serial(in c: Connection, serial: u32) -> bool {
+        let n = Vec.len(c.pending_alive)
+        for i in 0usize..n {
+            if c.pending_alive[i] and (c.pending_serials[i] == serial) {
+                return true
+            }
+        }
+        false
+    }
+
+    // Sends an asynchronous method call and returns a generational PendingCallId.
+    pub fn call_async_message(
+        inout c: Connection,
+        inout msg: msg_mod.Message,
+        user_tag: u64,
+    ) -> PendingCallId needs Alloc fails DbusError {
+        if (msg.flags & wt.FLAG_NO_REPLY_EXPECTED) != 0u8 {
+            fail DbusError.InvalidArgument
+        }
+        if msg.serial != 0u32 {
+            if Connection.has_live_pending_serial(in c, msg.serial) {
+                fail DbusError.InvalidArgument
+            }
+        } else {
+            var candidate = Connection.next_serial(inout c)
+            var attempts: usize = 0usize
+            loop {
+                if !Connection.has_live_pending_serial(in c, candidate) {
+                    break
+                }
+                attempts = attempts + 1usize
+                if attempts > Vec.len(c.pending_alive) {
+                    fail DbusError.InvalidArgument
+                }
+                candidate = Connection.next_serial(inout c)
+            }
+            msg.serial = candidate
+        }
+        let serial = Connection.send_message(inout c, inout msg)?
+        match Vec.pop(inout c.pending_free) {
+            .Some(slot) => {
+                let idx = usize.from(slot)
+                let gen = next_gen(c.pending_gens[idx])
+                c.pending_alive[idx] = true
+                c.pending_gens[idx] = gen
+                c.pending_serials[idx] = serial
+                c.pending_tags[idx] = user_tag
+                c.pending_ready[idx] = false
+                c.pending_replies[idx] = ReplyResult.empty()
+                c.pending_live = c.pending_live + 1usize
+                PendingCallId.{ slot: slot, gen: gen }
+            }
+            .None => {
+                let slot = u32.trunc(Vec.len(c.pending_alive))
+                Vec.push(inout c.pending_alive, true)
+                Vec.push(inout c.pending_gens, 1u32)
+                Vec.push(inout c.pending_serials, serial)
+                Vec.push(inout c.pending_tags, user_tag)
+                Vec.push(inout c.pending_ready, false)
+                Vec.push(inout c.pending_replies, ReplyResult.empty())
+                c.pending_live = c.pending_live + 1usize
+                PendingCallId.{ slot: slot, gen: 1u32 }
+            }
+        }
+    }
+
+    pub fn call_async(
+        inout c: Connection,
+        destination: Option[Str],
+        path: Str,
+        interface_name: Option[Str],
+        member: Str,
+        body_sig: Str,
+        move body: Vec[u8],
+        move fds: Vec[i32],
+        user_tag: u64,
+    ) -> PendingCallId needs Alloc fails DbusError {
+        var msg = msg_mod.Message.method_call(destination, path, interface_name, member)
+        msg_mod.Message.set_body(inout msg, body_sig, move body, move fds)
+        Connection.call_async_message(inout c, inout msg, user_tag)?
+    }
+
+    // Polls a pending call; if its reply arrived, frees the generational slot and returns the ReplyResult.
+    pub fn take_reply(inout c: Connection, id: PendingCallId) -> Option[ReplyResult] needs Alloc {
+        if PendingCallId.is_null(id) {
+            return .None
+        }
+        let idx = usize.from(id.slot)
+        if (idx >= Vec.len(c.pending_alive)) or (!c.pending_alive[idx]) or (c.pending_gens[idx] != id.gen) {
+            return .None
+        }
+        if !c.pending_ready[idx] {
+            return .None
+        }
+        c.pending_alive[idx] = false
+        c.pending_ready[idx] = false
+        c.pending_serials[idx] = 0u32
+        c.pending_live = c.pending_live - 1usize
+        Vec.push(inout c.pending_free, id.slot)
+        let taken = replace_reply(inout c.pending_replies, idx, ReplyResult.empty())
+        .Some(move taken)
+    }
+
+    // Cancels a pending call and cleans up any already-received reply FDs.
+    pub fn cancel_call(inout c: Connection, id: PendingCallId) -> bool needs Alloc {
+        if PendingCallId.is_null(id) {
+            return false
+        }
+        let idx = usize.from(id.slot)
+        if (idx >= Vec.len(c.pending_alive)) or (!c.pending_alive[idx]) or (c.pending_gens[idx] != id.gen) {
+            return false
+        }
+        let was_ready = c.pending_ready[idx]
+        c.pending_alive[idx] = false
+        c.pending_ready[idx] = false
+        c.pending_serials[idx] = 0u32
+        c.pending_live = c.pending_live - 1usize
+        var old = replace_reply(inout c.pending_replies, idx, ReplyResult.empty())
+        if was_ready {
+            ReplyResult.close_fds(inout old)
+        }
+        Vec.push(inout c.pending_free, id.slot)
+        true
+    }
+
+    // Sends a method call, flushes within the deadline, and waits up to timeout_ms for its reply.
+    pub fn call_blocking_message(
+        inout c: Connection,
+        inout msg: msg_mod.Message,
+        timeout_ms: i32,
+    ) -> msg_mod.Message needs Alloc fails DbusError {
+        let start = instant.Instant.now()
+        let call_id = Connection.call_async_message(inout c, inout msg, 0u64)?
+        Connection.flush_timeout(inout c, remaining_timeout_ms(start, timeout_ms)) catch |e| {
+            let _ = Connection.cancel_call(inout c, call_id)
+            fail e
+        }
+        var polled_once = false
+        loop {
+            let _ = Connection.dispatch(inout c) catch |e| {
+                let _ = Connection.cancel_call(inout c, call_id)
+                fail e
+            }
+            match Connection.take_reply(inout c, call_id) {
+                .Some(res0) => {
+                    var res = move res0
+                    if res.is_error {
+                        ReplyResult.close_fds(inout res)
+                        var ename = String.new()
+                        var etext = String.new()
+                        core.swap(inout ename, inout res.error_name)
+                        core.swap(inout etext, inout res.error_text)
+                        fail DbusError.RemoteError(move ename, move etext)
+                    }
+                    var msg_out = msg_mod.Message.empty_sentinel()
+                    core.swap(inout msg_out, inout res.message)
+                    return move msg_out
+                }
+                .None => {}
+            }
+            if Connection.wants_write(in c) {
+                let _ = Connection.flush_nonblocking(inout c) catch |e| {
+                    let _ = Connection.cancel_call(inout c, call_id)
+                    fail e
+                }
+            }
+            let rem = remaining_timeout_ms(start, timeout_ms)
+            if (timeout_ms >= 0) and (rem == 0) and polled_once {
+                let _ = Connection.cancel_call(inout c, call_id)
+                fail DbusError.Timeout
+            }
+            polled_once = true
+            let got = Connection.poll_and_read(inout c, rem) catch |e| {
+                let _ = Connection.cancel_call(inout c, call_id)
+                fail e
+            }
+            if (got == 0usize) and (timeout_ms >= 0) {
+                if remaining_timeout_ms(start, timeout_ms) == 0 {
+                    let _ = Connection.cancel_call(inout c, call_id)
+                    fail DbusError.Timeout
+                }
+            }
+        }
+    }
+
+    pub fn call_blocking(
+        inout c: Connection,
+        destination: Option[Str],
+        path: Str,
+        interface_name: Option[Str],
+        member: Str,
+        body_sig: Str,
+        move body: Vec[u8],
+        move fds: Vec[i32],
+        timeout_ms: i32,
+    ) -> msg_mod.Message needs Alloc fails DbusError {
+        var msg = msg_mod.Message.method_call(destination, path, interface_name, member)
+        msg_mod.Message.set_body(inout msg, body_sig, move body, move fds)
+        Connection.call_blocking_message(inout c, inout msg, timeout_ms)?
+    }
+
+    fn remove_match_local(inout c: Connection, id: MatchSubId) -> bool needs Alloc {
+        if MatchSubId.is_null(id) {
+            return false
+        }
+        let idx = usize.from(id.slot)
+        if (idx >= Vec.len(c.match_alive)) or (!c.match_alive[idx]) or (c.match_gens[idx] != id.gen) {
+            return false
+        }
+        c.match_alive[idx] = false
+        c.match_rules[idx] = mr.MatchRule.empty()
+        c.match_live = c.match_live - 1usize
+        Vec.push(inout c.match_free, id.slot)
+        true
+    }
+
+    // Registers a signal match rule locally BEFORE calling AddMatch (rolling back on error)
+    // so signals arriving during the AddMatch round-trip are never dropped.
+    pub fn add_match(
+        inout c: Connection,
+        move rule: mr.MatchRule,
+        user_tag: u64,
+        send_to_bus: bool,
+    ) -> MatchSubId needs Alloc fails DbusError {
+        let formatted = if send_to_bus { mr.MatchRule.format(in rule) } else { String.new() }
+        let sub_id = match Vec.pop(inout c.match_free) {
+            .Some(slot) => {
+                let idx = usize.from(slot)
+                let gen = next_gen(c.match_gens[idx])
+                c.match_alive[idx] = true
+                c.match_gens[idx] = gen
+                c.match_tags[idx] = user_tag
+                c.match_rules[idx] = move rule
+                c.match_live = c.match_live + 1usize
+                MatchSubId.{ slot: slot, gen: gen }
+            }
+            .None => {
+                let slot = u32.trunc(Vec.len(c.match_alive))
+                Vec.push(inout c.match_alive, true)
+                Vec.push(inout c.match_gens, 1u32)
+                Vec.push(inout c.match_tags, user_tag)
+                Vec.push(inout c.match_rules, move rule)
+                c.match_live = c.match_live + 1usize
+                MatchSubId.{ slot: slot, gen: 1u32 }
+            }
+        }
+        if send_to_bus {
+            var e = enc.Encoder.new()
+            enc.Encoder.put_str(inout e, String.as_str(formatted)) catch |we| {
+                let _ = Connection.remove_match_local(inout c, sub_id)
+                fail DbusError.Wire(we)
+            }
+            let (body, fds) = enc.Encoder.into_parts(move e)
+            var reply = Connection.call_blocking(
+                inout c,
+                .Some(wt.BUS_NAME_DBUS),
+                wt.OBJECT_PATH_DBUS,
+                .Some(wt.IFACE_DBUS),
+                "AddMatch",
+                "s",
+                move body,
+                move fds,
+                DEFAULT_CALL_TIMEOUT_MS,
+            ) catch |de| {
+                let _ = Connection.remove_match_local(inout c, sub_id)
+                fail de
+            }
+            defer msg_mod.Message.close_fds(inout reply)
+            if (Slice.len(msg_mod.Message.signature_str(in reply)) != 0usize) or (Vec.len(reply.body) != 0usize) {
+                let _ = Connection.remove_match_local(inout c, sub_id)
+                fail DbusError.UnexpectedReply
+            }
+        }
+        sub_id
+    }
+
+    // Calls org.freedesktop.DBus.RemoveMatch first (if send_to_bus) before removing the local slot.
+    pub fn remove_match(
+        inout c: Connection,
+        id: MatchSubId,
+        send_to_bus: bool,
+    ) -> bool needs Alloc fails DbusError {
+        if MatchSubId.is_null(id) {
+            return false
+        }
+        let idx = usize.from(id.slot)
+        if (idx >= Vec.len(c.match_alive)) or (!c.match_alive[idx]) or (c.match_gens[idx] != id.gen) {
+            return false
+        }
+        let formatted = if send_to_bus { mr.MatchRule.format(in c.match_rules[idx]) } else { String.new() }
+        if send_to_bus {
+            var e = enc.Encoder.new()
+            enc.Encoder.put_str(inout e, String.as_str(formatted)) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            let (body, fds) = enc.Encoder.into_parts(move e)
+            var reply = Connection.call_blocking(
+                inout c,
+                .Some(wt.BUS_NAME_DBUS),
+                wt.OBJECT_PATH_DBUS,
+                .Some(wt.IFACE_DBUS),
+                "RemoveMatch",
+                "s",
+                move body,
+                move fds,
+                DEFAULT_CALL_TIMEOUT_MS,
+            )?
+            defer msg_mod.Message.close_fds(inout reply)
+            if (Slice.len(msg_mod.Message.signature_str(in reply)) != 0usize) or (Vec.len(reply.body) != 0usize) {
+                fail DbusError.UnexpectedReply
+            }
+        }
+        Connection.remove_match_local(inout c, id)
+    }
+
+    fn compact_queued_signals(inout c: Connection) {
+        let len = Vec.len(c.queued_signals)
+        if c.queued_signal_pos >= len {
+            Vec.clear(inout c.queued_signals)
+            c.queued_signal_pos = 0usize
+        } else if (c.queued_signal_pos >= QUEUE_COMPACT_THRESHOLD) and ((c.queued_signal_pos * 2usize) >= len) {
+            let shift = c.queued_signal_pos
+            let rem = len - shift
+            for i in 0usize..rem {
+                var tmp = MatchedSignal.{
+                    sub_id: MatchSubId.null(),
+                    user_tag: 0u64,
+                    message: msg_mod.Message.empty_sentinel(),
+                }
+                core.swap(inout tmp, inout c.queued_signals[shift + i])
+                core.swap(inout c.queued_signals[i], inout tmp)
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout c.queued_signals)
+            }
+            c.queued_signal_pos = 0usize
+        }
+    }
+
+    fn compact_incoming_calls(inout c: Connection) {
+        let len = Vec.len(c.incoming_calls)
+        if c.incoming_call_pos >= len {
+            Vec.clear(inout c.incoming_calls)
+            c.incoming_call_pos = 0usize
+        } else if (c.incoming_call_pos >= QUEUE_COMPACT_THRESHOLD) and ((c.incoming_call_pos * 2usize) >= len) {
+            let shift = c.incoming_call_pos
+            let rem = len - shift
+            for i in 0usize..rem {
+                var tmp = msg_mod.Message.empty_sentinel()
+                core.swap(inout tmp, inout c.incoming_calls[shift + i])
+                core.swap(inout c.incoming_calls[i], inout tmp)
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout c.incoming_calls)
+            }
+            c.incoming_call_pos = 0usize
+        }
+    }
+
+    pub fn pop_signal(inout c: Connection) -> Option[MatchedSignal] needs Alloc {
+        if c.queued_signal_pos >= Vec.len(c.queued_signals) {
+            return .None
+        }
+        let idx = c.queued_signal_pos
+        c.queued_signal_pos = c.queued_signal_pos + 1usize
+        let dummy = MatchedSignal.{
+            sub_id: MatchSubId.null(),
+            user_tag: 0u64,
+            message: msg_mod.Message.empty_sentinel(),
+        }
+        let out = replace_signal(inout c.queued_signals, idx, move dummy)
+        Connection.compact_queued_signals(inout c)
+        .Some(move out)
+    }
+
+    pub fn pop_incoming_call(inout c: Connection) -> Option[msg_mod.Message] needs Alloc {
+        if c.incoming_call_pos >= Vec.len(c.incoming_calls) {
+            return .None
+        }
+        let idx = c.incoming_call_pos
+        c.incoming_call_pos = c.incoming_call_pos + 1usize
+        let dummy = msg_mod.Message.empty_sentinel()
+        let out = replace_msg(inout c.incoming_calls, idx, move dummy)
+        Connection.compact_incoming_calls(inout c)
+        .Some(move out)
+    }
+
+    // Registers an exported object path for automatic Peer, Introspectable, Properties, and optional ObjectManager dispatch.
+    pub fn register_object(
+        inout c: Connection,
+        path: Str,
+        move node: intro.NodeInfo,
+        enable_object_manager: bool,
+    ) -> ObjectId needs Alloc fails DbusError {
+        val.validate_object_path(path) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        match find_object_slot_idx(in c, path) {
+            .Some(_) => fail DbusError.DuplicateObject,
+            .None => {}
+        }
+        var n = move node
+        if !has_interface_named(in n, wt.IFACE_PEER) {
+            Vec.push(inout n.interfaces, intro.standard_peer_interface())
+        }
+        if !has_interface_named(in n, wt.IFACE_INTROSPECTABLE) {
+            Vec.push(inout n.interfaces, intro.standard_introspectable_interface())
+        }
+        if !has_interface_named(in n, wt.IFACE_PROPERTIES) {
+            Vec.push(inout n.interfaces, intro.standard_properties_interface())
+        }
+        if enable_object_manager and (!has_interface_named(in n, wt.IFACE_OBJECT_MANAGER)) {
+            Vec.push(inout n.interfaces, intro.standard_object_manager_interface())
+        }
+        let obj = ExportedObject.{
+            path: String.from_str(path),
+            node: move n,
+            properties: Vec.[StoredProperty].new(),
+            has_object_manager: enable_object_manager,
+        }
+        match Vec.pop(inout c.obj_free) {
+            .Some(slot) => {
+                let idx = usize.from(slot)
+                let gen = next_gen(c.obj_gens[idx])
+                c.obj_alive[idx] = true
+                c.obj_gens[idx] = gen
+                c.obj_slots[idx] = move obj
+                c.obj_live = c.obj_live + 1usize
+                ObjectId.{ slot: slot, gen: gen }
+            }
+            .None => {
+                let slot = u32.trunc(Vec.len(c.obj_alive))
+                Vec.push(inout c.obj_alive, true)
+                Vec.push(inout c.obj_gens, 1u32)
+                Vec.push(inout c.obj_slots, move obj)
+                c.obj_live = c.obj_live + 1usize
+                ObjectId.{ slot: slot, gen: 1u32 }
+            }
+        }
+    }
+
+    pub fn unregister_object(inout c: Connection, id: ObjectId) -> bool needs Alloc {
+        if ObjectId.is_null(id) {
+            return false
+        }
+        let idx = usize.from(id.slot)
+        if (idx >= Vec.len(c.obj_alive)) or (!c.obj_alive[idx]) or (c.obj_gens[idx] != id.gen) {
+            return false
+        }
+        c.obj_alive[idx] = false
+        c.obj_slots[idx] = ExportedObject.empty()
+        c.obj_live = c.obj_live - 1usize
+        Vec.push(inout c.obj_free, id.slot)
+        true
+    }
+
+    // Sets or updates a property value on an exported object and optionally emits PropertiesChanged.
+    pub fn set_exported_property(
+        inout c: Connection,
+        path: Str,
+        interface_name: Str,
+        prop_name: Str,
+        move value: val_mod.SingleValue,
+        access: intro.PropertyAccess,
+        emit_changed: bool,
+    ) needs Alloc fails DbusError {
+        let obj_idx = match find_object_slot_idx(in c, path) {
+            .Some(idx) => idx,
+            .None => fail DbusError.ObjectNotFound,
+        }
+        let can_emit = emit_changed and (match access {
+            .Write => false,
+            _ => true,
+        })
+        let val_copy = if can_emit { val_mod.SingleValue.clone(in value) } else { val_mod.SingleValue.byte(0u8) }
+        var found = false
+        for i in 0usize..Vec.len(c.obj_slots[obj_idx].properties) {
+            if (String.as_str(c.obj_slots[obj_idx].properties[i].interface_name) == interface_name) and
+                (String.as_str(c.obj_slots[obj_idx].properties[i].name) == prop_name) {
+                c.obj_slots[obj_idx].properties[i].value = move value
+                c.obj_slots[obj_idx].properties[i].access = access
+                found = true
+                break
+            }
+        }
+        if !found {
+            Vec.push(
+                inout c.obj_slots[obj_idx].properties,
+                StoredProperty.{
+                    interface_name: String.from_str(interface_name),
+                    name: String.from_str(prop_name),
+                    value: move value,
+                    access: access,
+                },
+            )
+        }
+        if can_emit {
+            var changed = Vec.[val_mod.PropertyEntry].with_capacity(1usize)
+            Vec.push(
+                inout changed,
+                val_mod.PropertyEntry.{
+                    name: String.from_str(prop_name),
+                    value: move val_copy,
+                },
+            )
+            let empty_inv: [Str; 1] = [""]
+            Connection.emit_properties_changed(
+                inout c,
+                path,
+                interface_name,
+                Vec.as_slice(changed),
+                Slice.sub(Slice.as_view(empty_inv), 0usize, 0usize),
+            )?
+        }
+    }
+
+    pub fn get_exported_property(
+        in c: Connection,
+        path: Str,
+        interface_name: Str,
+        prop_name: Str,
+    ) -> Option[val_mod.SingleValue] needs Alloc {
+        let obj_idx = match find_object_slot_idx(in c, path) {
+            .Some(idx) => idx,
+            .None => {
+                return .None
+            }
+        }
+        for i in 0usize..Vec.len(c.obj_slots[obj_idx].properties) {
+            if (String.as_str(c.obj_slots[obj_idx].properties[i].interface_name) == interface_name) and
+                (String.as_str(c.obj_slots[obj_idx].properties[i].name) == prop_name) {
+                return .Some(val_mod.SingleValue.clone(in c.obj_slots[obj_idx].properties[i].value))
+            }
+        }
+        .None
+    }
+
+    // Emits org.freedesktop.DBus.Properties.PropertiesChanged (sa{sv}as).
+    pub fn emit_properties_changed(
+        inout c: Connection,
+        path: Str,
+        interface_name: Str,
+        changed: view [val_mod.PropertyEntry],
+        invalidated: view [Str],
+    ) needs Alloc fails DbusError {
+        var sig = msg_mod.Message.signal(path, wt.IFACE_PROPERTIES, "PropertiesChanged")
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, interface_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let dmark = enc.Encoder.begin_array(inout e, 8usize)
+        for i in 0usize..Slice.len(changed) {
+            enc.Encoder.begin_dict_entry(inout e)
+            enc.Encoder.put_str(inout e, String.as_str(changed[i].name)) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            val_mod.encode_single_as_variant(inout e, in changed[i].value) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            enc.Encoder.end_dict_entry(inout e)
+        }
+        enc.Encoder.end_array(inout e, dmark) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let imark = enc.Encoder.begin_array(inout e, 4usize)
+        for i in 0usize..Slice.len(invalidated) {
+            enc.Encoder.put_str(inout e, invalidated[i]) catch |we| {
+                fail DbusError.Wire(we)
+            }
+        }
+        enc.Encoder.end_array(inout e, imark) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        msg_mod.Message.set_body_from_encoder(inout sig, "sa{sv}as", move e)
+        let _ = Connection.send_message(inout c, inout sig)?
+    }
+
+    // Emits org.freedesktop.DBus.ObjectManager.InterfacesAdded (oa{sa{sv}}).
+    pub fn emit_interfaces_added(
+        inout c: Connection,
+        manager_path: Str,
+        obj_path: Str,
+        ifaces: view [InterfaceProperties],
+    ) needs Alloc fails DbusError {
+        var sig = msg_mod.Message.signal(manager_path, wt.IFACE_OBJECT_MANAGER, "InterfacesAdded")
+        var e = enc.Encoder.new()
+        enc.Encoder.put_object_path(inout e, obj_path) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let imark = enc.Encoder.begin_array(inout e, 8usize)
+        for i in 0usize..Slice.len(ifaces) {
+            enc.Encoder.begin_dict_entry(inout e)
+            enc.Encoder.put_str(inout e, String.as_str(ifaces[i].name)) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            let pmark = enc.Encoder.begin_array(inout e, 8usize)
+            for j in 0usize..Vec.len(ifaces[i].properties) {
+                enc.Encoder.begin_dict_entry(inout e)
+                enc.Encoder.put_str(inout e, String.as_str(ifaces[i].properties[j].name)) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                val_mod.encode_single_as_variant(inout e, in ifaces[i].properties[j].value) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                enc.Encoder.end_dict_entry(inout e)
+            }
+            enc.Encoder.end_array(inout e, pmark) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            enc.Encoder.end_dict_entry(inout e)
+        }
+        enc.Encoder.end_array(inout e, imark) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        msg_mod.Message.set_body_from_encoder(inout sig, "oa{sa{sv}}", move e)
+        let _ = Connection.send_message(inout c, inout sig)?
+    }
+
+    // Emits org.freedesktop.DBus.ObjectManager.InterfacesRemoved (oas).
+    pub fn emit_interfaces_removed(
+        inout c: Connection,
+        manager_path: Str,
+        obj_path: Str,
+        ifaces: view [Str],
+    ) needs Alloc fails DbusError {
+        var sig = msg_mod.Message.signal(manager_path, wt.IFACE_OBJECT_MANAGER, "InterfacesRemoved")
+        var e = enc.Encoder.new()
+        enc.Encoder.put_object_path(inout e, obj_path) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let imark = enc.Encoder.begin_array(inout e, 4usize)
+        for i in 0usize..Slice.len(ifaces) {
+            enc.Encoder.put_str(inout e, ifaces[i]) catch |we| {
+                fail DbusError.Wire(we)
+            }
+        }
+        enc.Encoder.end_array(inout e, imark) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        msg_mod.Message.set_body_from_encoder(inout sig, "oas", move e)
+        let _ = Connection.send_message(inout c, inout sig)?
+    }
+
+    // Dispatches all buffered incoming messages: routes replies, matches signals,
+    // auto-serves standard Freedesktop interfaces on exported objects, and queues custom calls.
+    pub fn dispatch(inout c: Connection) -> usize needs Alloc fails DbusError {
+        var count: usize = 0usize
+        loop {
+            let opt = tr.Transport.pop_message(inout c.sock) catch |e| {
+                fail DbusError.Transport(e)
+            }
+            match move opt {
+                .None => {
+                    break
+                }
+                .Some(msg) => {
+                    route_incoming_message(inout c, move msg)?
+                    count = count + 1usize
+                }
+            }
+        }
+        count
+    }
+
+    // Dispatches buffered messages and invokes on_call for each incoming non-standard METHOD_CALL.
+    pub fn dispatch_with_handler(
+        inout c: Connection,
+        on_call: fn mut(inout Connection, in msg_mod.Message) -> bool needs Alloc fails DbusError,
+    ) -> usize needs Alloc fails DbusError {
+        var cb = on_call
+        let count = Connection.dispatch(inout c)?
+        loop {
+            match Connection.pop_incoming_call(inout c) {
+                .None => {
+                    break
+                }
+                .Some(call0) => {
+                    var call = move call0
+                    let handled = cb(inout c, in call) catch |e| {
+                        msg_mod.Message.close_fds(inout call)
+                        fail e
+                    }
+                    if (!handled) and c.auto_reply_unknown and ((call.flags & wt.FLAG_NO_REPLY_EXPECTED) == 0u8) {
+                        var err_reply = msg_mod.Message.error_reply(
+                            call.serial,
+                            "org.freedesktop.DBus.Error.UnknownMethod",
+                            msg_mod.Message.sender_str(in call),
+                            "Method not handled",
+                        ) catch |we| {
+                            msg_mod.Message.close_fds(inout call)
+                            fail DbusError.Wire(we)
+                        }
+                        let _ = Connection.send_message(inout c, inout err_reply) catch |e| {
+                            msg_mod.Message.close_fds(inout call)
+                            fail e
+                        }
+                    }
+                    msg_mod.Message.close_fds(inout call)
+                }
+            }
+        }
+        count
+    }
+
+    // ---- Standard org.freedesktop.DBus Bus Client Helpers ----
+
+    pub fn hello(inout c: Connection) -> String needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "Hello",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "s" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let name = dec.Decoder.get_string(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        c.unique_name = String.from_str(String.as_str(name))
+        move name
+    }
+
+    pub fn request_name(inout c: Connection, name: Str, flags: u32) -> u32 needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        enc.Encoder.put_u32(inout e, flags)
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "RequestName",
+            "su",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "u" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let code = dec.Decoder.get_u32(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        code
+    }
+
+    pub fn release_name(inout c: Connection, name: Str) -> u32 needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "ReleaseName",
+            "s",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "u" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let code = dec.Decoder.get_u32(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        code
+    }
+
+    pub fn name_has_owner(inout c: Connection, name: Str) -> bool needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "NameHasOwner",
+            "s",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "b" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let owned = dec.Decoder.get_bool(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        owned
+    }
+
+    pub fn get_name_owner(inout c: Connection, name: Str) -> String needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "GetNameOwner",
+            "s",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "s" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let owner = dec.Decoder.get_string(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        move owner
+    }
+
+    pub fn list_names(inout c: Connection) -> Vec[String] needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "ListNames",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "as" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let end = dec.Decoder.enter_array(inout d, 4usize) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        var names = Vec.[String].new()
+        loop {
+            if dec.Decoder.pos(in d) >= end {
+                break
+            }
+            let s = dec.Decoder.get_string(inout d) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            Vec.push(inout names, move s)
+        }
+        if dec.Decoder.pos(in d) != end {
+            fail DbusError.Wire(wt.WireError.Truncated)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        move names
+    }
+
+    // Calls org.freedesktop.DBus.GetConnectionCredentials (a{sv}) and preserves SCM_RIGHTS FDs
+    // such as the D-Bus v0.42+ ProcessFD (UNIX_FD) entry.
+    pub fn get_connection_credentials(
+        inout c: Connection,
+        name: Str,
+        timeout_ms: i32,
+    ) -> ConnectionCredentials needs Alloc fails DbusError {
+        val.validate_bus_name(name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(wt.BUS_NAME_DBUS),
+            wt.OBJECT_PATH_DBUS,
+            .Some(wt.IFACE_DBUS),
+            "GetConnectionCredentials",
+            "s",
+            move body,
+            move fds,
+            timeout_ms,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "a{sv}" {
+            fail DbusError.UnexpectedReply
+        }
+        let tree = msg_mod.Message.decode_body_tree(in reply) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        var owned_fds = Vec.[i32].new()
+        core.swap(inout owned_fds, inout reply.fds)
+        ConnectionCredentials.{
+            tree: move tree,
+            fds: move owned_fds,
+        }
+    }
+
+    // ---- Standard Freedesktop Peer / Introspectable / Properties / ObjectManager Client Helpers ----
+
+    pub fn ping(inout c: Connection, dest: Str, path: Str) needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_PEER),
+            "Ping",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if (Slice.len(msg_mod.Message.signature_str(in reply)) != 0usize) or (Vec.len(reply.body) != 0usize) {
+            fail DbusError.UnexpectedReply
+        }
+    }
+
+    pub fn get_machine_id(inout c: Connection, dest: Str, path: Str) -> String needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_PEER),
+            "GetMachineId",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "s" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let mid = dec.Decoder.get_string(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        move mid
+    }
+
+    pub fn introspect(inout c: Connection, dest: Str, path: Str) -> intro.NodeInfo needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_INTROSPECTABLE),
+            "Introspect",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "s" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let xml_data = dec.Decoder.get_string(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        intro.parse_introspect_xml(String.as_str(xml_data)) catch |ie| {
+            fail DbusError.Introspect(ie)
+        }
+    }
+
+    pub fn get_property(
+        inout c: Connection,
+        dest: Str,
+        path: Str,
+        interface_name: Str,
+        prop_name: Str,
+    ) -> val_mod.SingleValue needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, interface_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        enc.Encoder.put_str(inout e, prop_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_PROPERTIES),
+            "Get",
+            "ss",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "v" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        let v = val_mod.decode_variant_unwrapped(inout d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        move v
+    }
+
+    pub fn set_property(
+        inout c: Connection,
+        dest: Str,
+        path: Str,
+        interface_name: Str,
+        prop_name: Str,
+        in value: val_mod.SingleValue,
+    ) needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, interface_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        enc.Encoder.put_str(inout e, prop_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        val_mod.encode_single_as_variant(inout e, in value) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_PROPERTIES),
+            "Set",
+            "ssv",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if (Slice.len(msg_mod.Message.signature_str(in reply)) != 0usize) or (Vec.len(reply.body) != 0usize) {
+            fail DbusError.UnexpectedReply
+        }
+    }
+
+    pub fn get_all_properties(
+        inout c: Connection,
+        dest: Str,
+        path: Str,
+        interface_name: Str,
+    ) -> Vec[val_mod.PropertyEntry] needs Alloc fails DbusError {
+        var e = enc.Encoder.new()
+        enc.Encoder.put_str(inout e, interface_name) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let (body, fds) = enc.Encoder.into_parts(move e)
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_PROPERTIES),
+            "GetAll",
+            "s",
+            move body,
+            move fds,
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "a{sv}" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        var t = val_mod.ValueTree.new()
+        let (dict_id, _) = val_mod.decode_node(inout d, inout t, "a{sv}", 0usize) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let n = val_mod.ValueTree.dict_len(in t, dict_id)
+        var out = Vec.[val_mod.PropertyEntry].with_capacity(n)
+        for i in 0usize..n {
+            let kid = val_mod.ValueTree.dict_key(in t, dict_id, i)
+            let vid = val_mod.ValueTree.dict_val(in t, dict_id, i)
+            let inner = val_mod.ValueTree.variant_inner(in t, vid)
+            Vec.push(
+                inout out,
+                val_mod.PropertyEntry.{
+                    name: String.from_str(val_mod.ValueTree.as_str(in t, kid)),
+                    value: val_mod.SingleValue.from_node(in t, inner),
+                },
+            )
+        }
+        move out
+    }
+
+    pub fn get_managed_objects(
+        inout c: Connection,
+        dest: Str,
+        path: Str,
+    ) -> Vec[ManagedObject] needs Alloc fails DbusError {
+        var reply = Connection.call_blocking(
+            inout c,
+            .Some(dest),
+            path,
+            .Some(wt.IFACE_OBJECT_MANAGER),
+            "GetManagedObjects",
+            "",
+            Vec.[u8].new(),
+            Vec.[i32].new(),
+            DEFAULT_CALL_TIMEOUT_MS,
+        )?
+        defer msg_mod.Message.close_fds(inout reply)
+        if msg_mod.Message.signature_str(in reply) != "a{oa{sa{sv}}}" {
+            fail DbusError.UnexpectedReply
+        }
+        var d = msg_mod.Message.body_decoder(in reply)
+        var t = val_mod.ValueTree.new()
+        let (root_id, _) = val_mod.decode_node(inout d, inout t, "a{oa{sa{sv}}}", 0usize) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        dec.Decoder.assert_consumed(in d) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        let n_objs = val_mod.ValueTree.dict_len(in t, root_id)
+        var out = Vec.[ManagedObject].with_capacity(n_objs)
+        for i in 0usize..n_objs {
+            let path_id = val_mod.ValueTree.dict_key(in t, root_id, i)
+            let ifaces_dict = val_mod.ValueTree.dict_val(in t, root_id, i)
+            let n_ifaces = val_mod.ValueTree.dict_len(in t, ifaces_dict)
+            var ifaces = Vec.[InterfaceProperties].with_capacity(n_ifaces)
+            for j in 0usize..n_ifaces {
+                let iname_id = val_mod.ValueTree.dict_key(in t, ifaces_dict, j)
+                let props_dict = val_mod.ValueTree.dict_val(in t, ifaces_dict, j)
+                let n_props = val_mod.ValueTree.dict_len(in t, props_dict)
+                var props = Vec.[val_mod.PropertyEntry].with_capacity(n_props)
+                for k in 0usize..n_props {
+                    let pname_id = val_mod.ValueTree.dict_key(in t, props_dict, k)
+                    let pvar_id = val_mod.ValueTree.dict_val(in t, props_dict, k)
+                    let pinner_id = val_mod.ValueTree.variant_inner(in t, pvar_id)
+                    Vec.push(
+                        inout props,
+                        val_mod.PropertyEntry.{
+                            name: String.from_str(val_mod.ValueTree.as_str(in t, pname_id)),
+                            value: val_mod.SingleValue.from_node(in t, pinner_id),
+                        },
+                    )
+                }
+                Vec.push(
+                    inout ifaces,
+                    InterfaceProperties.{
+                        name: String.from_str(val_mod.ValueTree.as_str(in t, iname_id)),
+                        properties: move props,
+                    },
+                )
+            }
+            Vec.push(
+                inout out,
+                ManagedObject.{
+                    path: String.from_str(val_mod.ValueTree.as_str(in t, path_id)),
+                    interfaces: move ifaces,
+                },
+            )
+        }
+        move out
+    }
+
+    pub fn close(inout c: Connection) {
+        tr.Transport.close(inout c.sock)
+        for i in 0usize..Vec.len(c.pending_replies) {
+            if c.pending_ready[i] {
+                ReplyResult.close_fds(inout c.pending_replies[i])
+            }
+        }
+        Vec.clear(inout c.pending_replies)
+        Vec.clear(inout c.pending_alive)
+        Vec.clear(inout c.pending_gens)
+        Vec.clear(inout c.pending_serials)
+        Vec.clear(inout c.pending_tags)
+        Vec.clear(inout c.pending_ready)
+        Vec.clear(inout c.pending_free)
+        c.pending_live = 0usize
+
+        for i in c.queued_signal_pos..Vec.len(c.queued_signals) {
+            msg_mod.Message.close_fds(inout c.queued_signals[i].message)
+        }
+        Vec.clear(inout c.queued_signals)
+        c.queued_signal_pos = 0usize
+        for i in c.incoming_call_pos..Vec.len(c.incoming_calls) {
+            msg_mod.Message.close_fds(inout c.incoming_calls[i])
+        }
+        Vec.clear(inout c.incoming_calls)
+        c.incoming_call_pos = 0usize
+    }
+}
+
+fn route_incoming_message(inout c: Connection, move msg0: msg_mod.Message) needs Alloc fails DbusError {
+    var msg = move msg0
+    match msg.msg_type {
+        .MethodReturn => {
+            if !msg.fields.has_reply_serial {
+                msg_mod.Message.close_fds(inout msg)
+                return
+            }
+            let rser = msg.fields.reply_serial
+            let n = Vec.len(c.pending_alive)
+            var delivered = false
+            for i in 0usize..n {
+                if c.pending_alive[i] and (!c.pending_ready[i]) and (c.pending_serials[i] == rser) {
+                    c.pending_ready[i] = true
+                    c.pending_replies[i] = ReplyResult.{
+                        is_error: false,
+                        error_name: String.new(),
+                        error_text: String.new(),
+                        message: move msg,
+                    }
+                    delivered = true
+                    break
+                }
+            }
+            if !delivered {
+                msg_mod.Message.close_fds(inout msg)
+            }
+        }
+        .Error => {
+            if !msg.fields.has_reply_serial {
+                msg_mod.Message.close_fds(inout msg)
+                return
+            }
+            let rser = msg.fields.reply_serial
+            let n = Vec.len(c.pending_alive)
+            var delivered = false
+            for i in 0usize..n {
+                if c.pending_alive[i] and (!c.pending_ready[i]) and (c.pending_serials[i] == rser) {
+                    let ename = match msg_mod.Message.error_name_str(in msg) {
+                        .Some(s) => String.from_str(s),
+                        .None => String.from_str("org.freedesktop.DBus.Error.Failed"),
+                    }
+                    let etext = extract_error_text(in msg)
+                    c.pending_ready[i] = true
+                    c.pending_replies[i] = ReplyResult.{
+                        is_error: true,
+                        error_name: move ename,
+                        error_text: move etext,
+                        message: move msg,
+                    }
+                    delivered = true
+                    break
+                }
+            }
+            if !delivered {
+                msg_mod.Message.close_fds(inout msg)
+            }
+        }
+        .Signal => {
+            var matched_any = false
+            let n = Vec.len(c.match_alive)
+            for i in 0usize..n {
+                if c.match_alive[i] and mr.MatchRule.matches(in c.match_rules[i], in msg) {
+                    matched_any = true
+                    Vec.push(
+                        inout c.queued_signals,
+                        MatchedSignal.{
+                            sub_id: MatchSubId.{ slot: u32.trunc(i), gen: c.match_gens[i] },
+                            user_tag: c.match_tags[i],
+                            message: clone_message(in msg),
+                        },
+                    )
+                }
+            }
+            if !matched_any {
+                Vec.push(
+                    inout c.queued_signals,
+                    MatchedSignal.{
+                        sub_id: MatchSubId.null(),
+                        user_tag: 0u64,
+                        message: move msg,
+                    },
+                )
+            } else {
+                msg_mod.Message.close_fds(inout msg)
+            }
+        }
+        .MethodCall => {
+            let handled = handle_standard_method_call(inout c, in msg) catch |e| {
+                msg_mod.Message.close_fds(inout msg)
+                fail e
+            }
+            if handled {
+                msg_mod.Message.close_fds(inout msg)
+                return
+            }
+            Vec.push(inout c.incoming_calls, move msg)
+        }
+    }
+}
+
+fn send_error_if_expected(
+    inout c: Connection,
+    in call: msg_mod.Message,
+    err_name: Str,
+    err_text: Str,
+) needs Alloc fails DbusError {
+    if (call.flags & wt.FLAG_NO_REPLY_EXPECTED) != 0u8 {
+        return
+    }
+    var err_msg = msg_mod.Message.error_reply(
+        call.serial,
+        err_name,
+        msg_mod.Message.sender_str(in call),
+        err_text,
+    ) catch |we| {
+        fail DbusError.Wire(we)
+    }
+    let _ = Connection.send_message(inout c, inout err_msg)?
+}
+
+fn handle_standard_method_call(inout c: Connection, in call: msg_mod.Message) -> bool needs Alloc fails DbusError {
+    let path = String.as_str(call.fields.path)
+    if Slice.len(path) == 0usize {
+        return false
+    }
+    let member = String.as_str(call.fields.member)
+    if Slice.len(member) == 0usize {
+        return false
+    }
+    let iface = String.as_str(call.fields.interface_name)
+    let no_reply = (call.flags & wt.FLAG_NO_REPLY_EXPECTED) != 0u8
+
+    if iface == wt.IFACE_PEER {
+        if member == "Ping" {
+            if (Slice.len(msg_mod.Message.signature_str(in call)) != 0usize) or (Vec.len(call.body) != 0usize) {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Ping takes no arguments")?
+                return true
+            }
+            if !no_reply {
+                var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                let _ = Connection.send_message(inout c, inout ret)?
+            }
+            return true
+        }
+        if member == "GetMachineId" {
+            if (Slice.len(msg_mod.Message.signature_str(in call)) != 0usize) or (Vec.len(call.body) != 0usize) {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "GetMachineId takes no arguments")?
+                return true
+            }
+            if !no_reply {
+                var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                var e = enc.Encoder.new()
+                enc.Encoder.put_str(inout e, String.as_str(c.machine_id)) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                msg_mod.Message.set_body_from_encoder(inout ret, "s", move e)
+                let _ = Connection.send_message(inout c, inout ret)?
+            }
+            return true
+        }
+    }
+
+    if (iface == wt.IFACE_INTROSPECTABLE) and (member == "Introspect") {
+        if (Slice.len(msg_mod.Message.signature_str(in call)) != 0usize) or (Vec.len(call.body) != 0usize) {
+            send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Introspect takes no arguments")?
+            return true
+        }
+        let obj_idx_opt = find_object_slot_idx(in c, path)
+        var child_names = Vec.[String].new()
+        let n_objs = Vec.len(c.obj_alive)
+        for i in 0usize..n_objs {
+            if c.obj_alive[i] {
+                match child_segment_for(path, String.as_str(c.obj_slots[i].path)) {
+                    .Some(seg) => {
+                        if !vec_contains_str(in child_names, seg) {
+                            Vec.push(inout child_names, String.from_str(seg))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        var xml_out = String.new()
+        var found_any = false
+        match obj_idx_opt {
+            .Some(idx) => {
+                found_any = true
+                let base_xml = intro.build_introspect_xml(in c.obj_slots[idx].node, true) catch |ie| {
+                    fail DbusError.Introspect(ie)
+                }
+                var merged = intro.parse_introspect_xml(String.as_str(base_xml)) catch |ie| {
+                    fail DbusError.Introspect(ie)
+                }
+                for k in 0usize..Vec.len(child_names) {
+                    if !vec_contains_str(in merged.child_nodes, String.as_str(child_names[k])) {
+                        Vec.push(inout merged.child_nodes, String.from_str(String.as_str(child_names[k])))
+                    }
+                }
+                xml_out = intro.build_introspect_xml(in merged, true) catch |ie| {
+                    fail DbusError.Introspect(ie)
+                }
+            }
+            .None => {
+                if Vec.len(child_names) > 0usize {
+                    found_any = true
+                    var parent_node = intro.NodeInfo.new(path)
+                    Vec.push(inout parent_node.interfaces, intro.standard_introspectable_interface())
+                    parent_node.child_nodes = move child_names
+                    xml_out = intro.build_introspect_xml(in parent_node, true) catch |ie| {
+                        fail DbusError.Introspect(ie)
+                    }
+                }
+            }
+        }
+        if !found_any {
+            return false
+        }
+        if !no_reply {
+            var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+            var e = enc.Encoder.new()
+            enc.Encoder.put_str(inout e, String.as_str(xml_out)) catch |we| {
+                fail DbusError.Wire(we)
+            }
+            msg_mod.Message.set_body_from_encoder(inout ret, "s", move e)
+            let _ = Connection.send_message(inout c, inout ret)?
+        }
+        return true
+    }
+
+    if iface == wt.IFACE_PROPERTIES {
+        let obj_idx = match find_object_slot_idx(in c, path) {
+            .Some(idx) => idx,
+            .None => {
+                return false
+            }
+        }
+        if member == "Get" {
+            if msg_mod.Message.signature_str(in call) != "ss" {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Get signature")?
+                return true
+            }
+            var d = msg_mod.Message.body_decoder(in call)
+            let target_iface = dec.Decoder.get_string(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Get args")?
+                return true
+            }
+            let target_prop = dec.Decoder.get_string(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Get args")?
+                return true
+            }
+            dec.Decoder.assert_consumed(in d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Trailing Get args")?
+                return true
+            }
+            let empty_iface = Slice.len(String.as_str(target_iface)) == 0usize
+            var found_idx: Option[usize] = .None
+            var match_count: usize = 0usize
+            var write_only = false
+            for i in 0usize..Vec.len(c.obj_slots[obj_idx].properties) {
+                let iface_match = empty_iface or
+                    (String.as_str(c.obj_slots[obj_idx].properties[i].interface_name) == String.as_str(target_iface))
+                if iface_match and (String.as_str(c.obj_slots[obj_idx].properties[i].name) == String.as_str(target_prop)) {
+                    match_count = match_count + 1usize
+                    if match_count == 1usize {
+                        match c.obj_slots[obj_idx].properties[i].access {
+                            .Write => {
+                                write_only = true
+                            }
+                            _ => {
+                                found_idx = .Some(i)
+                            }
+                        }
+                    }
+                    if !empty_iface {
+                        break
+                    }
+                }
+            }
+            if match_count > 1usize {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Ambiguous property name")?
+                return true
+            }
+            if write_only {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.AccessDenied", "Property is write-only")?
+                return true
+            }
+            match found_idx {
+                .Some(pidx) => {
+                    if !no_reply {
+                        var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                        var e = enc.Encoder.new()
+                        val_mod.encode_single_as_variant(inout e, in c.obj_slots[obj_idx].properties[pidx].value) catch |we| {
+                            fail DbusError.Wire(we)
+                        }
+                        msg_mod.Message.set_body_from_encoder(inout ret, "v", move e)
+                        let _ = Connection.send_message(inout c, inout ret)?
+                    }
+                }
+                .None => {
+                    send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.UnknownProperty", "Unknown property")?
+                }
+            }
+            return true
+        }
+        if member == "Set" {
+            if msg_mod.Message.signature_str(in call) != "ssv" {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Set signature")?
+                return true
+            }
+            var d = msg_mod.Message.body_decoder(in call)
+            let target_iface = dec.Decoder.get_string(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Set args")?
+                return true
+            }
+            let target_prop = dec.Decoder.get_string(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Set args")?
+                return true
+            }
+            let new_val = val_mod.decode_variant_unwrapped(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid Set variant")?
+                return true
+            }
+            dec.Decoder.assert_consumed(in d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Trailing Set args")?
+                return true
+            }
+            if val_mod.SingleValue.contains_unix_fd(in new_val) {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Properties cannot store Unix FDs")?
+                return true
+            }
+            let empty_iface = Slice.len(String.as_str(target_iface)) == 0usize
+            var match_count: usize = 0usize
+            var target_idx: usize = 0usize
+            for i in 0usize..Vec.len(c.obj_slots[obj_idx].properties) {
+                let iface_match = empty_iface or
+                    (String.as_str(c.obj_slots[obj_idx].properties[i].interface_name) == String.as_str(target_iface))
+                if iface_match and (String.as_str(c.obj_slots[obj_idx].properties[i].name) == String.as_str(target_prop)) {
+                    match_count = match_count + 1usize
+                    target_idx = i
+                    if !empty_iface {
+                        break
+                    }
+                }
+            }
+            if match_count > 1usize {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Ambiguous property name")?
+                return true
+            }
+            var status: i32 = 0
+            var emit_signal = false
+            var resolved_iface = String.new()
+            let new_sig = val_mod.SingleValue.signature(in new_val) catch |_| String.new()
+            let emit_val = val_mod.SingleValue.clone(in new_val)
+            if match_count == 1usize {
+                match c.obj_slots[obj_idx].properties[target_idx].access {
+                    .Read => {
+                        status = 2
+                    }
+                    .Write => {
+                        let old_sig = val_mod.SingleValue.signature(in c.obj_slots[obj_idx].properties[target_idx].value) catch |_| String.new()
+                        if String.as_str(old_sig) != String.as_str(new_sig) {
+                            status = 3
+                        } else {
+                            c.obj_slots[obj_idx].properties[target_idx].value = move new_val
+                            status = 1
+                            emit_signal = false
+                        }
+                    }
+                    .ReadWrite => {
+                        let old_sig = val_mod.SingleValue.signature(in c.obj_slots[obj_idx].properties[target_idx].value) catch |_| String.new()
+                        if String.as_str(old_sig) != String.as_str(new_sig) {
+                            status = 3
+                        } else {
+                            resolved_iface = String.from_str(String.as_str(c.obj_slots[obj_idx].properties[target_idx].interface_name))
+                            c.obj_slots[obj_idx].properties[target_idx].value = move new_val
+                            status = 1
+                            emit_signal = true
+                        }
+                    }
+                }
+            }
+            if status == 1 {
+                if !no_reply {
+                    var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                    let _ = Connection.send_message(inout c, inout ret)?
+                }
+                if emit_signal {
+                    var changed = Vec.[val_mod.PropertyEntry].with_capacity(1usize)
+                    Vec.push(
+                        inout changed,
+                        val_mod.PropertyEntry.{
+                            name: String.from_str(String.as_str(target_prop)),
+                            value: move emit_val,
+                        },
+                    )
+                    let empty_inv: [Str; 1] = [""]
+                    Connection.emit_properties_changed(
+                        inout c,
+                        String.as_str(call.fields.path),
+                        String.as_str(resolved_iface),
+                        Vec.as_slice(changed),
+                        Slice.sub(Slice.as_view(empty_inv), 0usize, 0usize),
+                    )?
+                }
+            } else if status == 2 {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.PropertyReadOnly", "Property is read-only")?
+            } else if status == 3 {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Property type mismatch")?
+            } else {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.UnknownProperty", "Unknown property")?
+            }
+            return true
+        }
+        if member == "GetAll" {
+            if msg_mod.Message.signature_str(in call) != "s" {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid GetAll signature")?
+                return true
+            }
+            var d = msg_mod.Message.body_decoder(in call)
+            let target_iface = dec.Decoder.get_string(inout d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid GetAll args")?
+                return true
+            }
+            dec.Decoder.assert_consumed(in d) catch |_| {
+                send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "Trailing GetAll args")?
+                return true
+            }
+            let filter_all = Slice.len(String.as_str(target_iface)) == 0usize
+            if !no_reply {
+                var e = enc.Encoder.new()
+                let dmark = enc.Encoder.begin_array(inout e, 8usize)
+                for i in 0usize..Vec.len(c.obj_slots[obj_idx].properties) {
+                    let readable = match c.obj_slots[obj_idx].properties[i].access {
+                        .Write => false,
+                        _ => true,
+                    }
+                    if readable and (filter_all or (String.as_str(c.obj_slots[obj_idx].properties[i].interface_name) == String.as_str(target_iface))) {
+                        enc.Encoder.begin_dict_entry(inout e)
+                        enc.Encoder.put_str(inout e, String.as_str(c.obj_slots[obj_idx].properties[i].name)) catch |we| {
+                            fail DbusError.Wire(we)
+                        }
+                        val_mod.encode_single_as_variant(inout e, in c.obj_slots[obj_idx].properties[i].value) catch |we| {
+                            fail DbusError.Wire(we)
+                        }
+                        enc.Encoder.end_dict_entry(inout e)
+                    }
+                }
+                enc.Encoder.end_array(inout e, dmark) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                msg_mod.Message.set_body_from_encoder(inout ret, "a{sv}", move e)
+                let _ = Connection.send_message(inout c, inout ret)?
+            }
+            return true
+        }
+    }
+
+    if (iface == wt.IFACE_OBJECT_MANAGER) and (member == "GetManagedObjects") {
+        if (Slice.len(msg_mod.Message.signature_str(in call)) != 0usize) or (Vec.len(call.body) != 0usize) {
+            send_error_if_expected(inout c, in call, "org.freedesktop.DBus.Error.InvalidArgs", "GetManagedObjects takes no arguments")?
+            return true
+        }
+        let obj_idx = match find_object_slot_idx(in c, path) {
+            .Some(idx) => idx,
+            .None => {
+                return false
+            }
+        }
+        if !c.obj_slots[obj_idx].has_object_manager {
+            return false
+        }
+        var e = enc.Encoder.new()
+        let omark = enc.Encoder.begin_array(inout e, 8usize)
+        let n_objs = Vec.len(c.obj_alive)
+        for i in 0usize..n_objs {
+            if c.obj_alive[i] and is_descendant_path(path, String.as_str(c.obj_slots[i].path)) {
+                enc.Encoder.begin_dict_entry(inout e)
+                enc.Encoder.put_object_path(inout e, String.as_str(c.obj_slots[i].path)) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                var iface_names = Vec.[String].new()
+                for k in 0usize..Vec.len(c.obj_slots[i].node.interfaces) {
+                    let iname = String.as_str(c.obj_slots[i].node.interfaces[k].name)
+                    if !vec_contains_str(in iface_names, iname) {
+                        Vec.push(inout iface_names, String.from_str(iname))
+                    }
+                }
+                for k in 0usize..Vec.len(c.obj_slots[i].properties) {
+                    let iname = String.as_str(c.obj_slots[i].properties[k].interface_name)
+                    if !vec_contains_str(in iface_names, iname) {
+                        Vec.push(inout iface_names, String.from_str(iname))
+                    }
+                }
+                let imark = enc.Encoder.begin_array(inout e, 8usize)
+                for k in 0usize..Vec.len(iface_names) {
+                    let iname = String.as_str(iface_names[k])
+                    enc.Encoder.begin_dict_entry(inout e)
+                    enc.Encoder.put_str(inout e, iname) catch |we| {
+                        fail DbusError.Wire(we)
+                    }
+                    let pmark = enc.Encoder.begin_array(inout e, 8usize)
+                    for p in 0usize..Vec.len(c.obj_slots[i].properties) {
+                        let readable = match c.obj_slots[i].properties[p].access {
+                            .Write => false,
+                            _ => true,
+                        }
+                        if readable and (String.as_str(c.obj_slots[i].properties[p].interface_name) == iname) {
+                            enc.Encoder.begin_dict_entry(inout e)
+                            enc.Encoder.put_str(inout e, String.as_str(c.obj_slots[i].properties[p].name)) catch |we| {
+                                fail DbusError.Wire(we)
+                            }
+                            val_mod.encode_single_as_variant(inout e, in c.obj_slots[i].properties[p].value) catch |we| {
+                                fail DbusError.Wire(we)
+                            }
+                            enc.Encoder.end_dict_entry(inout e)
+                        }
+                    }
+                    enc.Encoder.end_array(inout e, pmark) catch |we| {
+                        fail DbusError.Wire(we)
+                    }
+                    enc.Encoder.end_dict_entry(inout e)
+                }
+                enc.Encoder.end_array(inout e, imark) catch |we| {
+                    fail DbusError.Wire(we)
+                }
+                enc.Encoder.end_dict_entry(inout e)
+            }
+        }
+        enc.Encoder.end_array(inout e, omark) catch |we| {
+            fail DbusError.Wire(we)
+        }
+        if !no_reply {
+            var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+            msg_mod.Message.set_body_from_encoder(inout ret, "a{oa{sa{sv}}}", move e)
+            let _ = Connection.send_message(inout c, inout ret)?
+        }
+        return true
+    }
+
+    false
+}

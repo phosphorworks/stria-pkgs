@@ -1,0 +1,1129 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Non-blocking AF_UNIX D-Bus wire transport for filesystem sockets, SCM_RIGHTS Unix FD passing,
+// D-Bus message framing, and std/sys/poller integration. Abstract socket dialing awaits std/os/linux support.
+
+module net/transport
+
+import net/address as addr
+import std/encoding/bin as bin
+import std/net/unix as unix
+import std/os/errno as errno
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+@target(os = .Linux)
+import std/os/linux as linux
+import std/os/posix as posix
+import std/sys/mmap as mmap
+import std/sys/poller as poller
+import std/time/duration as duration
+import std/time/instant as instant
+import wire/decoder as dec
+import wire/message as msg_mod
+import wire/types as wt
+
+pub const MAX_BATCH_FDS: usize = 28usize
+pub const MAX_DRAIN_BYTES_PER_POLL: usize = 1_048_576usize
+const MAX_IN_FDS: usize = 1024usize
+const COMPACT_THRESHOLD: usize = 8192usize
+const COMPACT_SMALL_THRESHOLD: usize = 64usize
+const MAX_SASL_LINE_LEN: usize = 16384usize
+
+@flat
+pub enum TransportError {
+    Address(addr.AddressError),
+    ConnectFailed(i32),
+    IoError(i32),
+    PeerClosed,
+    Timeout,
+    ControlTruncated,
+    MalformedControl,
+    TooManyFds,
+    BadFd,
+    LineTooLong,
+    Wire(wt.WireError),
+}
+
+@flat
+struct SigBuf256 {
+    bytes: [u8; 256],
+}
+
+@flat
+struct RecvBuf {
+    bytes: [u8; 16384],
+}
+
+fn close_fd_range(inout fds: Vec[i32], start: usize) {
+    loop {
+        if Vec.len(fds) <= start {
+            break
+        }
+        match Vec.pop(inout fds) {
+            .Some(fd) => {
+                if fd >= 0 {
+                    let _ = posix.close_fd(fd)
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+@flat
+struct OutFrame {
+    byte_end: usize,
+    fd_end: usize,
+}
+
+@flat
+struct InFdMeta {
+    chunk_start: usize,
+    chunk_end: usize,
+}
+
+fn os_poll_out(fd: i32, timeout_ms: i32) -> (i32, bool) {
+    match target.os {
+        .Linux => {
+            let (rc, revents) = linux.poll1(fd, linux.POLLOUT, timeout_ms)
+            (rc, ((revents & linux.POLLERR) != 0) or ((revents & linux.POLLHUP) != 0))
+        }
+        .FreeBSD => {
+            let (rc, revents) = freebsd.poll1(fd, freebsd.POLLOUT, timeout_ms)
+            let norm = if rc < 0 { -freebsd.to_portable_errno(-rc) } else { rc }
+            (norm, ((revents & freebsd.POLLERR) != 0) or ((revents & freebsd.POLLHUP) != 0))
+        }
+        _ => (-errno.EOPNOTSUPP, false),
+    }
+}
+
+fn os_poll_in(fd: i32, timeout_ms: i32) -> (i32, bool) {
+    match target.os {
+        .Linux => {
+            let (rc, revents) = linux.poll1(fd, linux.POLLIN, timeout_ms)
+            let closed = ((revents & linux.POLLIN) == 0) and
+                (((revents & linux.POLLHUP) != 0) or ((revents & linux.POLLERR) != 0))
+            (rc, closed)
+        }
+        .FreeBSD => {
+            let (rc, revents) = freebsd.poll1(fd, freebsd.POLLIN, timeout_ms)
+            let norm = if rc < 0 { -freebsd.to_portable_errno(-rc) } else { rc }
+            let closed = ((revents & freebsd.POLLIN) == 0) and
+                (((revents & freebsd.POLLHUP) != 0) or ((revents & freebsd.POLLERR) != 0))
+            (norm, closed)
+        }
+        _ => (-errno.EOPNOTSUPP, false),
+    }
+}
+
+fn set_fd_nonblocking_and_cloexec(fd: i32) fails TransportError {
+    match target.os {
+        .Linux => {
+            let fd_flags = linux.fcntl_getfd(fd)
+            if fd_flags < 0 {
+                fail TransportError.IoError(-fd_flags)
+            }
+            let rc_fd = linux.fcntl_setfd(fd, fd_flags | linux.FD_CLOEXEC)
+            if rc_fd < 0 {
+                fail TransportError.IoError(-rc_fd)
+            }
+            let fl = linux.fcntl_getfl(fd)
+            if fl < 0 {
+                fail TransportError.IoError(-fl)
+            }
+            let rc_fl = linux.fcntl_setfl(fd, fl | linux.O_NONBLOCK)
+            if rc_fl < 0 {
+                fail TransportError.IoError(-rc_fl)
+            }
+        }
+        .FreeBSD => {
+            let fd_flags = freebsd.fcntl_getfd(fd)
+            if fd_flags < 0 {
+                fail TransportError.IoError(freebsd.to_portable_errno(-fd_flags))
+            }
+            let rc_fd = freebsd.fcntl_setfd(fd, fd_flags | freebsd.FD_CLOEXEC)
+            if rc_fd < 0 {
+                fail TransportError.IoError(freebsd.to_portable_errno(-rc_fd))
+            }
+            let fl = freebsd.fcntl_getfl(fd)
+            if fl < 0 {
+                fail TransportError.IoError(freebsd.to_portable_errno(-fl))
+            }
+            let rc_fl = freebsd.fcntl_setfl(fd, fl | freebsd.O_NONBLOCK)
+            if rc_fl < 0 {
+                fail TransportError.IoError(freebsd.to_portable_errno(-rc_fl))
+            }
+        }
+        _ => fail TransportError.IoError(errno.EOPNOTSUPP),
+    }
+}
+
+// Connects a Linux AF_UNIX abstract namespace socket.
+// Returns EOPNOTSUPP until std/os/linux exposes an abstract-namespace connect_unix helper (zero FFI).
+pub fn connect_abstract_fd(name: Str) -> i32 fails TransportError {
+    let _ = name
+    fail TransportError.ConnectFailed(errno.EOPNOTSUPP)
+}
+
+// Peeks the UNIX_FDS header field count from a complete framed D-Bus message buffer.
+fn peek_unix_fds_count(frame: view [u8], in hdr: wt.FixedHeader) -> usize fails wt.WireError {
+    let header_total = wt.FixedHeader.header_total_len(in hdr)?
+    var d = dec.Decoder.new(Slice.sub(frame, 0usize, header_total), hdr.endian, 0usize)
+    dec.Decoder.set_pos(inout d, wt.FIXED_HEADER_SIZE)?
+    let fields_end = dec.Decoder.enter_array(inout d, 8usize)?
+    loop {
+        if dec.Decoder.pos(in d) >= fields_end {
+            break
+        }
+        dec.Decoder.enter_struct(inout d)?
+        let code_byte = dec.Decoder.get_byte(inout d)?
+        let vsp = dec.Decoder.enter_variant_span(inout d)?
+        var vsig_buf = SigBuf256.{ ..zeroed }
+        let vlen = vsp.end - vsp.start
+        for i in 0usize..vlen {
+            vsig_buf.bytes[i] = frame[vsp.start + i]
+        }
+        let vsig = Slice.sub(Slice.as_view(vsig_buf.bytes), 0usize, vlen)
+        if code_byte == wt.HeaderFieldCode.to_byte(wt.HeaderFieldCode.UnixFds) {
+            if vsig != "u" {
+                fail wt.WireError.HeaderFieldTypeMismatch(code_byte)
+            }
+            return usize.from(dec.Decoder.get_u32(inout d)?)
+        }
+        let _ = dec.Decoder.skip_value_at_depth(inout d, vsig, 0usize, 1usize, 1usize, 1usize)?
+    }
+    0usize
+}
+
+pub struct Transport {
+    fd: i32,
+    out_bytes: Vec[u8],
+    out_pos: usize,
+    out_fds: Vec[i32],
+    out_fd_pos: usize,
+    out_frames: Vec[OutFrame],
+    out_frame_pos: usize,
+    in_bytes: Vec[u8],
+    in_pos: usize,
+    in_fds: Vec[i32],
+    in_fd_meta: Vec[InFdMeta],
+    in_fd_pos: usize,
+}
+
+impl Transport {
+    pub fn from_raw_fd(fd: i32) -> Transport needs Alloc fails TransportError {
+        if fd < 0 {
+            fail TransportError.BadFd
+        }
+        set_fd_nonblocking_and_cloexec(fd)?
+        Transport.{
+            fd: fd,
+            out_bytes: Vec.[u8].new(),
+            out_pos: 0usize,
+            out_fds: Vec.[i32].new(),
+            out_fd_pos: 0usize,
+            out_frames: Vec.[OutFrame].new(),
+            out_frame_pos: 0usize,
+            in_bytes: Vec.[u8].new(),
+            in_pos: 0usize,
+            in_fds: Vec.[i32].new(),
+            in_fd_meta: Vec.[InFdMeta].new(),
+            in_fd_pos: 0usize,
+        }
+    }
+
+    pub fn connect_path(path: Str) -> Transport needs Alloc fails TransportError {
+        if (Slice.len(path) > 1usize) and (path[0usize] == '@') {
+            return Transport.connect_abstract(Slice.sub(path, 1usize, Slice.len(path)))?
+        }
+        let stream = unix.UnixStream.connect(path) catch |e| {
+            fail TransportError.ConnectFailed(e)
+        }
+        let fd = unix.UnixStream.raw_fd(in stream)
+        Transport.from_raw_fd(fd) catch |e| {
+            let _ = posix.close_fd(fd)
+            fail e
+        }
+    }
+
+    pub fn connect_abstract(name: Str) -> Transport needs Alloc fails TransportError {
+        let fd = connect_abstract_fd(name)?
+        Transport.from_raw_fd(fd) catch |e| {
+            let _ = posix.close_fd(fd)
+            fail e
+        }
+    }
+
+    pub fn connect_endpoint(in ep: addr.UnixEndpoint) -> Transport needs Alloc fails TransportError {
+        match ep.kind {
+            .Path => Transport.connect_path(String.as_str(ep.value))?,
+            .Abstract => Transport.connect_abstract(String.as_str(ep.value))?,
+        }
+    }
+
+    // Connects to the first reachable address in a parsed D-Bus address list.
+    // Returns the connected Transport and optional expected server GUID.
+    pub fn connect_addresses(
+        addrs: view [addr.BusAddress],
+    ) -> (Transport, Option[String]) needs Alloc fails TransportError {
+        let n = Slice.len(addrs)
+        if n == 0usize {
+            fail TransportError.Address(addr.AddressError.EmptyAddress)
+        }
+        var last_err = TransportError.ConnectFailed(errno.ENOENT)
+        for i in 0usize..n {
+            var ok = true
+            let tr = Transport.connect_endpoint(in addrs[i].endpoint) catch |e| {
+                last_err = e
+                ok = false
+                Transport.{
+                    fd: -1,
+                    out_bytes: Vec.[u8].new(),
+                    out_pos: 0usize,
+                    out_fds: Vec.[i32].new(),
+                    out_fd_pos: 0usize,
+                    out_frames: Vec.[OutFrame].new(),
+                    out_frame_pos: 0usize,
+                    in_bytes: Vec.[u8].new(),
+                    in_pos: 0usize,
+                    in_fds: Vec.[i32].new(),
+                    in_fd_meta: Vec.[InFdMeta].new(),
+                    in_fd_pos: 0usize,
+                }
+            }
+            if ok {
+                let guid_copy: Option[String] = if addrs[i].has_guid {
+                    .Some(String.from_str(String.as_str(addrs[i].guid)))
+                } else {
+                    .None
+                }
+                return (move tr, move guid_copy)
+            }
+        }
+        fail last_err
+    }
+
+    pub fn pair() -> (Transport, Transport) needs Alloc fails TransportError {
+        let (a, b) = unix.UnixStream.pair() catch |e| {
+            fail TransportError.ConnectFailed(e)
+        }
+        let fda = unix.UnixStream.raw_fd(in a)
+        let fdb = unix.UnixStream.raw_fd(in b)
+        let ta = Transport.from_raw_fd(fda) catch |e| {
+            let _ = posix.close_fd(fda)
+            let _ = posix.close_fd(fdb)
+            fail e
+        }
+        let tb = Transport.from_raw_fd(fdb) catch |e| {
+            let _ = posix.close_fd(fda)
+            let _ = posix.close_fd(fdb)
+            fail e
+        }
+        (move ta, move tb)
+    }
+
+    pub fn raw_fd(in tr: Transport) -> i32 {
+        tr.fd
+    }
+
+    pub fn pending_out_bytes(in tr: Transport) -> usize {
+        Vec.len(tr.out_bytes) - tr.out_pos
+    }
+
+    pub fn pending_out_fds(in tr: Transport) -> usize {
+        Vec.len(tr.out_fds) - tr.out_fd_pos
+    }
+
+    pub fn pending_in_bytes(in tr: Transport) -> usize {
+        Vec.len(tr.in_bytes) - tr.in_pos
+    }
+
+    pub fn pending_in_fds(in tr: Transport) -> usize {
+        Vec.len(tr.in_fds) - tr.in_fd_pos
+    }
+
+    pub fn wants_write(in tr: Transport) -> bool {
+        Transport.pending_out_bytes(in tr) > 0usize
+    }
+
+    // Returns the readiness interest to register with std/sys/poller (0% idle CPU event loop).
+    pub fn poll_interest(in tr: Transport) -> poller.Interest {
+        if Transport.wants_write(in tr) {
+            return poller.Interest.both()
+        }
+        poller.Interest.readable()
+    }
+
+    pub fn enqueue_raw(
+        inout tr: Transport,
+        bytes: view [u8],
+        fds: view [i32],
+    ) needs Alloc fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        let nbytes = Slice.len(bytes)
+        let nfds = Slice.len(fds)
+        if nfds > 0usize {
+            if (nbytes == 0usize) or (((nfds - 1usize) / MAX_BATCH_FDS) >= nbytes) {
+                fail TransportError.TooManyFds
+            }
+        }
+        let fd_start = Vec.len(tr.out_fds)
+        for i in 0usize..nfds {
+            let src_fd = fds[i]
+            if src_fd < 0 {
+                close_fd_range(inout tr.out_fds, fd_start)
+                fail TransportError.BadFd
+            }
+            let duped = wt.dup_fd_cloexec(src_fd)
+            if duped < 0 {
+                close_fd_range(inout tr.out_fds, fd_start)
+                fail TransportError.IoError(-duped)
+            }
+            Vec.push(inout tr.out_fds, duped)
+        }
+        if nbytes > 0usize {
+            Vec.extend_from_slice(inout tr.out_bytes, bytes)
+            Vec.push(
+                inout tr.out_frames,
+                OutFrame.{
+                    byte_end: Vec.len(tr.out_bytes),
+                    fd_end: Vec.len(tr.out_fds),
+                },
+            )
+        }
+    }
+
+    pub fn enqueue_message(inout tr: Transport, in msg: msg_mod.Message) needs Alloc fails TransportError {
+        let frame = msg_mod.Message.encode(in msg) catch |we| {
+            fail TransportError.Wire(we)
+        }
+        Transport.enqueue_raw(inout tr, Vec.as_slice(frame), Vec.as_slice(msg.fds))?
+    }
+
+    fn compact_out_queues(inout tr: Transport) {
+        if tr.out_frame_pos >= Vec.len(tr.out_frames) {
+            Vec.clear(inout tr.out_bytes)
+            tr.out_pos = 0usize
+            Vec.clear(inout tr.out_fds)
+            tr.out_fd_pos = 0usize
+            Vec.clear(inout tr.out_frames)
+            tr.out_frame_pos = 0usize
+            return
+        }
+        if (tr.out_pos >= COMPACT_THRESHOLD) and ((tr.out_pos * 2usize) >= Vec.len(tr.out_bytes)) {
+            let shift = tr.out_pos
+            let rem = Vec.len(tr.out_bytes) - shift
+            for i in 0usize..rem {
+                tr.out_bytes[i] = tr.out_bytes[shift + i]
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout tr.out_bytes)
+            }
+            tr.out_pos = 0usize
+            for i in tr.out_frame_pos..Vec.len(tr.out_frames) {
+                tr.out_frames[i].byte_end = tr.out_frames[i].byte_end - shift
+            }
+        }
+        if (tr.out_fd_pos >= COMPACT_SMALL_THRESHOLD) and ((tr.out_fd_pos * 2usize) >= Vec.len(tr.out_fds)) {
+            let shift = tr.out_fd_pos
+            let rem = Vec.len(tr.out_fds) - shift
+            for i in 0usize..rem {
+                tr.out_fds[i] = tr.out_fds[shift + i]
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout tr.out_fds)
+            }
+            tr.out_fd_pos = 0usize
+            for i in tr.out_frame_pos..Vec.len(tr.out_frames) {
+                tr.out_frames[i].fd_end = tr.out_frames[i].fd_end - shift
+            }
+        }
+        if (tr.out_frame_pos >= COMPACT_SMALL_THRESHOLD) and ((tr.out_frame_pos * 2usize) >= Vec.len(tr.out_frames)) {
+            let shift = tr.out_frame_pos
+            let rem = Vec.len(tr.out_frames) - shift
+            for i in 0usize..rem {
+                tr.out_frames[i] = tr.out_frames[shift + i]
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout tr.out_frames)
+            }
+            tr.out_frame_pos = 0usize
+        }
+    }
+
+    pub fn flush_nonblocking(inout tr: Transport) -> bool fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        let stream = unix.UnixStream.{ fd: tr.fd }
+        loop {
+            if tr.out_frame_pos >= Vec.len(tr.out_frames) {
+                Transport.compact_out_queues(inout tr)
+                if tr.out_fd_pos < Vec.len(tr.out_fds) {
+                    fail TransportError.TooManyFds
+                }
+                return true
+            }
+            let frame = tr.out_frames[tr.out_frame_pos]
+            let rem_bytes = frame.byte_end - tr.out_pos
+            let rem_fds = frame.fd_end - tr.out_fd_pos
+            if rem_bytes == 0usize {
+                if rem_fds > 0usize {
+                    fail TransportError.TooManyFds
+                }
+                tr.out_frame_pos = tr.out_frame_pos + 1usize
+                continue
+            }
+
+            let batch_fds = if rem_fds > MAX_BATCH_FDS { MAX_BATCH_FDS } else { rem_fds }
+            let extra_fds = rem_fds - batch_fds
+            let extra_batches = (extra_fds + (MAX_BATCH_FDS - 1usize)) / MAX_BATCH_FDS
+            let send_len = if extra_batches == 0usize {
+                rem_bytes
+            } else if rem_bytes > extra_batches {
+                rem_bytes - extra_batches
+            } else {
+                1usize
+            }
+
+            let payload_slice = Slice.sub(Vec.as_slice(tr.out_bytes), tr.out_pos, tr.out_pos + send_len)
+            let fd_slice = Slice.sub(Vec.as_slice(tr.out_fds), tr.out_fd_pos, tr.out_fd_pos + batch_fds)
+            var retry_eintr = false
+            var would_block = false
+            let nw = unix.UnixStream.send_fds(in stream, payload_slice, fd_slice) catch |code| {
+                if code == errno.EINTR {
+                    retry_eintr = true
+                } else if (code == errno.EAGAIN) or (code == errno.EWOULDBLOCK) {
+                    would_block = true
+                } else {
+                    fail TransportError.IoError(code)
+                }
+                0usize
+            }
+            if retry_eintr {
+                continue
+            }
+            if would_block or (nw == 0usize) {
+                Transport.compact_out_queues(inout tr)
+                return false
+            }
+
+            tr.out_pos = tr.out_pos + nw
+            for i in 0usize..batch_fds {
+                let sent_fd = tr.out_fds[tr.out_fd_pos + i]
+                if sent_fd >= 0 {
+                    let _ = posix.close_fd(sent_fd)
+                }
+            }
+            tr.out_fd_pos = tr.out_fd_pos + batch_fds
+            if (tr.out_pos == frame.byte_end) and (tr.out_fd_pos == frame.fd_end) {
+                tr.out_frame_pos = tr.out_frame_pos + 1usize
+            }
+            Transport.compact_out_queues(inout tr)
+        }
+        false
+    }
+
+    pub fn flush_timeout(inout tr: Transport, timeout_ms: i32) fails TransportError {
+        let start = instant.Instant.now()
+        loop {
+            if Transport.flush_nonblocking(inout tr)? {
+                return
+            }
+            let rem_ms = remaining_timeout_ms(start, timeout_ms)
+            if (timeout_ms >= 0) and (rem_ms == 0) {
+                fail TransportError.Timeout
+            }
+            let (rc, peer_closed) = os_poll_out(tr.fd, rem_ms)
+            if rc < 0 {
+                let code = -rc
+                if code == errno.EINTR {
+                    continue
+                }
+                fail TransportError.IoError(code)
+            }
+            if rc == 0 {
+                if timeout_ms >= 0 {
+                    fail TransportError.Timeout
+                }
+                continue
+            }
+            if peer_closed {
+                fail TransportError.PeerClosed
+            }
+        }
+    }
+
+    pub fn flush(inout tr: Transport) fails TransportError {
+        Transport.flush_timeout(inout tr, -1)?
+    }
+
+    fn close_all_in_fds(inout tr: Transport) {
+        for i in tr.in_fd_pos..Vec.len(tr.in_fds) {
+            if tr.in_fds[i] >= 0 {
+                let _ = posix.close_fd(tr.in_fds[i])
+            }
+        }
+        Vec.clear(inout tr.in_fds)
+        Vec.clear(inout tr.in_fd_meta)
+        tr.in_fd_pos = 0usize
+    }
+
+    fn compact_in_fds(inout tr: Transport) {
+        if tr.in_fd_pos >= Vec.len(tr.in_fds) {
+            Vec.clear(inout tr.in_fds)
+            Vec.clear(inout tr.in_fd_meta)
+            tr.in_fd_pos = 0usize
+            return
+        }
+        if (tr.in_fd_pos >= COMPACT_SMALL_THRESHOLD) and ((tr.in_fd_pos * 2usize) >= Vec.len(tr.in_fds)) {
+            let shift = tr.in_fd_pos
+            let rem = Vec.len(tr.in_fds) - shift
+            for i in 0usize..rem {
+                tr.in_fds[i] = tr.in_fds[shift + i]
+                tr.in_fd_meta[i] = tr.in_fd_meta[shift + i]
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout tr.in_fds)
+                let _ = Vec.pop(inout tr.in_fd_meta)
+            }
+            tr.in_fd_pos = 0usize
+        }
+    }
+
+    pub fn read_nonblocking(inout tr: Transport) -> usize needs Alloc fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        let pending = Transport.pending_in_bytes(in tr)
+        if pending >= wt.MAX_MESSAGE_SIZE {
+            return 0usize
+        }
+        if Transport.pending_in_fds(in tr) >= MAX_IN_FDS {
+            fail TransportError.TooManyFds
+        }
+        let space = wt.MAX_MESSAGE_SIZE - pending
+        let stream = unix.UnixStream.{ fd: tr.fd }
+        var rbuf = RecvBuf.{ ..zeroed }
+        let buf_len = Slice.len(rbuf.bytes)
+        let read_cap = if space < buf_len { space } else { buf_len }
+        loop {
+            let fd_before = Vec.len(tr.in_fds)
+            let byte_offset_before = Vec.len(tr.in_bytes)
+            var payload_mut = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, read_cap)
+            var retry_eintr = false
+            var would_block = false
+            let got = unix.UnixStream.recv_fds(in stream, inout payload_mut, inout tr.in_fds) catch |code| {
+                if code == errno.EINTR {
+                    retry_eintr = true
+                } else if (code == errno.EAGAIN) or (code == errno.EWOULDBLOCK) {
+                    would_block = true
+                } else if code == errno.EMSGSIZE {
+                    close_fd_range(inout tr.in_fds, fd_before)
+                    fail TransportError.ControlTruncated
+                } else if code == errno.EINVAL {
+                    close_fd_range(inout tr.in_fds, fd_before)
+                    fail TransportError.MalformedControl
+                } else if code == errno.EBADF {
+                    close_fd_range(inout tr.in_fds, fd_before)
+                    fail TransportError.BadFd
+                } else {
+                    close_fd_range(inout tr.in_fds, fd_before)
+                    fail TransportError.IoError(code)
+                }
+                0usize
+            }
+            if retry_eintr {
+                close_fd_range(inout tr.in_fds, fd_before)
+                continue
+            }
+            if would_block {
+                close_fd_range(inout tr.in_fds, fd_before)
+                return 0usize
+            }
+            if got == 0usize {
+                close_fd_range(inout tr.in_fds, fd_before)
+                fail TransportError.PeerClosed
+            }
+            let added_fds = Vec.len(tr.in_fds) - fd_before
+            if (Transport.pending_in_fds(in tr) > MAX_IN_FDS) or
+                ((Transport.pending_in_bytes(in tr) + got) > wt.MAX_MESSAGE_SIZE) {
+                close_fd_range(inout tr.in_fds, fd_before)
+                if (Transport.pending_in_bytes(in tr) + got) > wt.MAX_MESSAGE_SIZE {
+                    fail TransportError.Wire(wt.WireError.MessageTooLarge)
+                }
+                fail TransportError.TooManyFds
+            }
+            let chunk_end = byte_offset_before + got
+            for _ in 0usize..added_fds {
+                Vec.push(
+                    inout tr.in_fd_meta,
+                    InFdMeta.{
+                        chunk_start: byte_offset_before,
+                        chunk_end: chunk_end,
+                    },
+                )
+            }
+            Vec.extend_from_slice(inout tr.in_bytes, Slice.sub(Slice.as_view(rbuf.bytes), 0usize, got))
+            return got
+        }
+    }
+
+    pub fn poll_and_read(inout tr: Transport, timeout_ms: i32) -> usize needs Alloc fails TransportError {
+        if tr.fd < 0 {
+            fail TransportError.BadFd
+        }
+        let (rc, peer_closed) = os_poll_in(tr.fd, timeout_ms)
+        if rc < 0 {
+            let code = -rc
+            if code == errno.EINTR {
+                return 0usize
+            }
+            fail TransportError.IoError(code)
+        }
+        if rc == 0 {
+            return 0usize
+        }
+        if peer_closed {
+            fail TransportError.PeerClosed
+        }
+        var total: usize = 0usize
+        loop {
+            if (total >= MAX_DRAIN_BYTES_PER_POLL) or (Transport.pending_in_bytes(in tr) >= wt.MAX_MESSAGE_SIZE) {
+                break
+            }
+            var stop_after_eof = false
+            let n = Transport.read_nonblocking(inout tr) catch |e| {
+                if total > 0usize {
+                    match e {
+                        .PeerClosed => {
+                            stop_after_eof = true
+                        }
+                        .IoError(code) => {
+                            if code == errno.ECONNRESET {
+                                stop_after_eof = true
+                            } else {
+                                fail TransportError.IoError(code)
+                            }
+                        }
+                        _ => fail e,
+                    }
+                } else {
+                    fail e
+                }
+                0usize
+            }
+            if stop_after_eof or (n == 0usize) {
+                break
+            }
+            total = total + n
+        }
+        total
+    }
+
+    fn compact_in_bytes(inout tr: Transport) {
+        if tr.in_pos == Vec.len(tr.in_bytes) {
+            let shift = tr.in_pos
+            Vec.clear(inout tr.in_bytes)
+            tr.in_pos = 0usize
+            for i in tr.in_fd_pos..Vec.len(tr.in_fd_meta) {
+                let m = tr.in_fd_meta[i]
+                tr.in_fd_meta[i] = InFdMeta.{
+                    chunk_start: if m.chunk_start >= shift { m.chunk_start - shift } else { 0usize },
+                    chunk_end: if m.chunk_end >= shift { m.chunk_end - shift } else { 0usize },
+                }
+            }
+        } else if (tr.in_pos >= COMPACT_THRESHOLD) and ((tr.in_pos * 2usize) >= Vec.len(tr.in_bytes)) {
+            let shift = tr.in_pos
+            let rem = Vec.len(tr.in_bytes) - shift
+            for i in 0usize..rem {
+                tr.in_bytes[i] = tr.in_bytes[shift + i]
+            }
+            for _ in 0usize..shift {
+                let _ = Vec.pop(inout tr.in_bytes)
+            }
+            tr.in_pos = 0usize
+            for i in tr.in_fd_pos..Vec.len(tr.in_fd_meta) {
+                let m = tr.in_fd_meta[i]
+                tr.in_fd_meta[i] = InFdMeta.{
+                    chunk_start: if m.chunk_start >= shift { m.chunk_start - shift } else { 0usize },
+                    chunk_end: if m.chunk_end >= shift { m.chunk_end - shift } else { 0usize },
+                }
+            }
+        }
+    }
+
+    // Reads one byte during SASL handshake; rejects and closes any SCM_RIGHTS FDs received before BEGIN.
+    pub fn read_byte_timeout(inout tr: Transport, timeout_ms: i32) -> u8 needs Alloc fails TransportError {
+        let start = instant.Instant.now()
+        var polled_once = false
+        loop {
+            if Transport.pending_in_fds(in tr) > 0usize {
+                Transport.close_all_in_fds(inout tr)
+                fail TransportError.MalformedControl
+            }
+            if Transport.pending_in_bytes(in tr) >= 1usize {
+                let b = tr.in_bytes[tr.in_pos]
+                tr.in_pos = tr.in_pos + 1usize
+                Transport.compact_in_bytes(inout tr)
+                return b
+            }
+            let rem_ms = remaining_timeout_ms(start, timeout_ms)
+            if (timeout_ms >= 0) and (rem_ms == 0) and polled_once {
+                fail TransportError.Timeout
+            }
+            polled_once = true
+            let got = Transport.poll_and_read(inout tr, rem_ms)?
+            if Transport.pending_in_fds(in tr) > 0usize {
+                Transport.close_all_in_fds(inout tr)
+                fail TransportError.MalformedControl
+            }
+            if (got == 0usize) and (timeout_ms >= 0) {
+                let rem2 = remaining_timeout_ms(start, timeout_ms)
+                if rem2 == 0 {
+                    fail TransportError.Timeout
+                }
+            }
+        }
+    }
+
+    // Reads one CRLF-terminated ASCII line during SASL without stripping trailing bytes after \r\n.
+    // Rejects and closes any SCM_RIGHTS FDs received before BEGIN and caps unread SASL bytes.
+    pub fn read_crlf_line_timeout(inout tr: Transport, timeout_ms: i32) -> String needs Alloc fails TransportError {
+        let start = instant.Instant.now()
+        var polled_once = false
+        loop {
+            if Transport.pending_in_fds(in tr) > 0usize {
+                Transport.close_all_in_fds(inout tr)
+                fail TransportError.MalformedControl
+            }
+            let total = Vec.len(tr.in_bytes)
+            let avail = total - tr.in_pos
+            let scan_limit = if avail > (MAX_SASL_LINE_LEN + 2usize) {
+                tr.in_pos + MAX_SASL_LINE_LEN + 2usize
+            } else {
+                total
+            }
+            var found: Option[usize] = .None
+            if scan_limit >= (tr.in_pos + 2usize) {
+                let scan_end = scan_limit - 1usize
+                for i in tr.in_pos..scan_end {
+                    if (tr.in_bytes[i] == '\r') and (tr.in_bytes[i + 1usize] == '\n') {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+            match found {
+                .Some(cr_idx) => {
+                    let line_len = cr_idx - tr.in_pos
+                    if line_len > MAX_SASL_LINE_LEN {
+                        fail TransportError.LineTooLong
+                    }
+                    let line = String.from_str(Slice.sub(Vec.as_slice(tr.in_bytes), tr.in_pos, cr_idx))
+                    tr.in_pos = cr_idx + 2usize
+                    Transport.compact_in_bytes(inout tr)
+                    return move line
+                }
+                .None => {
+                    if avail >= (MAX_SASL_LINE_LEN + 2usize) {
+                        fail TransportError.LineTooLong
+                    }
+                }
+            }
+            let rem_ms = remaining_timeout_ms(start, timeout_ms)
+            if (timeout_ms >= 0) and (rem_ms == 0) and polled_once {
+                fail TransportError.Timeout
+            }
+            polled_once = true
+            let got = Transport.poll_and_read(inout tr, rem_ms)?
+            if Transport.pending_in_fds(in tr) > 0usize {
+                Transport.close_all_in_fds(inout tr)
+                fail TransportError.MalformedControl
+            }
+            if (got == 0usize) and (timeout_ms >= 0) {
+                let rem2 = remaining_timeout_ms(start, timeout_ms)
+                if rem2 == 0 {
+                    fail TransportError.Timeout
+                }
+            }
+        }
+    }
+
+    // Pops the next complete D-Bus Message from the receive buffer and associates its exact UNIX_FDS count.
+    // Verifies received FD byte offsets so unsolicited FDs cannot shift ownership onto subsequent messages.
+    pub fn pop_message(inout tr: Transport) -> Option[msg_mod.Message] needs Alloc fails TransportError {
+        let avail = Vec.len(tr.in_bytes) - tr.in_pos
+        if avail < wt.HEADER_PREFIX_SIZE {
+            return .None
+        }
+        let (total_len, needed_fds) = {
+            let slice = Slice.sub(Vec.as_slice(tr.in_bytes), tr.in_pos, Vec.len(tr.in_bytes))
+            let hdr = dec.decode_fixed_header(slice) catch |we| {
+                fail TransportError.Wire(we)
+            }
+            let tlen = wt.FixedHeader.total_message_len(in hdr) catch |we| {
+                fail TransportError.Wire(we)
+            }
+            if avail < tlen {
+                return .None
+            }
+            let peek_frame = Slice.sub(slice, 0usize, tlen)
+            let nfds = peek_unix_fds_count(peek_frame, in hdr) catch |we| {
+                fail TransportError.Wire(we)
+            }
+            (tlen, nfds)
+        }
+
+        let start = tr.in_pos
+        let end = start + total_len
+        if Transport.pending_in_fds(in tr) < needed_fds {
+            fail TransportError.Wire(wt.WireError.MissingFd)
+        }
+        for i in 0usize..needed_fds {
+            if tr.in_fd_meta[tr.in_fd_pos + i].chunk_start >= end {
+                fail TransportError.Wire(wt.WireError.MissingFd)
+            }
+        }
+
+        var msg_fds = Vec.[i32].with_capacity(needed_fds)
+        for _ in 0usize..needed_fds {
+            let rfd = tr.in_fds[tr.in_fd_pos]
+            tr.in_fd_pos = tr.in_fd_pos + 1usize
+            Vec.push(inout msg_fds, rfd)
+        }
+
+        // Reject and immediately close any unsolicited FDs whose entire recvmsg chunk has now been consumed.
+        var unsolicited = false
+        loop {
+            if tr.in_fd_pos >= Vec.len(tr.in_fds) {
+                break
+            }
+            if tr.in_fd_meta[tr.in_fd_pos].chunk_end <= end {
+                let extra = tr.in_fds[tr.in_fd_pos]
+                if extra >= 0 {
+                    let _ = posix.close_fd(extra)
+                }
+                tr.in_fd_pos = tr.in_fd_pos + 1usize
+                unsolicited = true
+            } else {
+                break
+            }
+        }
+        Transport.compact_in_fds(inout tr)
+        if unsolicited {
+            for i in 0usize..Vec.len(msg_fds) {
+                if msg_fds[i] >= 0 {
+                    let _ = posix.close_fd(msg_fds[i])
+                }
+            }
+            tr.in_pos = end
+            Transport.compact_in_bytes(inout tr)
+            fail TransportError.MalformedControl
+        }
+
+        var decode_ok = true
+        var decode_err = wt.WireError.Truncated
+        let decoded = msg_mod.Message.decode(
+            Slice.sub(Vec.as_slice(tr.in_bytes), start, end),
+            move msg_fds,
+        ) catch |we| {
+            decode_ok = false
+            decode_err = we
+            msg_mod.Message.empty_sentinel()
+        }
+        tr.in_pos = end
+        Transport.compact_in_bytes(inout tr)
+        if !decode_ok {
+            fail TransportError.Wire(decode_err)
+        }
+        .Some(move decoded)
+    }
+
+    pub fn close(inout tr: Transport) {
+        if tr.fd >= 0 {
+            let _ = posix.close_fd(tr.fd)
+            tr.fd = -1
+        }
+        for i in tr.out_fd_pos..Vec.len(tr.out_fds) {
+            if tr.out_fds[i] >= 0 {
+                let _ = posix.close_fd(tr.out_fds[i])
+            }
+        }
+        Vec.clear(inout tr.out_bytes)
+        tr.out_pos = 0usize
+        Vec.clear(inout tr.out_fds)
+        tr.out_fd_pos = 0usize
+        Vec.clear(inout tr.out_frames)
+        tr.out_frame_pos = 0usize
+        Transport.close_all_in_fds(inout tr)
+        Vec.clear(inout tr.in_bytes)
+        tr.in_pos = 0usize
+    }
+}
+
+fn remaining_timeout_ms(start: instant.Instant, timeout_ms: i32) -> i32 {
+    if timeout_ms < 0 {
+        return -1
+    }
+    let elapsed_ms = duration.Duration.as_millis(instant.Instant.elapsed(start))
+    let limit = u64.from(u32.trunc(timeout_ms))
+    if elapsed_ms >= limit {
+        return 0
+    }
+    let rem = limit - elapsed_ms
+    if rem > 2_147_483_647u64 { 2_147_483_647 } else { i32.trunc(rem) }
+}
+
+test "net transport sends framed dbus messages and SCM_RIGHTS FDs over socketpair" {
+    let (c0, s0) = Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = move c0
+    var server = move s0
+    defer Transport.close(inout client)
+    defer Transport.close(inout server)
+
+    let mfd = mmap.MemFd.create("stria_dbus_fd_test", 16usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(mfd.fd)
+    }
+
+    var call = msg_mod.Message.method_call(
+        .Some("org.example.Dest"),
+        "/org/example/Obj",
+        .Some("org.example.Iface"),
+        "PassFd",
+    )
+    call.serial = 1u32
+    var fds = Vec.[i32].with_capacity(1usize)
+    Vec.push(inout fds, mfd.fd)
+    var body = Vec.[u8].new()
+    bin.push_u32_le(inout body, 0u32)
+    msg_mod.Message.set_body(inout call, "h", move body, move fds)
+
+    Transport.enqueue_message(inout client, in call) catch |_| {
+        assert(false)
+    }
+    assert(Transport.wants_write(in client))
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+    assert(!Transport.wants_write(in client))
+
+    let got = Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+    assert(got > 0usize)
+    match Transport.pop_message(inout server) catch |_| .None {
+        .Some(rx0) => {
+            var rx = move rx0
+            defer msg_mod.Message.close_fds(inout rx)
+            assert(rx.serial == 1u32)
+            assert(Vec.len(rx.fds) == 1usize)
+            var bd = msg_mod.Message.body_decoder(in rx)
+            let fd_idx = dec.Decoder.get_unix_fd_index(inout bd) catch |_| 99u32
+            assert(fd_idx == 0u32)
+            let owned = msg_mod.Message.take_fd(inout rx, usize.from(fd_idx)) catch |_| {
+                assert(false)
+                return
+            }
+            assert((wt.OwnedFd.raw(in owned) >= 0) and (wt.OwnedFd.raw(in owned) != mfd.fd))
+            wt.OwnedFd.close(move owned)
+        }
+        .None => assert(false),
+    }
+}
+
+test "net transport filesystem AF_UNIX listener bind connect and CRLF exchange" {
+    let pid = posix.getpid()
+    let sock_path = String.fmt("/tmp/stria_dbus_test_{}.sock", pid)
+    let sp = String.as_str(sock_path)
+    match target.os {
+        .Linux => {
+            let _ = linux.unlinkat(linux.AT_FDCWD, sp, 0)
+        }
+        .FreeBSD => {
+            let _ = freebsd.unlinkat(freebsd.AT_FDCWD, sp, 0)
+        }
+        _ => {}
+    }
+    var listener = unix.UnixListener.bind(sp) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = unix.UnixListener.close(inout listener)
+        match target.os {
+            .Linux => {
+                let _ = linux.unlinkat(linux.AT_FDCWD, sp, 0)
+            }
+            .FreeBSD => {
+                let _ = freebsd.unlinkat(freebsd.AT_FDCWD, sp, 0)
+            }
+            _ => {}
+        }
+    }
+
+    var client = Transport.connect_path(sp) catch |_| {
+        assert(false)
+        return
+    }
+    defer Transport.close(inout client)
+
+    let accepted = unix.UnixListener.accept(in listener) catch |_| {
+        assert(false)
+        return
+    }
+    var server = Transport.from_raw_fd(unix.UnixStream.raw_fd(in accepted)) catch |_| {
+        assert(false)
+        return
+    }
+    defer Transport.close(inout server)
+
+    let ping: [u8; 4] = ['O', 'K', '\r', '\n']
+    let empty_fds: [i32; 1] = [0]
+    Transport.enqueue_raw(inout client, Slice.as_view(ping), Slice.sub(Slice.as_view(empty_fds), 0usize, 0usize)) catch |_| {
+        assert(false)
+    }
+    Transport.flush(inout client) catch |_| {
+        assert(false)
+    }
+    let line = Transport.read_crlf_line_timeout(inout server, 1000) catch |_| String.new()
+    assert(String.as_str(line) == "OK")
+
+    // Abstract socket dialing returns ConnectFailed(EOPNOTSUPP) until std/os/linux adds support.
+    var got_eopnotsupp = false
+    let _ = Transport.connect_abstract("/tmp/dbus-abstract-probe") catch |e| {
+        match e {
+            .ConnectFailed(code) => {
+                if code == errno.EOPNOTSUPP {
+                    got_eopnotsupp = true
+                }
+            }
+            _ => {}
+        }
+        Transport.{
+            fd: -1,
+            out_bytes: Vec.[u8].new(),
+            out_pos: 0usize,
+            out_fds: Vec.[i32].new(),
+            out_fd_pos: 0usize,
+            out_frames: Vec.[OutFrame].new(),
+            out_frame_pos: 0usize,
+            in_bytes: Vec.[u8].new(),
+            in_pos: 0usize,
+            in_fds: Vec.[i32].new(),
+            in_fd_meta: Vec.[InFdMeta].new(),
+            in_fd_pos: 0usize,
+        }
+    }
+    assert(got_eopnotsupp)
+}

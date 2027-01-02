@@ -1,0 +1,747 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// D-Bus bus address parser and session/system bus discovery per D-Bus Specification v0.43.
+// Supports DBUS_SESSION_BUS_ADDRESS, DBUS_SYSTEM_BUS_ADDRESS, unix:path=, unix:abstract=,
+// unix:runtime=yes, guid=, semicolon-separated address lists, and %XX escaping.
+
+module net/address
+
+import std/env/vars as env_vars
+@target(os = .Linux)
+import std/os/linux as linux
+import std/text/strconv as strconv
+
+const DEFAULT_SYSTEM_BUS_PATH: Str = "/run/dbus/system_bus_socket"
+
+@flat
+struct ProcStatusBuf {
+    bytes: [u8; 4096],
+}
+
+@flat
+pub enum AddressError {
+    EmptyAddress,
+    MissingTransport,
+    UnsupportedTransport,
+    MalformedParam,
+    InvalidEscape,
+    MissingUnixTarget,
+    MissingRuntimeDir,
+    InvalidGuid,
+    UnknownUid,
+}
+
+@flat
+pub enum EndpointKind {
+    Path,
+    Abstract,
+}
+
+pub struct UnixEndpoint {
+    kind: EndpointKind,
+    value: String,
+}
+
+impl UnixEndpoint {
+    pub fn path(move p: String) -> UnixEndpoint {
+        UnixEndpoint.{
+            kind: EndpointKind.Path,
+            value: move p,
+        }
+    }
+
+    pub fn abstract_name(move name: String) -> UnixEndpoint {
+        UnixEndpoint.{
+            kind: EndpointKind.Abstract,
+            value: move name,
+        }
+    }
+
+    pub fn is_path(in ep: UnixEndpoint) -> bool {
+        match ep.kind {
+            .Path => true,
+            .Abstract => false,
+        }
+    }
+
+    pub fn is_abstract(in ep: UnixEndpoint) -> bool {
+        match ep.kind {
+            .Abstract => true,
+            .Path => false,
+        }
+    }
+
+    pub fn as_str(in ep: UnixEndpoint) -> Str {
+        String.as_str(ep.value)
+    }
+}
+
+pub struct BusAddress {
+    endpoint: UnixEndpoint,
+    has_guid: bool,
+    guid: String,
+}
+
+// Parses the effective UID (second column of "Uid:\t<real>\t<effective>\t...") from /proc/self/status bytes.
+pub fn parse_proc_status_euid(text: view [u8]) -> Option[u32] {
+    let n = Slice.len(text)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            return .None
+        }
+        var line_end = pos
+        loop {
+            if (line_end >= n) or (text[line_end] == '\n') {
+                break
+            }
+            line_end = line_end + 1usize
+        }
+        let line_len = line_end - pos
+        if (line_len > 4usize) and
+            (text[pos] == 'U') and
+            (text[pos + 1usize] == 'i') and
+            (text[pos + 2usize] == 'd') and
+            (text[pos + 3usize] == ':') {
+            var cur = pos + 4usize
+            // Skip whitespace before real UID.
+            loop {
+                if (cur >= line_end) or ((text[cur] != ' ') and (text[cur] != '\t')) {
+                    break
+                }
+                cur = cur + 1usize
+            }
+            // Skip real UID digits.
+            loop {
+                if (cur >= line_end) or (text[cur] < '0') or (text[cur] > '9') {
+                    break
+                }
+                cur = cur + 1usize
+            }
+            // Skip whitespace before effective UID.
+            loop {
+                if (cur >= line_end) or ((text[cur] != ' ') and (text[cur] != '\t')) {
+                    break
+                }
+                cur = cur + 1usize
+            }
+            let euid_start = cur
+            loop {
+                if (cur >= line_end) or (text[cur] < '0') or (text[cur] > '9') {
+                    break
+                }
+                cur = cur + 1usize
+            }
+            if cur > euid_start {
+                let slice = Slice.sub(text, euid_start, cur)
+                let parsed = strconv.parse_u32_radix(slice, 10u32) catch |_| {
+                    return .None
+                }
+                return .Some(parsed)
+            }
+            return .None
+        }
+        pos = line_end + 1usize
+    }
+}
+
+// Returns the calling process's effective UID in pure zero-FFI Stria, or .None if unavailable.
+// On Linux, reads /proc/self/status directly with zero heap allocations.
+pub fn current_euid() -> Option[u32] {
+    match target.os {
+        .Linux => {
+            let fd = linux.openat(linux.AT_FDCWD, "/proc/self/status", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+            if fd >= 0 {
+                var buf = ProcStatusBuf.{ ..zeroed }
+                var mut_view = Slice.as_mut(inout buf.bytes)
+                let nr = linux.read_mut(fd, inout mut_view)
+                let _ = linux.close(fd)
+                if nr > 0i64 {
+                    let slice = Slice.sub(Slice.as_view(buf.bytes), 0usize, usize.trunc(nr))
+                    return parse_proc_status_euid(slice)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn hex_nibble(b: u8) -> Option[u8] {
+    if (b >= '0') and (b <= '9') {
+        return .Some(b - '0')
+    }
+    if (b >= 'a') and (b <= 'f') {
+        return .Some((b - 'a') + 10u8)
+    }
+    if (b >= 'A') and (b <= 'F') {
+        return .Some((b - 'A') + 10u8)
+    }
+    .None
+}
+
+pub fn is_valid_guid(s: Str) -> bool {
+    if Slice.len(s) != 32usize {
+        return false
+    }
+    for i in 0usize..32usize {
+        match hex_nibble(s[i]) {
+            .Some(_) => {}
+            .None => {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Unescapes D-Bus address %XX hex sequences.
+pub fn unescape_value(raw: Str, allow_nul: bool) -> String needs Alloc fails AddressError {
+    let n = Slice.len(raw)
+    var buf = Vec.[u8].with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = raw[i]
+        if b == '%' {
+            if (i + 2usize) >= n {
+                fail AddressError.InvalidEscape
+            }
+            let hi = match hex_nibble(raw[i + 1usize]) {
+                .Some(v) => v,
+                .None => fail AddressError.InvalidEscape,
+            }
+            let lo = match hex_nibble(raw[i + 2usize]) {
+                .Some(v) => v,
+                .None => fail AddressError.InvalidEscape,
+            }
+            let decoded = (hi << 4u8) | lo
+            if (!allow_nul) and (decoded == 0u8) {
+                fail AddressError.InvalidEscape
+            }
+            Vec.push(inout buf, decoded)
+            i = i + 3usize
+        } else {
+            if (!allow_nul) and (b == 0u8) {
+                fail AddressError.InvalidEscape
+            }
+            Vec.push(inout buf, b)
+            i = i + 1usize
+        }
+    }
+    String.from_str(Vec.as_slice(buf))
+}
+
+fn find_byte_from(s: Str, start: usize, needle: u8) -> Option[usize] {
+    let n = Slice.len(s)
+    for i in start..n {
+        if s[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn join_runtime_bus(runtime_dir: Str) -> String needs Alloc {
+    var out = String.from_str(runtime_dir)
+    let n = Slice.len(runtime_dir)
+    if (n == 0usize) or (runtime_dir[n - 1usize] != '/') {
+        String.push_str(inout out, "/")
+    }
+    String.push_str(inout out, "bus")
+    move out
+}
+
+// Parses one D-Bus address entry (e.g. "unix:path=/run/user/1000/bus,guid=..." or "unix:abstract=...").
+pub fn parse_single_address(
+    entry: Str,
+    xdg_runtime_dir: Option[Str],
+) -> BusAddress needs Alloc fails AddressError {
+    let n = Slice.len(entry)
+    if n == 0usize {
+        fail AddressError.EmptyAddress
+    }
+    let colon = match find_byte_from(entry, 0usize, ':') {
+        .Some(idx) => idx,
+        .None => fail AddressError.MissingTransport,
+    }
+    let transport = Slice.sub(entry, 0usize, colon)
+    if transport != "unix" {
+        fail AddressError.UnsupportedTransport
+    }
+
+    var has_path = false
+    var path_val = String.new()
+    var has_abstract = false
+    var abstract_val = String.new()
+    var runtime_yes = false
+    var has_guid = false
+    var guid_val = String.new()
+    var seen_keys = Vec.[String].new()
+
+    var pos = colon + 1usize
+    if (pos < n) and (entry[n - 1usize] == ',') {
+        fail AddressError.MalformedParam
+    }
+    loop {
+        if pos >= n {
+            break
+        }
+        let next_comma = match find_byte_from(entry, pos, ',') {
+            .Some(idx) => idx,
+            .None => n,
+        }
+        let pair = Slice.sub(entry, pos, next_comma)
+        if Slice.len(pair) == 0usize {
+            fail AddressError.MalformedParam
+        }
+        let eq = match find_byte_from(pair, 0usize, '=') {
+            .Some(idx) => idx,
+            .None => fail AddressError.MalformedParam,
+        }
+        if eq == 0usize {
+            fail AddressError.MalformedParam
+        }
+        let key = Slice.sub(pair, 0usize, eq)
+        let raw_val = Slice.sub(pair, eq + 1usize, Slice.len(pair))
+        if Slice.len(raw_val) == 0usize {
+            fail AddressError.MalformedParam
+        }
+        for k in 0usize..Vec.len(seen_keys) {
+            if String.as_str(seen_keys[k]) == key {
+                fail AddressError.MalformedParam
+            }
+        }
+        Vec.push(inout seen_keys, String.from_str(key))
+
+        if key == "path" {
+            let unescaped = unescape_value(raw_val, false)?
+            let us = String.as_str(unescaped)
+            if (Slice.len(us) > 1usize) and (us[0usize] == '@') {
+                if has_abstract {
+                    fail AddressError.MalformedParam
+                }
+                abstract_val = String.from_str(Slice.sub(us, 1usize, Slice.len(us)))
+                has_abstract = true
+            } else {
+                path_val = move unescaped
+                has_path = true
+            }
+        } else if key == "abstract" {
+            if has_abstract {
+                fail AddressError.MalformedParam
+            }
+            abstract_val = unescape_value(raw_val, true)?
+            has_abstract = true
+        } else if key == "runtime" {
+            let unescaped = unescape_value(raw_val, false)?
+            if String.as_str(unescaped) != "yes" {
+                fail AddressError.MalformedParam
+            }
+            runtime_yes = true
+        } else if key == "guid" {
+            let g = unescape_value(raw_val, false)?
+            if !is_valid_guid(String.as_str(g)) {
+                fail AddressError.InvalidGuid
+            }
+            has_guid = true
+            guid_val = move g
+        } else {
+            let _ = unescape_value(raw_val, false)?
+        }
+        if next_comma >= n {
+            break
+        }
+        pos = next_comma + 1usize
+    }
+
+    var target_count: usize = 0usize
+    if has_path {
+        target_count = target_count + 1usize
+    }
+    if has_abstract {
+        target_count = target_count + 1usize
+    }
+    if runtime_yes {
+        target_count = target_count + 1usize
+    }
+    if target_count == 0usize {
+        fail AddressError.MissingUnixTarget
+    }
+    if target_count > 1usize {
+        fail AddressError.MalformedParam
+    }
+
+    if has_path {
+        return BusAddress.{
+            endpoint: UnixEndpoint.path(move path_val),
+            has_guid: has_guid,
+            guid: move guid_val,
+        }
+    }
+    if has_abstract {
+        return BusAddress.{
+            endpoint: UnixEndpoint.abstract_name(move abstract_val),
+            has_guid: has_guid,
+            guid: move guid_val,
+        }
+    }
+    match xdg_runtime_dir {
+        .Some(rt) => {
+            if Slice.len(rt) == 0usize {
+                fail AddressError.MissingRuntimeDir
+            }
+            BusAddress.{
+                endpoint: UnixEndpoint.path(join_runtime_bus(rt)),
+                has_guid: has_guid,
+                guid: move guid_val,
+            }
+        }
+        .None => fail AddressError.MissingRuntimeDir,
+    }
+}
+
+// Parses a semicolon-separated D-Bus address list, skipping unsupported transports when a valid unix: entry exists.
+pub fn parse_address_list(
+    raw: Str,
+    xdg_runtime_dir: Option[Str],
+) -> Vec[BusAddress] needs Alloc fails AddressError {
+    let n = Slice.len(raw)
+    if n == 0usize {
+        fail AddressError.EmptyAddress
+    }
+    var out = Vec.[BusAddress].new()
+    var saw_unsupported = false
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let next_semi = match find_byte_from(raw, pos, ';') {
+            .Some(idx) => idx,
+            .None => n,
+        }
+        let entry = Slice.sub(raw, pos, next_semi)
+        if Slice.len(entry) > 0usize {
+            var keep = true
+            let parsed = parse_single_address(entry, xdg_runtime_dir) catch |ae| {
+                match ae {
+                    .UnsupportedTransport => {
+                        saw_unsupported = true
+                        keep = false
+                    }
+                    _ => fail ae,
+                }
+                BusAddress.{
+                    endpoint: UnixEndpoint.path(String.new()),
+                    has_guid: false,
+                    guid: String.new(),
+                }
+            }
+            if keep {
+                Vec.push(inout out, move parsed)
+            }
+        }
+        if next_semi >= n {
+            break
+        }
+        pos = next_semi + 1usize
+    }
+    if Vec.len(out) == 0usize {
+        if saw_unsupported {
+            fail AddressError.UnsupportedTransport
+        }
+        fail AddressError.EmptyAddress
+    }
+    move out
+}
+
+// Deterministic session bus address resolver:
+// 1. DBUS_SESSION_BUS_ADDRESS if non-empty
+// 2. unix:path=$XDG_RUNTIME_DIR/bus if XDG_RUNTIME_DIR is non-empty
+// 3. unix:path=/run/user/$UID/bus (fails with UnknownUid if uid is .None)
+pub fn resolve_session_addresses(
+    bus_env: Option[Str],
+    xdg_runtime_dir: Option[Str],
+    uid: Option[u32],
+) -> Vec[BusAddress] needs Alloc fails AddressError {
+    match bus_env {
+        .Some(raw) => {
+            if Slice.len(raw) > 0usize {
+                return parse_address_list(raw, xdg_runtime_dir)?
+            }
+        }
+        .None => {}
+    }
+    match xdg_runtime_dir {
+        .Some(rt) => {
+            if Slice.len(rt) > 0usize {
+                var out = Vec.[BusAddress].with_capacity(1usize)
+                Vec.push(
+                    inout out,
+                    BusAddress.{
+                        endpoint: UnixEndpoint.path(join_runtime_bus(rt)),
+                        has_guid: false,
+                        guid: String.new(),
+                    },
+                )
+                return move out
+            }
+        }
+        .None => {}
+    }
+    let resolved_uid = match uid {
+        .Some(u) => u,
+        .None => fail AddressError.UnknownUid,
+    }
+    var fallback = String.from_str("/run/user/")
+    let uid_str = strconv.format_u64_radix(u64.from(resolved_uid), 10u32)
+    String.push_str(inout fallback, String.as_str(uid_str))
+    String.push_str(inout fallback, "/bus")
+    var out = Vec.[BusAddress].with_capacity(1usize)
+    Vec.push(
+        inout out,
+        BusAddress.{
+            endpoint: UnixEndpoint.path(move fallback),
+            has_guid: false,
+            guid: String.new(),
+        },
+    )
+    move out
+}
+
+// Deterministic system bus address resolver:
+// 1. DBUS_SYSTEM_BUS_ADDRESS if non-empty
+// 2. unix:path=/run/dbus/system_bus_socket
+pub fn resolve_system_addresses(bus_env: Option[Str]) -> Vec[BusAddress] needs Alloc fails AddressError {
+    match bus_env {
+        .Some(raw) => {
+            if Slice.len(raw) > 0usize {
+                return parse_address_list(raw, .None)?
+            }
+        }
+        .None => {}
+    }
+    var out = Vec.[BusAddress].with_capacity(1usize)
+    Vec.push(
+        inout out,
+        BusAddress.{
+            endpoint: UnixEndpoint.path(String.from_str(DEFAULT_SYSTEM_BUS_PATH)),
+            has_guid: false,
+            guid: String.new(),
+        },
+    )
+    move out
+}
+
+pub fn discover_session_addresses() -> Vec[BusAddress] needs Alloc fails AddressError {
+    var env_owned = String.new()
+    var has_env = false
+    match env_vars.get("DBUS_SESSION_BUS_ADDRESS") {
+        .Some(v) => {
+            env_owned = move v
+            has_env = true
+        }
+        .None => {}
+    }
+    var xdg_owned = String.new()
+    var has_xdg = false
+    match env_vars.get("XDG_RUNTIME_DIR") {
+        .Some(v) => {
+            xdg_owned = move v
+            has_xdg = true
+        }
+        .None => {}
+    }
+    let env_opt: Option[Str] = if has_env { .Some(String.as_str(env_owned)) } else { .None }
+    let xdg_opt: Option[Str] = if has_xdg { .Some(String.as_str(xdg_owned)) } else { .None }
+    resolve_session_addresses(env_opt, xdg_opt, current_euid())?
+}
+
+pub fn discover_system_addresses() -> Vec[BusAddress] needs Alloc fails AddressError {
+    var env_owned = String.new()
+    var has_env = false
+    match env_vars.get("DBUS_SYSTEM_BUS_ADDRESS") {
+        .Some(v) => {
+            env_owned = move v
+            has_env = true
+        }
+        .None => {}
+    }
+    let env_opt: Option[Str] = if has_env { .Some(String.as_str(env_owned)) } else { .None }
+    resolve_system_addresses(env_opt)?
+}
+
+test "address parser handles path abstract runtime escaping guid euid and defaults" {
+    let status_sample = "Name:\tdbus-test\nPid:\t1234\nUid:\t1000\t1042\t1000\t1000\nGid:\t1000\n"
+    assert(match parse_proc_status_euid(status_sample) {
+        .Some(u) => u == 1042u32,
+        .None => false,
+    })
+
+    let addrs = parse_address_list(
+        "unix:path=/run/user/1000/my%20bus,guid=0123456789abcdef0123456789abcdef;unix:abstract=/tmp/dbus-abc;unix:runtime=yes",
+        .Some("/run/user/1000"),
+    ) catch |_| Vec.[BusAddress].new()
+    assert(Vec.len(addrs) == 3usize)
+    assert(UnixEndpoint.is_path(in addrs[0usize].endpoint))
+    assert(UnixEndpoint.as_str(in addrs[0usize].endpoint) == "/run/user/1000/my bus")
+    assert(addrs[0usize].has_guid and (String.as_str(addrs[0usize].guid) == "0123456789abcdef0123456789abcdef"))
+    assert(UnixEndpoint.is_abstract(in addrs[1usize].endpoint))
+    assert(UnixEndpoint.as_str(in addrs[1usize].endpoint) == "/tmp/dbus-abc")
+    assert(UnixEndpoint.is_path(in addrs[2usize].endpoint))
+    assert(UnixEndpoint.as_str(in addrs[2usize].endpoint) == "/run/user/1000/bus")
+
+    // @-prefixed path maps to abstract socket.
+    let at_addr = parse_single_address("unix:path=@/tmp/dbus-at", .None) catch |_| {
+        assert(false)
+        return
+    }
+    assert(UnixEndpoint.is_abstract(in at_addr.endpoint))
+    assert(UnixEndpoint.as_str(in at_addr.endpoint) == "/tmp/dbus-at")
+
+    // Session fallback without XDG_RUNTIME_DIR uses /run/user/$UID/bus.
+    let sess = resolve_session_addresses(.None, .None, .Some(1042u32)) catch |_| Vec.[BusAddress].new()
+    assert(Vec.len(sess) == 1usize)
+    assert(UnixEndpoint.is_path(in sess[0usize].endpoint))
+    assert(UnixEndpoint.as_str(in sess[0usize].endpoint) == "/run/user/1042/bus")
+
+    // Missing UID without env or XDG_RUNTIME_DIR fails UnknownUid (no silent UID 0 fallback).
+    var unknown_uid = false
+    let _ = resolve_session_addresses(.None, .None, .None) catch |e| {
+        match e {
+            .UnknownUid => {
+                unknown_uid = true
+            }
+            _ => {}
+        }
+        Vec.[BusAddress].new()
+    }
+    assert(unknown_uid)
+
+    // System fallback uses /run/dbus/system_bus_socket.
+    let sys = resolve_system_addresses(.None) catch |_| Vec.[BusAddress].new()
+    assert(Vec.len(sys) == 1usize)
+    assert(UnixEndpoint.is_path(in sys[0usize].endpoint))
+    assert(UnixEndpoint.as_str(in sys[0usize].endpoint) == "/run/dbus/system_bus_socket")
+
+    // Unsupported transports in a semicolon list are skipped when a valid unix: entry follows.
+    let mixed = parse_address_list("tcp:host=127.0.0.1,port=1234;unix:path=/tmp/ok.sock", .None) catch |_| Vec.[BusAddress].new()
+    assert(Vec.len(mixed) == 1usize)
+    assert(UnixEndpoint.as_str(in mixed[0usize].endpoint) == "/tmp/ok.sock")
+
+    // All-unsupported list fails with UnsupportedTransport.
+    var all_unsup = false
+    let _ = parse_address_list("tcp:host=127.0.0.1,port=1234", .None) catch |e| {
+        match e {
+            .UnsupportedTransport => {
+                all_unsup = true
+            }
+            _ => {}
+        }
+        Vec.[BusAddress].new()
+    }
+    assert(all_unsup)
+
+    // Reject invalid escape %ZZ, unknown-key bad escape, embedded literal NUL, duplicate keys,
+    // multiple unix targets, runtime != yes, trailing comma, and invalid GUID.
+    var bad_esc = false
+    let _ = parse_single_address("unix:path=/tmp/%ZZ", .None) catch |e| {
+        match e {
+            .InvalidEscape => {
+                bad_esc = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_esc)
+
+    var bad_unknown_esc = false
+    let _ = parse_single_address("unix:path=/tmp/ok,extra=%ZZ", .None) catch |e| {
+        match e {
+            .InvalidEscape => {
+                bad_unknown_esc = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_unknown_esc)
+
+    let raw_nul: [u8; 4] = ['a', 0u8, 'b', 'c']
+    var bad_lit_nul = false
+    let _ = unescape_value(Slice.as_view(raw_nul), false) catch |e| {
+        match e {
+            .InvalidEscape => {
+                bad_lit_nul = true
+            }
+            _ => {}
+        }
+        String.new()
+    }
+    assert(bad_lit_nul)
+
+    var bad_dup = false
+    let _ = parse_single_address("unix:path=/tmp/a,path=/tmp/b", .None) catch |e| {
+        match e {
+            .MalformedParam => {
+                bad_dup = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_dup)
+
+    var bad_multi = false
+    let _ = parse_single_address("unix:path=/tmp/a,abstract=/tmp/b", .None) catch |e| {
+        match e {
+            .MalformedParam => {
+                bad_multi = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_multi)
+
+    var bad_rt = false
+    let _ = parse_single_address("unix:runtime=no", .Some("/run/user/1000")) catch |e| {
+        match e {
+            .MalformedParam => {
+                bad_rt = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_rt)
+
+    var bad_comma = false
+    let _ = parse_single_address("unix:path=/tmp/a,", .None) catch |e| {
+        match e {
+            .MalformedParam => {
+                bad_comma = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_comma)
+
+    var bad_guid = false
+    let _ = parse_single_address("unix:path=/tmp/b,guid=nothex", .None) catch |e| {
+        match e {
+            .InvalidGuid => {
+                bad_guid = true
+            }
+            _ => {}
+        }
+        BusAddress.{ endpoint: UnixEndpoint.path(String.new()), has_guid: false, guid: String.new() }
+    }
+    assert(bad_guid)
+}

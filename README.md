@@ -3,8 +3,8 @@
 
 # stria-pkgs
 
-This repository provides first-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, fonts,
-BCn textures, LZMA, Unity containers, SDL3-style platform shells, 2D rendering, and UI core and inspection engines.
+This repository provides first-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, and fonts.
+It also includes BCn textures, LZMA, Unity containers, platform shells, 2D rendering, UI core and inspection engines, and D-Bus.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -25,6 +25,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_2d` | `pkgs/2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
 | `stria_ui` | `pkgs/ui/` | Active | Provides a pure-Stria zero-FFI UI core engine with four-phase SoA frames, signal graph, four-sweep layout, virtual lists, springs, input, themes, and accessibility. |
 | `stria_ui_inspect` | `pkgs/ui_inspect/` | Active | Provides headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, an 18-rule layout linter, and `DrawList` frame audits. |
+| `stria_dbus` | `pkgs/dbus/` | Active | Provides a pure-Stria zero-FFI D-Bus v0.43 wire codec, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, XML introspection, and client/service connection. |
 
 ## Build
 
@@ -82,6 +83,7 @@ platform = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-cha
 stria2d = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/2d" }
 ui = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui" }
 ui_inspect = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_inspect" }
+dbus = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/dbus" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 

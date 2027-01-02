@@ -1,0 +1,827 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module layout/virtual
+
+import core/geom as geom
+import motion/spring as spring
+import std/math as math
+
+@flat
+pub struct ScrollAnchor {
+    row: usize,
+    within: geom.Pt64,
+}
+
+@flat
+pub struct VisibleRange {
+    start_row: usize,
+    end_row: usize,
+    first_y_pt: f32,
+}
+
+@flat
+pub struct StickyHeader {
+    row: usize,
+    y_pt: f32,
+    height_pt: f32,
+}
+
+@flat
+pub struct GridVisibleRange {
+    start_row: usize,
+    end_row: usize,
+    start_col: usize,
+    end_col: usize,
+    first_y_pt: f32,
+    first_x_pt: f32,
+}
+
+fn next_pow2_usize(n: usize) -> usize {
+    var c = if n < 16usize { 16usize } else { n }
+    c = c - 1usize
+    c = c | (c >> 1usize)
+    c = c | (c >> 2usize)
+    c = c | (c >> 4usize)
+    c = c | (c >> 8usize)
+    c = c | (c >> 16usize)
+    c = c | (c >> 32usize)
+    c + 1usize
+}
+
+fn lowbit(i: usize) -> usize {
+    // Two's complement lowest set bit: i & (0 -% i).
+    i & (0usize -% i)
+}
+
+// Fenwick-tree backed virtualized list using exact Pt64 (1/64 pt) integer coordinates.
+// Supports O(log N) prepends (reserved front slots), O(log N) dynamic row heights,
+// row-anchored scroll stability, O(log N) sticky headers, and horizontal + vertical scroll.
+pub struct VirtualList {
+    capacity: usize,
+    lo: usize,
+    hi: usize,
+    heights: Vec[i64],
+    bit: Vec[i64],
+    is_head: Vec[u8],
+    head_bit: Vec[i64],
+    anchor: ScrollAnchor,
+    scroll_x: geom.Pt64,
+    content_w: geom.Pt64,
+    viewport_w: geom.Pt64,
+    viewport_h: geom.Pt64,
+    overscan_rows: usize,
+}
+
+impl VirtualList {
+    pub fn with_capacity(initial_rows: usize, viewport_w: f32, viewport_h: f32) -> Self needs Alloc {
+        let capacity = next_pow2_usize((initial_rows * 2usize) + 16usize)
+        let lo = capacity / 4usize
+        var heights = Vec.[i64].with_capacity(capacity)
+        var bit = Vec.[i64].with_capacity(capacity + 1usize)
+        var is_head = Vec.[u8].with_capacity(capacity)
+        var head_bit = Vec.[i64].with_capacity(capacity + 1usize)
+        for _ in 0usize..capacity {
+            Vec.push(inout heights, 0i64)
+            Vec.push(inout is_head, 0u8)
+        }
+        for _ in 0usize..(capacity + 1usize) {
+            Vec.push(inout bit, 0i64)
+            Vec.push(inout head_bit, 0i64)
+        }
+        Self.{
+            capacity: capacity,
+            lo: lo,
+            hi: lo,
+            heights: heights,
+            bit: bit,
+            is_head: is_head,
+            head_bit: head_bit,
+            anchor: ScrollAnchor.{ row: 0usize, within: geom.Pt64.zero() },
+            scroll_x: geom.Pt64.zero(),
+            content_w: geom.Pt64.zero(),
+            viewport_w: geom.Pt64.from_f32(geom.nonneg_f32(viewport_w)),
+            viewport_h: geom.Pt64.from_f32(geom.nonneg_f32(viewport_h)),
+            overscan_rows: 2usize,
+        }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        self.hi - self.lo
+    }
+
+    pub fn set_viewport(inout self: Self, w: f32, h: f32) {
+        self.viewport_w = geom.Pt64.from_f32(geom.nonneg_f32(w))
+        self.viewport_h = geom.Pt64.from_f32(geom.nonneg_f32(h))
+        Self.clamp_scroll_x(inout self)
+        Self.clamp_scroll_y(inout self)
+    }
+
+    pub fn set_content_width(inout self: Self, w: f32) {
+        self.content_w = geom.Pt64.from_f32(geom.nonneg_f32(w))
+        Self.clamp_scroll_x(inout self)
+    }
+
+    pub fn set_overscan(inout self: Self, rows: usize) {
+        self.overscan_rows = rows
+    }
+
+    fn bit_add(inout tree: Vec[i64], limit: usize, idx1: usize, delta: i64) {
+        var i = idx1
+        loop {
+            if i > limit {
+                break
+            }
+            tree[i] = tree[i] +| delta
+            i = i + lowbit(i)
+        }
+    }
+
+    fn bit_sum(in tree: Vec[i64], idx1: usize) -> i64 {
+        var acc: i64 = 0i64
+        var i = idx1
+        loop {
+            if i == 0usize {
+                break
+            }
+            acc = acc +| tree[i]
+            i = i - lowbit(i)
+        }
+        acc
+    }
+
+    // Binary-lifts the Fenwick tree in O(log N) to find the largest 1-based index with prefix <= target.
+    fn bit_upper_bound(in tree: Vec[i64], limit: usize, target: i64) -> usize {
+        var pos: usize = 0usize
+        var acc: i64 = 0i64
+        var step = limit
+        // limit is a power of two (self.cap).
+        loop {
+            if step == 0usize {
+                break
+            }
+            let next = pos + step
+            if (next <= limit) and ((acc +| tree[next]) <= target) {
+                pos = next
+                acc = acc +| tree[next]
+            }
+            step = step >> 1usize
+        }
+        pos
+    }
+
+    // Rebuilds internal Fenwick storage with reserved front & back slack (O(N) amortized O(1)).
+    fn reallocate(inout self: Self, new_cap: usize) needs Alloc {
+        let count = self.hi - self.lo
+        let new_lo = (new_cap - count) / 3usize
+        var nh = Vec.[i64].with_capacity(new_cap)
+        var nbit = Vec.[i64].with_capacity(new_cap + 1usize)
+        var nhead = Vec.[u8].with_capacity(new_cap)
+        var nhbit = Vec.[i64].with_capacity(new_cap + 1usize)
+        for _ in 0usize..new_cap {
+            Vec.push(inout nh, 0i64)
+            Vec.push(inout nhead, 0u8)
+        }
+        for _ in 0usize..(new_cap + 1usize) {
+            Vec.push(inout nbit, 0i64)
+            Vec.push(inout nhbit, 0i64)
+        }
+        for k in 0usize..count {
+            let h = self.heights[self.lo + k]
+            let hd = self.is_head[self.lo + k]
+            let dst = new_lo + k
+            nh[dst] = h
+            nhead[dst] = hd
+            Self.bit_add(inout nbit, new_cap, dst + 1usize, h)
+            if hd != 0u8 {
+                Self.bit_add(inout nhbit, new_cap, dst + 1usize, 1i64)
+            }
+        }
+        self.capacity = new_cap
+        self.lo = new_lo
+        self.hi = new_lo + count
+        self.heights = nh
+        self.bit = nbit
+        self.is_head = nhead
+        self.head_bit = nhbit
+    }
+
+    pub fn append(inout self: Self, height_pt: f32, is_header: bool) -> usize needs Alloc {
+        if self.hi >= self.capacity {
+            Self.reallocate(inout self, next_pow2_usize((Self.len(self) * 2usize) + 16usize))
+        }
+        let h = geom.Pt64.from_f32(geom.nonneg_f32(height_pt)).raw
+        let phys = self.hi
+        let cap_v = self.capacity
+        self.heights[phys] = h
+        self.is_head[phys] = if is_header { 1u8 } else { 0u8 }
+        Self.bit_add(inout self.bit, cap_v, phys + 1usize, h)
+        if is_header {
+            Self.bit_add(inout self.head_bit, cap_v, phys + 1usize, 1i64)
+        }
+        let logical = self.hi - self.lo
+        self.hi = self.hi + 1usize
+        logical
+    }
+
+    // O(log N) prepend using reserved front slots. Automatically shifts anchor.row so visible content never jumps!
+    pub fn prepend(inout self: Self, height_pt: f32, is_header: bool) needs Alloc {
+        if self.lo == 0usize {
+            Self.reallocate(inout self, next_pow2_usize((Self.len(self) * 2usize) + 16usize))
+        }
+        let had_items = self.hi > self.lo
+        self.lo = self.lo - 1usize
+        let phys = self.lo
+        let cap_v = self.capacity
+        let h = geom.Pt64.from_f32(geom.nonneg_f32(height_pt)).raw
+        self.heights[phys] = h
+        self.is_head[phys] = if is_header { 1u8 } else { 0u8 }
+        Self.bit_add(inout self.bit, cap_v, phys + 1usize, h)
+        if is_header {
+            Self.bit_add(inout self.head_bit, cap_v, phys + 1usize, 1i64)
+        }
+        if had_items {
+            self.anchor.row = self.anchor.row + 1usize
+        }
+    }
+
+    // O(log N) dynamic row height update. Preserves anchor stability automatically!
+    pub fn set_row_height(inout self: Self, row: usize, new_height_pt: f32) {
+        let count = Self.len(self)
+        if row >= count {
+            return
+        }
+        let phys = self.lo + row
+        let new_h = geom.Pt64.from_f32(geom.nonneg_f32(new_height_pt)).raw
+        let delta = new_h -| self.heights[phys]
+        if delta == 0i64 {
+            return
+        }
+        self.heights[phys] = new_h
+        let cap_v = self.capacity
+        Self.bit_add(inout self.bit, cap_v, phys + 1usize, delta)
+        if (row == self.anchor.row) and (self.anchor.within.raw > new_h) {
+            self.anchor.within = geom.Pt64.from_raw(new_h)
+        }
+    }
+
+    // Truncates the list to `new_len` rows in O(K log N) and clamps scroll anchor cleanly.
+    pub fn truncate(inout self: Self, new_len: usize) {
+        let cur = Self.len(self)
+        if new_len >= cur {
+            return
+        }
+        let target_hi = self.lo + new_len
+        let cap_v = self.capacity
+        loop {
+            if self.hi <= target_hi {
+                break
+            }
+            self.hi = self.hi - 1usize
+            let phys = self.hi
+            let old_h = self.heights[phys]
+            if old_h != 0i64 {
+                self.heights[phys] = 0i64
+                Self.bit_add(inout self.bit, cap_v, phys + 1usize, -old_h)
+            }
+            if self.is_head[phys] != 0u8 {
+                self.is_head[phys] = 0u8
+                Self.bit_add(inout self.head_bit, cap_v, phys + 1usize, -1i64)
+            }
+        }
+        if new_len == 0usize {
+            self.anchor = ScrollAnchor.{ row: 0usize, within: geom.Pt64.zero() }
+        } else {
+            if self.anchor.row >= new_len {
+                self.anchor = ScrollAnchor.{ row: new_len - 1usize, within: geom.Pt64.zero() }
+            }
+            Self.clamp_scroll_y(inout self)
+        }
+    }
+
+    pub fn row_height(in self: Self, row: usize) -> geom.Pt64 {
+        if row >= Self.len(self) {
+            return geom.Pt64.zero()
+        }
+        geom.Pt64.from_raw(self.heights[self.lo + row])
+    }
+
+    pub fn total_height(in self: Self) -> geom.Pt64 {
+        if self.hi == self.lo {
+            return geom.Pt64.zero()
+        }
+        let hi_sum = Self.bit_sum(self.bit, self.hi)
+        let lo_sum = Self.bit_sum(self.bit, self.lo)
+        geom.Pt64.from_raw(hi_sum -| lo_sum)
+    }
+
+    // O(log N) exact Pt64 offset of `row` from top of list.
+    pub fn row_offset(in self: Self, row: usize) -> geom.Pt64 {
+        let count = Self.len(self)
+        let clamped = if row > count { count } else { row }
+        let s_end = Self.bit_sum(self.bit, self.lo + clamped)
+        let s_lo = Self.bit_sum(self.bit, self.lo)
+        geom.Pt64.from_raw(s_end -| s_lo)
+    }
+
+    // Current absolute vertical scroll offset derived from the row anchor.
+    pub fn scroll_y(in self: Self) -> geom.Pt64 {
+        if Self.len(self) == 0usize {
+            return geom.Pt64.zero()
+        }
+        let base = Self.row_offset(self, self.anchor.row)
+        geom.Pt64.add(base, self.anchor.within)
+    }
+
+    pub fn scroll_x(in self: Self) -> geom.Pt64 {
+        self.scroll_x
+    }
+
+    pub fn max_scroll_y(in self: Self) -> geom.Pt64 {
+        let total = Self.total_height(self)
+        if total.raw > self.viewport_h.raw {
+            geom.Pt64.from_raw(total.raw -| self.viewport_h.raw)
+        } else {
+            geom.Pt64.zero()
+        }
+    }
+
+    pub fn max_scroll_x(in self: Self) -> geom.Pt64 {
+        if self.content_w.raw > self.viewport_w.raw {
+            geom.Pt64.from_raw(self.content_w.raw -| self.viewport_w.raw)
+        } else {
+            geom.Pt64.zero()
+        }
+    }
+
+    fn clamp_scroll_x(inout self: Self) {
+        let mx = Self.max_scroll_x(self)
+        self.scroll_x = geom.Pt64.clamp(self.scroll_x, geom.Pt64.zero(), mx)
+    }
+
+    fn clamp_scroll_y(inout self: Self) {
+        if Self.len(self) == 0usize {
+            self.anchor = ScrollAnchor.{ row: 0usize, within: geom.Pt64.zero() }
+            return
+        }
+        let cur_y = Self.scroll_y(self)
+        let max_y = Self.max_scroll_y(self)
+        if cur_y.raw > max_y.raw {
+            self.anchor = Self.row_at_offset(self, max_y)
+        }
+    }
+
+    // O(log N) finds the (row, within_offset) corresponding to an absolute Pt64 Y offset.
+    pub fn row_at_offset(in self: Self, y: geom.Pt64) -> ScrollAnchor {
+        let count = Self.len(self)
+        if (count == 0usize) or (y.raw <= 0i64) {
+            return ScrollAnchor.{ row: 0usize, within: geom.Pt64.zero() }
+        }
+        let lo_sum = Self.bit_sum(self.bit, self.lo)
+        let target = lo_sum +| y.raw
+        let pos1 = Self.bit_upper_bound(self.bit, self.capacity, target)
+        let mut_row = if pos1 <= self.lo {
+            0usize
+        } else if pos1 >= self.hi {
+            count - 1usize
+        } else {
+            pos1 - self.lo
+        }
+        let r_off = Self.row_offset(self, mut_row)
+        let within = if y.raw > r_off.raw { y.raw -| r_off.raw } else { 0i64 }
+        ScrollAnchor.{ row: mut_row, within: geom.Pt64.from_raw(within) }
+    }
+
+    pub fn scroll_to_y(inout self: Self, y_pt: f32) {
+        let clamped = geom.Pt64.clamp(geom.Pt64.from_f32(y_pt), geom.Pt64.zero(), Self.max_scroll_y(self))
+        self.anchor = Self.row_at_offset(self, clamped)
+    }
+
+    pub fn scroll_by(inout self: Self, dx_pt: f32, dy_pt: f32) {
+        let cur_y = Self.scroll_y(self)
+        let next_y = geom.Pt64.clamp(
+            geom.Pt64.add(cur_y, geom.Pt64.from_f32(dy_pt)),
+            geom.Pt64.zero(),
+            Self.max_scroll_y(self),
+        )
+        self.anchor = Self.row_at_offset(self, next_y)
+
+        let next_x = geom.Pt64.clamp(
+            geom.Pt64.add(self.scroll_x, geom.Pt64.from_f32(dx_pt)),
+            geom.Pt64.zero(),
+            Self.max_scroll_x(self),
+        )
+        self.scroll_x = next_x
+    }
+
+    pub fn anchor_state(in self: Self) -> ScrollAnchor {
+        self.anchor
+    }
+
+    // O(log N) visible row range including overscan.
+    pub fn visible_range(in self: Self) -> VisibleRange {
+        let count = Self.len(self)
+        if count == 0usize {
+            return VisibleRange.{ start_row: 0usize, end_row: 0usize, first_y_pt: 0.0f32 }
+        }
+        let top = Self.scroll_y(self)
+        let bot = geom.Pt64.add(top, self.viewport_h)
+        let first_a = Self.row_at_offset(self, top)
+        let last_a = Self.row_at_offset(self, bot)
+        let start = if first_a.row > self.overscan_rows {
+            first_a.row - self.overscan_rows
+        } else {
+            0usize
+        }
+        let end_raw = last_a.row + 1usize + self.overscan_rows
+        let end_clamped = if end_raw > count { count } else { end_raw }
+        let start_off = Self.row_offset(self, start)
+        let first_y = geom.Pt64.to_f32(geom.Pt64.from_raw(start_off.raw -| top.raw))
+        VisibleRange.{
+            start_row: start,
+            end_row: end_clamped,
+            first_y_pt: first_y,
+        }
+    }
+
+    // O(log N) sticky group header query with push-off transition against the next header.
+    pub fn sticky_header(in self: Self) -> Option[StickyHeader] {
+        let count = Self.len(self)
+        if count == 0usize {
+            return Option.[StickyHeader].None
+        }
+        let top = Self.scroll_y(self)
+        let top_row = self.anchor.row
+        let clamped_row = if top_row >= count { count - 1usize } else { top_row }
+        let lo_hsum = Self.bit_sum(self.head_bit, self.lo)
+        let upto_hsum = Self.bit_sum(self.head_bit, self.lo + clamped_row + 1usize)
+        let hdr_count = upto_hsum -| lo_hsum
+        if hdr_count <= 0i64 {
+            return Option.[StickyHeader].None
+        }
+        // Find the `hdr_count`-th header: largest prefix with sum <= lo_hsum + hdr_count - 1, then +1.
+        let prev_pos = Self.bit_upper_bound(self.head_bit, self.capacity, (lo_hsum +| hdr_count) -| 1i64)
+        let sticky_phys = prev_pos
+        if (sticky_phys < self.lo) or (sticky_phys >= self.hi) {
+            return Option.[StickyHeader].None
+        }
+        let sticky_row = sticky_phys - self.lo
+        let sticky_h = geom.Pt64.to_f32(geom.Pt64.from_raw(self.heights[sticky_phys]))
+        var y_pt = 0.0f32
+
+        // Check if there is a next header pushing this sticky header upward.
+        let total_hdrs = Self.bit_sum(self.head_bit, self.hi) -| lo_hsum
+        if hdr_count < total_hdrs {
+            let next_pos = Self.bit_upper_bound(self.head_bit, self.capacity, lo_hsum +| hdr_count)
+            if (next_pos >= self.lo) and (next_pos < self.hi) {
+                let next_row = next_pos - self.lo
+                let next_off = Self.row_offset(self, next_row)
+                let next_screen_y = geom.Pt64.to_f32(geom.Pt64.from_raw(next_off.raw -| top.raw))
+                if next_screen_y < sticky_h {
+                    y_pt = next_screen_y - sticky_h
+                }
+            }
+        }
+        Option.[StickyHeader].Some(StickyHeader.{
+            row: sticky_row,
+            y_pt: y_pt,
+            height_pt: sticky_h,
+        })
+    }
+}
+
+// 2D Virtualized Grid backed by a Fenwick VirtualList for rows + horizontal column slicing.
+pub struct VirtualGrid {
+    rows: VirtualList,
+    cols: usize,
+    item_count: usize,
+    col_w: f32,
+    col_gap: f32,
+}
+
+impl VirtualGrid {
+    pub fn new(cols: usize, col_w: f32, col_gap: f32, viewport_w: f32, viewport_h: f32) -> Self needs Alloc {
+        let eff_cols = if cols == 0usize { 1usize } else { cols }
+        let cw = geom.nonneg_f32(col_w)
+        let cg = geom.nonneg_f32(col_gap)
+        var vl = VirtualList.with_capacity(64usize, viewport_w, viewport_h)
+        let total_w = (f32.from(eff_cols) * cw) + (f32.from(eff_cols - 1usize) * cg)
+        VirtualList.set_content_width(inout vl, total_w)
+        Self.{
+            rows: vl,
+            cols: eff_cols,
+            item_count: 0usize,
+            col_w: cw,
+            col_gap: cg,
+        }
+    }
+
+    pub fn set_items_uniform(inout self: Self, item_count: usize, row_h: f32) needs Alloc {
+        self.item_count = item_count
+        let needed_rows = if item_count == 0usize { 0usize } else { (item_count + self.cols - 1usize) / self.cols }
+        let cur = VirtualList.len(self.rows)
+        if needed_rows < cur {
+            VirtualList.truncate(inout self.rows, needed_rows)
+        }
+        let keep = if needed_rows < cur { needed_rows } else { cur }
+        for r in 0usize..keep {
+            VirtualList.set_row_height(inout self.rows, r, row_h)
+        }
+        if needed_rows > cur {
+            for _ in cur..needed_rows {
+                let _ = VirtualList.append(inout self.rows, row_h, false)
+            }
+        }
+        VirtualList.clamp_scroll_y(inout self.rows)
+    }
+
+    pub fn set_row_height(inout self: Self, row: usize, row_h: f32) {
+        VirtualList.set_row_height(inout self.rows, row, row_h)
+    }
+
+    pub fn scroll_by(inout self: Self, dx_pt: f32, dy_pt: f32) {
+        VirtualList.scroll_by(inout self.rows, dx_pt, dy_pt)
+    }
+
+    pub fn visible_cells(in self: Self) -> GridVisibleRange {
+        let vr = VirtualList.visible_range(self.rows)
+        let sx = geom.Pt64.to_f32(VirtualList.scroll_x(self.rows))
+        let vw = geom.Pt64.to_f32(self.rows.viewport_w)
+        let stride = math.max_f32(self.col_w + self.col_gap, 1.0f32)
+        let sc_f = math.floor_f32(math.max_f32(0.0f32, sx) / stride)
+        let ec_f = math.ceil_f32(math.max_f32(0.0f32, sx + vw) / stride)
+        let sc_raw = usize.from(f32.to_i32_sat(sc_f))
+        let ec_raw = usize.from(f32.to_i32_sat(ec_f))
+        let start_col = if sc_raw >= self.cols { self.cols } else { sc_raw }
+        let end_col = if ec_raw > self.cols { self.cols } else { ec_raw }
+        GridVisibleRange.{
+            start_row: vr.start_row,
+            end_row: vr.end_row,
+            start_col: start_col,
+            end_col: end_col,
+            first_y_pt: vr.first_y_pt,
+            first_x_pt: (f32.from(start_col) * stride) - sx,
+        }
+    }
+}
+
+// Momentum + rubber-band overscroll physics evaluated analytically at monotonic `now_ns`.
+@flat
+pub struct ScrollPhysics {
+    pos: f64,
+    vel: f64,
+    min_bound: f64,
+    max_bound: f64,
+    friction: f64,
+    last_ns: u64,
+    dragging: bool,
+    drag_raw: f64,
+    snapping: bool,
+    snap_spring: spring.Sprung,
+    pref: spring.MotionPref,
+}
+
+impl ScrollPhysics {
+    pub fn new(min_bound: f64, max_bound: f64, now_ns: u64) -> Self {
+        let lo = if math.is_finite(min_bound) { min_bound } else { 0.0 }
+        let hi = if math.is_finite(max_bound) { math.max(lo, max_bound) } else { lo }
+        Self.{
+            pos: lo,
+            vel: 0.0,
+            min_bound: lo,
+            max_bound: hi,
+            friction: 3.5,
+            last_ns: now_ns,
+            dragging: false,
+            drag_raw: lo,
+            snapping: false,
+            snap_spring: spring.Sprung.settled(lo, now_ns),
+            pref: spring.MotionPref.full(),
+        }
+    }
+
+    pub fn set_bounds(inout self: Self, min_bound: f64, max_bound: f64) {
+        if (!math.is_finite(min_bound)) or (!math.is_finite(max_bound)) {
+            return
+        }
+        self.min_bound = min_bound
+        self.max_bound = math.max(min_bound, max_bound)
+    }
+
+    // Applies rubber-band resistance when dragging past [min_bound, max_bound].
+    // Tracks undamped drag position so repeated overscrolled deltas stay monotonic.
+    pub fn drag_delta(inout self: Self, delta: f64, now_ns: u64) {
+        if !math.is_finite(delta) {
+            return
+        }
+        self.snapping = false
+        self.vel = 0.0
+        self.last_ns = now_ns
+        if !self.dragging {
+            self.dragging = true
+            if self.pos < self.min_bound {
+                let d = math.min(self.min_bound - self.pos, 124.0)
+                self.drag_raw = self.min_bound - (d / (1.0 - (d * 0.008)))
+            } else if self.pos > self.max_bound {
+                let d = math.min(self.pos - self.max_bound, 124.0)
+                self.drag_raw = self.max_bound + (d / (1.0 - (d * 0.008)))
+            } else {
+                self.drag_raw = self.pos
+            }
+        }
+        let raw = self.drag_raw + delta
+        self.drag_raw = raw
+        if raw < self.min_bound {
+            let over = self.min_bound - raw
+            let damped = over / (1.0 + (over * 0.008))
+            self.pos = self.min_bound - damped
+        } else if raw > self.max_bound {
+            let over = raw - self.max_bound
+            let damped = over / (1.0 + (over * 0.008))
+            self.pos = self.max_bound + damped
+        } else {
+            self.pos = raw
+        }
+    }
+
+    // Releases drag with momentum velocity (pt/sec). Triggers snap-back spring if overscrolled.
+    pub fn release(inout self: Self, vel_pt_per_sec: f64, now_ns: u64) {
+        self.dragging = false
+        self.last_ns = now_ns
+        let v = if math.is_finite(vel_pt_per_sec) { vel_pt_per_sec } else { 0.0 }
+        if self.pos < self.min_bound {
+            self.snapping = true
+            self.snap_spring = spring.Sprung.start(self.pos, v, self.min_bound, now_ns, spring.SpringParams.snappy(), spring.MotionChannel.Scroll, self.pref)
+            return
+        }
+        if self.pos > self.max_bound {
+            self.snapping = true
+            self.snap_spring = spring.Sprung.start(self.pos, v, self.max_bound, now_ns, spring.SpringParams.snappy(), spring.MotionChannel.Scroll, self.pref)
+            return
+        }
+        self.snapping = false
+        self.vel = v
+    }
+
+    // Advances closed-form momentum or snap-back spring to `now_ns`. Returns true if still moving.
+    pub fn step(inout self: Self, now_ns: u64) -> bool {
+        if self.snapping {
+            let pose = spring.Sprung.at(self.snap_spring, now_ns)
+            self.pos = pose.pos
+            self.vel = pose.vel
+            self.last_ns = now_ns
+            if !spring.Sprung.is_active(self.snap_spring, now_ns) {
+                self.snapping = false
+                self.vel = 0.0
+                return false
+            }
+            return true
+        }
+        if now_ns <= self.last_ns {
+            return math.abs(self.vel) >= 1.0
+        }
+        if math.abs(self.vel) < 1.0 {
+            self.vel = 0.0
+            self.last_ns = now_ns
+            return false
+        }
+        let dt = f64.from(now_ns - self.last_ns) / spring.NS_PER_SEC
+        self.last_ns = now_ns
+        let fr = if math.is_finite(self.friction) and (self.friction > 1.0e-6) { self.friction } else { 3.5 }
+        let decay = math.exp(-fr * dt)
+        let disp = (self.vel / fr) * (1.0 - decay)
+        self.pos = self.pos + disp
+        self.vel = self.vel * decay
+
+        if self.pos < self.min_bound {
+            self.snapping = true
+            self.snap_spring = spring.Sprung.start(self.pos, self.vel * 0.5, self.min_bound, now_ns, spring.SpringParams.snappy(), spring.MotionChannel.Scroll, self.pref)
+            return true
+        }
+        if self.pos > self.max_bound {
+            self.snapping = true
+            self.snap_spring = spring.Sprung.start(self.pos, self.vel * 0.5, self.max_bound, now_ns, spring.SpringParams.snappy(), spring.MotionChannel.Scroll, self.pref)
+            return true
+        }
+        math.abs(self.vel) >= 1.0
+    }
+}
+
+test "fenwick virtual list 100k rows ologn prepends row anchor stability and sticky headers" {
+    var vl = VirtualList.with_capacity(100000usize, 800.0f32, 400.0f32)
+    // Populate 100,000 variable-height rows with group headers every 1,000 rows.
+    for i in 0usize..100000usize {
+        let is_hdr = (i % 1000usize) == 0usize
+        let h = if is_hdr { 32.0f32 } else { 24.0f32 + f32.from(i % 4usize) * 4.0f32 }
+        let _ = VirtualList.append(inout vl, h, is_hdr)
+    }
+    assert(VirtualList.len(vl) == 100000usize)
+
+    // Scroll to row 50,000.
+    let target_y = geom.Pt64.to_f32(VirtualList.row_offset(vl, 50000usize))
+    VirtualList.scroll_to_y(inout vl, target_y + 10.0f32)
+    let a_before = VirtualList.anchor_state(vl)
+    assert(a_before.row == 50000usize)
+
+    // Prepend 5 rows at the front: anchor.row shifts by +5, keeping exact visual item pinned!
+    for _ in 0usize..5usize {
+        VirtualList.prepend(inout vl, 40.0f32, false)
+    }
+    assert(VirtualList.len(vl) == 100005usize)
+    assert(VirtualList.anchor_state(vl).row == 50005usize)
+
+    // Resize a row far above the viewport: anchor row and within stay untouched!
+    VirtualList.set_row_height(inout vl, 100usize, 200.0f32)
+    assert(VirtualList.anchor_state(vl).row == 50005usize)
+    assert(VirtualList.anchor_state(vl).within.raw == a_before.within.raw)
+
+    // Sticky header at row 50005 should be row 50005 (was 50000, shifted by +5).
+    match VirtualList.sticky_header(vl) {
+        .Some(sh) => {
+            assert(sh.row == 50005usize)
+            assert(math.approx_eq_f32(sh.height_pt, 32.0f32, 0.01f32))
+        }
+        .None => assert(false),
+    }
+
+    let vr = VirtualList.visible_range(vl)
+    assert(vr.end_row > vr.start_row)
+    assert((vr.end_row - vr.start_row) < 30usize)
+
+    // VirtualGrid 2D slicing + shrink/height update.
+    var vg = VirtualGrid.new(10usize, 100.0f32, 8.0f32, 350.0f32, 200.0f32)
+    VirtualGrid.set_items_uniform(inout vg, 10000usize, 50.0f32)
+    VirtualGrid.scroll_by(inout vg, 216.0f32, 500.0f32)
+    let gvr = VirtualGrid.visible_cells(vg)
+    assert(gvr.start_col == 2usize)
+    assert(gvr.end_col >= 5usize)
+    assert(gvr.start_row >= 8usize)
+    // Shrinking item count and changing uniform row_h truncates and updates existing rows.
+    VirtualGrid.set_items_uniform(inout vg, 30usize, 80.0f32)
+    assert(VirtualList.len(vg.rows) == 3usize)
+    assert(math.approx_eq_f32(geom.Pt64.to_f32(VirtualList.row_height(vg.rows, 0usize)), 80.0f32, 0.01f32))
+    assert(VirtualList.scroll_y(vg.rows).raw <= VirtualList.max_scroll_y(vg.rows).raw)
+
+    // Small-capacity prepend/append reallocation + sticky-header push-off + set_viewport vertical clamp.
+    var small_vl = VirtualList.with_capacity(4usize, 200.0f32, 100.0f32)
+    for k in 0usize..20usize {
+        let _ = VirtualList.append(inout small_vl, 30.0f32, (k % 5usize) == 0usize)
+    }
+    for _ in 0usize..12usize {
+        VirtualList.prepend(inout small_vl, 25.0f32, false)
+    }
+    assert(VirtualList.len(small_vl) == 32usize)
+    // Scroll just before the next sticky header (row 12 + 5 = 17, offset = 12*25 + 5*30 = 450) to trigger push-off y_pt < 0.
+    let next_hdr_off = geom.Pt64.to_f32(VirtualList.row_offset(small_vl, 17usize))
+    VirtualList.scroll_to_y(inout small_vl, next_hdr_off - 10.0f32)
+    match VirtualList.sticky_header(small_vl) {
+        .Some(sh) => {
+            assert(sh.row == 12usize)
+            assert(sh.y_pt < 0.0f32)
+        }
+        .None => assert(false),
+    }
+    VirtualList.set_viewport(inout small_vl, 200.0f32, 2000.0f32)
+    assert(VirtualList.scroll_y(small_vl).raw == 0i64)
+
+    // ScrollPhysics: repeated overscrolled drag_delta stays monotonic, dt==0 preserves velocity, in-bounds momentum decays.
+    var phys = ScrollPhysics.new(0.0, 1000.0, 0u64)
+    ScrollPhysics.drag_delta(inout phys, -60.0, 16_000_000u64)
+    let over1 = phys.pos
+    ScrollPhysics.drag_delta(inout phys, -60.0, 32_000_000u64)
+    assert(phys.pos < over1)
+    assert((phys.pos < 0.0) and (phys.pos > -120.0))
+    // NaN delta is ignored.
+    let before_nan = phys.pos
+    ScrollPhysics.drag_delta(inout phys, bitcast.[f64](0x7FF8_0000_0000_0000u64), 40_000_000u64)
+    assert(phys.pos == before_nan)
+    ScrollPhysics.release(inout phys, 0.0, 48_000_000u64)
+    assert(phys.snapping)
+    // Re-grabbing mid snap-back with delta == 0.0 must not double-damp or jump inward.
+    let _ = ScrollPhysics.step(inout phys, 64_000_000u64)
+    let mid_snap = phys.pos
+    assert(mid_snap < 0.0)
+    ScrollPhysics.drag_delta(inout phys, 0.0, 64_000_000u64)
+    assert(math.approx_eq(phys.pos, mid_snap, 1e-6))
+    // Symmetric check on max_bound overscroll re-grab.
+    ScrollPhysics.drag_delta(inout phys, 1250.0, 80_000_000u64)
+    assert(phys.pos > 1000.0)
+    ScrollPhysics.release(inout phys, 0.0, 80_000_000u64)
+    let _ = ScrollPhysics.step(inout phys, 96_000_000u64)
+    let mid_high = phys.pos
+    assert(mid_high > 1000.0)
+    ScrollPhysics.drag_delta(inout phys, 0.0, 96_000_000u64)
+    assert(math.approx_eq(phys.pos, mid_high, 1e-6))
+    ScrollPhysics.release(inout phys, 0.0, 96_000_000u64)
+    let _ = ScrollPhysics.step(inout phys, 3_000_000_000u64)
+    assert(math.approx_eq(phys.pos, 1000.0, 0.01))
+
+    // In-bounds momentum release + dt == 0 must NOT zero velocity.
+    var mom = ScrollPhysics.new(0.0, 1000.0, 100_000_000u64)
+    ScrollPhysics.drag_delta(inout mom, 100.0, 100_000_000u64)
+    ScrollPhysics.release(inout mom, 400.0, 100_000_000u64)
+    assert(ScrollPhysics.step(inout mom, 100_000_000u64))
+    assert(mom.vel > 390.0)
+    assert(ScrollPhysics.step(inout mom, 200_000_000u64))
+    assert((mom.pos > 100.0) and (mom.vel < 400.0))
+}

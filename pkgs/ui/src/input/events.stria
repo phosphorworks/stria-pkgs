@@ -1,0 +1,1060 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module input/events
+
+import core/error as error
+import core/geom as geom
+import core/id as id
+import core/style as style
+import input/focus as focus
+import input/hit_test as hit
+import layout/slab as slab
+import std/collections/slot_map as slot_map
+import std/math as math
+
+// Modifier bitflags.
+pub const MOD_NONE: u8 = 0u8
+pub const MOD_SHIFT: u8 = 1u8 << 0u8
+pub const MOD_CTRL: u8 = 1u8 << 1u8
+pub const MOD_ALT: u8 = 1u8 << 2u8
+pub const MOD_SUPER: u8 = 1u8 << 3u8
+
+@flat
+pub enum KeyCode {
+    None,
+    Tab,
+    Enter,
+    Escape,
+    Space,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Char(u8),
+    Func(u8),
+}
+
+impl KeyCode {
+    pub fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.None, .None) => true,
+            (.Tab, .Tab) => true,
+            (.Enter, .Enter) => true,
+            (.Escape, .Escape) => true,
+            (.Space, .Space) => true,
+            (.Backspace, .Backspace) => true,
+            (.Delete, .Delete) => true,
+            (.Left, .Left) => true,
+            (.Right, .Right) => true,
+            (.Up, .Up) => true,
+            (.Down, .Down) => true,
+            (.Home, .Home) => true,
+            (.End, .End) => true,
+            (.PageUp, .PageUp) => true,
+            (.PageDown, .PageDown) => true,
+            (.Char(x), .Char(y)) => x == y,
+            (.Func(x), .Func(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+@flat
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+@flat
+pub enum WheelPhase {
+    Discrete,
+    Began,
+    Changed,
+    Ended,
+}
+
+@flat
+pub struct KeyChord {
+    key: KeyCode,
+    mods: u8,
+}
+
+impl KeyChord {
+    pub fn new(key: KeyCode, mods: u8) -> Self {
+        Self.{ key: key, mods: mods }
+    }
+
+    pub fn eq(a: Self, b: Self) -> bool {
+        KeyCode.eq(a.key, b.key) and (a.mods == b.mods)
+    }
+}
+
+// Generational shortcut entry supporting single-key and 2-step chorded shortcuts.
+@flat
+pub struct ShortcutSlot {
+    first: KeyChord,
+    has_second: bool,
+    second: KeyChord,
+    action_tag: u64,
+}
+
+@flat
+pub enum ShortcutMatch {
+    NoMatch,
+    PendingChord,
+    Triggered(u64),
+}
+
+impl ShortcutMatch {
+    pub fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.NoMatch, .NoMatch) => true,
+            (.PendingChord, .PendingChord) => true,
+            (.Triggered(x), .Triggered(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+pub struct ShortcutRegistry {
+    slots: slot_map.SlotMap[ShortcutSlot],
+    has_pending: bool,
+    pending_first: KeyChord,
+    pending_ns: u64,
+    chord_timeout_ns: u64,
+}
+
+impl ShortcutRegistry {
+    pub fn new() -> Self needs Alloc {
+        Self.{
+            slots: slot_map.SlotMap.[ShortcutSlot].with_capacity(32usize),
+            has_pending: false,
+            pending_first: KeyChord.new(KeyCode.None, MOD_NONE),
+            pending_ns: 0u64,
+            chord_timeout_ns: 1_500_000_000u64,
+        }
+    }
+
+    pub fn register(inout self: Self, chord: KeyChord, action_tag: u64) -> slot_map.SlotKey needs Alloc fails error.UiError {
+        Self.register_chord(inout self, chord, false, KeyChord.new(KeyCode.None, MOD_NONE), action_tag)?
+    }
+
+    pub fn register_two_step(inout self: Self, first: KeyChord, second: KeyChord, action_tag: u64) -> slot_map.SlotKey needs Alloc fails error.UiError {
+        Self.register_chord(inout self, first, true, second, action_tag)?
+    }
+
+    fn register_chord(
+        inout self: Self,
+        first: KeyChord,
+        has_second: bool,
+        second: KeyChord,
+        action_tag: u64,
+    ) -> slot_map.SlotKey needs Alloc fails error.UiError {
+        let vals = slot_map.SlotMap.values(self.slots)
+        let n = Slice.len(vals)
+        for i in 0usize..n {
+            let s = vals[i]
+            if KeyChord.eq(s.first, first) {
+                if (!has_second) or (!s.has_second) or KeyChord.eq(s.second, second) {
+                    fail error.UiError.ShortcutConflict
+                }
+            }
+        }
+        slot_map.SlotMap.insert(inout self.slots, ShortcutSlot.{
+            first: first,
+            has_second: has_second,
+            second: second,
+            action_tag: action_tag,
+        })
+    }
+
+    pub fn unregister(inout self: Self, sid: slot_map.SlotKey) -> bool {
+        match slot_map.SlotMap.remove(inout self.slots, sid) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    pub fn dispatch(inout self: Self, key: KeyCode, mods: u8, now_ns: u64) -> ShortcutMatch {
+        let stroke = KeyChord.new(key, mods)
+        if self.has_pending {
+            if (now_ns >= self.pending_ns) and ((now_ns - self.pending_ns) <= self.chord_timeout_ns) {
+                let pf = self.pending_first
+                self.has_pending = false
+                let vals = slot_map.SlotMap.values(self.slots)
+                let n = Slice.len(vals)
+                for i in 0usize..n {
+                    let s = vals[i]
+                    if s.has_second and KeyChord.eq(s.first, pf) and KeyChord.eq(s.second, stroke) {
+                        return ShortcutMatch.Triggered(s.action_tag)
+                    }
+                }
+                return ShortcutMatch.NoMatch
+            }
+            self.has_pending = false
+        }
+
+        let vals = slot_map.SlotMap.values(self.slots)
+        let n = Slice.len(vals)
+        var starts_chord = false
+        for i in 0usize..n {
+            let s = vals[i]
+            if KeyChord.eq(s.first, stroke) {
+                if !s.has_second {
+                    return ShortcutMatch.Triggered(s.action_tag)
+                }
+                starts_chord = true
+            }
+        }
+        if starts_chord {
+            self.has_pending = true
+            self.pending_first = stroke
+            self.pending_ns = now_ns
+            return ShortcutMatch.PendingChord
+        }
+        ShortcutMatch.NoMatch
+    }
+}
+
+// IME, Clipboard, and Drag-and-Drop event contracts.
+@flat
+pub struct ImeState {
+    active: bool,
+    target: id.UiId,
+    cursor_start: u32,
+    cursor_end: u32,
+    cursor_rect: geom.Rect,
+    preedit_len: u32,
+}
+
+impl ImeState {
+    pub fn empty() -> Self {
+        Self.{
+            active: false,
+            target: id.UI_ID_NONE,
+            cursor_start: 0u32,
+            cursor_end: 0u32,
+            cursor_rect: geom.Rect.zero(),
+            preedit_len: 0u32,
+        }
+    }
+}
+
+@flat
+pub enum ClipboardOp {
+    None,
+    CopyRequested,
+    CutRequested,
+    PasteReceived,
+}
+
+@flat
+pub struct ClipboardContract {
+    op: ClipboardOp,
+    target: id.UiId,
+    mime_tag: u32,
+    byte_len: u32,
+}
+
+impl ClipboardContract {
+    pub fn empty() -> Self {
+        Self.{ op: ClipboardOp.None, target: id.UI_ID_NONE, mime_tag: 0u32, byte_len: 0u32 }
+    }
+}
+
+@flat
+pub enum DndAction {
+    None,
+    Copy,
+    Move,
+    Link,
+}
+
+@flat
+pub struct DndState {
+    active: bool,
+    source_node: id.UiId,
+    hover_target: id.UiId,
+    mime_tag: u32,
+    accepted: DndAction,
+    pos: f32x2,
+}
+
+impl DndState {
+    pub fn empty() -> Self {
+        Self.{
+            active: false,
+            source_node: id.UI_ID_NONE,
+            hover_target: id.UI_ID_NONE,
+            mime_tag: 0u32,
+            accepted: DndAction.None,
+            pos: f32x2.splat(0.0f32),
+        }
+    }
+}
+
+// Synthetic/platform input event fed into InputEngine.
+@flat
+pub enum InputEvent {
+    PointerMove(f32, f32),
+    PointerDown(MouseButton, f32, f32),
+    PointerUp(MouseButton, f32, f32),
+    PointerLeave,
+    Wheel(f32, f32, WheelPhase),
+    Pinch(f32, f32, f32),
+    KeyDown(KeyCode, u8, bool),
+    KeyUp(KeyCode, u8),
+    ImePreedit(u32, u32, u32),
+    ImeCommit,
+    ClipboardPaste(u32, u32),
+    DndEnter(id.UiId, u32),
+    DndMove(f32, f32),
+    DndDrop(f32, f32),
+    DndLeave,
+}
+
+// Typed actions emitted by InputEngine (zero closures, zero warm-frame allocs).
+@flat
+pub enum UiAction {
+    HoverChanged(id.UiId, id.UiId),
+    Pressed(id.UiId, u64, MouseButton),
+    Clicked(id.UiId, u64, u8),
+    RightClicked(id.UiId, u64),
+    DragStarted(id.UiId, u64, f32, f32),
+    DragMoved(id.UiId, u64, f32, f32),
+    DragEnded(id.UiId, u64, f32, f32),
+    Scrolled(id.UiId, f32, f32, WheelPhase),
+    Pinched(id.UiId, f32, f32, f32),
+    FocusChanged(id.UiId),
+    ShortcutTriggered(u64),
+    ImeChanged(id.UiId, u32),
+    ClipboardEvent(ClipboardContract),
+    DndHover(id.UiId, u32),
+    DndDropped(id.UiId, id.UiId, u32, DndAction),
+}
+
+// Complete pointer/hover/press/drag/click-count/wheel/pinch/key/IME/clipboard/DnD state machine.
+pub struct InputEngine {
+    pointer_pos: f32x2,
+    pointer_inside: bool,
+    hovered_id: id.UiId,
+    pressed_id: id.UiId,
+    pressed_tag: u64,
+    pressed_btn: MouseButton,
+    press_origin: f32x2,
+    dragging: bool,
+    drag_threshold: f32,
+    last_click_id: id.UiId,
+    last_click_ns: u64,
+    last_click_pos: f32x2,
+    click_count: u8,
+    multi_click_ns: u64,
+    multi_click_dist: f32,
+    ime: ImeState,
+    clipboard: ClipboardContract,
+    dnd: DndState,
+    focus_mgr: focus.FocusManager,
+    shortcuts: ShortcutRegistry,
+    actions: Vec[UiAction],
+}
+
+impl InputEngine {
+    pub fn new() -> Self needs Alloc {
+        Self.{
+            pointer_pos: f32x2.splat(0.0f32),
+            pointer_inside: false,
+            hovered_id: id.UI_ID_NONE,
+            pressed_id: id.UI_ID_NONE,
+            pressed_tag: 0u64,
+            pressed_btn: MouseButton.Left,
+            press_origin: f32x2.splat(0.0f32),
+            dragging: false,
+            drag_threshold: 4.0f32,
+            last_click_id: id.UI_ID_NONE,
+            last_click_ns: 0u64,
+            last_click_pos: f32x2.splat(0.0f32),
+            click_count: 0u8,
+            multi_click_ns: 400_000_000u64,
+            multi_click_dist: 6.0f32,
+            ime: ImeState.empty(),
+            clipboard: ClipboardContract.empty(),
+            dnd: DndState.empty(),
+            focus_mgr: focus.FocusManager.new(),
+            shortcuts: ShortcutRegistry.new(),
+            actions: Vec.[UiAction].with_capacity(64usize),
+        }
+    }
+
+    pub fn focused(in self: Self) -> id.UiId {
+        focus.FocusManager.focused_id(self.focus_mgr)
+    }
+
+    pub fn register_shortcut(inout self: Self, chord: KeyChord, action_tag: u64) -> slot_map.SlotKey needs Alloc fails error.UiError {
+        ShortcutRegistry.register(inout self.shortcuts, chord, action_tag)?
+    }
+
+    pub fn register_two_step_shortcut(inout self: Self, first: KeyChord, second: KeyChord, action_tag: u64) -> slot_map.SlotKey needs Alloc fails error.UiError {
+        ShortcutRegistry.register_two_step(inout self.shortcuts, first, second, action_tag)?
+    }
+
+    pub fn hovered(in self: Self) -> id.UiId {
+        self.hovered_id
+    }
+
+    pub fn pressed(in self: Self) -> id.UiId {
+        self.pressed_id
+    }
+
+    pub fn is_dragging(in self: Self) -> bool {
+        self.dragging
+    }
+
+    pub fn pointer_position(in self: Self) -> f32x2 {
+        self.pointer_pos
+    }
+
+    pub fn ime_state(in self: Self) -> ImeState {
+        self.ime
+    }
+
+    pub fn dnd_state(in self: Self) -> DndState {
+        self.dnd
+    }
+
+    pub fn set_dnd_accepted(inout self: Self, action: DndAction) {
+        self.dnd.accepted = action
+    }
+
+    pub fn action_count(in self: Self) -> usize {
+        Vec.len(self.actions)
+    }
+
+    pub fn action_at(in self: Self, idx: usize) -> UiAction {
+        self.actions[idx]
+    }
+
+    pub fn actions(in self: Self) -> view [UiAction] {
+        Vec.as_slice(self.actions)
+    }
+
+    pub fn clear_actions(inout self: Self) {
+        Vec.clear(inout self.actions)
+    }
+
+    // Processes an input event against the current ShownSlab, updating hover/press/drag/focus/shortcuts.
+    // Returns true if only hover changed (eligible for the hover_fast_hits paint-only fast path).
+    pub fn process(
+        inout self: Self,
+        in shown: slab.ShownSlab,
+        ev: InputEvent,
+        now_ns: u64,
+    ) -> bool needs Alloc {
+        var hover_only = false
+        match ev {
+            .PointerMove(x, y) => {
+                let prev_pos = self.pointer_pos
+                self.pointer_pos = f32x2.new(x, y)
+                self.pointer_inside = true
+                let hr = hit.hit_test_simd(shown, x, y)
+                let next_hover = if hr.found { hr.node_id } else { id.UI_ID_NONE }
+                if next_hover != self.hovered_id {
+                    let old_h = self.hovered_id
+                    self.hovered_id = next_hover
+                    Vec.push(inout self.actions, UiAction.HoverChanged(old_h, next_hover))
+                    hover_only = !id.UiId.is_valid(self.pressed_id)
+                }
+                if id.UiId.is_valid(self.pressed_id) {
+                    let d = self.pointer_pos - self.press_origin
+                    let dist = math.hypot_f32(d.x, d.y)
+                    let pid = self.pressed_id
+                    let ptag = self.pressed_tag
+                    if (!self.dragging) and (dist >= self.drag_threshold) {
+                        self.dragging = true
+                        Vec.push(inout self.actions, UiAction.DragStarted(pid, ptag, x, y))
+                    }
+                    if self.dragging {
+                        let step = self.pointer_pos - prev_pos
+                        Vec.push(inout self.actions, UiAction.DragMoved(pid, ptag, step.x, step.y))
+                    }
+                }
+            }
+            .PointerLeave => {
+                self.pointer_inside = false
+                if id.UiId.is_valid(self.hovered_id) {
+                    let old_h = self.hovered_id
+                    self.hovered_id = id.UI_ID_NONE
+                    Vec.push(inout self.actions, UiAction.HoverChanged(old_h, id.UI_ID_NONE))
+                    hover_only = !id.UiId.is_valid(self.pressed_id)
+                }
+            }
+            .PointerDown(btn, x, y) => {
+                self.pointer_pos = f32x2.new(x, y)
+                self.pointer_inside = true
+                let hr = hit.hit_test_simd(shown, x, y)
+                let nid = if hr.found { hr.node_id } else { id.UI_ID_NONE }
+                if nid != self.hovered_id {
+                    let old_h = self.hovered_id
+                    self.hovered_id = nid
+                    Vec.push(inout self.actions, UiAction.HoverChanged(old_h, nid))
+                }
+                self.pressed_id = nid
+                self.pressed_tag = hr.action_tag
+                self.pressed_btn = btn
+                self.press_origin = self.pointer_pos
+                self.dragging = false
+                if hr.found {
+                    Vec.push(inout self.actions, UiAction.Pressed(nid, hr.action_tag, btn))
+                    let can_focus = ((shown.flags[hr.shown_idx] & style.STYLE_FOCUSABLE) != 0u32) and
+                        focus.FocusManager.is_scope_allowed(self.focus_mgr, shown.focus_scope[hr.shown_idx])
+                    if can_focus and focus.FocusManager.set_focus(inout self.focus_mgr, nid) {
+                        Vec.push(inout self.actions, UiAction.FocusChanged(nid))
+                    }
+                }
+            }
+            .PointerUp(btn, x, y) => {
+                self.pointer_pos = f32x2.new(x, y)
+                let hr = hit.hit_test_simd(shown, x, y)
+                let up_id = if hr.found { hr.node_id } else { id.UI_ID_NONE }
+                if up_id != self.hovered_id {
+                    let old_h = self.hovered_id
+                    self.hovered_id = up_id
+                    Vec.push(inout self.actions, UiAction.HoverChanged(old_h, up_id))
+                }
+                if id.UiId.is_valid(self.pressed_id) {
+                    if btn != self.pressed_btn {
+                        return false
+                    }
+                    let pid = self.pressed_id
+                    let ptag = self.pressed_tag
+                    if self.dragging {
+                        Vec.push(inout self.actions, UiAction.DragEnded(pid, ptag, x, y))
+                    } else if up_id == pid {
+                        match btn {
+                            .Right => {
+                                Vec.push(inout self.actions, UiAction.RightClicked(pid, ptag))
+                            }
+                            _ => {
+                                let delta_p = self.pointer_pos - self.last_click_pos
+                                let dist = math.hypot_f32(delta_p.x, delta_p.y)
+                                let in_time = (now_ns >= self.last_click_ns) and ((now_ns - self.last_click_ns) <= self.multi_click_ns)
+                                if (self.last_click_id == pid) and in_time and (dist <= self.multi_click_dist) {
+                                    self.click_count = if self.click_count < 255u8 { self.click_count + 1u8 } else { 255u8 }
+                                } else {
+                                    self.click_count = 1u8
+                                }
+                                self.last_click_id = pid
+                                self.last_click_ns = now_ns
+                                self.last_click_pos = self.pointer_pos
+                                let cc = self.click_count
+                                Vec.push(inout self.actions, UiAction.Clicked(pid, ptag, cc))
+                            }
+                        }
+                    }
+                }
+                self.pressed_id = id.UI_ID_NONE
+                self.pressed_tag = 0u64
+                self.dragging = false
+            }
+            .Wheel(dx, dy, phase) => {
+                let target = if id.UiId.is_valid(self.hovered_id) {
+                    self.hovered_id
+                } else {
+                    focus.FocusManager.focused_id(self.focus_mgr)
+                }
+                Vec.push(inout self.actions, UiAction.Scrolled(target, dx, dy, phase))
+            }
+            .Pinch(scale, cx, cy) => {
+                let hr = hit.hit_test_simd(shown, cx, cy)
+                let target = if hr.found { hr.node_id } else { self.hovered_id }
+                Vec.push(inout self.actions, UiAction.Pinched(target, scale, cx, cy))
+            }
+            .KeyDown(key, mods, _repeat) => {
+                // 1. Check chorded shortcuts first.
+                match ShortcutRegistry.dispatch(inout self.shortcuts, key, mods, now_ns) {
+                    .Triggered(tag) => {
+                        Vec.push(inout self.actions, UiAction.ShortcutTriggered(tag))
+                        return false
+                    }
+                    .PendingChord => {
+                        return false
+                    }
+                    .NoMatch => {}
+                }
+                // 2. Focus navigation keys.
+                let nav_opt = match key {
+                    .Tab => Option.[focus.NavDir].Some(if (mods & MOD_SHIFT) != 0u8 { focus.NavDir.Prev } else { focus.NavDir.Next }),
+                    .Up => Option.[focus.NavDir].Some(focus.NavDir.Up),
+                    .Down => Option.[focus.NavDir].Some(focus.NavDir.Down),
+                    .Left => Option.[focus.NavDir].Some(focus.NavDir.Left),
+                    .Right => Option.[focus.NavDir].Some(focus.NavDir.Right),
+                    _ => Option.[focus.NavDir].None,
+                }
+                match nav_opt {
+                    .Some(dir) => {
+                        match focus.FocusManager.navigate(inout self.focus_mgr, shown, dir) {
+                            .Some(nid) => Vec.push(inout self.actions, UiAction.FocusChanged(nid)),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .KeyUp(_, _) => {}
+            .ImePreedit(len, cstart, cend) => {
+                let itgt = focus.FocusManager.focused_id(self.focus_mgr)
+                self.ime.active = len > 0u32
+                self.ime.target = itgt
+                self.ime.preedit_len = len
+                self.ime.cursor_start = cstart
+                self.ime.cursor_end = cend
+                Vec.push(inout self.actions, UiAction.ImeChanged(itgt, len))
+            }
+            .ImeCommit => {
+                let itgt = self.ime.target
+                self.ime.active = false
+                self.ime.preedit_len = 0u32
+                Vec.push(inout self.actions, UiAction.ImeChanged(itgt, 0u32))
+            }
+            .ClipboardPaste(mime_tag, byte_len) => {
+                let c = ClipboardContract.{
+                    op: ClipboardOp.PasteReceived,
+                    target: focus.FocusManager.focused_id(self.focus_mgr),
+                    mime_tag: mime_tag,
+                    byte_len: byte_len,
+                }
+                self.clipboard = c
+                Vec.push(inout self.actions, UiAction.ClipboardEvent(c))
+            }
+            .DndEnter(src, mime_tag) => {
+                self.dnd.active = true
+                self.dnd.source_node = src
+                self.dnd.mime_tag = mime_tag
+                self.dnd.accepted = DndAction.Copy
+            }
+            .DndMove(x, y) => {
+                if self.dnd.active {
+                    self.dnd.pos = f32x2.new(x, y)
+                    let hr = hit.hit_test_simd(shown, x, y)
+                    let ht = if hr.found { hr.node_id } else { id.UI_ID_NONE }
+                    let mt = self.dnd.mime_tag
+                    self.dnd.hover_target = ht
+                    Vec.push(inout self.actions, UiAction.DndHover(ht, mt))
+                }
+            }
+            .DndDrop(x, y) => {
+                if self.dnd.active {
+                    self.dnd.pos = f32x2.new(x, y)
+                    let hr = hit.hit_test_simd(shown, x, y)
+                    let target = if hr.found { hr.node_id } else { id.UI_ID_NONE }
+                    let src_n = self.dnd.source_node
+                    let mt = self.dnd.mime_tag
+                    let acc = self.dnd.accepted
+                    Vec.push(inout self.actions, UiAction.DndDropped(src_n, target, mt, acc))
+                    self.dnd = DndState.empty()
+                }
+            }
+            .DndLeave => {
+                self.dnd = DndState.empty()
+            }
+        }
+        hover_only
+    }
+}
+
+// Command record stored in UndoStack (supports coalescing, transaction groups, and savepoints).
+@flat
+pub struct UndoCommand {
+    cmd_kind: u32,
+    target: id.UiId,
+    before_i64: i64,
+    after_i64: i64,
+    before_f64: f64,
+    after_f64: f64,
+    group_id: u64,
+    timestamp_ns: u64,
+    mergeable: bool,
+}
+
+impl UndoCommand {
+    pub fn i64_edit(cmd_kind: u32, target: id.UiId, before_v: i64, after_v: i64, now_ns: u64, mergeable: bool) -> Self {
+        Self.{
+            cmd_kind: cmd_kind,
+            target: target,
+            before_i64: before_v,
+            after_i64: after_v,
+            before_f64: 0.0,
+            after_f64: 0.0,
+            group_id: 0u64,
+            timestamp_ns: now_ns,
+            mergeable: mergeable,
+        }
+    }
+
+    pub fn f64_edit(cmd_kind: u32, target: id.UiId, before_v: f64, after_v: f64, now_ns: u64, mergeable: bool) -> Self {
+        Self.{
+            cmd_kind: cmd_kind,
+            target: target,
+            before_i64: 0i64,
+            after_i64: 0i64,
+            before_f64: before_v,
+            after_f64: after_v,
+            group_id: 0u64,
+            timestamp_ns: now_ns,
+            mergeable: mergeable,
+        }
+    }
+}
+
+// Bounded command undo/redo stack with coalescing, transaction grouping, and savepoint tracking.
+pub struct UndoStack {
+    entries: Vec[UndoCommand],
+    cursor: usize,
+    savepoint: Option[usize],
+    max_entries: usize,
+    merge_window_ns: u64,
+    active_group: u64,
+    group_depth: u32,
+    next_group_id: u64,
+}
+
+impl UndoStack {
+    pub fn with_capacity(max_entries: usize) -> Self needs Alloc {
+        let cap_eff = if max_entries < 8usize { 8usize } else { max_entries }
+        Self.{
+            entries: Vec.[UndoCommand].with_capacity(cap_eff),
+            cursor: 0usize,
+            savepoint: Option.[usize].Some(0usize),
+            max_entries: cap_eff,
+            merge_window_ns: 600_000_000u64,
+            active_group: 0u64,
+            group_depth: 0u32,
+            next_group_id: 1u64,
+        }
+    }
+
+    pub fn begin_group(inout self: Self) -> u64 {
+        if self.group_depth == 0u32 {
+            self.active_group = self.next_group_id
+            self.next_group_id = self.next_group_id + 1u64
+        }
+        self.group_depth = self.group_depth + 1u32
+        self.active_group
+    }
+
+    pub fn end_group(inout self: Self) {
+        if self.group_depth > 0u32 {
+            self.group_depth = self.group_depth - 1u32
+            if self.group_depth == 0u32 {
+                self.active_group = 0u64
+            }
+        }
+    }
+
+    pub fn mark_saved(inout self: Self) {
+        self.savepoint = Option.[usize].Some(self.cursor)
+    }
+
+    pub fn is_clean(in self: Self) -> bool {
+        match self.savepoint {
+            .Some(sp) => sp == self.cursor,
+            .None => false,
+        }
+    }
+
+    pub fn can_undo(in self: Self) -> bool {
+        self.cursor > 0usize
+    }
+
+    pub fn can_redo(in self: Self) -> bool {
+        self.cursor < Vec.len(self.entries)
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.entries)
+    }
+
+    pub fn push(inout self: Self, cmd: UndoCommand) needs Alloc {
+        // Discard any redo tail past cursor.
+        loop {
+            if Vec.len(self.entries) <= self.cursor {
+                break
+            }
+            let _ = Vec.pop(inout self.entries)
+        }
+        match self.savepoint {
+            .Some(sp) => {
+                if sp > self.cursor {
+                    self.savepoint = Option.[usize].None
+                }
+            }
+            .None => {}
+        }
+
+        var c = cmd
+        c.group_id = self.active_group
+
+        // Coalesce consecutive mergeable edits on the same (cmd_kind, target) within merge_window_ns,
+        // unless the cursor sits directly on the saved clean point.
+        let at_savepoint = match self.savepoint {
+            .Some(sp) => sp == self.cursor,
+            .None => false,
+        }
+        if (!at_savepoint) and c.mergeable and (c.group_id == 0u64) and (self.cursor > 0usize) {
+            let prev = self.entries[self.cursor - 1usize]
+            let within = (c.timestamp_ns >= prev.timestamp_ns) and ((c.timestamp_ns - prev.timestamp_ns) <= self.merge_window_ns)
+            if prev.mergeable and (prev.group_id == 0u64) and (prev.cmd_kind == c.cmd_kind) and (prev.target == c.target) and within {
+                self.entries[self.cursor - 1usize].after_i64 = c.after_i64
+                self.entries[self.cursor - 1usize].after_f64 = c.after_f64
+                self.entries[self.cursor - 1usize].timestamp_ns = c.timestamp_ns
+                return
+            }
+        }
+
+        // Enforce max_entries bound by evicting the entire oldest entry or oldest transaction group atomically.
+        if Vec.len(self.entries) >= self.max_entries {
+            let n = Vec.len(self.entries)
+            let old_gid = self.entries[0usize].group_id
+            var evict_n: usize = 1usize
+            if old_gid != 0u64 {
+                loop {
+                    if (evict_n >= n) or (self.entries[evict_n].group_id != old_gid) {
+                        break
+                    }
+                    evict_n = evict_n + 1usize
+                }
+            }
+            for i in evict_n..n {
+                self.entries[i - evict_n] = self.entries[i]
+            }
+            for _ in 0usize..evict_n {
+                let _ = Vec.pop(inout self.entries)
+            }
+            self.cursor = if self.cursor > evict_n { self.cursor - evict_n } else { 0usize }
+            match self.savepoint {
+                .Some(sp) => {
+                    if sp >= evict_n {
+                        self.savepoint = Option.[usize].Some(sp - evict_n)
+                    } else {
+                        self.savepoint = Option.[usize].None
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        Vec.push(inout self.entries, c)
+        self.cursor = Vec.len(self.entries)
+    }
+
+    // Undoes the last command (or full transaction group), appending reverted commands in reverse order to `out`.
+    pub fn undo(inout self: Self, inout out: Vec[UndoCommand]) needs Alloc fails error.UiError {
+        Vec.clear(inout out)
+        if self.cursor == 0usize {
+            fail error.UiError.UndoEmpty
+        }
+        let gid = self.entries[self.cursor - 1usize].group_id
+        loop {
+            if self.cursor == 0usize {
+                break
+            }
+            let entry = self.entries[self.cursor - 1usize]
+            if (gid != 0u64) and (entry.group_id != gid) {
+                break
+            }
+            self.cursor = self.cursor - 1usize
+            Vec.push(inout out, entry)
+            if gid == 0u64 {
+                break
+            }
+        }
+    }
+
+    // Redoes the next command (or full transaction group), appending commands in forward order to `out`.
+    pub fn redo(inout self: Self, inout out: Vec[UndoCommand]) needs Alloc fails error.UiError {
+        Vec.clear(inout out)
+        let n = Vec.len(self.entries)
+        if self.cursor >= n {
+            fail error.UiError.RedoEmpty
+        }
+        let gid = self.entries[self.cursor].group_id
+        loop {
+            if self.cursor >= n {
+                break
+            }
+            let entry = self.entries[self.cursor]
+            if (gid != 0u64) and (entry.group_id != gid) {
+                break
+            }
+            Vec.push(inout out, entry)
+            self.cursor = self.cursor + 1usize
+            if gid == 0u64 {
+                break
+            }
+        }
+    }
+}
+
+test "shortcuts input engine multi-click drag and undo stack coalescing" {
+    // 1. Chorded shortcuts + conflict detection.
+    var sr = ShortcutRegistry.new()
+    let s_key = ShortcutRegistry.register(inout sr, KeyChord.new(KeyCode.Char(115u8), MOD_CTRL), 100u64) catch |_| {
+        assert(false)
+        slot_map.SlotKey.null()
+    }
+    let _ = ShortcutRegistry.register_two_step(inout sr, KeyChord.new(KeyCode.Char(107u8), MOD_CTRL), KeyChord.new(KeyCode.Char(99u8), MOD_CTRL), 200u64) catch |_| {
+        assert(false)
+        slot_map.SlotKey.null()
+    }
+    var conflict = false
+    let _ = ShortcutRegistry.register(inout sr, KeyChord.new(KeyCode.Char(115u8), MOD_CTRL), 101u64) catch |e| {
+        conflict = (e == error.UiError.ShortcutConflict)
+        slot_map.SlotKey.null()
+    }
+    assert(conflict)
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(115u8), MOD_CTRL, 0u64), ShortcutMatch.Triggered(100u64)))
+    assert(ShortcutRegistry.unregister(inout sr, s_key))
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(115u8), MOD_CTRL, 100u64), ShortcutMatch.NoMatch))
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(107u8), MOD_CTRL, 1000u64), ShortcutMatch.PendingChord))
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(99u8), MOD_CTRL, 2000u64), ShortcutMatch.Triggered(200u64)))
+    // Expired chord times out cleanly.
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(107u8), MOD_CTRL, 10_000u64), ShortcutMatch.PendingChord))
+    assert(ShortcutMatch.eq(ShortcutRegistry.dispatch(inout sr, KeyCode.Char(99u8), MOD_CTRL, 5_000_000_000u64), ShortcutMatch.NoMatch))
+
+    // 2. InputEngine double-click & drag.
+    var shown = slab.ShownSlab.with_capacity(8usize)
+    let vp = geom.Rect.new(0.0f32, 0.0f32, 400.0f32, 300.0f32)
+    let btn = id.UiId.child(id.UiId.root(), "btn")
+    let lbl = id.UiId.child(id.UiId.root(), "lbl")
+    let _ = slab.ShownSlab.push_shown(inout shown, btn, 0u32, slab.NodeKind.Box, geom.Rect.new(10.0f32, 10.0f32, 100.0f32, 40.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 0, style.STYLE_INTERACTIVE | style.STYLE_FOCUSABLE, 42u64, 0u32)
+    let _ = slab.ShownSlab.push_shown(inout shown, lbl, 1u32, slab.NodeKind.Box, geom.Rect.new(150.0f32, 10.0f32, 80.0f32, 40.0f32), vp, vp, 0u32, f32x2.splat(1.0f32), 1.0f32, 0u8, style.StyleId.default_id(), 0, style.STYLE_INTERACTIVE, 43u64, 0u32)
+
+    var ie = InputEngine.new()
+    let hover_fast = InputEngine.process(inout ie, shown, InputEvent.PointerMove(20.0f32, 20.0f32), 0u64)
+    assert(hover_fast)
+    assert(InputEngine.hovered(ie) == btn)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerDown(MouseButton.Left, 20.0f32, 20.0f32), 10_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Left, 20.0f32, 20.0f32), 20_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerDown(MouseButton.Left, 21.0f32, 20.0f32), 100_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Left, 21.0f32, 20.0f32), 110_000_000u64)
+    assert(ie.click_count == 2u8)
+
+    // 2b. Drag gesture, IME, Clipboard, and Drag-and-Drop contracts.
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerDown(MouseButton.Left, 20.0f32, 20.0f32), 200_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerMove(40.0f32, 20.0f32), 210_000_000u64)
+    assert(InputEngine.is_dragging(ie))
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Left, 40.0f32, 20.0f32), 220_000_000u64)
+    assert(!InputEngine.is_dragging(ie))
+
+    let _ = InputEngine.process(inout ie, shown, InputEvent.ImePreedit(4u32, 0u32, 4u32), 230_000_000u64)
+    assert(ie.ime.active and (ie.ime.preedit_len == 4u32))
+    let _ = InputEngine.process(inout ie, shown, InputEvent.ImeCommit, 240_000_000u64)
+    assert(!ie.ime.active)
+
+    let _ = InputEngine.process(inout ie, shown, InputEvent.ClipboardPaste(7u32, 128u32), 250_000_000u64)
+    assert((ie.clipboard.mime_tag == 7u32) and (ie.clipboard.byte_len == 128u32))
+
+    let _ = InputEngine.process(inout ie, shown, InputEvent.DndEnter(btn, 9u32), 260_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.DndMove(25.0f32, 25.0f32), 270_000_000u64)
+    assert(ie.dnd.active and (ie.dnd.hover_target == btn))
+    let _ = InputEngine.process(inout ie, shown, InputEvent.DndDrop(25.0f32, 25.0f32), 280_000_000u64)
+    assert(!ie.dnd.active)
+
+    // 2c. Non-focusable PointerDown does not steal focus, mismatched button PointerUp is ignored,
+    //     RightClicked, PointerLeave, Wheel, Pinch, and KeyDown focus nav all emit cleanly.
+    assert(InputEngine.focused(ie) == btn)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerDown(MouseButton.Left, 160.0f32, 20.0f32), 290_000_000u64)
+    assert(InputEngine.focused(ie) == btn)
+    // Releasing Right while Left is pressed must not drop Left press.
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Right, 160.0f32, 20.0f32), 295_000_000u64)
+    assert(InputEngine.pressed(ie) == lbl)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Left, 160.0f32, 20.0f32), 300_000_000u64)
+    assert(InputEngine.pressed(ie) == id.UI_ID_NONE)
+
+    InputEngine.clear_actions(inout ie)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerDown(MouseButton.Right, 20.0f32, 20.0f32), 310_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.PointerUp(MouseButton.Right, 20.0f32, 20.0f32), 320_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.Wheel(0.0f32, -30.0f32, WheelPhase.Discrete), 330_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.Pinch(1.2f32, 20.0f32, 20.0f32), 340_000_000u64)
+    let _ = InputEngine.process(inout ie, shown, InputEvent.KeyDown(KeyCode.Tab, MOD_NONE, false), 350_000_000u64)
+    let leave_fast = InputEngine.process(inout ie, shown, InputEvent.PointerLeave, 360_000_000u64)
+    assert(leave_fast and (InputEngine.hovered(ie) == id.UI_ID_NONE))
+    let acts = InputEngine.actions(ie)
+    var saw_rclick = false
+    var saw_wheel = false
+    var saw_pinch = false
+    for ai in 0usize..Slice.len(acts) {
+        match acts[ai] {
+            .RightClicked(_, _) => { saw_rclick = true }
+            .Scrolled(_, _, _, _) => { saw_wheel = true }
+            .Pinched(_, _, _, _) => { saw_pinch = true }
+            _ => {}
+        }
+    }
+    assert(saw_rclick and saw_wheel and saw_pinch)
+
+    // 3. UndoStack coalescing, savepoint boundary, nested groups, atomic group eviction, and empty errors.
+    var undo = UndoStack.with_capacity(8usize)
+    assert(UndoStack.is_clean(undo))
+    var batch = Vec.[UndoCommand].with_capacity(8usize)
+    var saw_undo_empty = false
+    UndoStack.undo(inout undo, inout batch) catch |e| { saw_undo_empty = (e == error.UiError.UndoEmpty) }
+    assert(saw_undo_empty)
+    var saw_redo_empty = false
+    UndoStack.redo(inout undo, inout batch) catch |e| { saw_redo_empty = (e == error.UiError.RedoEmpty) }
+    assert(saw_redo_empty)
+
+    UndoStack.push(inout undo, UndoCommand.i64_edit(1u32, btn, 0i64, 1i64, 100_000_000u64, true))
+    UndoStack.push(inout undo, UndoCommand.i64_edit(1u32, btn, 1i64, 5i64, 200_000_000u64, true))
+    assert(UndoStack.len(undo) == 1usize)
+    assert(!UndoStack.is_clean(undo))
+
+    // Marking saved at cursor prevents the next mergeable edit from coalescing across the savepoint.
+    UndoStack.mark_saved(inout undo)
+    assert(UndoStack.is_clean(undo))
+    UndoStack.push(inout undo, UndoCommand.i64_edit(1u32, btn, 5i64, 9i64, 250_000_000u64, true))
+    assert(UndoStack.len(undo) == 2usize)
+    assert(!UndoStack.is_clean(undo))
+    UndoStack.undo(inout undo, inout batch) catch |_| { assert(false) }
+    assert(UndoStack.is_clean(undo))
+
+    // Nested begin_group/end_group keeps outer group active until outermost end_group.
+    let g_outer = UndoStack.begin_group(inout undo)
+    UndoStack.push(inout undo, UndoCommand.i64_edit(2u32, btn, 10i64, 20i64, 1_000_000_000u64, false))
+    let g_inner = UndoStack.begin_group(inout undo)
+    assert(g_inner == g_outer)
+    UndoStack.push(inout undo, UndoCommand.i64_edit(3u32, btn, 30i64, 40i64, 1_000_000_000u64, false))
+    UndoStack.end_group(inout undo)
+    UndoStack.push(inout undo, UndoCommand.i64_edit(4u32, btn, 40i64, 50i64, 1_000_000_000u64, false))
+    UndoStack.end_group(inout undo)
+
+    UndoStack.undo(inout undo, inout batch) catch |_| { assert(false) }
+    assert(Vec.len(batch) == 3usize)
+    assert((batch[0usize].cmd_kind == 4u32) and (batch[1usize].cmd_kind == 3u32) and (batch[2usize].cmd_kind == 2u32))
+
+    UndoStack.redo(inout undo, inout batch) catch |_| { assert(false) }
+    assert(Vec.len(batch) == 3usize)
+
+    // Atomic oldest-group eviction when max_entries (8) is exceeded.
+    var evict_u = UndoStack.with_capacity(8usize)
+    let _ = UndoStack.begin_group(inout evict_u)
+    UndoStack.push(inout evict_u, UndoCommand.i64_edit(10u32, btn, 0i64, 1i64, 0u64, false))
+    UndoStack.push(inout evict_u, UndoCommand.i64_edit(11u32, btn, 1i64, 2i64, 0u64, false))
+    UndoStack.push(inout evict_u, UndoCommand.i64_edit(12u32, btn, 2i64, 3i64, 0u64, false))
+    UndoStack.end_group(inout evict_u)
+    for k in 0u32..6u32 {
+        UndoStack.push(inout evict_u, UndoCommand.i64_edit(20u32 + k, btn, 0i64, i64.from(k), 0u64, false))
+    }
+    // The 3-entry oldest group was evicted atomically -> 6 remaining entries, oldest is cmd_kind 20.
+    assert(UndoStack.len(evict_u) == 6usize)
+    assert(evict_u.entries[0usize].cmd_kind == 20u32)
+}

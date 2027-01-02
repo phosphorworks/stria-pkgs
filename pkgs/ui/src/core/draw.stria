@@ -1,0 +1,635 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module core/draw
+
+import core/color as color
+import core/geom as geom
+import core/style as style
+
+// Maximum clip slots matching GPU storage buffer table limit.
+pub const MAX_CLIPS: usize = 16384usize
+pub const CLIP_NONE: u32 = 0u32
+
+// Quad command flags (packed in QuadCmd.flags).
+pub const QUAD_KIND_SOLID: u32 = 0u32
+pub const QUAD_KIND_GRADIENT: u32 = 1u32
+pub const QUAD_KIND_GLASS_FLAT: u32 = 2u32
+pub const QUAD_KIND_GLASS_SURFACE: u32 = 3u32
+pub const QUAD_KIND_GLASS_PILL: u32 = 4u32
+pub const QUAD_KIND_SHADOW: u32 = 5u32
+
+pub const QUAD_CORNER_SHIFT: u32 = 8u32
+pub const QUAD_BAND_SHIFT: u32 = 16u32
+pub const QUAD_LAYER_OVERLAY: u32 = 1u32 << 24u32
+
+// Stroke curve kinds (packed in StrokeCmd.flags).
+pub const STROKE_LINE: u32 = 0u32
+pub const STROKE_QUAD_BEZIER: u32 = 1u32
+pub const STROKE_ARC: u32 = 2u32
+
+// Primitive ranks within a single draw band (quad -> tri -> image -> stroke -> blur -> text/glyph).
+pub const RANK_QUAD: u8 = 0u8
+pub const RANK_TRI: u8 = 1u8
+pub const RANK_IMAGE: u8 = 2u8
+pub const RANK_STROKE: u8 = 3u8
+pub const RANK_BLUR: u8 = 4u8
+pub const RANK_TEXT: u8 = 5u8
+pub const RANK_GLYPH: u8 = 6u8
+
+@flat
+pub enum DrawLayer {
+    Base,
+    Overlay,
+}
+
+// 80-byte GPU-ready instanced SDF rounded-rect / shadow / gradient / glass primitive.
+@flat @repr(C)
+pub struct QuadCmd {
+    rect: f32x4,
+    fill_lo: u32x2,
+    fill_hi: u32x2,
+    border_rgba: u32x2,
+    radii: u32x2,
+    params0: f32x4,
+    params1: f32x2,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 64-byte GPU-ready analytical SDF line / quadratic Bezier / circular arc primitive.
+@flat @repr(C)
+pub struct StrokeCmd {
+    p0: f32x2,
+    p1: f32x2,
+    p2: f32x2,
+    color: u32x2,
+    width: f32,
+    s0: f32,
+    s1: f32,
+    feather: f32,
+    dash_len: f32,
+    dash_gap: f32,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 64-byte GPU-ready Gouraud-shaded 2D triangle primitive.
+@flat @repr(C)
+pub struct TriCmd {
+    p0: f32x2,
+    p1: f32x2,
+    p2: f32x2,
+    c0: u32x2,
+    c1: u32x2,
+    c2: u32x2,
+    edge_flags: f32x2,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 64-byte GPU-ready textured quad primitive.
+@flat @repr(C)
+pub struct ImageCmd {
+    rect: f32x4,
+    uv: f32x4,
+    tint: u32x2,
+    radii: u32x2,
+    texture_id: u64,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 32-byte GPU-ready subpixel glyph quad primitive.
+@flat @repr(C)
+pub struct GlyphCmd {
+    rect: f32x4,
+    uv_packed: u32x2,
+    color: u32,
+    clip_and_flags: u32,
+}
+
+// 32-byte GPU-ready CSG rounded clip rectangle entry.
+@flat @repr(C)
+pub struct ClipCmd {
+    rect: f32x4,
+    radii: u32x2,
+    parent_slot: u32,
+    flags: u32,
+}
+
+// 64-byte host-shaped text run command with spring glide offset and pixel-grid release.
+@flat @repr(C)
+pub struct TextCmd {
+    rect: f32x4,
+    shift: f32x2,
+    color: u32x2,
+    text_offset: u32,
+    text_len: u32,
+    font_id: u32,
+    font_size: f32,
+    loose: f32,
+    baseline: f32,
+    clip_slot: u32,
+    flags: u32,
+}
+
+// 48-byte backdrop blur / frost region command.
+@flat @repr(C)
+pub struct BlurCmd {
+    rect: f32x4,
+    tint: u32x2,
+    radii: u32x2,
+    radius: f32,
+    saturation: f32,
+    clip_slot: u32,
+    flags: u32,
+}
+
+static_assert(size_of.[QuadCmd]() == 80usize)
+static_assert(size_of.[StrokeCmd]() == 64usize)
+static_assert(size_of.[TriCmd]() == 64usize)
+static_assert(size_of.[ImageCmd]() == 64usize)
+static_assert(size_of.[GlyphCmd]() == 32usize)
+static_assert(size_of.[ClipCmd]() == 32usize)
+static_assert(size_of.[TextCmd]() == 64usize)
+static_assert(size_of.[BlurCmd]() == 48usize)
+
+// Per-layer band overlap tracker: advances draw band only when a lower-rank
+// primitive overlaps a higher-rank primitive already emitted in the current band.
+@flat
+pub struct BandTracker {
+    band: u8,
+    max_rank: u8,
+    // Union bounds per rank in the current band (indices 0..7).
+    rank_bounds: [geom.Rect; 7],
+    rank_has: [bool; 7],
+}
+
+impl BandTracker {
+    pub fn new() -> Self {
+        Self.{
+            band: 0u8,
+            max_rank: 0u8,
+            rank_bounds: [
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+                geom.Rect.zero(),
+            ],
+            rank_has: [false, false, false, false, false, false, false],
+        }
+    }
+
+    pub fn reset(inout self: Self) {
+        self.band = 0u8
+        self.max_rank = 0u8
+        for i in 0usize..7usize {
+            self.rank_bounds[i] = geom.Rect.zero()
+            self.rank_has[i] = false
+        }
+    }
+
+    pub fn place(inout self: Self, rank: u8, bounds: geom.Rect) -> u8 {
+        let r = usize.from(rank)
+        var overlaps_higher = false
+        if rank < self.max_rank {
+            var hi = r + 1usize
+            loop {
+                if hi >= 7usize {
+                    break
+                }
+                if self.rank_has[hi] and geom.Rect.overlaps(self.rank_bounds[hi], bounds) {
+                    overlaps_higher = true
+                    break
+                }
+                hi = hi + 1usize
+            }
+        }
+        if overlaps_higher and (self.band < 255u8) {
+            self.band = self.band + 1u8
+            self.max_rank = 0u8
+            for i in 0usize..7usize {
+                self.rank_bounds[i] = geom.Rect.zero()
+                self.rank_has[i] = false
+            }
+        }
+        if rank > self.max_rank {
+            self.max_rank = rank
+        }
+        if self.rank_has[r] {
+            self.rank_bounds[r] = geom.Rect.unite(self.rank_bounds[r], bounds)
+        } else {
+            self.rank_bounds[r] = bounds
+            self.rank_has[r] = true
+        }
+        self.band
+    }
+}
+
+// Backend-agnostic two-layer banded frame command buffer.
+// Reuses backing Vec allocations across frames for zero warm-frame heap allocations.
+pub struct DrawList {
+    quads: Vec[QuadCmd],
+    strokes: Vec[StrokeCmd],
+    tris: Vec[TriCmd],
+    images: Vec[ImageCmd],
+    glyphs: Vec[GlyphCmd],
+    clips: Vec[ClipCmd],
+    texts: Vec[TextCmd],
+    blurs: Vec[BlurCmd],
+    text_bytes: Vec[u8],
+    base_band: BandTracker,
+    overlay_band: BandTracker,
+    viewport: geom.Rect,
+}
+
+fn corner_bits(c: geom.CornerShape) -> u32 {
+    match c {
+        .Sharp => 0u32,
+        .Rounded => 1u32,
+        .Squircle => 2u32,
+        .Capsule => 3u32,
+        .Circle => 4u32,
+    }
+}
+
+fn layer_flag(layer: DrawLayer) -> u32 {
+    match layer {
+        .Base => 0u32,
+        .Overlay => QUAD_LAYER_OVERLAY,
+    }
+}
+
+impl DrawList {
+    pub fn empty() -> Self {
+        Self.{
+            quads: Vec.[QuadCmd].new(),
+            strokes: Vec.[StrokeCmd].new(),
+            tris: Vec.[TriCmd].new(),
+            images: Vec.[ImageCmd].new(),
+            glyphs: Vec.[GlyphCmd].new(),
+            clips: Vec.[ClipCmd].new(),
+            texts: Vec.[TextCmd].new(),
+            blurs: Vec.[BlurCmd].new(),
+            text_bytes: Vec.[u8].new(),
+            base_band: BandTracker.new(),
+            overlay_band: BandTracker.new(),
+            viewport: geom.Rect.zero(),
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self needs Alloc {
+        var dl = Self.{
+            quads: Vec.[QuadCmd].with_capacity(capacity),
+            strokes: Vec.[StrokeCmd].with_capacity(capacity / 4usize + 16usize),
+            tris: Vec.[TriCmd].with_capacity(capacity / 4usize + 16usize),
+            images: Vec.[ImageCmd].with_capacity(capacity / 8usize + 16usize),
+            glyphs: Vec.[GlyphCmd].with_capacity(capacity),
+            clips: Vec.[ClipCmd].with_capacity(64usize),
+            texts: Vec.[TextCmd].with_capacity(capacity / 2usize + 16usize),
+            blurs: Vec.[BlurCmd].with_capacity(16usize),
+            text_bytes: Vec.[u8].with_capacity(capacity * 16usize + 256usize),
+            base_band: BandTracker.new(),
+            overlay_band: BandTracker.new(),
+            viewport: geom.Rect.zero(),
+        }
+        Self.push_root_clip(inout dl, geom.Rect.new(0.0f32, 0.0f32, 1.0e9f32, 1.0e9f32))
+        dl
+    }
+
+    fn push_root_clip(inout self: Self, vp: geom.Rect) needs Alloc {
+        Vec.push(inout self.clips, ClipCmd.{
+            rect: geom.Rect.as_f32x4(vp),
+            radii: u32x2.splat(0u32),
+            parent_slot: 0u32,
+            flags: 0u32,
+        })
+    }
+
+    pub fn clear(inout self: Self, viewport: geom.Rect) needs Alloc {
+        Vec.clear(inout self.quads)
+        Vec.clear(inout self.strokes)
+        Vec.clear(inout self.tris)
+        Vec.clear(inout self.images)
+        Vec.clear(inout self.glyphs)
+        Vec.clear(inout self.clips)
+        Vec.clear(inout self.texts)
+        Vec.clear(inout self.blurs)
+        Vec.clear(inout self.text_bytes)
+        BandTracker.reset(inout self.base_band)
+        BandTracker.reset(inout self.overlay_band)
+        self.viewport = viewport
+        Self.push_root_clip(inout self, viewport)
+    }
+
+    fn place_in_layer(inout self: Self, layer: DrawLayer, rank: u8, bounds: geom.Rect) -> u8 {
+        match layer {
+            .Base => BandTracker.place(inout self.base_band, rank, bounds),
+            .Overlay => BandTracker.place(inout self.overlay_band, rank, bounds),
+        }
+    }
+
+    pub fn push_clip(
+        inout self: Self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        corners: geom.CornerShape,
+        parent_slot: u32,
+    ) -> u32 needs Alloc {
+        if Vec.len(self.clips) == 0usize {
+            Self.push_root_clip(inout self, geom.Rect.new(0.0f32, 0.0f32, 1.0e9f32, 1.0e9f32))
+        }
+        let count = Vec.len(self.clips)
+        if count >= MAX_CLIPS {
+            return parent_slot
+        }
+        let slot = u32.trunc(count)
+        Vec.push(inout self.clips, ClipCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            parent_slot: parent_slot,
+            flags: corner_bits(corners),
+        })
+        slot
+    }
+
+    pub fn push_quad(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        fill: color.Color,
+        fill_end: color.Color,
+        border_color: color.Color,
+        border_w: f32,
+        radii: geom.CornerRadii,
+        corners: geom.CornerShape,
+        shadow: style.Shadow,
+        gradient_angle: f32,
+        opacity: f32,
+        kind: u32,
+        clip_slot: u32,
+    ) needs Alloc {
+        let band_bounds = if shadow.alpha > 0.001f32 {
+            let blur = geom.nonneg_f32(shadow.blur)
+            let dy_lo = if shadow.dy < 0.0f32 { shadow.dy } else { 0.0f32 }
+            let dy_hi = if shadow.dy > 0.0f32 { shadow.dy } else { 0.0f32 }
+            geom.Rect.from_min_max(
+                rect.x - blur,
+                (rect.y - blur) + dy_lo,
+                rect.x + rect.w + blur,
+                rect.y + rect.h + blur + dy_hi,
+            )
+        } else {
+            rect
+        }
+        let band = Self.place_in_layer(inout self, layer, RANK_QUAD, band_bounds)
+        let flags = (kind & 0xFFu32) |
+        ((corner_bits(corners) & 0xFFu32) << QUAD_CORNER_SHIFT) |
+        (u32.from(band) << QUAD_BAND_SHIFT) |
+        layer_flag(layer)
+        Vec.push(inout self.quads, QuadCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            fill_lo: color.Color.pack_premul_f16x4(fill),
+            fill_hi: color.Color.pack_premul_f16x4(fill_end),
+            border_rgba: color.Color.pack_premul_f16x4(border_color),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            params0: f32x4.new(border_w, shadow.blur, shadow.dy, shadow.alpha),
+            params1: f32x2.new(gradient_angle, opacity),
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_stroke(
+        inout self: Self,
+        layer: DrawLayer,
+        p0: f32x2,
+        p1: f32x2,
+        p2: f32x2,
+        col: color.Color,
+        width: f32,
+        kind: u32,
+        clip_slot: u32,
+    ) needs Alloc {
+        let lo = vec.min(vec.min(p0, p1), p2) - f32x2.splat(width)
+        let hi = vec.max(vec.max(p0, p1), p2) + f32x2.splat(width)
+        let bounds = geom.Rect.from_min_max(lo.x, lo.y, hi.x, hi.y)
+        let band = Self.place_in_layer(inout self, layer, RANK_STROKE, bounds)
+        let flags = (kind & 0xFFu32) | (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.strokes, StrokeCmd.{
+            p0: p0,
+            p1: p1,
+            p2: p2,
+            color: color.Color.pack_premul_f16x4(col),
+            width: width,
+            s0: 0.0f32,
+            s1: 1.0f32,
+            feather: 0.0f32,
+            dash_len: 0.0f32,
+            dash_gap: 0.0f32,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_tri(
+        inout self: Self,
+        layer: DrawLayer,
+        p0: f32x2,
+        p1: f32x2,
+        p2: f32x2,
+        c0: color.Color,
+        c1: color.Color,
+        c2: color.Color,
+        clip_slot: u32,
+    ) needs Alloc {
+        let lo = vec.min(vec.min(p0, p1), p2)
+        let hi = vec.max(vec.max(p0, p1), p2)
+        let bounds = geom.Rect.from_min_max(lo.x, lo.y, hi.x, hi.y)
+        let band = Self.place_in_layer(inout self, layer, RANK_TRI, bounds)
+        let flags = (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.tris, TriCmd.{
+            p0: p0,
+            p1: p1,
+            p2: p2,
+            c0: color.Color.pack_premul_f16x4(c0),
+            c1: color.Color.pack_premul_f16x4(c1),
+            c2: color.Color.pack_premul_f16x4(c2),
+            edge_flags: f32x2.splat(0.0f32),
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_image(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        uv: f32x4,
+        tint: color.Color,
+        radii: geom.CornerRadii,
+        texture_id: u64,
+        clip_slot: u32,
+    ) needs Alloc {
+        let band = Self.place_in_layer(inout self, layer, RANK_IMAGE, rect)
+        let flags = (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.images, ImageCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            uv: uv,
+            tint: color.Color.pack_premul_f16x4(tint),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            texture_id: texture_id,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_blur(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        tint: color.Color,
+        radii: geom.CornerRadii,
+        radius: f32,
+        saturation: f32,
+        clip_slot: u32,
+    ) needs Alloc {
+        let band = Self.place_in_layer(inout self, layer, RANK_BLUR, rect)
+        let flags = (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.blurs, BlurCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            tint: color.Color.pack_premul_f16x4(tint),
+            radii: color.pack_f16x4(geom.CornerRadii.as_f32x4(radii)),
+            radius: radius,
+            saturation: saturation,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn push_text(
+        inout self: Self,
+        layer: DrawLayer,
+        rect: geom.Rect,
+        shift: f32x2,
+        col: color.Color,
+        text: view [u8],
+        font: style.FontSpec,
+        loose: f32,
+        baseline: f32,
+        clip_slot: u32,
+    ) needs Alloc {
+        let off = u32.trunc(Vec.len(self.text_bytes))
+        let tlen = Slice.len(text)
+        for i in 0usize..tlen {
+            Vec.push(inout self.text_bytes, text[i])
+        }
+        let text_bounds = geom.Rect.new(rect.x + shift.x, rect.y + shift.y, rect.w, rect.h)
+        let band = Self.place_in_layer(inout self, layer, RANK_TEXT, text_bounds)
+        let wbits = match font.weight {
+            .Light => 0u32,
+            .Regular => 1u32,
+            .Medium => 2u32,
+            .SemiBold => 3u32,
+            .Bold => 4u32,
+        }
+        let italic_bit = if font.italic { 1u32 << 4u32 } else { 0u32 }
+        let mono_bit = if font.mono { 1u32 << 5u32 } else { 0u32 }
+        let flags = wbits | italic_bit | mono_bit | (u32.from(band) << QUAD_BAND_SHIFT) | layer_flag(layer)
+        Vec.push(inout self.texts, TextCmd.{
+            rect: geom.Rect.as_f32x4(rect),
+            shift: shift,
+            color: color.Color.pack_premul_f16x4(col),
+            text_offset: off,
+            text_len: u32.trunc(tlen),
+            font_id: font.family_id,
+            font_size: font.size_pt,
+            loose: loose,
+            baseline: baseline,
+            clip_slot: clip_slot,
+            flags: flags,
+        })
+    }
+
+    pub fn quad_count(in self: Self) -> usize {
+        Vec.len(self.quads)
+    }
+
+    pub fn stroke_count(in self: Self) -> usize {
+        Vec.len(self.strokes)
+    }
+
+    pub fn tri_count(in self: Self) -> usize {
+        Vec.len(self.tris)
+    }
+
+    pub fn image_count(in self: Self) -> usize {
+        Vec.len(self.images)
+    }
+
+    pub fn text_count(in self: Self) -> usize {
+        Vec.len(self.texts)
+    }
+
+    pub fn blur_count(in self: Self) -> usize {
+        Vec.len(self.blurs)
+    }
+
+    pub fn clip_count(in self: Self) -> usize {
+        Vec.len(self.clips)
+    }
+
+    pub fn base_band_count(in self: Self) -> usize {
+        usize.from(self.base_band.band) + 1usize
+    }
+
+    pub fn overlay_band_count(in self: Self) -> usize {
+        usize.from(self.overlay_band.band) + 1usize
+    }
+}
+
+test "draw list struct sizes and banded batching" {
+    // push_clip on an empty DrawList inserts the root clip first so slot 0 stays valid.
+    var empty_dl = DrawList.empty()
+    let c1 = DrawList.push_clip(inout empty_dl, geom.Rect.new(10.0f32, 10.0f32, 50.0f32, 50.0f32), geom.CornerRadii.all(4.0f32), geom.CornerShape.Rounded, 0u32)
+    assert(c1 == 1u32)
+    assert(DrawList.clip_count(empty_dl) == 2usize)
+
+    var dl = DrawList.with_capacity(32usize)
+    DrawList.clear(inout dl, geom.Rect.new(0.0f32, 0.0f32, 800.0f32, 600.0f32))
+    let r1 = geom.Rect.new(0.0f32, 0.0f32, 100.0f32, 40.0f32)
+    let r2 = geom.Rect.new(200.0f32, 0.0f32, 100.0f32, 40.0f32)
+
+    // Quad then non-overlapping text then non-overlapping quad stays in band 0.
+    DrawList.push_quad(inout dl, DrawLayer.Base, r1, color.Color.white(), color.Color.transparent(), color.Color.transparent(), 0.0f32, geom.CornerRadii.zero(), geom.CornerShape.Rounded, style.Shadow.none(), 0.0f32, 1.0f32, QUAD_KIND_SOLID, 0u32)
+    DrawList.push_text(inout dl, DrawLayer.Base, r1, f32x2.splat(0.0f32), color.Color.black(), "hi", style.FontSpec.default_body(), 0.0f32, 14.0f32, 0u32)
+    DrawList.push_quad(inout dl, DrawLayer.Base, r2, color.Color.white(), color.Color.transparent(), color.Color.transparent(), 0.0f32, geom.CornerRadii.zero(), geom.CornerShape.Rounded, style.Shadow.none(), 0.0f32, 1.0f32, QUAD_KIND_SOLID, 0u32)
+    assert(DrawList.base_band_count(dl) == 1usize)
+
+    // Quad overlapping earlier text advances to band 1.
+    DrawList.push_quad(inout dl, DrawLayer.Base, r1, color.Color.white(), color.Color.transparent(), color.Color.transparent(), 0.0f32, geom.CornerRadii.zero(), geom.CornerShape.Rounded, style.Shadow.none(), 0.0f32, 1.0f32, QUAD_KIND_SOLID, 0u32)
+    assert(DrawList.base_band_count(dl) == 2usize)
+
+    // Shadow-expanded quad and shifted text affect band bounds cleanly.
+    DrawList.push_text(inout dl, DrawLayer.Base, r1, f32x2.new(300.0f32, 0.0f32), color.Color.black(), "shifted", style.FontSpec.default_body(), 0.0f32, 14.0f32, 0u32)
+    let near_shifted = geom.Rect.new(320.0f32, 48.0f32, 40.0f32, 20.0f32)
+    let sh = style.Shadow.{ blur: 20.0f32, dy: 0.0f32, alpha: 0.5f32 }
+    DrawList.push_quad(inout dl, DrawLayer.Base, near_shifted, color.Color.white(), color.Color.transparent(), color.Color.transparent(), 0.0f32, geom.CornerRadii.zero(), geom.CornerShape.Rounded, sh, 0.0f32, 1.0f32, QUAD_KIND_SOLID, 0u32)
+    assert(DrawList.base_band_count(dl) == 3usize)
+
+    // Exercise push_stroke, push_tri, push_image, push_blur, and DrawLayer.Overlay.
+    let clip_slot = DrawList.push_clip(inout dl, geom.Rect.new(0.0f32, 0.0f32, 400.0f32, 300.0f32), geom.CornerRadii.all(8.0f32), geom.CornerShape.Rounded, 0u32)
+    DrawList.push_stroke(inout dl, DrawLayer.Base, f32x2.new(0.0f32, 100.0f32), f32x2.new(50.0f32, 120.0f32), f32x2.new(100.0f32, 100.0f32), color.Color.white(), 2.0f32, 0u32, clip_slot)
+    DrawList.push_tri(inout dl, DrawLayer.Base, f32x2.new(0.0f32, 200.0f32), f32x2.new(40.0f32, 240.0f32), f32x2.new(80.0f32, 200.0f32), color.Color.white(), color.Color.white(), color.Color.white(), clip_slot)
+    DrawList.push_blur(inout dl, DrawLayer.Overlay, r1, color.Color.from_linear(0.1f32, 0.1f32, 0.1f32, 0.5f32), geom.CornerRadii.all(8.0f32), 12.0f32, 1.2f32, clip_slot)
+    DrawList.push_image(inout dl, DrawLayer.Overlay, r1, f32x4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32), color.Color.white(), geom.CornerRadii.zero(), 42u64, clip_slot)
+    assert(DrawList.stroke_count(dl) == 1usize)
+    assert(DrawList.tri_count(dl) == 1usize)
+    assert(DrawList.image_count(dl) == 1usize)
+    assert(DrawList.blur_count(dl) == 1usize)
+    assert(DrawList.overlay_band_count(dl) == 2usize)
+}

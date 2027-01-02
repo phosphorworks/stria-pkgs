@@ -1,0 +1,769 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module lint
+
+import std/math as math
+import ui/core/color as color
+import ui/core/draw as draw
+import ui/core/geom as geom
+import ui/core/id as id
+import ui/core/style as style
+import ui/layout/slab as slab
+import ui/scene/scene as scene
+
+// 18-rule automated layout & visual caliper ruleset.
+@flat
+pub enum LintRule {
+    LowContrastAA,
+    LowContrastAAA,
+    SiblingOverlap,
+    TinyHitTarget,
+    ZeroSizeVisible,
+    OffViewportClip,
+    ContentOverflow,
+    ClipSlice,
+    ConcentricRadius,
+    ExcessiveOverdraw,
+    MissingA11yLabel,
+    MissingFocusSupport,
+    TextBelowMinPt,
+    TextTruncation,
+    DuplicateSiblingKey,
+    PillPadAsymmetry,
+    RowAlignmentDrift,
+    NonFiniteGeometry,
+}
+
+@flat
+pub enum LintSeverity {
+    Warning,
+    Error,
+}
+
+@flat
+pub struct LintFinding {
+    rule: LintRule,
+    severity: LintSeverity,
+    node_id: id.UiId,
+    node_idx: u32,
+    measured: f32,
+    limit: f32,
+}
+
+@flat
+pub struct LintConfig {
+    min_hit_target_pt: f32,
+    min_font_pt: f32,
+    max_overdraw_ratio: f32,
+    align_drift_tol: f32,
+    overflow_tol: f32,
+    check_aaa: bool,
+    enabled_mask: u32,
+}
+
+pub const LINT_MASK_ALL: u32 = 0x0003_FFFFu32
+
+impl LintConfig {
+    pub fn standard() -> Self {
+        Self.{
+            min_hit_target_pt: 24.0f32,
+            min_font_pt: 6.0f32,
+            max_overdraw_ratio: 4.5f32,
+            align_drift_tol: 1.5f32,
+            overflow_tol: 0.5f32,
+            check_aaa: false,
+            enabled_mask: LINT_MASK_ALL,
+        }
+    }
+
+    pub fn strict() -> Self {
+        Self.{
+            min_hit_target_pt: 32.0f32,
+            min_font_pt: 8.0f32,
+            max_overdraw_ratio: 3.5f32,
+            align_drift_tol: 1.0f32,
+            overflow_tol: 0.5f32,
+            check_aaa: true,
+            enabled_mask: LINT_MASK_ALL,
+        }
+    }
+}
+
+pub fn rule_bit(r: LintRule) -> u32 {
+    match r {
+        .LowContrastAA => 1u32 << 0u32,
+        .LowContrastAAA => 1u32 << 1u32,
+        .SiblingOverlap => 1u32 << 2u32,
+        .TinyHitTarget => 1u32 << 3u32,
+        .ZeroSizeVisible => 1u32 << 4u32,
+        .OffViewportClip => 1u32 << 5u32,
+        .ContentOverflow => 1u32 << 6u32,
+        .ClipSlice => 1u32 << 7u32,
+        .ConcentricRadius => 1u32 << 8u32,
+        .ExcessiveOverdraw => 1u32 << 9u32,
+        .MissingA11yLabel => 1u32 << 10u32,
+        .MissingFocusSupport => 1u32 << 11u32,
+        .TextBelowMinPt => 1u32 << 12u32,
+        .TextTruncation => 1u32 << 13u32,
+        .DuplicateSiblingKey => 1u32 << 14u32,
+        .PillPadAsymmetry => 1u32 << 15u32,
+        .RowAlignmentDrift => 1u32 << 16u32,
+        .NonFiniteGeometry => 1u32 << 17u32,
+    }
+}
+
+pub struct LintReport {
+    findings: Vec[LintFinding],
+    overdraw_ratio: f32,
+}
+
+impl LintReport {
+    pub fn empty() -> Self needs Alloc {
+        Self.{
+            findings: Vec.[LintFinding].with_capacity(16usize),
+            overdraw_ratio: 0.0f32,
+        }
+    }
+
+    pub fn is_clean(in self: Self) -> bool {
+        Vec.len(self.findings) == 0usize
+    }
+
+    pub fn count(in self: Self) -> usize {
+        Vec.len(self.findings)
+    }
+
+    pub fn has_rule(in self: Self, rule: LintRule) -> bool {
+        let n = Vec.len(self.findings)
+        for i in 0usize..n {
+            if self.findings[i].rule == rule {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn count_rule(in self: Self, rule: LintRule) -> usize {
+        let n = Vec.len(self.findings)
+        var c: usize = 0usize
+        for i in 0usize..n {
+            if self.findings[i].rule == rule {
+                c = c + 1usize
+            }
+        }
+        c
+    }
+}
+
+fn push_finding(
+    inout rep: LintReport,
+    cfg: LintConfig,
+    rule: LintRule,
+    sev: LintSeverity,
+    nid: id.UiId,
+    idx: u32,
+    measured: f32,
+    limit: f32,
+) needs Alloc {
+    if (cfg.enabled_mask & rule_bit(rule)) != 0u32 {
+        Vec.push(inout rep.findings, LintFinding.{
+            rule: rule,
+            severity: sev,
+            node_id: nid,
+            node_idx: idx,
+            measured: measured,
+            limit: limit,
+        })
+    }
+}
+
+fn has_scroll_ancestor(in decl: slab.DeclSlab, idx: usize) -> bool {
+    var p = decl.parent[idx]
+    loop {
+        if p == slab.NO_PARENT {
+            return false
+        }
+        let pi = usize.from(p)
+        if decl.kind[pi] == slab.NodeKind.Scroll {
+            return true
+        }
+        p = decl.parent[pi]
+    }
+}
+
+// Walks ancestor chain to find effective opaque background color behind `idx`, factoring style opacity.
+fn resolve_effective_bg(in decl: slab.DeclSlab, idx: usize, fallback_bg: color.Color) -> color.Color {
+    var cur = idx
+    var acc = color.Color.transparent()
+    var steps: usize = 0usize
+    loop {
+        if steps > 64usize {
+            break
+        }
+        steps = steps + 1usize
+        let st = slab.DeclSlab.get_style(decl, decl.style_id[cur])
+        let eff_bg = color.Color.with_alpha(st.bg, st.bg.rgba.w * math.clamp_f32(st.opacity, 0.0f32, 1.0f32))
+        if color.Color.is_visible(eff_bg) {
+            if color.Color.is_visible(acc) {
+                acc = color.Color.over_linear(acc, eff_bg)
+            } else {
+                acc = eff_bg
+            }
+            if acc.rgba.w >= 0.99f32 {
+                return acc
+            }
+        }
+        let p = decl.parent[cur]
+        if p == slab.NO_PARENT {
+            break
+        }
+        cur = usize.from(p)
+    }
+    if color.Color.is_visible(acc) {
+        color.Color.over_linear(acc, fallback_bg)
+    } else {
+        fallback_bg
+    }
+}
+
+fn check_corner_concentric(outer_r: f32, inner_r: f32, inset_a: f32, inset_b: f32) -> (bool, f32, f32) {
+    if (outer_r <= 0.5f32) or (inner_r <= 0.5f32) {
+        return (false, 0.0f32, 0.0f32)
+    }
+    let inset_corner = math.max_f32(inset_a, inset_b)
+    if inset_corner < outer_r {
+        let max_concentric = geom.nonneg_f32(outer_r - inset_corner)
+        if inner_r > (max_concentric + 1.5f32) {
+            return (true, inner_r, max_concentric)
+        }
+    }
+    (false, 0.0f32, 0.0f32)
+}
+
+fn has_descendant_text(in decl: slab.DeclSlab, idx: usize) -> bool {
+    let end_i = usize.from(decl.end[idx])
+    for k in (idx + 1usize)..end_i {
+        if (decl.kind[k] == slab.NodeKind.Text) and (decl.cold_meta[k].text_len > 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+// Runs the full 18-rule automated UI caliper linter over a stepped Scene.
+pub fn lint_layout(in sc: scene.Scene, cfg: LintConfig) -> LintReport needs Alloc {
+    var rep = LintReport.empty()
+    let n = slab.DeclSlab.node_count(sc.decl)
+    let shown_n = slab.ShownSlab.len(sc.shown)
+    let vp = geom.Rect.new(0.0f32, 0.0f32, sc.viewport_w, sc.viewport_h)
+    let theme_snap = scene.Scene.theme_tokens(sc)
+    let fallback_bg = theme_snap.colors.bg
+    let is_rtl = theme_snap.rtl
+
+    // Rule 15: DuplicateSiblingKey (locate the actual duplicate node index).
+    if slab.DeclSlab.has_duplicate_keys(sc.decl) {
+        let dup_id = slab.DeclSlab.duplicate_key(sc.decl)
+        var dup_idx: u32 = 0u32
+        var seen_first = false
+        for di in 0usize..n {
+            if sc.decl.id[di] == dup_id {
+                if seen_first {
+                    dup_idx = u32.trunc(di)
+                    break
+                }
+                seen_first = true
+                dup_idx = u32.trunc(di)
+            }
+        }
+        push_finding(inout rep, cfg, LintRule.DuplicateSiblingKey, LintSeverity.Error, dup_id, dup_idx, 2.0f32, 1.0f32)
+    }
+
+    var drawn_area: f32 = 0.0f32
+    var sibs = Vec.[usize].with_capacity(32usize)
+    var sx0 = Vec.[f32].with_capacity(32usize)
+    var sy0 = Vec.[f32].with_capacity(32usize)
+    var sx1 = Vec.[f32].with_capacity(32usize)
+    var sy1 = Vec.[f32].with_capacity(32usize)
+
+    for i in 0usize..n {
+        let nid = sc.decl.id[i]
+        let kind = sc.decl.kind[i]
+        let st = slab.DeclSlab.get_style(sc.decl, sc.decl.style_id[i])
+        let r = slab.LaidSlab.rect_of(sc.laid, i)
+        let is_interactive = (st.flags & style.STYLE_INTERACTIVE) != 0u32
+        let is_focusable = (st.flags & style.STYLE_FOCUSABLE) != 0u32
+        let is_overlay = (st.flags & style.STYLE_OVERLAY) != 0u32
+        let is_visible_alpha = st.opacity > 0.001f32
+        let is_visible_visual = color.Color.is_visible(st.bg) or
+            ((st.border_w > 0.0f32) and color.Color.is_visible(st.border_color)) or
+            (st.shadow.alpha > 0.001f32) or
+            (st.glass != style.GlassKind.None) or
+            ((kind == slab.NodeKind.Text) and (sc.decl.cold_meta[i].text_len > 0u32)) or
+            (kind == slab.NodeKind.Image)
+
+        // Rule 18: NonFiniteGeometry (checks both LaidSlab and ShownSlab rects).
+        let shown_nonfinite = (i < shown_n) and (!geom.Rect.is_finite(slab.ShownSlab.rect_of(sc.shown, i)))
+        if (!geom.Rect.is_finite(r)) or shown_nonfinite or (!math.is_finite_f32(st.opacity)) or (!math.is_finite_f32(st.border_w)) {
+            push_finding(inout rep, cfg, LintRule.NonFiniteGeometry, LintSeverity.Error, nid, u32.trunc(i), 0.0f32, 0.0f32)
+            continue
+        }
+
+        // Track overdraw area for Rule 10 (clipped against ShownSlab clip rect when available).
+        if color.Color.is_visible(st.bg) and is_visible_alpha and (!geom.Rect.is_empty(r)) {
+            let clip_box = if i < shown_n { geom.Rect.intersect(vp, sc.shown.clip[i]) } else { vp }
+            let clipped_r = geom.Rect.intersect(r, clip_box)
+            drawn_area = drawn_area + (clipped_r.w * clipped_r.h)
+        }
+
+        // Rule 5: ZeroSizeVisible.
+        if (is_visible_visual or is_interactive) and is_visible_alpha and geom.Rect.is_empty(r) {
+            push_finding(inout rep, cfg, LintRule.ZeroSizeVisible, LintSeverity.Error, nid, u32.trunc(i), math.min_f32(r.w, r.h), 1.0f32)
+        }
+
+        // Rule 4: TinyHitTarget (only for visible interactive controls).
+        if is_interactive and is_visible_alpha and (!geom.Rect.is_empty(r)) {
+            let min_side = math.min_f32(r.w, r.h)
+            if min_side < cfg.min_hit_target_pt {
+                push_finding(inout rep, cfg, LintRule.TinyHitTarget, LintSeverity.Warning, nid, u32.trunc(i), min_side, cfg.min_hit_target_pt)
+            }
+        }
+
+        // Rule 11: MissingA11yLabel.
+        if is_interactive or is_focusable {
+            let name = slab.DeclSlab.a11y_name_slice(sc.decl, i)
+            if (Slice.len(name) == 0usize) and (!has_descendant_text(sc.decl, i)) {
+                push_finding(inout rep, cfg, LintRule.MissingA11yLabel, LintSeverity.Error, nid, u32.trunc(i), 0.0f32, 1.0f32)
+            }
+        }
+
+        // Rule 12: MissingFocusSupport.
+        if is_interactive and (sc.decl.action_tag[i] != 0u64) and (!is_focusable) {
+            push_finding(inout rep, cfg, LintRule.MissingFocusSupport, LintSeverity.Warning, nid, u32.trunc(i), 0.0f32, 1.0f32)
+        }
+
+        // Rule 6: OffViewportClip (outside viewport without Scroll ancestor). Reports max overflow across all 4 edges.
+        let in_scroll = has_scroll_ancestor(sc.decl, i)
+        if is_visible_visual and is_visible_alpha and (!geom.Rect.is_empty(r)) and (!in_scroll) {
+            let ov_l = vp.x - r.x
+            let ov_t = vp.y - r.y
+            let ov_r = (r.x + r.w) - (vp.x + vp.w)
+            let ov_b = (r.y + r.h) - (vp.y + vp.h)
+            let max_ov = math.max_f32(math.max_f32(ov_l, ov_t), math.max_f32(ov_r, ov_b))
+            if max_ov > cfg.overflow_tol {
+                push_finding(inout rep, cfg, LintRule.OffViewportClip, LintSeverity.Error, nid, u32.trunc(i), max_ov, cfg.overflow_tol)
+            }
+        }
+
+        // Rule 16: PillPadAsymmetry.
+        if st.corners == geom.CornerShape.Capsule {
+            let pad = sc.decl.pad[i]
+            let diff = math.abs_f32(pad.left - pad.right)
+            if diff > 1.0f32 {
+                push_finding(inout rep, cfg, LintRule.PillPadAsymmetry, LintSeverity.Warning, nid, u32.trunc(i), diff, 1.0f32)
+            }
+        }
+
+        // Text-specific rules: 1 (AA), 2 (AAA), 13 (TextBelowMinPt), 14 (TextTruncation).
+        if (kind == slab.NodeKind.Text) and is_visible_alpha and (sc.decl.cold_meta[i].text_len > 0u32) {
+            let font = sc.decl.cold_meta[i].font
+            if font.size_pt < cfg.min_font_pt {
+                push_finding(inout rep, cfg, LintRule.TextBelowMinPt, LintSeverity.Error, nid, u32.trunc(i), font.size_pt, cfg.min_font_pt)
+            }
+            let bg = resolve_effective_bg(sc.decl, i, fallback_bg)
+            let eff_fg = color.Color.with_alpha(st.text_color, st.text_color.rgba.w * math.clamp_f32(st.opacity, 0.0f32, 1.0f32))
+            let ratio = color.Color.contrast_ratio(eff_fg, bg)
+            let large = style.FontSpec.is_large_text(font)
+            let aa_lim = if large { 3.0f32 } else { 4.5f32 }
+            if ratio < aa_lim {
+                push_finding(inout rep, cfg, LintRule.LowContrastAA, LintSeverity.Error, nid, u32.trunc(i), ratio, aa_lim)
+            }
+            if cfg.check_aaa {
+                let aaa_lim = if large { 4.5f32 } else { 7.0f32 }
+                if ratio < aaa_lim {
+                    push_finding(inout rep, cfg, LintRule.LowContrastAAA, LintSeverity.Warning, nid, u32.trunc(i), ratio, aaa_lim)
+                }
+            }
+            let allow_trunc = ((st.flags & style.STYLE_ELLIPSIS) != 0u32) or in_scroll
+            if (!allow_trunc) and (!geom.Rect.is_empty(r)) {
+                let pad = sc.decl.pad[i]
+                let inner_w = geom.nonneg_f32(r.w - geom.Insets.horiz(pad))
+                let inner_h = geom.nonneg_f32(r.h - geom.Insets.vert(pad))
+                let w_overflow = (!sc.laid.wrapped[i]) and (sc.laid.line_w[i] > (inner_w + 1.0f32))
+                let h_overflow = sc.laid.line_h[i] > (inner_h + 1.0f32)
+                if w_overflow or h_overflow {
+                    let over = if w_overflow { sc.laid.line_w[i] - inner_w } else { sc.laid.line_h[i] - inner_h }
+                    push_finding(inout rep, cfg, LintRule.TextTruncation, LintSeverity.Warning, nid, u32.trunc(i), over, 0.0f32)
+                }
+            }
+        }
+
+        // Rule 8: ClipSlice against effective ShownSlab clip rect (skipping scroll ancestors, hidden nodes, STYLE_ELLIPSIS).
+        if (i < shown_n) and is_visible_alpha and (!in_scroll) and ((st.flags & style.STYLE_ELLIPSIS) == 0u32) and ((kind == slab.NodeKind.Text) or is_interactive) and (!geom.Rect.is_empty(r)) {
+            let clip_r = sc.shown.clip[i]
+            let s_l = clip_r.x - r.x
+            let s_t = clip_r.y - r.y
+            let s_r = (r.x + r.w) - (clip_r.x + clip_r.w)
+            let s_b = (r.y + r.h) - (clip_r.y + clip_r.h)
+            let max_s = math.max_f32(math.max_f32(s_l, s_t), math.max_f32(s_r, s_b))
+            if max_s > cfg.overflow_tol {
+                push_finding(inout rep, cfg, LintRule.ClipSlice, LintSeverity.Error, nid, u32.trunc(i), max_s, cfg.overflow_tol)
+            }
+        }
+
+        // Parent-child checks: Rule 7 (ContentOverflow) and Rule 9 (per-corner ConcentricRadius).
+        let p_raw = sc.decl.parent[i]
+        if p_raw != slab.NO_PARENT {
+            let p = usize.from(p_raw)
+            let p_kind = sc.decl.kind[p]
+            let p_st = slab.DeclSlab.get_style(sc.decl, sc.decl.style_id[p])
+            let p_rect = slab.LaidSlab.rect_of(sc.laid, p)
+            let p_pad = if is_rtl { geom.Insets.mirror_rtl(sc.decl.pad[p]) } else { sc.decl.pad[p] }
+            let p_inner = geom.Rect.inset(p_rect, p_pad)
+
+            if (p_kind != slab.NodeKind.Scroll) and (!is_overlay) and is_visible_alpha and (!geom.Rect.is_empty(r)) {
+                let ov_l = p_inner.x - r.x
+                let ov_t = p_inner.y - r.y
+                let ov_r = (r.x + r.w) - (p_inner.x + p_inner.w)
+                let ov_b = (r.y + r.h) - (p_inner.y + p_inner.h)
+                let max_ov = math.max_f32(math.max_f32(ov_l, ov_t), math.max_f32(ov_r, ov_b))
+                if max_ov > cfg.overflow_tol {
+                    push_finding(inout rep, cfg, LintRule.ContentOverflow, LintSeverity.Warning, nid, u32.trunc(i), max_ov, cfg.overflow_tol)
+                }
+            }
+
+            // Rule 9: Per-corner ConcentricRadius check (TL, TR, BR, BL checked independently).
+            if is_visible_alpha and (st.corners != geom.CornerShape.Capsule) and (st.corners != geom.CornerShape.Circle) {
+                let il = geom.nonneg_f32(r.x - p_rect.x)
+                let it = geom.nonneg_f32(r.y - p_rect.y)
+                let ir = geom.nonneg_f32((p_rect.x + p_rect.w) - (r.x + r.w))
+                let ib = geom.nonneg_f32((p_rect.y + p_rect.h) - (r.y + r.h))
+                let (v_tl, m_tl, l_tl) = check_corner_concentric(p_st.radii.tl, st.radii.tl, il, it)
+                let (v_tr, m_tr, l_tr) = check_corner_concentric(p_st.radii.tr, st.radii.tr, ir, it)
+                let (v_br, m_br, l_br) = check_corner_concentric(p_st.radii.br, st.radii.br, ir, ib)
+                let (v_bl, m_bl, l_bl) = check_corner_concentric(p_st.radii.bl, st.radii.bl, il, ib)
+                if v_tl {
+                    push_finding(inout rep, cfg, LintRule.ConcentricRadius, LintSeverity.Warning, nid, u32.trunc(i), m_tl, l_tl)
+                } else if v_tr {
+                    push_finding(inout rep, cfg, LintRule.ConcentricRadius, LintSeverity.Warning, nid, u32.trunc(i), m_tr, l_tr)
+                } else if v_br {
+                    push_finding(inout rep, cfg, LintRule.ConcentricRadius, LintSeverity.Warning, nid, u32.trunc(i), m_br, l_br)
+                } else if v_bl {
+                    push_finding(inout rep, cfg, LintRule.ConcentricRadius, LintSeverity.Warning, nid, u32.trunc(i), m_bl, l_bl)
+                }
+            }
+        }
+
+        // Container-level sibling checks: Rule 3 (SiblingOverlap via SIMD) and Rule 17 (RowAlignmentDrift).
+        let is_non_stack = (kind == slab.NodeKind.Row) or (kind == slab.NodeKind.Column) or (kind == slab.NodeKind.Flex) or (kind == slab.NodeKind.Grid) or (kind == slab.NodeKind.Wrap)
+        if is_non_stack {
+            Vec.clear(inout sibs)
+            Vec.clear(inout sx0)
+            Vec.clear(inout sy0)
+            Vec.clear(inout sx1)
+            Vec.clear(inout sy1)
+            let end_i = usize.from(sc.decl.end[i])
+            var c = i + 1usize
+            loop {
+                if c >= end_i {
+                    break
+                }
+                let c_st = slab.DeclSlab.get_style(sc.decl, sc.decl.style_id[c])
+                let cr = slab.LaidSlab.rect_of(sc.laid, c)
+                if (c_st.opacity > 0.001f32) and ((c_st.flags & style.STYLE_OVERLAY) == 0u32) and geom.Rect.is_finite(cr) and (!geom.Rect.is_empty(cr)) {
+                    Vec.push(inout sibs, c)
+                    Vec.push(inout sx0, cr.x)
+                    Vec.push(inout sy0, cr.y)
+                    Vec.push(inout sx1, cr.x + cr.w)
+                    Vec.push(inout sy1, cr.y + cr.h)
+                }
+                let nxt = usize.from(sc.decl.end[c])
+                if nxt <= c {
+                    break
+                }
+                c = nxt
+            }
+            let sn = Vec.len(sibs)
+            let vx0 = Vec.as_slice(sx0)
+            let vy0 = Vec.as_slice(sy0)
+            let vx1 = Vec.as_slice(sx1)
+            let vy1 = Vec.as_slice(sy1)
+            for a in 0usize..sn {
+                let ra = slab.LaidSlab.rect_of(sc.laid, sibs[a])
+                var b = a + 1usize
+                loop {
+                    if (b + 4usize) > sn {
+                        break
+                    }
+                    if geom.simd_any_rect_overlaps_4(vx0, vy0, vx1, vy1, b, ra) {
+                        for lane in 0usize..4usize {
+                            let rb = slab.LaidSlab.rect_of(sc.laid, sibs[b + lane])
+                            if geom.Rect.overlaps(ra, rb) {
+                                push_finding(inout rep, cfg, LintRule.SiblingOverlap, LintSeverity.Error, sc.decl.id[sibs[b + lane]], u32.trunc(sibs[b + lane]), 1.0f32, 0.0f32)
+                            }
+                        }
+                    }
+                    b = b + 4usize
+                }
+                loop {
+                    if b >= sn {
+                        break
+                    }
+                    let rb = slab.LaidSlab.rect_of(sc.laid, sibs[b])
+                    if geom.Rect.overlaps(ra, rb) {
+                        push_finding(inout rep, cfg, LintRule.SiblingOverlap, LintSeverity.Error, sc.decl.id[sibs[b]], u32.trunc(sibs[b]), 1.0f32, 0.0f32)
+                    }
+                    b = b + 1usize
+                }
+            }
+
+            // Rule 17: RowAlignmentDrift when Row or horizontal Flex uses Align.Center.
+            let is_horiz_row = (kind == slab.NodeKind.Row) or ((kind == slab.NodeKind.Flex) and (sc.decl.axis[i] == geom.Axis.Horizontal))
+            if is_horiz_row and (sc.decl.align[i] == geom.Align.Center) and (sn >= 2usize) {
+                let c0 = geom.Rect.center(slab.LaidSlab.rect_of(sc.laid, sibs[0usize])).y
+                for a in 1usize..sn {
+                    let cy = geom.Rect.center(slab.LaidSlab.rect_of(sc.laid, sibs[a])).y
+                    let drift = math.abs_f32(cy - c0)
+                    if drift > cfg.align_drift_tol {
+                        push_finding(inout rep, cfg, LintRule.RowAlignmentDrift, LintSeverity.Warning, sc.decl.id[sibs[a]], u32.trunc(sibs[a]), drift, cfg.align_drift_tol)
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule 10: ExcessiveOverdraw.
+    let vp_area = sc.viewport_w * sc.viewport_h
+    if vp_area > 1.0f32 {
+        rep.overdraw_ratio = drawn_area / vp_area
+        let overdraw = rep.overdraw_ratio
+        if overdraw > cfg.max_overdraw_ratio {
+            push_finding(inout rep, cfg, LintRule.ExcessiveOverdraw, LintSeverity.Warning, id.UiId.root(), 0u32, overdraw, cfg.max_overdraw_ratio)
+        }
+    }
+
+    rep
+}
+
+// Post-encode DrawList frame pane auditor.
+@flat
+pub enum AuditDefectKind {
+    NonFiniteDraw,
+    ZeroSizeDraw,
+    InvalidClipSlot,
+    NonMonotonicBand,
+    TextOutOfBounds,
+}
+
+@flat
+pub struct AuditDefect {
+    kind: AuditDefectKind,
+    cmd_index: u32,
+}
+
+pub struct FrameAudit {
+    defects: Vec[AuditDefect],
+    quad_count: usize,
+    text_count: usize,
+    clip_count: usize,
+    base_bands: usize,
+    overlay_bands: usize,
+}
+
+impl FrameAudit {
+    pub fn is_clean(in self: Self) -> bool {
+        Vec.len(self.defects) == 0usize
+    }
+
+    pub fn defect_count(in self: Self) -> usize {
+        Vec.len(self.defects)
+    }
+}
+
+fn is_f32x2_finite(v: f32x2) -> bool {
+    math.is_finite_f32(v.x) and math.is_finite_f32(v.y)
+}
+
+fn is_f32x4_finite(v: f32x4) -> bool {
+    math.is_finite_f32(v.x) and math.is_finite_f32(v.y) and math.is_finite_f32(v.z) and math.is_finite_f32(v.w)
+}
+
+fn check_band_mono(
+    flags: u32,
+    idx: usize,
+    inout last_base: u8,
+    inout last_ov: u8,
+    inout defects: Vec[AuditDefect],
+) needs Alloc {
+    let band = u8.trunc((flags >> draw.QUAD_BAND_SHIFT) & 0xFFu32)
+    let is_ov = (flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+    if is_ov {
+        if band < last_ov {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonMonotonicBand, cmd_index: u32.trunc(idx) })
+        }
+        last_ov = band
+    } else {
+        if band < last_base {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonMonotonicBand, cmd_index: u32.trunc(idx) })
+        }
+        last_base = band
+    }
+}
+
+pub fn audit_draw_list(in dl: draw.DrawList) -> FrameAudit needs Alloc {
+    var defects = Vec.[AuditDefect].with_capacity(8usize)
+    let clips = draw.DrawList.clip_count(dl)
+    let text_bytes_len = Vec.len(dl.text_bytes)
+
+    // 1. Clips buffer.
+    for i in 0usize..clips {
+        let c = dl.clips[i]
+        if !is_f32x4_finite(c.rect) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(c.parent_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+    }
+
+    // 2. Quads buffer.
+    var last_base_band: u8 = 0u8
+    var last_ov_band: u8 = 0u8
+    let qn = draw.DrawList.quad_count(dl)
+    for i in 0usize..qn {
+        let q = dl.quads[i]
+        if (!is_f32x4_finite(q.rect)) or (!is_f32x4_finite(q.params0)) or (!is_f32x2_finite(q.params1)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if (q.rect.z <= 0.0f32) or (q.rect.w <= 0.0f32) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.ZeroSizeDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(q.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(q.flags, i, inout last_base_band, inout last_ov_band, inout defects)
+    }
+
+    // 3. Texts buffer.
+    var tb_base: u8 = 0u8
+    var tb_ov: u8 = 0u8
+    let tn = draw.DrawList.text_count(dl)
+    for i in 0usize..tn {
+        let t = dl.texts[i]
+        if (!is_f32x4_finite(t.rect)) or (!is_f32x2_finite(t.shift)) or (!math.is_finite_f32(t.font_size)) or (!math.is_finite_f32(t.loose)) or (!math.is_finite_f32(t.baseline)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(t.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        let end_off = usize.from(t.text_offset) + usize.from(t.text_len)
+        if end_off > text_bytes_len {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.TextOutOfBounds, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(t.flags, i, inout tb_base, inout tb_ov, inout defects)
+    }
+
+    // 4. Strokes buffer.
+    var sb_base: u8 = 0u8
+    var sb_ov: u8 = 0u8
+    let sn = draw.DrawList.stroke_count(dl)
+    for i in 0usize..sn {
+        let s = dl.strokes[i]
+        if (!is_f32x2_finite(s.p0)) or (!is_f32x2_finite(s.p1)) or (!is_f32x2_finite(s.p2)) or
+            (!math.is_finite_f32(s.width)) or (!math.is_finite_f32(s.s0)) or (!math.is_finite_f32(s.s1)) or
+            (!math.is_finite_f32(s.feather)) or (!math.is_finite_f32(s.dash_len)) or (!math.is_finite_f32(s.dash_gap)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if s.width <= 0.0f32 {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.ZeroSizeDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(s.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(s.flags, i, inout sb_base, inout sb_ov, inout defects)
+    }
+
+    // 5. Triangles buffer.
+    var trb_base: u8 = 0u8
+    var trb_ov: u8 = 0u8
+    let trn = draw.DrawList.tri_count(dl)
+    for i in 0usize..trn {
+        let tr = dl.tris[i]
+        if (!is_f32x2_finite(tr.p0)) or (!is_f32x2_finite(tr.p1)) or (!is_f32x2_finite(tr.p2)) or (!is_f32x2_finite(tr.edge_flags)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(tr.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(tr.flags, i, inout trb_base, inout trb_ov, inout defects)
+    }
+
+    // 6. Images buffer.
+    var ib_base: u8 = 0u8
+    var ib_ov: u8 = 0u8
+    let imn = draw.DrawList.image_count(dl)
+    for i in 0usize..imn {
+        let im = dl.images[i]
+        if (!is_f32x4_finite(im.rect)) or (!is_f32x4_finite(im.uv)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if (im.rect.z <= 0.0f32) or (im.rect.w <= 0.0f32) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.ZeroSizeDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(im.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(im.flags, i, inout ib_base, inout ib_ov, inout defects)
+    }
+
+    // 7. Glyphs buffer.
+    let gln = Vec.len(dl.glyphs)
+    for i in 0usize..gln {
+        let gl = dl.glyphs[i]
+        if !is_f32x4_finite(gl.rect) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if (gl.rect.z <= 0.0f32) or (gl.rect.w <= 0.0f32) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.ZeroSizeDraw, cmd_index: u32.trunc(i) })
+        }
+        let gclip = gl.clip_and_flags & 0xFFFFu32
+        if usize.from(gclip) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+    }
+
+    // 8. Blurs buffer.
+    var bb_base: u8 = 0u8
+    var bb_ov: u8 = 0u8
+    let bn = draw.DrawList.blur_count(dl)
+    for i in 0usize..bn {
+        let bl = dl.blurs[i]
+        if (!is_f32x4_finite(bl.rect)) or (!math.is_finite_f32(bl.radius)) or (!math.is_finite_f32(bl.saturation)) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.NonFiniteDraw, cmd_index: u32.trunc(i) })
+        }
+        if (bl.rect.z <= 0.0f32) or (bl.rect.w <= 0.0f32) {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.ZeroSizeDraw, cmd_index: u32.trunc(i) })
+        }
+        if usize.from(bl.clip_slot) >= clips {
+            Vec.push(inout defects, AuditDefect.{ kind: AuditDefectKind.InvalidClipSlot, cmd_index: u32.trunc(i) })
+        }
+        check_band_mono(bl.flags, i, inout bb_base, inout bb_ov, inout defects)
+    }
+
+    FrameAudit.{
+        defects: defects,
+        quad_count: qn,
+        text_count: tn,
+        clip_count: clips,
+        base_bands: draw.DrawList.base_band_count(dl),
+        overlay_bands: draw.DrawList.overlay_band_count(dl),
+    }
+}
+
+pub fn assert_lint_clean(in rep: LintReport) {
+    assert(LintReport.is_clean(rep))
+}
+
+pub fn assert_audit_clean(in audit: FrameAudit) {
+    assert(FrameAudit.is_clean(audit))
+}

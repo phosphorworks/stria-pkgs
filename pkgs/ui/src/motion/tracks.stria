@@ -1,0 +1,720 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module motion/tracks
+
+import core/color as color
+import core/geom as geom
+import core/id as id
+import core/style as style
+import motion/spring as spring
+import std/hash/wyhash as wyhash
+import std/math as math
+
+// 18 animated property lanes tracked per UiId.
+@flat
+pub enum AnimProp {
+    X,
+    Y,
+    Width,
+    Height,
+    OffsetX,
+    OffsetY,
+    Alpha,
+    ScaleX,
+    ScaleY,
+    Rotation,
+    Radius,
+    Border,
+    Red,
+    Green,
+    Blue,
+    FillAlpha,
+    ScrollX,
+    ScrollY,
+}
+
+pub fn anim_prop_code(p: AnimProp) -> u64 {
+    match p {
+        .X => 1u64,
+        .Y => 2u64,
+        .Width => 3u64,
+        .Height => 4u64,
+        .OffsetX => 5u64,
+        .OffsetY => 6u64,
+        .Alpha => 7u64,
+        .ScaleX => 8u64,
+        .ScaleY => 9u64,
+        .Rotation => 10u64,
+        .Radius => 11u64,
+        .Border => 12u64,
+        .Red => 13u64,
+        .Green => 14u64,
+        .Blue => 15u64,
+        .FillAlpha => 16u64,
+        .ScrollX => 17u64,
+        .ScrollY => 18u64,
+    }
+}
+
+pub fn track_key(node: id.UiId, prop: AnimProp) -> id.UiId {
+    let h = wyhash.hash_u64(anim_prop_code(prop), node.raw ^ 0xA24B_AED4_963E_E407u64)
+    id.UiId.from_raw(if h == 0u64 { 1u64 } else { h })
+}
+
+// SoA table of active spring tracks.
+pub table MotionTrack {
+    key: id.UiId,
+    node: id.UiId,
+    prop: AnimProp,
+    sprung: spring.Sprung,
+    last_frame: u64,
+}
+
+// Snapshot of an unmounted node retained as a fade-out ghost until alpha settles.
+@flat
+pub struct GhostNode {
+    node: id.UiId,
+    rect: geom.Rect,
+    clip: geom.Rect,
+    clip_slot: u32,
+    style: style.Style,
+    font: style.FontSpec,
+    has_text: bool,
+    text_offset: u32,
+    text_len: u32,
+    alpha_track: spring.Sprung,
+    is_overlay: bool,
+}
+
+// Outgoing shared-element (hero) rect awaiting claim by an incoming node with matching tag.
+@flat
+pub struct SharedHandoff {
+    tag: id.UiId,
+    source_node: id.UiId,
+    rect: geom.Rect,
+    frame: u64,
+    claimed: bool,
+}
+
+// Previous frame's laid-out rect for FLIP layout transitions.
+@flat
+pub struct PrevRectEntry {
+    node: id.UiId,
+    rect: geom.Rect,
+    shared_tag: id.UiId,
+    fade_exit: bool,
+    style: style.Style,
+    font: style.FontSpec,
+    clip: geom.Rect,
+    clip_slot: u32,
+    is_overlay: bool,
+    seen_this_frame: bool,
+}
+
+// Bitmasks for declarative TransitionSpec property selection.
+pub const PROP_MASK_BG: u32 = 1u32 << 0u32
+pub const PROP_MASK_OPACITY: u32 = 1u32 << 1u32
+pub const PROP_MASK_SCALE: u32 = 1u32 << 2u32
+pub const PROP_MASK_OFFSET: u32 = 1u32 << 3u32
+pub const PROP_MASK_RADIUS: u32 = 1u32 << 4u32
+pub const PROP_MASK_BORDER: u32 = 1u32 << 5u32
+pub const PROP_MASK_ALL: u32 = 0x3Fu32
+
+// Declarative state override record (higher priority wins when multiple states are active).
+@flat
+pub struct StateOverride {
+    state_id: u32,
+    priority: u32,
+    active: bool,
+    has_bg: bool,
+    bg: color.Color,
+    has_border_color: bool,
+    border_color: color.Color,
+    has_opacity: bool,
+    opacity: f32,
+    has_scale: bool,
+    scale: f32x2,
+    has_offset: bool,
+    offset: f32x2,
+    has_radius: bool,
+    radius: f32,
+}
+
+impl StateOverride {
+    pub fn empty(state_id: u32, priority: u32, active: bool) -> Self {
+        Self.{
+            state_id: state_id,
+            priority: priority,
+            active: active,
+            has_bg: false,
+            bg: color.Color.transparent(),
+            has_border_color: false,
+            border_color: color.Color.transparent(),
+            has_opacity: false,
+            opacity: 1.0f32,
+            has_scale: false,
+            scale: f32x2.splat(1.0f32),
+            has_offset: false,
+            offset: f32x2.splat(0.0f32),
+            has_radius: false,
+            radius: 0.0f32,
+        }
+    }
+}
+
+@flat
+pub struct TransitionSpec {
+    prop_mask: u32,
+    params: spring.SpringParams,
+    channel: spring.MotionChannel,
+}
+
+impl TransitionSpec {
+    pub fn new(prop_mask: u32, params: spring.SpringParams, channel: spring.MotionChannel) -> Self {
+        Self.{ prop_mask: prop_mask, params: params, channel: channel }
+    }
+}
+
+@flat
+pub struct ResolvedStateStyle {
+    style: style.Style,
+    offset: f32x2,
+    winning_state: u32,
+}
+
+// Resolves a base style against a slice of declarative StateOverrides (highest priority active wins per property).
+pub fn resolve_states(base: style.Style, states: view [StateOverride]) -> ResolvedStateStyle {
+    var out = base
+    var offset = f32x2.splat(0.0f32)
+    var best_bg_prio: u64 = 0u64
+    var best_border_prio: u64 = 0u64
+    var best_op_prio: u64 = 0u64
+    var best_sc_prio: u64 = 0u64
+    var best_off_prio: u64 = 0u64
+    var best_rad_prio: u64 = 0u64
+    var winning_state: u32 = 0u32
+    var winning_prio: u64 = 0u64
+
+    let n = Slice.len(states)
+    for i in 0usize..n {
+        let st = states[i]
+        if !st.active {
+            continue
+        }
+        let p = u64.from(st.priority) + 1u64
+        if p >= winning_prio {
+            winning_prio = p
+            winning_state = st.state_id
+        }
+        if st.has_bg and (p >= best_bg_prio) {
+            out.bg = st.bg
+            best_bg_prio = p
+        }
+        if st.has_border_color and (p >= best_border_prio) {
+            out.border_color = st.border_color
+            best_border_prio = p
+        }
+        if st.has_opacity and (p >= best_op_prio) {
+            out.opacity = st.opacity
+            best_op_prio = p
+        }
+        if st.has_scale and (p >= best_sc_prio) {
+            out.scale = st.scale
+            best_sc_prio = p
+        }
+        if st.has_offset and (p >= best_off_prio) {
+            offset = st.offset
+            best_off_prio = p
+        }
+        if st.has_radius and (p >= best_rad_prio) {
+            out.radii = geom.CornerRadii.all(st.radius)
+            best_rad_prio = p
+        }
+    }
+
+    ResolvedStateStyle.{ style: out, offset: offset, winning_state: winning_state }
+}
+
+// Retains all spring tracks, FLIP history, fade-exit ghosts, and shared hero handoffs across frames.
+pub struct TrackBook {
+    track_keys: Vec[id.UiId],
+    track_nodes: Vec[id.UiId],
+    track_props: Vec[AnimProp],
+    track_sprung: Vec[spring.Sprung],
+    track_last_frame: Vec[u64],
+    track_index: id.UiIdMap,
+    prev_rects: Vec[PrevRectEntry],
+    prev_index: id.UiIdMap,
+    ghosts: Vec[GhostNode],
+    handoffs: Vec[SharedHandoff],
+    pref: spring.MotionPref,
+    frame_seq: u64,
+}
+
+impl TrackBook {
+    pub fn with_capacity(capacity: usize) -> Self needs Alloc {
+        Self.{
+            track_keys: Vec.[id.UiId].with_capacity(capacity),
+            track_nodes: Vec.[id.UiId].with_capacity(capacity),
+            track_props: Vec.[AnimProp].with_capacity(capacity),
+            track_sprung: Vec.[spring.Sprung].with_capacity(capacity),
+            track_last_frame: Vec.[u64].with_capacity(capacity),
+            track_index: id.UiIdMap.with_capacity(capacity),
+            prev_rects: Vec.[PrevRectEntry].with_capacity(capacity),
+            prev_index: id.UiIdMap.with_capacity(capacity),
+            ghosts: Vec.[GhostNode].with_capacity(32usize),
+            handoffs: Vec.[SharedHandoff].with_capacity(16usize),
+            pref: spring.MotionPref.full(),
+            frame_seq: 0u64,
+        }
+    }
+
+    pub fn track_count(in self: Self) -> usize {
+        Vec.len(self.track_sprung)
+    }
+
+    pub fn set_pref(inout self: Self, pref: spring.MotionPref) {
+        self.pref = pref
+    }
+
+    pub fn pref(in self: Self) -> spring.MotionPref {
+        self.pref
+    }
+
+    pub fn begin_frame(inout self: Self, now_ns: u64) needs Alloc {
+        self.frame_seq = self.frame_seq + 1u64
+        // Clear seen markers on prev_rects so unmounted nodes are detected at commit end.
+        let pn = Vec.len(self.prev_rects)
+        for i in 0usize..pn {
+            self.prev_rects[i].seen_this_frame = false
+        }
+        // Prune settled tracks that were not touched in the previous frame so memory stays bounded.
+        let tn = Vec.len(self.track_sprung)
+        var write_t: usize = 0usize
+        for i in 0usize..tn {
+            let recent = (self.track_last_frame[i] + 1u64) >= self.frame_seq
+            if recent or spring.Sprung.is_active(self.track_sprung[i], now_ns) {
+                if write_t != i {
+                    self.track_keys[write_t] = self.track_keys[i]
+                    self.track_nodes[write_t] = self.track_nodes[i]
+                    self.track_props[write_t] = self.track_props[i]
+                    self.track_sprung[write_t] = self.track_sprung[i]
+                    self.track_last_frame[write_t] = self.track_last_frame[i]
+                }
+                write_t = write_t + 1usize
+            }
+        }
+        if write_t < tn {
+            loop {
+                if Vec.len(self.track_sprung) <= write_t {
+                    break
+                }
+                let _ = Vec.pop(inout self.track_keys)
+                let _ = Vec.pop(inout self.track_nodes)
+                let _ = Vec.pop(inout self.track_props)
+                let _ = Vec.pop(inout self.track_sprung)
+                let _ = Vec.pop(inout self.track_last_frame)
+            }
+            id.UiIdMap.reset(inout self.track_index)
+            for i in 0usize..write_t {
+                let k = self.track_keys[i]
+                id.UiIdMap.set(inout self.track_index, k, u32.trunc(i))
+            }
+        }
+        // Expire settled ghosts in-place without allocating.
+        var write_g: usize = 0usize
+        let gn = Vec.len(self.ghosts)
+        for i in 0usize..gn {
+            if spring.Sprung.is_active(self.ghosts[i].alpha_track, now_ns) {
+                if write_g != i {
+                    self.ghosts[write_g] = self.ghosts[i]
+                }
+                write_g = write_g + 1usize
+            }
+        }
+        loop {
+            if Vec.len(self.ghosts) <= write_g {
+                break
+            }
+            let _ = Vec.pop(inout self.ghosts)
+        }
+        // Expire handoffs older than 1 frame.
+        var write_h: usize = 0usize
+        let hn = Vec.len(self.handoffs)
+        for i in 0usize..hn {
+            let h = self.handoffs[i]
+            if (!h.claimed) and ((self.frame_seq - h.frame) <= 1u64) {
+                if write_h != i {
+                    self.handoffs[write_h] = h
+                }
+                write_h = write_h + 1usize
+            }
+        }
+        loop {
+            if Vec.len(self.handoffs) <= write_h {
+                break
+            }
+            let _ = Vec.pop(inout self.handoffs)
+        }
+    }
+
+    // Drives or samples a spring track for (node, prop) towards `target`, returning the current f32 value.
+    pub fn drive(
+        inout self: Self,
+        node: id.UiId,
+        prop: AnimProp,
+        channel: spring.MotionChannel,
+        now_ns: u64,
+        initial_if_new: f64,
+        target: f64,
+        params: spring.SpringParams,
+    ) -> f32 needs Alloc {
+        let tk = track_key(node, prop)
+        match id.UiIdMap.get(self.track_index, tk) {
+            .Some(list_idx) => {
+                let s = usize.from(list_idx)
+                if s < Vec.len(self.track_sprung) {
+                    var sp = self.track_sprung[s]
+                    if math.abs(spring.Sprung.target(sp) - target) > 1.0e-5 {
+                        sp = spring.Sprung.retarget(sp, now_ns, target, params, channel, self.pref)
+                        self.track_sprung[s] = sp
+                    }
+                    self.track_last_frame[s] = self.frame_seq
+                    return f32.from(spring.Sprung.at(sp, now_ns).pos)
+                }
+            }
+            .None => {}
+        }
+        // New track: only spawn an active spring if initial_if_new differs from target.
+        let sp = spring.Sprung.start(initial_if_new, 0.0, target, now_ns, params, channel, self.pref)
+        let idx = Vec.len(self.track_sprung)
+        Vec.push(inout self.track_keys, tk)
+        Vec.push(inout self.track_nodes, node)
+        Vec.push(inout self.track_props, prop)
+        Vec.push(inout self.track_sprung, sp)
+        let fseq = self.frame_seq
+        Vec.push(inout self.track_last_frame, fseq)
+        id.UiIdMap.set(inout self.track_index, tk, u32.trunc(idx))
+        f32.from(spring.Sprung.at(sp, now_ns).pos)
+    }
+
+    pub fn has_track(in self: Self, node: id.UiId, prop: AnimProp) -> bool {
+        let tk = track_key(node, prop)
+        match id.UiIdMap.get(self.track_index, tk) {
+            .Some(idx) => usize.from(idx) < Vec.len(self.track_sprung),
+            .None => false,
+        }
+    }
+
+    // Evaluates an existing track if present, or returns `fallback` with zero allocations.
+    pub fn sample_existing(in self: Self, node: id.UiId, prop: AnimProp, now_ns: u64, fallback: f32) -> f32 {
+        let tk = track_key(node, prop)
+        match id.UiIdMap.get(self.track_index, tk) {
+            .Some(list_idx) => {
+                let s = usize.from(list_idx)
+                if s < Vec.len(self.track_sprung) {
+                    let sp = self.track_sprung[s]
+                    return f32.from(spring.Sprung.at(sp, now_ns).pos)
+                }
+            }
+            .None => {}
+        }
+        fallback
+    }
+
+    // Applies declarative TransitionSpec springs to a resolved state style.
+    pub fn apply_state_transitions(
+        inout self: Self,
+        node: id.UiId,
+        now_ns: u64,
+        resolved: ResolvedStateStyle,
+        spec: TransitionSpec,
+    ) -> ResolvedStateStyle needs Alloc {
+        var out = resolved
+        if (spec.prop_mask & PROP_MASK_OPACITY) != 0u32 {
+            out.style.opacity = Self.drive(
+                inout self,
+                node,
+                AnimProp.Alpha,
+                spring.MotionChannel.Fade,
+                now_ns,
+                f64.from(out.style.opacity),
+                f64.from(out.style.opacity),
+                spec.params,
+            )
+        }
+        if (spec.prop_mask & PROP_MASK_SCALE) != 0u32 {
+            let sx = Self.drive(inout self, node, AnimProp.ScaleX, spec.channel, now_ns, f64.from(out.style.scale.x), f64.from(out.style.scale.x), spec.params)
+            let sy = Self.drive(inout self, node, AnimProp.ScaleY, spec.channel, now_ns, f64.from(out.style.scale.y), f64.from(out.style.scale.y), spec.params)
+            out.style.scale = f32x2.new(sx, sy)
+        }
+        if (spec.prop_mask & PROP_MASK_OFFSET) != 0u32 {
+            let ox = Self.drive(inout self, node, AnimProp.OffsetX, spec.channel, now_ns, f64.from(out.offset.x), f64.from(out.offset.x), spec.params)
+            let oy = Self.drive(inout self, node, AnimProp.OffsetY, spec.channel, now_ns, f64.from(out.offset.y), f64.from(out.offset.y), spec.params)
+            out.offset = f32x2.new(ox, oy)
+        }
+        if (spec.prop_mask & PROP_MASK_RADIUS) != 0u32 {
+            let r = Self.drive(inout self, node, AnimProp.Radius, spec.channel, now_ns, f64.from(out.style.radii.tl), f64.from(out.style.radii.tl), spec.params)
+            out.style.radii = geom.CornerRadii.all(r)
+        }
+        if (spec.prop_mask & PROP_MASK_BORDER) != 0u32 {
+            out.style.border_w = Self.drive(inout self, node, AnimProp.Border, spec.channel, now_ns, f64.from(out.style.border_w), f64.from(out.style.border_w), spec.params)
+        }
+        if (spec.prop_mask & PROP_MASK_BG) != 0u32 {
+            let prem = color.Color.to_premul_vec(out.style.bg)
+            let rr = Self.drive(inout self, node, AnimProp.Red, spring.MotionChannel.Fade, now_ns, f64.from(prem.x), f64.from(prem.x), spec.params)
+            let gg = Self.drive(inout self, node, AnimProp.Green, spring.MotionChannel.Fade, now_ns, f64.from(prem.y), f64.from(prem.y), spec.params)
+            let bb = Self.drive(inout self, node, AnimProp.Blue, spring.MotionChannel.Fade, now_ns, f64.from(prem.z), f64.from(prem.z), spec.params)
+            let aa = Self.drive(inout self, node, AnimProp.FillAlpha, spring.MotionChannel.Fade, now_ns, f64.from(prem.w), f64.from(prem.w), spec.params)
+            if aa > 1.0e-5f32 {
+                let inv = 1.0f32 / aa
+                out.style.bg = color.Color.from_linear(rr * inv, gg * inv, bb * inv, aa)
+            } else {
+                out.style.bg = color.Color.transparent()
+            }
+        }
+        out
+    }
+
+    // Looks up a node's previous frame rect (if mounted last frame) and marks it seen.
+    pub fn mark_and_get_prev(inout self: Self, node: id.UiId) -> Option[geom.Rect] {
+        match id.UiIdMap.get(self.prev_index, node) {
+            .Some(idx) => {
+                let i = usize.from(idx)
+                if i < Vec.len(self.prev_rects) {
+                    self.prev_rects[i].seen_this_frame = true
+                    return Option.[geom.Rect].Some(self.prev_rects[i].rect)
+                }
+            }
+            .None => {}
+        }
+        Option.[geom.Rect].None
+    }
+
+    // Pre-marks all currently mounted node IDs and deposits outgoing unmounted SharedHandoffs
+    // before the commit loop so same-frame hero handoffs succeed cleanly.
+    pub fn prepare_shared_handoffs(inout self: Self, in mounted_ids: view [id.UiId]) needs Alloc {
+        let mn = Slice.len(mounted_ids)
+        for i in 0usize..mn {
+            match id.UiIdMap.get(self.prev_index, mounted_ids[i]) {
+                .Some(idx) => {
+                    let pi = usize.from(idx)
+                    if pi < Vec.len(self.prev_rects) {
+                        self.prev_rects[pi].seen_this_frame = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        let pn = Vec.len(self.prev_rects)
+        for i in 0usize..pn {
+            if (!self.prev_rects[i].seen_this_frame) and id.UiId.is_valid(self.prev_rects[i].shared_tag) {
+                Vec.push(inout self.handoffs, SharedHandoff.{
+                    tag: self.prev_rects[i].shared_tag,
+                    source_node: self.prev_rects[i].node,
+                    rect: self.prev_rects[i].rect,
+                    frame: self.frame_seq,
+                    claimed: false,
+                })
+                // Clear tag so finish_frame does not deposit a duplicate handoff.
+                self.prev_rects[i].shared_tag = id.UI_ID_NONE
+            }
+        }
+    }
+
+    // Claims an outgoing shared-element hero rect matching `tag` if one exists.
+    pub fn claim_shared_handoff(inout self: Self, tag: id.UiId, target_node: id.UiId) -> Option[geom.Rect] {
+        if !id.UiId.is_valid(tag) {
+            return Option.[geom.Rect].None
+        }
+        let n = Vec.len(self.handoffs)
+        for i in 0usize..n {
+            if (!self.handoffs[i].claimed) and (self.handoffs[i].tag == tag) and (self.handoffs[i].source_node != target_node) {
+                self.handoffs[i].claimed = true
+                return Option.[geom.Rect].Some(self.handoffs[i].rect)
+            }
+        }
+        Option.[geom.Rect].None
+    }
+
+    // Deposits any unmounted nodes' fade-exit ghosts and shared-element handoffs, then commits current frame's rect table.
+    pub fn finish_frame(
+        inout self: Self,
+        now_ns: u64,
+        in current: view [PrevRectEntry],
+    ) needs Alloc {
+        // 1. Any prev_rects not seen this frame were unmounted: spawn ghosts or shared handoffs.
+        let pn = Vec.len(self.prev_rects)
+        for i in 0usize..pn {
+            let prev = self.prev_rects[i]
+            if !prev.seen_this_frame {
+                if id.UiId.is_valid(prev.shared_tag) {
+                    Vec.push(inout self.handoffs, SharedHandoff.{
+                        tag: prev.shared_tag,
+                        source_node: prev.node,
+                        rect: prev.rect,
+                        frame: self.frame_seq,
+                        claimed: false,
+                    })
+                }
+                if prev.fade_exit {
+                    let sp = spring.Sprung.start(
+                        f64.from(prev.style.opacity),
+                        0.0,
+                        0.0,
+                        now_ns,
+                        spring.SpringParams.gentle(),
+                        spring.MotionChannel.Fade,
+                        self.pref,
+                    )
+                    if spring.Sprung.is_active(sp, now_ns) {
+                        Vec.push(inout self.ghosts, GhostNode.{
+                            node: prev.node,
+                            rect: prev.rect,
+                            clip: prev.clip,
+                            clip_slot: prev.clip_slot,
+                            style: prev.style,
+                            font: prev.font,
+                            has_text: false,
+                            text_offset: 0u32,
+                            text_len: 0u32,
+                            alpha_track: sp,
+                            is_overlay: prev.is_overlay,
+                        })
+                    }
+                }
+            }
+        }
+
+        // 2. Replace prev_rects with current frame's snapshot (reusing backing Vec capacity).
+        Vec.clear(inout self.prev_rects)
+        id.UiIdMap.reset(inout self.prev_index)
+        let cn = Slice.len(current)
+        for i in 0usize..cn {
+            let entry = current[i]
+            Vec.push(inout self.prev_rects, entry)
+            id.UiIdMap.set(inout self.prev_index, entry.node, u32.trunc(i))
+        }
+    }
+
+    pub fn ghost_count(in self: Self) -> usize {
+        Vec.len(self.ghosts)
+    }
+
+    pub fn ghost_at(in self: Self, idx: usize) -> GhostNode {
+        self.ghosts[idx]
+    }
+
+    pub fn has_active_animations(in self: Self, now_ns: u64) -> bool {
+        let gn = Vec.len(self.ghosts)
+        for i in 0usize..gn {
+            if spring.Sprung.is_active(self.ghosts[i].alpha_track, now_ns) {
+                return true
+            }
+        }
+        let tn = Vec.len(self.track_sprung)
+        for i in 0usize..tn {
+            if spring.Sprung.is_active(self.track_sprung[i], now_ns) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+test "track book flip handoff ghosts and declarative state resolution" {
+    var book = TrackBook.with_capacity(32usize)
+    let root = id.UiId.root()
+    let card = id.UiId.child(root, "card")
+    let hero_a = id.UiId.child(root, "hero_a")
+    let hero_b = id.UiId.child(root, "hero_b")
+    let tag = id.UiId.shared_tag("avatar")
+
+    // Frame 1: mount card (with fade_exit) and hero_a (with shared tag).
+    TrackBook.begin_frame(inout book, 0u64)
+    let st = style.Style.plain() |> style.Style.with_opacity(1.0f32)
+    let f1 = [
+        PrevRectEntry.{
+            node: card,
+            rect: geom.Rect.new(10.0f32, 20.0f32, 100.0f32, 50.0f32),
+            shared_tag: id.UI_ID_NONE,
+            fade_exit: true,
+            style: st,
+            font: style.FontSpec.default_body(),
+            clip: geom.Rect.new(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+            clip_slot: 0u32,
+            is_overlay: false,
+            seen_this_frame: true,
+        },
+        PrevRectEntry.{
+            node: hero_a,
+            rect: geom.Rect.new(40.0f32, 50.0f32, 64.0f32, 64.0f32),
+            shared_tag: tag,
+            fade_exit: false,
+            style: st,
+            font: style.FontSpec.default_body(),
+            clip: geom.Rect.new(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+            clip_slot: 0u32,
+            is_overlay: false,
+            seen_this_frame: true,
+        },
+    ]
+    TrackBook.finish_frame(inout book, 0u64, Slice.as_view(f1))
+
+    // Frame 2: unmount card and hero_a -> card spawns a fade-exit ghost, hero_a deposits handoff.
+    TrackBook.begin_frame(inout book, 16_000_000u64)
+    let empty = Vec.[PrevRectEntry].new()
+    TrackBook.finish_frame(inout book, 16_000_000u64, Vec.as_slice(empty))
+    assert(TrackBook.ghost_count(book) == 1usize)
+    assert(TrackBook.has_active_animations(book, 16_000_000u64))
+
+    // Frame 3: hero_b claims the shared handoff rect from hero_a!
+    TrackBook.begin_frame(inout book, 32_000_000u64)
+    match TrackBook.claim_shared_handoff(inout book, tag, hero_b) {
+        .Some(r) => {
+            assert(r.x == 40.0f32)
+            assert(r.y == 50.0f32)
+            assert(r.w == 64.0f32)
+        }
+        .None => assert(false),
+    }
+
+    // Declarative state resolver picks higher priority active override (including u32.MAX without overflow).
+    var s1 = StateOverride.empty(1u32, 1u32, true)
+    s1.has_opacity = true
+    s1.opacity = 0.5f32
+    var s2 = StateOverride.empty(2u32, 0xFFFF_FFFFu32, true)
+    s2.has_opacity = true
+    s2.opacity = 0.8f32
+    let states = [s1, s2]
+    let resolved = resolve_states(style.Style.plain(), Slice.as_view(states))
+    assert(resolved.winning_state == 2u32)
+    assert(math.approx_eq_f32(resolved.style.opacity, 0.8f32, 0.001f32))
+
+    // Exercise drive(), retargeting, sample_existing(), apply_state_transitions() including border, mark_and_get_prev(), and pruning.
+    let v0 = TrackBook.drive(inout book, card, AnimProp.X, spring.MotionChannel.Geometry, 0u64, 0.0, 100.0, spring.SpringParams.snappy())
+    assert(math.approx_eq_f32(v0, 0.0f32, 0.01f32))
+    let v_mid = TrackBook.sample_existing(book, card, AnimProp.X, 60_000_000u64, -1.0f32)
+    assert((v_mid > 10.0f32) and (v_mid < 120.0f32))
+    let v_re = TrackBook.drive(inout book, card, AnimProp.X, spring.MotionChannel.Geometry, 60_000_000u64, 0.0, 20.0, spring.SpringParams.snappy())
+    assert(math.approx_eq_f32(v_re, v_mid, 0.1f32))
+
+    var st_b = style.Style.plain() |> style.Style.with_border(2.0f32, color.Color.white())
+    let res_b = ResolvedStateStyle.{ style: st_b, offset: f32x2.splat(0.0f32), winning_state: 1u32 }
+    let tspec = TransitionSpec.{ prop_mask: PROP_MASK_BORDER | PROP_MASK_OPACITY, channel: spring.MotionChannel.Geometry, params: spring.SpringParams.snappy() }
+    let tr1 = TrackBook.apply_state_transitions(inout book, card, 0u64, res_b, tspec)
+    assert(math.approx_eq_f32(tr1.style.border_w, 2.0f32, 0.01f32))
+    var st_b2 = style.Style.plain() |> style.Style.with_border(8.0f32, color.Color.white())
+    let res_b2 = ResolvedStateStyle.{ style: st_b2, offset: f32x2.splat(0.0f32), winning_state: 2u32 }
+    let tr2 = TrackBook.apply_state_transitions(inout book, card, 16_000_000u64, res_b2, tspec)
+    assert(math.approx_eq_f32(tr2.style.border_w, 2.0f32, 0.2f32))
+    let tr3 = TrackBook.sample_existing(book, card, AnimProp.Border, 60_000_000u64, 0.0f32)
+    assert(tr3 > 2.5f32)
+
+    // Pruning: advancing two frames past settle time without touching `card` prunes settled tracks to 0.
+    TrackBook.begin_frame(inout book, 10_000_000_000u64)
+    TrackBook.begin_frame(inout book, 10_016_000_000u64)
+    assert(TrackBook.track_count(book) == 0usize)
+    assert(math.approx_eq_f32(TrackBook.sample_existing(book, card, AnimProp.X, 10_016_000_000u64, -99.0f32), -99.0f32, 0.01f32))
+}

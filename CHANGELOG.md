@@ -36,6 +36,9 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/2d`: Zero-GC SoA `Batch2D` with transform and scissor stacks, frustum culling, stable sorting, and Analytic, SDF, MSDF, BMFont, and fallback text.
 - `pkgs/2d`: Multi-frame Vulkan `Renderer2D` with five blend modes including `Multiply`, offscreen targets, screen grab, custom materials, and `examples/hello_2d`.
 - `pkgs/2d`: Native UI SDF and glass renderer with `QuadInst`, `StrokeInst`, `ClipRect`, `UiFrameEncoder`, `UiSdfRenderer`, dual-pass Kawase backdrop blur, and offscreen opacity layers.
+- `pkgs/ui`: Pure-Stria zero-FFI UI core engine with four-phase SoA frames, linear `Group` pairing, `SignalGraph`, four-sweep O(N) layout, and Fenwick virtual lists.
+- `pkgs/ui`: Analytical springs, FLIP transitions, fade-exit ghosts, SIMD 4-wide hit-testing, focus scopes, chorded shortcuts, undo stack, reactive themes, and accessibility diffing.
+- `pkgs/ui_inspect`: Headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, 18-rule layout linter, `DrawList` frame audits, and zero-alloc checks.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

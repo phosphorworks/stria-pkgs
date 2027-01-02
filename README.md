@@ -4,7 +4,7 @@
 # stria-pkgs
 
 This repository provides first-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, fonts,
-BCn textures, LZMA, Unity containers, SDL3-style platform shells, and 2D rendering.
+BCn textures, LZMA, Unity containers, SDL3-style platform shells, 2D rendering, and UI core and inspection engines.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -23,6 +23,8 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_unity` | `pkgs/unity/` | Active | Provides pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `stria_lzma` and `stria_bcn`. |
 | `stria_platform` | `pkgs/platform/` | Active | Provides an SDL3-style window, input, `linear` GPU pass, audio, and frame-pacing shell over `stria_wayland`, `stria_x11`, `stria_vulkan`, and `stria_audio`. |
 | `stria_2d` | `pkgs/2d/` | Active | Provides zero-GC 2D sprite/shape/curve batching, TexturePacker and BMFont atlases, Analytic/SDF/MSDF text, and a multi-frame Vulkan renderer. |
+| `stria_ui` | `pkgs/ui/` | Active | Provides a pure-Stria zero-FFI UI core engine with four-phase SoA frames, signal graph, four-sweep layout, virtual lists, springs, input, themes, and accessibility. |
+| `stria_ui_inspect` | `pkgs/ui_inspect/` | Active | Provides headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, an 18-rule layout linter, and `DrawList` frame audits. |
 
 ## Build
 
@@ -78,6 +80,8 @@ lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-co
 unity = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/unity" }
 platform = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/platform" }
 stria2d = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/2d" }
+ui = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui" }
+ui_inspect = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_inspect" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 

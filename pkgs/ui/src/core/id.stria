@@ -1,0 +1,345 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+module core/id
+
+import std/hash/wyhash as wyhash
+
+// Seed constants keeping named and indexed keys in disjoint domains.
+const TAG_NAMED: u64 = 0x9E37_79B9_7F4A_7C15u64
+const TAG_INDEX: u64 = 0xBF58_476D_1CE4_E5B9u64
+const TAG_ROOT: u64 = 0x243F_6A88_85A3_08D3u64
+const TAG_SHARED: u64 = 0x94D0_49BB_1331_11EBu64
+
+// Order-sensitive 64-bit hierarchical UI node key.
+// Uses rotl64(parent, 13) ^ wyhash so path order matters and XOR cannot self-cancel.
+@flat @zero_pad
+pub struct UiId {
+    raw: u64,
+}
+
+pub const UI_ID_NONE: UiId = UiId.{ raw: 0u64 }
+pub const UI_ID_ROOT: UiId = UiId.{ raw: TAG_ROOT }
+
+fn rotl64(v: u64, shift: u64) -> u64 {
+    let s = shift & 63u64
+    if s == 0u64 {
+        return v
+    }
+    (v << s) | (v >> (64u64 - s))
+}
+
+fn step_key(parent: u64, h: u64) -> u64 {
+    let mixed = wyhash.hash_u64(rotl64(parent, 13u64) ^ h, parent ^ TAG_ROOT)
+    if mixed == 0u64 {
+        1u64
+    } else {
+        mixed
+    }
+}
+
+impl UiId {
+    pub fn none() -> Self {
+        UI_ID_NONE
+    }
+
+    pub fn root() -> Self {
+        UI_ID_ROOT
+    }
+
+    pub fn from_raw(raw: u64) -> Self {
+        Self.{ raw: raw }
+    }
+
+    pub fn is_valid(id: Self) -> bool {
+        id.raw != 0u64
+    }
+
+    // Derives a child key from a UTF-8 string name with zero allocations.
+    pub fn child(parent: Self, name: Str) -> Self {
+        let h = wyhash.hash_bytes(name, TAG_NAMED)
+        Self.{ raw: step_key(parent.raw, h) }
+    }
+
+    // Derives a child key from raw bytes with zero allocations.
+    pub fn child_bytes(parent: Self, bytes: view [u8]) -> Self {
+        let h = wyhash.hash_bytes(bytes, TAG_NAMED)
+        Self.{ raw: step_key(parent.raw, h) }
+    }
+
+    // Derives an indexed child key disjoint from named key "0", "1", ...
+    pub fn index(parent: Self, idx: u64) -> Self {
+        let h = wyhash.hash_u64(idx, TAG_INDEX)
+        Self.{ raw: step_key(parent.raw, h) }
+    }
+
+    // Derives a stable hero/shared-element tag from a UTF-8 name.
+    pub fn shared_tag(name: Str) -> Self {
+        let h = wyhash.hash_bytes(name, TAG_SHARED)
+        Self.{ raw: if h == 0u64 { 1u64 } else { h } }
+    }
+}
+
+// Open-addressed power-of-two map from UiId -> u32 with O(1) generation-stamped reset.
+// Pre-allocated once so warm frames never allocate or zero the slot array.
+pub struct UiIdMap {
+    keys: Vec[u64],
+    vals: Vec[u32],
+    gens: Vec[u32],
+    mask: usize,
+    gen: u32,
+    count: usize,
+    duplicates: bool,
+    last_dup: UiId,
+}
+
+fn next_pow2(n: usize) -> usize {
+    var capacity = if n < 16usize { 16usize } else { n }
+    capacity = capacity - 1usize
+    capacity = capacity | (capacity >> 1usize)
+    capacity = capacity | (capacity >> 2usize)
+    capacity = capacity | (capacity >> 4usize)
+    capacity = capacity | (capacity >> 8usize)
+    capacity = capacity | (capacity >> 16usize)
+    capacity = capacity | (capacity >> 32usize)
+    capacity + 1usize
+}
+
+impl UiIdMap {
+    pub fn empty() -> Self {
+        Self.{
+            keys: Vec.[u64].new(),
+            vals: Vec.[u32].new(),
+            gens: Vec.[u32].new(),
+            mask: 0usize,
+            gen: 1u32,
+            count: 0usize,
+            duplicates: false,
+            last_dup: UI_ID_NONE,
+        }
+    }
+
+    pub fn with_capacity(min_entries: usize) -> Self needs Alloc {
+        let capacity = next_pow2(min_entries * 2usize)
+        var keys = Vec.[u64].with_capacity(capacity)
+        var vals = Vec.[u32].with_capacity(capacity)
+        var gens = Vec.[u32].with_capacity(capacity)
+        for _ in 0usize..capacity {
+            Vec.push(inout keys, 0u64)
+            Vec.push(inout vals, 0u32)
+            Vec.push(inout gens, 0u32)
+        }
+        Self.{
+            keys: keys,
+            vals: vals,
+            gens: gens,
+            mask: capacity - 1usize,
+            gen: 1u32,
+            count: 0usize,
+            duplicates: false,
+            last_dup: UI_ID_NONE,
+        }
+    }
+
+    // Resets all entries in O(1) by advancing the generation counter.
+    // Only zeroes gens once every ~4 billion frames on wraparound.
+    pub fn reset(inout self: Self) {
+        self.count = 0usize
+        self.duplicates = false
+        self.last_dup = UI_ID_NONE
+        if self.gen == 0xFFFF_FFFFu32 {
+            var gm = Vec.as_mut_slice(inout self.gens)
+            Slice.fill(inout gm, 0u32)
+            self.gen = 1u32
+        } else {
+            self.gen = self.gen + 1u32
+        }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        self.count
+    }
+
+    pub fn has_duplicates(in self: Self) -> bool {
+        self.duplicates
+    }
+
+    pub fn duplicate_id(in self: Self) -> UiId {
+        self.last_dup
+    }
+
+    fn grow(inout self: Self) needs Alloc {
+        let old_cap = Vec.len(self.keys)
+        let new_cap = if old_cap == 0usize { 16usize } else { old_cap * 2usize }
+        let new_mask = new_cap - 1usize
+        var nkeys = Vec.[u64].with_capacity(new_cap)
+        var nvals = Vec.[u32].with_capacity(new_cap)
+        var ngens = Vec.[u32].with_capacity(new_cap)
+        for _ in 0usize..new_cap {
+            Vec.push(inout nkeys, 0u64)
+            Vec.push(inout nvals, 0u32)
+            Vec.push(inout ngens, 0u32)
+        }
+        let cur_gen = self.gen
+        for i in 0usize..old_cap {
+            if self.gens[i] == cur_gen {
+                let k = self.keys[i]
+                let v = self.vals[i]
+                var slot = usize.trunc(k) & new_mask
+                loop {
+                    if ngens[slot] != 1u32 {
+                        nkeys[slot] = k
+                        nvals[slot] = v
+                        ngens[slot] = 1u32
+                        break
+                    }
+                    slot = (slot + 1usize) & new_mask
+                }
+            }
+        }
+        self.keys = nkeys
+        self.vals = nvals
+        self.gens = ngens
+        self.mask = new_mask
+        self.gen = 1u32
+    }
+
+    // Inserts (id -> val). Returns true if inserted cleanly, false if id already existed in this generation.
+    pub fn insert(inout self: Self, id: UiId, val: u32) -> bool needs Alloc {
+        if id.raw == 0u64 {
+            return false
+        }
+        if ((self.count + 1usize) * 10usize) >= (Vec.len(self.keys) * 7usize) {
+            Self.grow(inout self)
+        }
+        let cur_gen = self.gen
+        let mask = self.mask
+        var slot = usize.trunc(id.raw) & mask
+        loop {
+            if self.gens[slot] != cur_gen {
+                self.keys[slot] = id.raw
+                self.vals[slot] = val
+                self.gens[slot] = cur_gen
+                self.count = self.count + 1usize
+                return true
+            }
+            if self.keys[slot] == id.raw {
+                self.duplicates = true
+                self.last_dup = id
+                self.vals[slot] = val
+                return false
+            }
+            slot = (slot + 1usize) & mask
+        }
+    }
+
+    // Inserts or updates without flagging a duplicate (used by persistent registries).
+    pub fn set(inout self: Self, id: UiId, val: u32) needs Alloc {
+        if id.raw == 0u64 {
+            return
+        }
+        if ((self.count + 1usize) * 10usize) >= (Vec.len(self.keys) * 7usize) {
+            Self.grow(inout self)
+        }
+        let cur_gen = self.gen
+        let mask = self.mask
+        var slot = usize.trunc(id.raw) & mask
+        loop {
+            if self.gens[slot] != cur_gen {
+                self.keys[slot] = id.raw
+                self.vals[slot] = val
+                self.gens[slot] = cur_gen
+                self.count = self.count + 1usize
+                return
+            }
+            if self.keys[slot] == id.raw {
+                self.vals[slot] = val
+                return
+            }
+            slot = (slot + 1usize) & mask
+        }
+    }
+
+    pub fn get(in self: Self, id: UiId) -> Option[u32] {
+        if (id.raw == 0u64) or (self.count == 0usize) {
+            return Option.[u32].None
+        }
+        let cur_gen = self.gen
+        let mask = self.mask
+        var slot = usize.trunc(id.raw) & mask
+        loop {
+            if self.gens[slot] != cur_gen {
+                return Option.[u32].None
+            }
+            if self.keys[slot] == id.raw {
+                return Option.[u32].Some(self.vals[slot])
+            }
+            slot = (slot + 1usize) & mask
+        }
+    }
+}
+
+test "ui id order sensitivity and domain separation" {
+    let r = UiId.root()
+    let ab = UiId.child(UiId.child(r, "a"), "b")
+    let ba = UiId.child(UiId.child(r, "b"), "a")
+    let aa = UiId.child(UiId.child(r, "a"), "a")
+    assert(ab != ba)
+    assert(aa != r)
+    assert(UiId.child(r, "0") != UiId.index(r, 0u64))
+    assert(UiId.index(r, 0u64) != UiId.index(r, 1u64))
+    assert(UiId.shared_tag("hero") == UiId.shared_tag("hero"))
+    assert(UiId.shared_tag("hero") != UiId.child(r, "hero"))
+    // Nonlinear step_key avoids cycle-64 collisions on repeated identical segments.
+    var chain = r
+    for _ in 0usize..64usize {
+        chain = UiId.child(chain, "x")
+    }
+    assert(chain != r)
+}
+
+test "ui id map o1 reset and duplicate detection" {
+    // Inserting into UiIdMap.empty() grows cleanly from 0 capacity past 70% load.
+    var empty_m = UiIdMap.empty()
+    let r0 = UiId.root()
+    for i in 0u64..28u64 {
+        let ki = UiId.index(r0, i)
+        assert(UiIdMap.insert(inout empty_m, ki, u32.trunc(i + 1u64)))
+    }
+    assert(UiIdMap.len(empty_m) == 28usize)
+    for i in 0u64..28u64 {
+        let ki = UiId.index(r0, i)
+        match UiIdMap.get(empty_m, ki) {
+            .Some(v) => assert(v == u32.trunc(i + 1u64)),
+            .None => assert(false),
+        }
+    }
+
+    var m = UiIdMap.with_capacity(16usize)
+    let r = UiId.root()
+    let k1 = UiId.child(r, "panel")
+    let k2 = UiId.child(r, "button")
+    assert(UiIdMap.insert(inout m, k1, 10u32))
+    assert(UiIdMap.insert(inout m, k2, 20u32))
+    assert(!UiIdMap.has_duplicates(m))
+    assert(!UiIdMap.insert(inout m, k1, 11u32))
+    assert(UiIdMap.has_duplicates(m))
+    assert(UiIdMap.duplicate_id(m) == k1)
+    match UiIdMap.get(m, k1) {
+        .Some(v) => assert(v == 11u32),
+        .None => assert(false),
+    }
+
+    UiIdMap.reset(inout m)
+    assert(UiIdMap.len(m) == 0usize)
+    assert(!UiIdMap.has_duplicates(m))
+    match UiIdMap.get(m, k1) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(UiIdMap.insert(inout m, k1, 99u32))
+    match UiIdMap.get(m, k1) {
+        .Some(v) => assert(v == 99u32),
+        .None => assert(false),
+    }
+}

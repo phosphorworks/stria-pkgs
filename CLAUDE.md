@@ -22,7 +22,7 @@ fit each prompt.
 
 This repository holds first-party pure-Stria libraries for XML, Wayland, X11, Vulkan, audio, codecs, fonts, BCn
 textures, and LZMA. It also includes Unity containers, SDL3-style platform shells, 2D rendering, D-Bus, UI core,
-widget kit, inspection engines, and `.sui` markup. Every package is a member of the root Stria virtual workspace (`stria.toml`).
+widget kit, inspection engines, `.sui` markup, and a UI storybook. Every package is a member of the root Stria virtual workspace (`stria.toml`).
 Apps consume individual packages through `git` dependencies with `subdir` or through local `path` overrides.
 
 ## Layout
@@ -50,6 +50,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `pkgs/dbus/` | Pure-Stria zero-FFI D-Bus v0.43 wire protocol, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, match rules, XML introspection, and client/service connection |
 | `pkgs/ui_dsl/` | Pure-Stria `.sui` declarative UI compiler, AOT code generator, register VM, reactive DAG, hot-reloader, SPIR-V validator, formatter, linter, and LSP server |
 | `pkgs/ui_kit/` | Pure-Stria zero-FFI widget kit (`stria_ui_kit`) with 184 symbolic vector icons, controls, range inputs, text and `SecretSink` password fields, overlays, virtualized views, and desktop settings widgets |
+| `pkgs/ui_storybook/` | Pure-Stria UI storybook (`stria_ui_storybook`) with 456 widget and `.sui` stories, interactive gallery shell, inline 18-rule lint overlay inspector, CLI tour runner, and offscreen PNG capture |
 | `examples/hello_window/` | Standalone native ELF64 Wayland smoke-test client |
 | `examples/hello_vulkan/` | Standalone native ELF64 Wayland and Vulkan rotating-triangle example |
 | `examples/hello_platform/` | Standalone native ELF64 rotating-triangle example built on `pkgs/platform` |
@@ -85,6 +86,7 @@ Run builds and tests through `../workspace/tools/run-slot` with `STRIA_STD_DIR` 
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/dbus
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_dsl
 ../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_kit
+../workspace/tools/run-slot env STRIA_STD_DIR=../Stria/std ../Stria/build/stria test --backend=c pkgs/ui_storybook
 ```
 
 Build the pure-Stria Wayland and Vulkan XML scanners and check generated bindings against installed XML files:

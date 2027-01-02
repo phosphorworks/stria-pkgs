@@ -1,0 +1,594 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Headless CLI parser and runner for --list, --story, --shot, and --tour.
+// Runs 18-rule lint_layout checks, DrawList audits, and verified PNG captures.
+
+module cli/runner
+
+import catalog/registry as registry
+import catalog/types as types
+import render/capture as capture
+import render/lint_overlay as lint_ov
+import std/fs as fs
+import std/math as math
+import ui/layout/slab as slab
+import ui/scene/scene as scene
+import ui/theme/tokens as tokens
+import ui_inspect/fake_shell as fake_shell
+import ui_inspect/lint as lint
+
+@flat
+pub enum CliAction : u8 {
+    List,
+    RenderStory,
+    Shot,
+    Tour,
+    Help,
+}
+
+@flat
+pub enum CliParseError : u8 {
+    UnknownFlag,
+    MissingValue,
+    InvalidTheme,
+    InvalidDensity,
+    InvalidCategory,
+    InvalidLimit,
+    MissingRequiredArg,
+}
+
+pub struct CliOptions {
+    action: CliAction,
+    category_filter: Option[types.StoryCategory],
+    text_filter: String,
+    story_id: String,
+    out_path: String,
+    out_dir: String,
+    limit: Option[usize],
+    themes: Vec[tokens.ColorScheme],
+    config: types.StoryConfig,
+    use_vulkan: bool,
+}
+
+impl CliOptions {
+    pub fn default_opts() -> CliOptions needs Alloc {
+        var themes = Vec.[tokens.ColorScheme].with_capacity(2usize)
+        Vec.push(inout themes, tokens.ColorScheme.Dark)
+        Vec.push(inout themes, tokens.ColorScheme.Light)
+        CliOptions.{
+            action: CliAction.Help,
+            category_filter: Option.[types.StoryCategory].None,
+            text_filter: String.new(),
+            story_id: String.new(),
+            out_path: String.new(),
+            out_dir: String.new(),
+            limit: Option.[usize].None,
+            themes: move themes,
+            config: types.StoryConfig.default_dark(),
+            use_vulkan: false,
+        }
+    }
+}
+
+pub struct StoryRunSummary {
+    story_id: String,
+    scheme: tokens.ColorScheme,
+    lint_violations: usize,
+    audit_defects: usize,
+    png_ok: bool,
+    backend: capture.CaptureBackend,
+    output_path: String,
+}
+
+pub struct TourReport {
+    stories_captured: usize,
+    screenshots_written: usize,
+    lint_violations: usize,
+    audit_defects: usize,
+    png_failures: usize,
+    vulkan_frames: usize,
+    software_frames: usize,
+    results: Vec[StoryRunSummary],
+}
+
+impl TourReport {
+    pub fn empty() -> TourReport needs Alloc {
+        TourReport.{
+            stories_captured: 0usize,
+            screenshots_written: 0usize,
+            lint_violations: 0usize,
+            audit_defects: 0usize,
+            png_failures: 0usize,
+            vulkan_frames: 0usize,
+            software_frames: 0usize,
+            results: Vec.[StoryRunSummary].new(),
+        }
+    }
+
+    pub fn is_clean(in self: TourReport) -> bool {
+        (self.lint_violations == 0usize) and
+            (self.audit_defects == 0usize) and
+            (self.png_failures == 0usize) and
+            (self.screenshots_written > 0usize)
+    }
+}
+
+fn parse_scheme(s: Str) -> Option[tokens.ColorScheme] {
+    if (s == "dark") or (s == "Dark") {
+        return Option.[tokens.ColorScheme].Some(tokens.ColorScheme.Dark)
+    }
+    if (s == "light") or (s == "Light") {
+        return Option.[tokens.ColorScheme].Some(tokens.ColorScheme.Light)
+    }
+    if (s == "hc") or (s == "high-contrast") or (s == "HighContrast") {
+        return Option.[tokens.ColorScheme].Some(tokens.ColorScheme.HighContrast)
+    }
+    Option.[tokens.ColorScheme].None
+}
+
+fn parse_density(s: Str) -> Option[tokens.Density] {
+    if (s == "compact") or (s == "Compact") {
+        return Option.[tokens.Density].Some(tokens.Density.Compact)
+    }
+    if (s == "comfortable") or (s == "Comfortable") {
+        return Option.[tokens.Density].Some(tokens.Density.Comfortable)
+    }
+    if (s == "spacious") or (s == "Spacious") {
+        return Option.[tokens.Density].Some(tokens.Density.Spacious)
+    }
+    Option.[tokens.Density].None
+}
+
+fn parse_usize_strict(s: Str) -> Option[usize] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var acc: usize = 0usize
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < 48u8) or (b > 57u8) {
+            return Option.[usize].None
+        }
+        if acc > 1_000_000usize {
+            return Option.[usize].None
+        }
+        acc = (acc * 10usize) + usize.from(b - 48u8)
+    }
+    Option.[usize].Some(acc)
+}
+
+fn scheme_already_present(in items: Vec[tokens.ColorScheme], sch: tokens.ColorScheme) -> bool {
+    for i in 0usize..Vec.len(items) {
+        if items[i] == sch {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_theme_list(s: Str) -> Vec[tokens.ColorScheme] needs Alloc fails CliParseError {
+    var out = Vec.[tokens.ColorScheme].new()
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail CliParseError.InvalidTheme
+    }
+    var start: usize = 0usize
+    for i in 0usize..(n + 1usize) {
+        if (i == n) or (s[i] == 44u8) {
+            let part = Slice.sub(s, start, i)
+            match parse_scheme(part) {
+                .Some(sch) => {
+                    if !scheme_already_present(in out, sch) {
+                        Vec.push(inout out, sch)
+                    }
+                }
+                .None => { fail CliParseError.InvalidTheme }
+            }
+            start = i + 1usize
+        }
+    }
+    if Vec.len(out) == 0usize {
+        fail CliParseError.InvalidTheme
+    }
+    out
+}
+
+pub fn parse_cli_args(args: view [Str]) -> CliOptions needs Alloc fails CliParseError {
+    var opts = CliOptions.default_opts()
+    let n = Slice.len(args)
+    var has_action = false
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let arg = args[i]
+        if (arg == "--help") or (arg == "-h") {
+            opts.action = CliAction.Help
+            has_action = true
+            i = i + 1usize
+        } else if arg == "--list" {
+            opts.action = CliAction.List
+            has_action = true
+            i = i + 1usize
+        } else if arg == "--category" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            match types.StoryCategory.from_slug(args[i + 1usize]) {
+                .Some(c) => { opts.category_filter = Option.[types.StoryCategory].Some(c) }
+                .None => { fail CliParseError.InvalidCategory }
+            }
+            i = i + 2usize
+        } else if arg == "--filter" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            opts.text_filter = String.from_str(args[i + 1usize])
+            i = i + 2usize
+        } else if arg == "--story" {
+            if ((i + 1usize) >= n) or (Slice.len(args[i + 1usize]) == 0usize) {
+                fail CliParseError.MissingValue
+            }
+            opts.story_id = String.from_str(args[i + 1usize])
+            if !has_action {
+                opts.action = CliAction.RenderStory
+                has_action = true
+            }
+            i = i + 2usize
+        } else if arg == "--shot" {
+            if ((i + 1usize) >= n) or (Slice.len(args[i + 1usize]) == 0usize) {
+                fail CliParseError.MissingValue
+            }
+            opts.out_path = String.from_str(args[i + 1usize])
+            opts.action = CliAction.Shot
+            has_action = true
+            i = i + 2usize
+        } else if arg == "--tour" {
+            if ((i + 1usize) >= n) or (Slice.len(args[i + 1usize]) == 0usize) {
+                fail CliParseError.MissingValue
+            }
+            opts.out_dir = String.from_str(args[i + 1usize])
+            opts.action = CliAction.Tour
+            has_action = true
+            i = i + 2usize
+        } else if arg == "--theme" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            match parse_scheme(args[i + 1usize]) {
+                .Some(sch) => { opts.config.scheme = sch }
+                .None => { fail CliParseError.InvalidTheme }
+            }
+            i = i + 2usize
+        } else if arg == "--themes" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            opts.themes = parse_theme_list(args[i + 1usize])?
+            i = i + 2usize
+        } else if arg == "--density" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            match parse_density(args[i + 1usize]) {
+                .Some(den) => { opts.config.density = den }
+                .None => { fail CliParseError.InvalidDensity }
+            }
+            i = i + 2usize
+        } else if arg == "--limit" {
+            if (i + 1usize) >= n {
+                fail CliParseError.MissingValue
+            }
+            match parse_usize_strict(args[i + 1usize]) {
+                .Some(lim) => {
+                    if lim == 0usize {
+                        fail CliParseError.InvalidLimit
+                    }
+                    opts.limit = Option.[usize].Some(lim)
+                }
+                .None => { fail CliParseError.InvalidLimit }
+            }
+            i = i + 2usize
+        } else if arg == "--glass" {
+            opts.config.material = types.MaterialMode.Glass
+            i = i + 1usize
+        } else if arg == "--rtl" {
+            opts.config.rtl = true
+            i = i + 1usize
+        } else if arg == "--lint-overlay" {
+            opts.config.show_lint_overlay = true
+            i = i + 1usize
+        } else if arg == "--vulkan" {
+            opts.use_vulkan = true
+            i = i + 1usize
+        } else {
+            fail CliParseError.UnknownFlag
+        }
+    }
+
+    if (opts.action == CliAction.Shot) and (Slice.len(String.as_str(opts.story_id)) == 0usize) {
+        fail CliParseError.MissingRequiredArg
+    }
+    opts
+}
+
+pub fn help_text() -> Str {
+    "Usage:\n  storybook --list [--category <cat>] [--filter <substr>]\n  storybook --story <id> [--theme dark|light|hc] [--density compact|comfortable|spacious] [--glass] [--rtl] [--lint-overlay]\n  storybook --shot <out.png> --story <id> [options]\n  storybook --tour <out_dir> [--limit <N>] [--themes dark,light] [--category <cat>] [--filter <substr>] [--vulkan]\n"
+}
+
+pub fn run_list(in reg: registry.StoryRegistry, in opts: CliOptions) -> Vec[String] needs Alloc {
+    let idxs = registry.StoryRegistry.filter_indices(in reg, opts.category_filter, String.as_str(opts.text_filter))
+    var out = Vec.[String].with_capacity(Vec.len(idxs))
+    for i in 0usize..Vec.len(idxs) {
+        let si = idxs[i]
+        Vec.push(inout out, String.from_str(String.as_str(reg.stories[si].id)))
+    }
+    out
+}
+
+fn is_safe_filename_byte(b: u8) -> bool {
+    ((b >= 65u8) and (b <= 90u8)) or
+        ((b >= 97u8) and (b <= 122u8)) or
+        ((b >= 48u8) and (b <= 57u8)) or
+        (b == 95u8) or
+        (b == 45u8)
+}
+
+fn push_sanitized_segment(inout out: String, raw: Str, fallback: Str) needs Alloc {
+    let n = Slice.len(raw)
+    if n == 0usize {
+        String.push_str(inout out, fallback)
+        return
+    }
+    var wrote_safe = false
+    for i in 0usize..n {
+        let b = raw[i]
+        if is_safe_filename_byte(b) {
+            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+            if b != 95u8 {
+                wrote_safe = true
+            }
+        } else {
+            String.push_str(inout out, "_")
+        }
+    }
+    if !wrote_safe {
+        String.push_str(inout out, fallback)
+    }
+}
+
+// Sanitizes story_id and scheme_slug into a traversal-free ASCII PNG leaf filename.
+pub fn sanitize_story_filename(story_id: Str, scheme_slug: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(story_id) + Slice.len(scheme_slug) + 16usize)
+    push_sanitized_segment(inout out, story_id, "story")
+    String.push_str(inout out, "_")
+    push_sanitized_segment(inout out, scheme_slug, "theme")
+    String.push_str(inout out, ".png")
+    out
+}
+
+fn clamped_viewport_dim(raw: f32) -> f32 {
+    if !math.is_finite_f32(raw) {
+        return 64.0f32
+    }
+    math.clamp_f32(raw, 64.0f32, f32.from(capture.MAX_CAPTURE_DIM))
+}
+
+fn render_and_capture_with_session(
+    in reg: registry.StoryRegistry,
+    story_idx: usize,
+    in cfg: types.StoryConfig,
+    prefer_vulkan: bool,
+    inout vk_sess: capture.VulkanCaptureSession,
+) -> (usize, usize, capture.CaptureResult) needs Alloc {
+    if story_idx >= registry.StoryRegistry.len(in reg) {
+        return (
+            1usize,
+            0usize,
+            capture.CaptureResult.{
+                width: 0u32,
+                height: 0u32,
+                backend: capture.CaptureBackend.SoftwareSdf,
+                rgba8: Vec.[u8].new(),
+                png_bytes: Vec.[u8].new(),
+                sdf_runs: 0usize,
+                quad_count: 0usize,
+                stroke_count: 0usize,
+                text_count: 0usize,
+            },
+        )
+    }
+    let w_f = clamped_viewport_dim(reg.stories[story_idx].viewport_w)
+    let h_f = clamped_viewport_dim(reg.stories[story_idx].viewport_h)
+    var sh = fake_shell.FakeShell.new(w_f, h_f)
+    types.StoryConfig.apply_to_scene(in cfg, inout sh.scene)
+    let cfg_copy = cfg
+    var calls: u32 = 0u32
+    var cb = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        calls = calls + 1u32
+        registry.render_story_standalone(in reg, story_idx, in cfg_copy, inout d, in t, 500_000_000u64)
+    }
+    let _ = fake_shell.FakeShell.step(inout sh, inout cb)
+    let lint_rep = fake_shell.FakeShell.lint(sh, lint.LintConfig.standard())
+    let aud_rep = fake_shell.FakeShell.audit(sh)
+    if cfg.show_lint_overlay {
+        let _ = lint_ov.paint_lint_overlay_on_scene(inout sh.scene, in lint_rep, 0.0f32, 0.0f32)
+    }
+    let tok = scene.Scene.theme_tokens(sh.scene)
+    let w_u = u32.trunc(i32.trunc(math.round_f32(w_f)))
+    let h_u = u32.trunc(i32.trunc(math.round_f32(h_f)))
+    let shot = capture.capture_draw_list_png_with_session(
+        in sh.scene.draw_list,
+        w_u,
+        h_u,
+        tok.colors.bg,
+        prefer_vulkan,
+        inout vk_sess,
+    )
+    (lint.LintReport.count(lint_rep), Vec.len(aud_rep.defects), move shot)
+}
+
+// Steps a story in FakeShell, runs lint_layout and DrawList audit, and captures a PNG screenshot.
+pub fn render_and_capture_story(
+    in reg: registry.StoryRegistry,
+    story_idx: usize,
+    in cfg: types.StoryConfig,
+    prefer_vulkan: bool,
+) -> (usize, usize, capture.CaptureResult) needs Alloc {
+    var none_sess = capture.VulkanCaptureSession.none()
+    render_and_capture_with_session(in reg, story_idx, in cfg, prefer_vulkan, inout none_sess)
+}
+
+// Captures an already-stepped FakeShell scene with optional lint overlay annotations painted.
+pub fn capture_shell_with_lint_overlay(
+    inout sh: fake_shell.FakeShell,
+    width: u32,
+    height: u32,
+    show_overlay: bool,
+    prefer_vulkan: bool,
+) -> (usize, usize, capture.CaptureResult) needs Alloc {
+    let lint_rep = fake_shell.FakeShell.lint(sh, lint.LintConfig.standard())
+    let aud_rep = fake_shell.FakeShell.audit(sh)
+    if show_overlay {
+        let _ = lint_ov.paint_lint_overlay_on_scene(inout sh.scene, in lint_rep, 0.0f32, 0.0f32)
+    }
+    let tok = scene.Scene.theme_tokens(sh.scene)
+    let shot = capture.capture_draw_list_png(in sh.scene.draw_list, width, height, tok.colors.bg, prefer_vulkan)
+    (lint.LintReport.count(lint_rep), Vec.len(aud_rep.defects), move shot)
+}
+
+pub fn run_story_check(in reg: registry.StoryRegistry, in opts: CliOptions) -> Option[(usize, usize)] needs Alloc {
+    let idx = match registry.StoryRegistry.find_by_id(in reg, String.as_str(opts.story_id)) {
+        .Some(i) => i,
+        .None => { return Option.[(usize, usize)].None }
+    }
+    let w_f = clamped_viewport_dim(reg.stories[idx].viewport_w)
+    let h_f = clamped_viewport_dim(reg.stories[idx].viewport_h)
+    var sh = fake_shell.FakeShell.new(w_f, h_f)
+    types.StoryConfig.apply_to_scene(in opts.config, inout sh.scene)
+    let cfg_copy = opts.config
+    var calls: u32 = 0u32
+    var cb = |inout d: slab.DeclSlab, in t: tokens.ThemeTokens| needs Alloc {
+        calls = calls + 1u32
+        registry.render_story_standalone(in reg, idx, in cfg_copy, inout d, in t, 500_000_000u64)
+    }
+    let _ = fake_shell.FakeShell.step(inout sh, inout cb)
+    let lint_rep = fake_shell.FakeShell.lint(sh, lint.LintConfig.standard())
+    let aud_rep = fake_shell.FakeShell.audit(sh)
+    Option.[(usize, usize)].Some((lint.LintReport.count(lint_rep), Vec.len(aud_rep.defects)))
+}
+
+pub fn run_shot(in reg: registry.StoryRegistry, in opts: CliOptions) -> Option[StoryRunSummary] needs Alloc {
+    let idx = match registry.StoryRegistry.find_by_id(in reg, String.as_str(opts.story_id)) {
+        .Some(i) => i,
+        .None => { return Option.[StoryRunSummary].None }
+    }
+    let (lint_n, aud_n, shot) = render_and_capture_story(in reg, idx, in opts.config, opts.use_vulkan)
+    let png_ok = capture.verify_png_roundtrip(Vec.as_slice(shot.png_bytes), shot.width, shot.height)
+    let out_p = String.as_str(opts.out_path)
+    var wrote_ok = false
+    if png_ok and (Slice.len(out_p) > 0usize) {
+        wrote_ok = fs.with_os_fs(|| -> bool needs fs.Fs, Alloc {
+            fs.write_file(out_p, Vec.as_slice(shot.png_bytes)) catch |_| {
+                return false
+            }
+            true
+        })
+    }
+    Option.[StoryRunSummary].Some(StoryRunSummary.{
+        story_id: String.from_str(String.as_str(reg.stories[idx].id)),
+        scheme: opts.config.scheme,
+        lint_violations: lint_n,
+        audit_defects: aud_n,
+        png_ok: png_ok and wrote_ok,
+        backend: shot.backend,
+        output_path: String.from_str(out_p),
+    })
+}
+
+// Captures themed PNG screenshots for selected stories into out_dir.
+// Validates zero lint_layout violations and zero audit_draw_list defects on every story.
+pub fn run_tour(in reg: registry.StoryRegistry, in opts: CliOptions) -> TourReport needs Alloc {
+    var report = TourReport.empty()
+    let out_dir = String.as_str(opts.out_dir)
+    if Slice.len(out_dir) == 0usize {
+        report.png_failures = 1usize
+        return report
+    }
+    let dir_ok = fs.with_os_fs(|| -> bool needs fs.Fs, Alloc {
+        fs.mkdir_all(out_dir) catch |_| {
+            return false
+        }
+        true
+    })
+    if !dir_ok {
+        report.png_failures = 1usize
+        return report
+    }
+
+    let idxs = registry.StoryRegistry.filter_indices(in reg, opts.category_filter, String.as_str(opts.text_filter))
+    let total_avail = Vec.len(idxs)
+    let take_n = match opts.limit {
+        .Some(lim) => if lim < total_avail { lim } else { total_avail },
+        .None => total_avail,
+    }
+
+    var vk_sess = if opts.use_vulkan {
+        capture.VulkanCaptureSession.try_open()
+    } else {
+        capture.VulkanCaptureSession.none()
+    }
+    defer capture.VulkanCaptureSession.destroy(inout vk_sess)
+    let use_vk = opts.use_vulkan and capture.VulkanCaptureSession.is_active(in vk_sess)
+
+    for k in 0usize..take_n {
+        let story_idx = idxs[k]
+        let sid_str = String.as_str(reg.stories[story_idx].id)
+        report.stories_captured = report.stories_captured + 1usize
+
+        for ti in 0usize..Vec.len(opts.themes) {
+            let sch = opts.themes[ti]
+            let cfg = types.StoryConfig.with_scheme(opts.config, sch)
+            let (lint_n, aud_n, shot) = render_and_capture_with_session(in reg, story_idx, in cfg, use_vk, inout vk_sess)
+            report.lint_violations = report.lint_violations + lint_n
+            report.audit_defects = report.audit_defects + aud_n
+
+            match shot.backend {
+                .VulkanOffscreen => { report.vulkan_frames = report.vulkan_frames + 1usize }
+                .SoftwareSdf => { report.software_frames = report.software_frames + 1usize }
+            }
+
+            let png_ok = capture.verify_png_roundtrip(Vec.as_slice(shot.png_bytes), shot.width, shot.height)
+            let fname = sanitize_story_filename(sid_str, types.StoryConfig.scheme_slug(sch))
+            let full_path = fs.join(out_dir, String.as_str(fname))
+            var wrote = false
+            if png_ok {
+                let fp_s = String.as_str(full_path)
+                wrote = fs.with_os_fs(|| -> bool needs fs.Fs, Alloc {
+                    fs.write_file(fp_s, Vec.as_slice(shot.png_bytes)) catch |_| {
+                        return false
+                    }
+                    true
+                })
+            }
+            if png_ok and wrote {
+                report.screenshots_written = report.screenshots_written + 1usize
+            } else {
+                report.png_failures = report.png_failures + 1usize
+            }
+            Vec.push(inout report.results, StoryRunSummary.{
+                story_id: String.from_str(sid_str),
+                scheme: sch,
+                lint_violations: lint_n,
+                audit_defects: aud_n,
+                png_ok: png_ok and wrote,
+                backend: shot.backend,
+                output_path: move full_path,
+            })
+        }
+    }
+    report
+}

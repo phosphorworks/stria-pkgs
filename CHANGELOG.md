@@ -59,6 +59,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui_kit`: Pure-Stria zero-FFI widget kit (`stria_ui_kit`) with a 184-icon symbolic vector catalog, freedesktop aliases, and SIMD `DrawList` icon rendering.
 - `pkgs/ui_kit`: Action/toggle controls, range inputs, text and write-only zeroizing `SecretSink` password fields, overlays, virtualized views, and desktop settings widgets.
 - `pkgs/ui_kit`: Headless `ui_inspect` verification across Dark, Light, and HighContrast themes, three densities, and RTL with zero lint findings and zero warm-frame heap allocations.
+- `pkgs/ui_storybook`: Pure-Stria UI storybook (`stria_ui_storybook`) with 456 addressable stories across 9 categories, interactive gallery shell, live `.sui` hot-reloader, and inline 18-rule `lint_layout` overlay inspector.
+- `pkgs/ui_storybook`: Headless CLI (`--list`, `--story`, `--shot`, `--tour`) with Vulkan offscreen rendering, software SDF fallback, and verified `stria_codecs` PNG capture.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

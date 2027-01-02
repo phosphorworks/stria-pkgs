@@ -1,0 +1,1226 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Bridges DrawList commands to stria_2d SdfFrameEncoder and headless Vulkan offscreen targets.
+// Includes a pure-Stria SDF software rasterizer fallback and stria_codecs PNG verification.
+
+module render/capture
+
+import codecs/png/decoder as png_dec
+import codecs/png/encoder as png_enc
+import std/math as math
+import stria2d/batch/sdf_encoder as sdf_enc
+import stria2d/core/math as m2
+import stria2d/core/sdf_types as sdft
+import stria2d/gpu/sdf_renderer as sdf_ren
+import ui/core/color as color
+import ui/core/draw as draw
+import ui/core/geom as geom
+import ui_kit/icons/render as icon_render
+import vulkan/commands/pool as vk_pool
+import vulkan/device/device as vk_dev
+import vulkan/device/instance as vk_inst
+import vulkan/device/physical as vk_phys
+import vulkan/headless/target as vk_headless
+import vulkan/raw/enums as vk_en
+
+pub const MAX_CAPTURE_DIM: u32 = 8192u32
+
+@flat
+pub enum CaptureBackend : u8 {
+    VulkanOffscreen,
+    SoftwareSdf,
+}
+
+@flat
+pub struct PixelVariance {
+    distinct_buckets: usize,
+    non_bg_pixels: usize,
+    total_pixels: usize,
+}
+
+pub struct CaptureResult {
+    width: u32,
+    height: u32,
+    backend: CaptureBackend,
+    rgba8: Vec[u8],
+    png_bytes: Vec[u8],
+    sdf_runs: usize,
+    quad_count: usize,
+    stroke_count: usize,
+    text_count: usize,
+}
+
+// Reusable headless Vulkan device, command pool, and SDF renderer for multi-story captures.
+// Callers must invoke VulkanCaptureSession.destroy(inout sess) via defer before exit.
+pub struct VulkanCaptureSession {
+    insts: Vec[vk_inst.Instance],
+    devs: Vec[vk_dev.Device],
+    pools: Vec[vk_pool.CommandPool],
+    rens: Vec[sdf_ren.SdfRenderer],
+}
+
+impl VulkanCaptureSession {
+    pub fn none() -> VulkanCaptureSession needs Alloc {
+        VulkanCaptureSession.{
+            insts: Vec.[vk_inst.Instance].new(),
+            devs: Vec.[vk_dev.Device].new(),
+            pools: Vec.[vk_pool.CommandPool].new(),
+            rens: Vec.[sdf_ren.SdfRenderer].new(),
+        }
+    }
+
+    pub fn try_open() -> VulkanCaptureSession needs Alloc {
+        let icfg = vk_inst.InstanceConfig.default("stria_ui_storybook_capture")
+        var inst = vk_inst.Instance.create(in icfg) catch |_| {
+            return VulkanCaptureSession.none()
+        }
+        let (pdev, _pinfo) = vk_phys.PhysicalDevice.pick_best(in inst) catch |_| {
+            vk_inst.Instance.destroy(inout inst)
+            return VulkanCaptureSession.none()
+        }
+        let dcfg = vk_dev.DeviceConfig.default()
+        var dev = vk_dev.Device.create(in inst, pdev, in dcfg) catch |_| {
+            vk_inst.Instance.destroy(inout inst)
+            return VulkanCaptureSession.none()
+        }
+        var pool = vk_pool.CommandPool.create(in dev, dev.graphics_queue.family_index, true) catch |_| {
+            vk_dev.Device.destroy(inout dev)
+            vk_inst.Instance.destroy(inout inst)
+            return VulkanCaptureSession.none()
+        }
+        let ren = sdf_ren.SdfRenderer.create(in dev, in pool, vk_en.VK_FORMAT_R8G8B8A8_UNORM) catch |_| {
+            vk_pool.CommandPool.destroy(inout pool, in dev)
+            vk_dev.Device.destroy(inout dev)
+            vk_inst.Instance.destroy(inout inst)
+            return VulkanCaptureSession.none()
+        }
+        var insts = Vec.[vk_inst.Instance].with_capacity(1usize)
+        var devs = Vec.[vk_dev.Device].with_capacity(1usize)
+        var pools = Vec.[vk_pool.CommandPool].with_capacity(1usize)
+        var rens = Vec.[sdf_ren.SdfRenderer].with_capacity(1usize)
+        Vec.push(inout insts, move inst)
+        Vec.push(inout devs, move dev)
+        Vec.push(inout pools, move pool)
+        Vec.push(inout rens, move ren)
+        VulkanCaptureSession.{
+            insts: move insts,
+            devs: move devs,
+            pools: move pools,
+            rens: move rens,
+        }
+    }
+
+    pub fn is_active(in sess: VulkanCaptureSession) -> bool {
+        (Vec.len(sess.devs) > 0usize) and (Vec.len(sess.pools) > 0usize) and (Vec.len(sess.rens) > 0usize)
+    }
+
+    pub fn render(
+        inout sess: VulkanCaptureSession,
+        in enc: sdf_enc.SdfFrameEncoder,
+        in dl: draw.DrawList,
+        width: u32,
+        height: u32,
+        clear: color.Color,
+    ) -> Option[Vec[u8]] needs Alloc {
+        if (!VulkanCaptureSession.is_active(in sess)) or (!valid_capture_dims(width, height)) {
+            return Option.[Vec[u8]].None
+        }
+        var ren = match Vec.pop(inout sess.rens) {
+            .Some(r) => move r,
+            .None => { return Option.[Vec[u8]].None }
+        }
+        var tgt = vk_headless.OffscreenTarget.create_rgba8(in sess.devs[0usize], width, height) catch |_| {
+            Vec.push(inout sess.rens, move ren)
+            return Option.[Vec[u8]].None
+        }
+        let clear_m2 = ui_color_to_m2_srgb(clear)
+        var render_ok = true
+        sdf_ren.SdfRenderer.render_to_offscreen(inout ren, in sess.devs[0usize], in sess.pools[0usize], in tgt, in enc, 1.0f32, clear_m2) catch |_| {
+            render_ok = false
+        }
+        var out_fb = Option.[Vec[u8]].None
+        if render_ok {
+            var read_ok = true
+            var fb = vk_headless.OffscreenTarget.readback_rgba(inout tgt, in sess.devs[0usize], in sess.pools[0usize], vk_en.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) catch |_| {
+                read_ok = false
+                Vec.[u8].new()
+            }
+            if read_ok {
+                composite_tris_and_text_software(inout fb, in dl, width, height)
+                out_fb = Option.[Vec[u8]].Some(move fb)
+            }
+        }
+        let _ = vk_dev.Device.wait_idle(in sess.devs[0usize]) catch |_| {}
+        vk_headless.OffscreenTarget.destroy(inout tgt, in sess.devs[0usize])
+        Vec.push(inout sess.rens, move ren)
+        out_fb
+    }
+
+    pub fn destroy(inout sess: VulkanCaptureSession) needs Alloc {
+        if Vec.len(sess.devs) > 0usize {
+            let _ = vk_dev.Device.wait_idle(in sess.devs[0usize]) catch |_| {}
+            loop {
+                match Vec.pop(inout sess.rens) {
+                    .Some(raw_r) => {
+                        var r = move raw_r
+                        sdf_ren.SdfRenderer.destroy(inout r, in sess.devs[0usize])
+                    }
+                    .None => { break }
+                }
+            }
+            loop {
+                match Vec.pop(inout sess.pools) {
+                    .Some(raw_p) => {
+                        var p = move raw_p
+                        vk_pool.CommandPool.destroy(inout p, in sess.devs[0usize])
+                    }
+                    .None => { break }
+                }
+            }
+        }
+        loop {
+            match Vec.pop(inout sess.devs) {
+                .Some(raw_d) => {
+                    var d = move raw_d
+                    vk_dev.Device.destroy(inout d)
+                }
+                .None => { break }
+            }
+        }
+        loop {
+            match Vec.pop(inout sess.insts) {
+                .Some(raw_i) => {
+                    var inst = move raw_i
+                    vk_inst.Instance.destroy(inout inst)
+                }
+                .None => { break }
+            }
+        }
+    }
+}
+
+pub fn valid_capture_dims(width: u32, height: u32) -> bool {
+    (width > 0u32) and (height > 0u32) and (width <= MAX_CAPTURE_DIM) and (height <= MAX_CAPTURE_DIM)
+}
+
+fn sanitize_f32(v: f32) -> f32 {
+    if math.is_finite_f32(v) { v } else { 0.0f32 }
+}
+
+fn clamp_coord_i32(v: f32, lo: i32, hi: i32) -> i32 {
+    if !math.is_finite_f32(v) {
+        return lo
+    }
+    let clamped = math.clamp_f32(v, f32.from(lo), f32.from(hi))
+    i32.trunc(clamped)
+}
+
+fn cmd_band(flags: u32) -> u32 {
+    (flags >> draw.QUAD_BAND_SHIFT) & 0xFFu32
+}
+
+fn max_draw_band(in dl: draw.DrawList) -> u32 {
+    var mb: u32 = 0u32
+    for i in 0usize..Vec.len(dl.quads) {
+        let b = cmd_band(dl.quads[i].flags)
+        if b > mb { mb = b }
+    }
+    for i in 0usize..Vec.len(dl.tris) {
+        let b = cmd_band(dl.tris[i].flags)
+        if b > mb { mb = b }
+    }
+    for i in 0usize..Vec.len(dl.strokes) {
+        let b = cmd_band(dl.strokes[i].flags)
+        if b > mb { mb = b }
+    }
+    for i in 0usize..Vec.len(dl.images) {
+        let b = cmd_band(dl.images[i].flags)
+        if b > mb { mb = b }
+    }
+    for i in 0usize..Vec.len(dl.texts) {
+        let b = cmd_band(dl.texts[i].flags)
+        if b > mb { mb = b }
+    }
+    mb
+}
+
+pub fn unpack_f16x4(p: u32x2) -> f32x4 {
+    let x = sdft.f16_to_f32(u16.trunc(p.x & 0xFFFFu32))
+    let y = sdft.f16_to_f32(u16.trunc((p.x >> 16u32) & 0xFFFFu32))
+    let z = sdft.f16_to_f32(u16.trunc(p.y & 0xFFFFu32))
+    let w = sdft.f16_to_f32(u16.trunc((p.y >> 16u32) & 0xFFFFu32))
+    f32x4.new(sanitize_f32(x), sanitize_f32(y), sanitize_f32(z), sanitize_f32(w))
+}
+
+fn unpack_srgb_color(p: u32x2) -> m2.Color {
+    let v = unpack_f16x4(p)
+    let a = math.clamp_f32(v.w, 0.0f32, 1.0f32)
+    if a <= 1.0e-5f32 {
+        return m2.Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv_a = 1.0f32 / a
+    let lin = color.Color.from_linear(v.x * inv_a, v.y * inv_a, v.z * inv_a, a)
+    let sr = color.Color.to_srgb_vec(lin)
+    m2.Color.rgba(sanitize_f32(sr.x), sanitize_f32(sr.y), sanitize_f32(sr.z), sanitize_f32(sr.w))
+}
+
+fn ui_color_to_m2_srgb(c: color.Color) -> m2.Color {
+    let sr = color.Color.to_srgb_vec(c)
+    m2.Color.rgba(sanitize_f32(sr.x), sanitize_f32(sr.y), sanitize_f32(sr.z), sanitize_f32(sr.w))
+}
+
+fn f32_to_u8_clamped(v: f32) -> u8 {
+    if !math.is_finite_f32(v) {
+        return 0u8
+    }
+    let c = math.clamp_f32(v, 0.0f32, 1.0f32)
+    let scaled = math.round_f32(c * 255.0f32)
+    if scaled <= 0.0f32 {
+        0u8
+    } else if scaled >= 255.0f32 {
+        255u8
+    } else {
+        u8.trunc(i32.trunc(scaled))
+    }
+}
+
+fn unpack_radii(r: u32x2, rect_w: f32, rect_h: f32, corner_bits: u32) -> sdft.CornerRadii {
+    if corner_bits == 0u32 {
+        return sdft.CornerRadii.zero()
+    }
+    let safe_w = math.max_f32(sanitize_f32(rect_w), 0.0f32)
+    let safe_h = math.max_f32(sanitize_f32(rect_h), 0.0f32)
+    let half_min = math.min_f32(safe_w, safe_h) * 0.5f32
+    if (corner_bits == 3u32) or (corner_bits == 4u32) {
+        return sdft.CornerRadii.uniform(half_min)
+    }
+    let v = unpack_f16x4(r)
+    sdft.CornerRadii.new(
+        math.clamp_f32(v.x, 0.0f32, half_min),
+        math.clamp_f32(v.y, 0.0f32, half_min),
+        math.clamp_f32(v.z, 0.0f32, half_min),
+        math.clamp_f32(v.w, 0.0f32, half_min),
+    )
+}
+
+fn emit_stroke_to_sdf(inout enc: sdf_enc.SdfFrameEncoder, in sc: draw.StrokeCmd, clip_idx: u32) needs Alloc {
+    let col = unpack_srgb_color(sc.color)
+    if (col.a <= 0.001f32) or (!math.is_finite_f32(sc.width)) or (sc.width <= 0.05f32) {
+        return
+    }
+    let kind = sc.flags & 0xFFu32
+    let inst = if kind == draw.STROKE_QUAD_BEZIER {
+        if (!math.is_finite_f32(sc.p0.x)) or (!math.is_finite_f32(sc.p0.y)) or
+            (!math.is_finite_f32(sc.p1.x)) or (!math.is_finite_f32(sc.p1.y)) or
+            (!math.is_finite_f32(sc.p2.x)) or (!math.is_finite_f32(sc.p2.y)) {
+            return
+        }
+        sdft.StrokeInst.quad_bezier(
+            m2.Vec2.new(sc.p0.x, sc.p0.y),
+            m2.Vec2.new(sc.p1.x, sc.p1.y),
+            m2.Vec2.new(sc.p2.x, sc.p2.y),
+            sc.width,
+            col,
+            sdft.STROKE_CAP_ROUND,
+        )
+    } else if kind == draw.STROKE_ARC {
+        if (!math.is_finite_f32(sc.p0.x)) or (!math.is_finite_f32(sc.p0.y)) or
+            (!math.is_finite_f32(sc.p1.x)) or (!math.is_finite_f32(sc.p1.y)) or
+            (!math.is_finite_f32(sc.p2.x)) {
+            return
+        }
+        sdft.StrokeInst.arc(
+            m2.Vec2.new(sc.p0.x, sc.p0.y),
+            sc.p1.x,
+            sc.p1.y,
+            sc.p2.x,
+            sc.width,
+            col,
+            sdft.STROKE_CAP_ROUND,
+        )
+    } else {
+        if (!math.is_finite_f32(sc.p0.x)) or (!math.is_finite_f32(sc.p0.y)) or
+            (!math.is_finite_f32(sc.p2.x)) or (!math.is_finite_f32(sc.p2.y)) {
+            return
+        }
+        // DrawList encodes line segments with p0 = start, p1 = midpoint, p2 = end.
+        sdft.StrokeInst.line(
+            m2.Vec2.new(sc.p0.x, sc.p0.y),
+            m2.Vec2.new(sc.p2.x, sc.p2.y),
+            sc.width,
+            col,
+            sdft.STROKE_CAP_ROUND,
+        )
+    }
+    sdf_enc.SdfFrameEncoder.push_stroke(inout enc, sdft.StrokeInst.with_clip(inst, clip_idx))
+}
+
+fn emit_quad_to_sdf(inout enc: sdf_enc.SdfFrameEncoder, in q: draw.QuadCmd, clip_idx: u32) needs Alloc {
+    if (!math.is_finite_f32(q.rect.x)) or (!math.is_finite_f32(q.rect.y)) or
+        (!math.is_finite_f32(q.rect.z)) or (!math.is_finite_f32(q.rect.w)) {
+        return
+    }
+    if (q.rect.z <= 0.0f32) or (q.rect.w <= 0.0f32) {
+        return
+    }
+    let r = m2.Rect.new(q.rect.x, q.rect.y, q.rect.z, q.rect.w)
+    let cbits = (q.flags >> draw.QUAD_CORNER_SHIFT) & 0xFFu32
+    let radii = unpack_radii(q.radii, r.w, r.h, cbits)
+    let kind = q.flags & 0xFFu32
+    let opacity = math.clamp_f32(sanitize_f32(q.params1.y), 0.0f32, 1.0f32)
+
+    // Analytical Wallace drop shadow when shadow alpha is visible.
+    let sh_alpha = sanitize_f32(q.params0.w)
+    if sh_alpha > 0.005f32 {
+        let sh_col = m2.Color.rgba(0.0f32, 0.0f32, 0.0f32, sh_alpha * opacity)
+        let sh = sdft.QuadInst.shadow(
+            r,
+            sh_col,
+            radii,
+            math.max_f32(sanitize_f32(q.params0.y) * 0.5f32, 1.0f32),
+            0.0f32,
+            sanitize_f32(q.params0.z),
+            0.0f32,
+        ) |> sdft.QuadInst.with_clip(clip_idx)
+        sdf_enc.SdfFrameEncoder.push_quad(inout enc, sh)
+    }
+
+    // Scene already bakes node opacity into fill_lo, fill_hi, and border_rgba.
+    let fill0 = unpack_srgb_color(q.fill_lo)
+    let fill1 = unpack_srgb_color(q.fill_hi)
+    let brd = unpack_srgb_color(q.border_rgba)
+    let bw = math.max_f32(sanitize_f32(q.params0.x), 0.0f32)
+    let is_grad = kind == draw.QUAD_KIND_GRADIENT
+    let has_fill = (fill0.a > 0.001f32) or (is_grad and (fill1.a > 0.001f32))
+    let has_brd = (bw > 0.0f32) and (brd.a > 0.001f32)
+
+    if (!has_fill) and (!has_brd) {
+        return
+    }
+
+    var inst = if is_grad {
+        sdft.QuadInst.gradient_linear(r, fill0, fill1, sanitize_f32(q.params1.x), radii)
+    } else if (kind == draw.QUAD_KIND_GLASS_FLAT) or (kind == draw.QUAD_KIND_GLASS_SURFACE) or (kind == draw.QUAD_KIND_GLASS_PILL) {
+        let rim = m2.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.28f32 * opacity)
+        sdft.QuadInst.glass(r, fill0, rim, radii, 4.0f32, 0.55f32, -0.785398f32, 0.85f32)
+    } else if cbits == 2u32 {
+        sdft.QuadInst.squircle(r, fill0, radii)
+    } else {
+        sdft.QuadInst.solid(r, fill0, radii)
+    }
+    if has_brd {
+        inst = sdft.QuadInst.with_border(inst, bw, brd)
+    }
+    inst = sdft.QuadInst.with_clip(inst, clip_idx)
+    sdf_enc.SdfFrameEncoder.push_quad(inout enc, inst)
+}
+
+// Translates a pkgs/ui DrawList into a compiled pkgs/2d SdfFrameEncoder in layer and band order.
+pub fn draw_list_to_sdf_encoder(
+    in dl: draw.DrawList,
+    inout enc: sdf_enc.SdfFrameEncoder,
+) needs Alloc {
+    sdf_enc.SdfFrameEncoder.reset_frame(inout enc)
+
+    let n_clips = Vec.len(dl.clips)
+    var clip_map = Vec.[u32].with_capacity(n_clips + 1usize)
+    Vec.push(inout clip_map, 0u32)
+    for ci in 1usize..n_clips {
+        let c = dl.clips[ci]
+        if math.is_finite_f32(c.rect.x) and math.is_finite_f32(c.rect.y) and
+            math.is_finite_f32(c.rect.z) and math.is_finite_f32(c.rect.w) {
+            let cr = m2.Rect.new(c.rect.x, c.rect.y, c.rect.z, c.rect.w)
+            let rad = unpack_radii(c.radii, cr.w, cr.h, c.flags & 0xFFu32)
+            let idx = sdf_enc.SdfFrameEncoder.intern_clip(inout enc, sdft.ClipRect.rounded(cr, rad))
+            Vec.push(inout clip_map, idx)
+        } else {
+            Vec.push(inout clip_map, 0u32)
+        }
+    }
+
+    let max_b = max_draw_band(in dl)
+    let has_imgs = Vec.len(dl.images) > 0usize
+    var icon_dl = draw.DrawList.with_capacity(if has_imgs { 64usize } else { 4usize })
+
+    for pass in 0u32..2u32 {
+        let want_overlay = pass == 1u32
+        let sdf_layer = if want_overlay { sdft.SDF_LAYER_OVERLAY } else { sdft.SDF_LAYER_BASE }
+        sdf_enc.SdfFrameEncoder.set_layer(inout enc, sdf_layer)
+
+        for band in 0u32..(max_b + 1u32) {
+            for i in 0usize..Vec.len(dl.quads) {
+                let q = dl.quads[i]
+                let is_ov = (q.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(q.flags) == band) {
+                    let clip_idx = if usize.from(q.clip_slot) < Vec.len(clip_map) { clip_map[usize.from(q.clip_slot)] } else { 0u32 }
+                    emit_quad_to_sdf(inout enc, in q, clip_idx)
+                }
+            }
+            for i in 0usize..Vec.len(dl.strokes) {
+                let sc = dl.strokes[i]
+                let is_ov = (sc.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(sc.flags) == band) {
+                    let clip_idx = if usize.from(sc.clip_slot) < Vec.len(clip_map) { clip_map[usize.from(sc.clip_slot)] } else { 0u32 }
+                    emit_stroke_to_sdf(inout enc, in sc, clip_idx)
+                }
+            }
+            if has_imgs {
+                for i in 0usize..Vec.len(dl.images) {
+                    let im = dl.images[i]
+                    let is_ov = (im.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                    if (is_ov != want_overlay) or (cmd_band(im.flags) != band) {
+                        continue
+                    }
+                    match icon_render.decode_icon_texture_id(im.texture_id) {
+                        .Some(ic_id) => {
+                            let clip_idx = if usize.from(im.clip_slot) < Vec.len(clip_map) { clip_map[usize.from(im.clip_slot)] } else { 0u32 }
+                            let r = geom.Rect.new(im.rect.x, im.rect.y, im.rect.z, im.rect.w)
+                            let tc_m2 = unpack_srgb_color(im.tint)
+                            let tc_ui = color.Color.from_srgb(tc_m2.r, tc_m2.g, tc_m2.b, tc_m2.a)
+                            draw.DrawList.clear(inout icon_dl, dl.viewport)
+                            let _ = icon_render.emit_icon(inout icon_dl, draw.DrawLayer.Base, ic_id, r, tc_ui, draw.CLIP_NONE)
+                            for k in 0usize..Vec.len(icon_dl.strokes) {
+                                emit_stroke_to_sdf(inout enc, in icon_dl.strokes[k], clip_idx)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    sdf_enc.SdfFrameEncoder.compile(inout enc)
+}
+
+// Deterministic software rasterizer for SDF quads, strokes, triangles, icons, and 3x5 text glyphs.
+
+fn blend_px(inout fb: Vec[u8], w: usize, x: usize, y: usize, sr: f32, sg: f32, sb: f32, sa: f32) {
+    if (!math.is_finite_f32(sa)) or (sa <= 0.002f32) {
+        return
+    }
+    let off = ((y * w) + x) * 4usize
+    if (off + 3usize) >= Vec.len(fb) {
+        return
+    }
+    if sa >= 0.996f32 {
+        fb[off] = f32_to_u8_clamped(sr)
+        fb[off + 1usize] = f32_to_u8_clamped(sg)
+        fb[off + 2usize] = f32_to_u8_clamped(sb)
+        fb[off + 3usize] = 255u8
+        return
+    }
+    let inv = 1.0f32 / 255.0f32
+    let dr = f32.from(fb[off]) * inv
+    let dg = f32.from(fb[off + 1usize]) * inv
+    let db = f32.from(fb[off + 2usize]) * inv
+    let om = 1.0f32 - sa
+    fb[off] = f32_to_u8_clamped((sanitize_f32(sr) * sa) + (dr * om))
+    fb[off + 1usize] = f32_to_u8_clamped((sanitize_f32(sg) * sa) + (dg * om))
+    fb[off + 2usize] = f32_to_u8_clamped((sanitize_f32(sb) * sa) + (db * om))
+    fb[off + 3usize] = 255u8
+}
+
+fn rounded_box_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let ax = math.abs_f32(px) - (hx - r)
+    let ay = math.abs_f32(py) - (hy - r)
+    let qx = math.max_f32(ax, 0.0f32)
+    let qy = math.max_f32(ay, 0.0f32)
+    let out_d = math.sqrt_f32((qx * qx) + (qy * qy))
+    let in_d = math.min_f32(math.max_f32(ax, ay), 0.0f32)
+    (out_d + in_d) - r
+}
+
+fn clip_bounds_for(in dl: draw.DrawList, clip_slot: u32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    var x0: i32 = 0
+    var y0: i32 = 0
+    var x1: i32 = w
+    var y1: i32 = h
+    let ci = usize.from(clip_slot)
+    if (ci > 0usize) and (ci < Vec.len(dl.clips)) {
+        let c = dl.clips[ci]
+        if (!math.is_finite_f32(c.rect.x)) or (!math.is_finite_f32(c.rect.y)) or
+            (!math.is_finite_f32(c.rect.z)) or (!math.is_finite_f32(c.rect.w)) {
+            return (0, 0, 0, 0)
+        }
+        let cx0 = clamp_coord_i32(math.floor_f32(c.rect.x), 0, w)
+        let cy0 = clamp_coord_i32(math.floor_f32(c.rect.y), 0, h)
+        let cx1 = clamp_coord_i32(math.ceil_f32(c.rect.x + c.rect.z), 0, w)
+        let cy1 = clamp_coord_i32(math.ceil_f32(c.rect.y + c.rect.w), 0, h)
+        if cx0 > x0 { x0 = cx0 }
+        if cy0 > y0 { y0 = cy0 }
+        if cx1 < x1 { x1 = cx1 }
+        if cy1 < y1 { y1 = cy1 }
+    }
+    (x0, y0, x1, y1)
+}
+
+fn raster_quad(inout fb: Vec[u8], w: i32, h: i32, in dl: draw.DrawList, in q: draw.QuadCmd) {
+    if (!math.is_finite_f32(q.rect.x)) or (!math.is_finite_f32(q.rect.y)) or
+        (!math.is_finite_f32(q.rect.z)) or (!math.is_finite_f32(q.rect.w)) {
+        return
+    }
+    let rw = q.rect.z
+    let rh = q.rect.w
+    if (rw <= 0.0f32) or (rh <= 0.0f32) {
+        return
+    }
+    // Scene already bakes node opacity into fill_lo, fill_hi, and border_rgba.
+    let fill0 = unpack_srgb_color(q.fill_lo)
+    let fill1 = unpack_srgb_color(q.fill_hi)
+    let brd = unpack_srgb_color(q.border_rgba)
+    let bw = math.max_f32(sanitize_f32(q.params0.x), 0.0f32)
+    let is_grad = (q.flags & 0xFFu32) == draw.QUAD_KIND_GRADIENT
+    let has_fill = (fill0.a > 0.002f32) or (is_grad and (fill1.a > 0.002f32))
+    let has_brd = (bw > 0.05f32) and (brd.a > 0.002f32)
+    if (!has_fill) and (!has_brd) {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_for(in dl, q.clip_slot, w, h)
+    let qx0 = clamp_coord_i32(math.floor_f32(q.rect.x), 0, w)
+    let qy0 = clamp_coord_i32(math.floor_f32(q.rect.y), 0, h)
+    let qx1 = clamp_coord_i32(math.ceil_f32(q.rect.x + rw), 0, w)
+    let qy1 = clamp_coord_i32(math.ceil_f32(q.rect.y + rh), 0, h)
+    let min_x = if qx0 > cx0 { qx0 } else { cx0 }
+    let min_y = if qy0 > cy0 { qy0 } else { cy0 }
+    let max_x = if qx1 < cx1 { qx1 } else { cx1 }
+    let max_y = if qy1 < cy1 { qy1 } else { cy1 }
+    if (min_x >= max_x) or (min_y >= max_y) {
+        return
+    }
+
+    let cbits = (q.flags >> draw.QUAD_CORNER_SHIFT) & 0xFFu32
+    let rad = unpack_radii(q.radii, rw, rh, cbits)
+    let hx = rw * 0.5f32
+    let hy = rh * 0.5f32
+    let mid_x = q.rect.x + hx
+    let mid_y = q.rect.y + hy
+    let ang = sanitize_f32(q.params1.x)
+    let grad_dx = math.cos_f32(ang)
+    let grad_dy = math.sin_f32(ang)
+    let inv_w = 1.0f32 / math.max_f32(rw, 1.0f32)
+    let inv_h = 1.0f32 / math.max_f32(rh, 1.0f32)
+    let wu = usize.from(w)
+
+    for py_i in min_y..max_y {
+        let py = (f32.from(py_i) + 0.5f32) - mid_y
+        for px_i in min_x..max_x {
+            let px = (f32.from(px_i) + 0.5f32) - mid_x
+            let r = if px < 0.0f32 {
+                if py < 0.0f32 { rad.tl } else { rad.bl }
+            } else {
+                if py < 0.0f32 { rad.tr } else { rad.br }
+            }
+            let d = rounded_box_sdf(px, py, hx, hy, r)
+            let cov = math.clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+            if cov <= 0.002f32 {
+                continue
+            }
+            // Composite fill across the entire rounded shape, then composite border on top.
+            if has_fill {
+                var fr = fill0.r
+                var fg = fill0.g
+                var fb_c = fill0.b
+                var fa = fill0.a
+                if is_grad {
+                    let grad_span = math.max_f32(math.abs_f32(grad_dx) + math.abs_f32(grad_dy), 1.0e-4f32)
+                    let t = math.clamp_f32((((px * inv_w * grad_dx) + (py * inv_h * grad_dy)) / grad_span) + 0.5f32, 0.0f32, 1.0f32)
+                    fr = fr + ((fill1.r - fr) * t)
+                    fg = fg + ((fill1.g - fg) * t)
+                    fb_c = fb_c + ((fill1.b - fb_c) * t)
+                    fa = fa + ((fill1.a - fa) * t)
+                }
+                blend_px(inout fb, wu, usize.from(px_i), usize.from(py_i), fr, fg, fb_c, fa * cov)
+            }
+            if has_brd and (d >= -bw) {
+                blend_px(inout fb, wu, usize.from(px_i), usize.from(py_i), brd.r, brd.g, brd.b, brd.a * cov)
+            }
+        }
+    }
+}
+
+fn raster_segment(
+    inout fb: Vec[u8],
+    w: i32,
+    h: i32,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    a: f32x2,
+    b: f32x2,
+    half_w: f32,
+    col: m2.Color,
+) {
+    if (!math.is_finite_f32(a.x)) or (!math.is_finite_f32(a.y)) or
+        (!math.is_finite_f32(b.x)) or (!math.is_finite_f32(b.y)) or
+        (!math.is_finite_f32(half_w)) {
+        return
+    }
+    let pad = math.clamp_f32(half_w, 0.25f32, 256.0f32) + 1.5f32
+    let sx0 = clamp_coord_i32(math.floor_f32(math.min_f32(a.x, b.x) - pad), 0, w)
+    let sy0 = clamp_coord_i32(math.floor_f32(math.min_f32(a.y, b.y) - pad), 0, h)
+    let sx1 = clamp_coord_i32(math.ceil_f32(math.max_f32(a.x, b.x) + pad), 0, w)
+    let sy1 = clamp_coord_i32(math.ceil_f32(math.max_f32(a.y, b.y) + pad), 0, h)
+    let min_x = if sx0 > cx0 { sx0 } else { cx0 }
+    let min_y = if sy0 > cy0 { sy0 } else { cy0 }
+    let max_x = if sx1 < cx1 { sx1 } else { cx1 }
+    let max_y = if sy1 < cy1 { sy1 } else { cy1 }
+    if (min_x >= max_x) or (min_y >= max_y) {
+        return
+    }
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let ab2 = (abx * abx) + (aby * aby)
+    let wu = usize.from(w)
+    for py_i in min_y..max_y {
+        let py = f32.from(py_i) + 0.5f32
+        for px_i in min_x..max_x {
+            let px = f32.from(px_i) + 0.5f32
+            let apx = px - a.x
+            let apy = py - a.y
+            let t = if ab2 > 1.0e-5f32 {
+                math.clamp_f32(((apx * abx) + (apy * aby)) / ab2, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let dx = apx - (abx * t)
+            let dy = apy - (aby * t)
+            let dist = math.sqrt_f32((dx * dx) + (dy * dy)) - half_w
+            let cov = math.clamp_f32(0.5f32 - dist, 0.0f32, 1.0f32)
+            if cov > 0.002f32 {
+                blend_px(inout fb, wu, usize.from(px_i), usize.from(py_i), col.r, col.g, col.b, col.a * cov)
+            }
+        }
+    }
+}
+
+fn raster_stroke(inout fb: Vec[u8], w: i32, h: i32, in dl: draw.DrawList, in sc: draw.StrokeCmd) {
+    let col = unpack_srgb_color(sc.color)
+    if (col.a <= 0.002f32) or (!math.is_finite_f32(sc.width)) or (sc.width <= 0.05f32) {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_for(in dl, sc.clip_slot, w, h)
+    let half_w = math.clamp_f32(sc.width * 0.5f32, 0.5f32, 256.0f32)
+    let kind = sc.flags & 0xFFu32
+    if kind == draw.STROKE_QUAD_BEZIER {
+        if (!math.is_finite_f32(sc.p0.x)) or (!math.is_finite_f32(sc.p0.y)) or
+            (!math.is_finite_f32(sc.p1.x)) or (!math.is_finite_f32(sc.p1.y)) or
+            (!math.is_finite_f32(sc.p2.x)) or (!math.is_finite_f32(sc.p2.y)) {
+            return
+        }
+        var prev = sc.p0
+        for s in 1usize..7usize {
+            let t = f32.from(s) / 6.0f32
+            let om = 1.0f32 - t
+            let cur = f32x2.new(
+                (om * om * sc.p0.x) + (2.0f32 * om * t * sc.p1.x) + (t * t * sc.p2.x),
+                (om * om * sc.p0.y) + (2.0f32 * om * t * sc.p1.y) + (t * t * sc.p2.y),
+            )
+            raster_segment(inout fb, w, h, cx0, cy0, cx1, cy1, prev, cur, half_w, col)
+            prev = cur
+        }
+    } else if kind == draw.STROKE_ARC {
+        if (!math.is_finite_f32(sc.p0.x)) or (!math.is_finite_f32(sc.p0.y)) or
+            (!math.is_finite_f32(sc.p1.x)) or (!math.is_finite_f32(sc.p1.y)) or
+            (!math.is_finite_f32(sc.p2.x)) {
+            return
+        }
+        let cx = sc.p0.x
+        let cy = sc.p0.y
+        let rad = math.clamp_f32(sc.p1.x, 0.0f32, f32.from(MAX_CAPTURE_DIM))
+        let a0 = sc.p1.y
+        let sweep = sc.p2.x
+        var prev = f32x2.new(cx + (rad * math.cos_f32(a0)), cy + (rad * math.sin_f32(a0)))
+        for s in 1usize..9usize {
+            let ang = a0 + (sweep * (f32.from(s) / 8.0f32))
+            let cur = f32x2.new(cx + (rad * math.cos_f32(ang)), cy + (rad * math.sin_f32(ang)))
+            raster_segment(inout fb, w, h, cx0, cy0, cx1, cy1, prev, cur, half_w, col)
+            prev = cur
+        }
+    } else {
+        // DrawList encodes line segments with p0 = start, p1 = midpoint, p2 = end.
+        raster_segment(inout fb, w, h, cx0, cy0, cx1, cy1, sc.p0, sc.p2, half_w, col)
+    }
+}
+
+fn edge_fn(a: f32x2, b: f32x2, px: f32, py: f32) -> f32 {
+    ((px - a.x) * (b.y - a.y)) - ((py - a.y) * (b.x - a.x))
+}
+
+fn raster_tri(inout fb: Vec[u8], w: i32, h: i32, in dl: draw.DrawList, in tr: draw.TriCmd) {
+    if (!math.is_finite_f32(tr.p0.x)) or (!math.is_finite_f32(tr.p0.y)) or
+        (!math.is_finite_f32(tr.p1.x)) or (!math.is_finite_f32(tr.p1.y)) or
+        (!math.is_finite_f32(tr.p2.x)) or (!math.is_finite_f32(tr.p2.y)) {
+        return
+    }
+    let col = unpack_srgb_color(tr.c0)
+    if col.a <= 0.002f32 {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_for(in dl, tr.clip_slot, w, h)
+    let tx0 = clamp_coord_i32(math.floor_f32(math.min_f32(math.min_f32(tr.p0.x, tr.p1.x), tr.p2.x)), 0, w)
+    let ty0 = clamp_coord_i32(math.floor_f32(math.min_f32(math.min_f32(tr.p0.y, tr.p1.y), tr.p2.y)), 0, h)
+    let tx1 = clamp_coord_i32(math.ceil_f32(math.max_f32(math.max_f32(tr.p0.x, tr.p1.x), tr.p2.x)), 0, w)
+    let ty1 = clamp_coord_i32(math.ceil_f32(math.max_f32(math.max_f32(tr.p0.y, tr.p1.y), tr.p2.y)), 0, h)
+    let min_x = if tx0 > cx0 { tx0 } else { cx0 }
+    let min_y = if ty0 > cy0 { ty0 } else { cy0 }
+    let max_x = if tx1 < cx1 { tx1 } else { cx1 }
+    let max_y = if ty1 < cy1 { ty1 } else { cy1 }
+    if (min_x >= max_x) or (min_y >= max_y) {
+        return
+    }
+    let wu = usize.from(w)
+    for py_i in min_y..max_y {
+        let py = f32.from(py_i) + 0.5f32
+        for px_i in min_x..max_x {
+            let px = f32.from(px_i) + 0.5f32
+            let w0 = edge_fn(tr.p0, tr.p1, px, py)
+            let w1 = edge_fn(tr.p1, tr.p2, px, py)
+            let w2 = edge_fn(tr.p2, tr.p0, px, py)
+            let inside = ((w0 >= 0.0f32) and (w1 >= 0.0f32) and (w2 >= 0.0f32)) or
+                ((w0 <= 0.0f32) and (w1 <= 0.0f32) and (w2 <= 0.0f32))
+            if inside {
+                blend_px(inout fb, wu, usize.from(px_i), usize.from(py_i), col.r, col.g, col.b, col.a)
+            }
+        }
+    }
+}
+
+// Compact 3x5 bitmask glyph encoder (15 bits, row-major) for deterministic readable text rasterization.
+fn glyph_bits_3x5(ch_in: u8) -> u32 {
+    let ch = if (ch_in >= 97u8) and (ch_in <= 122u8) { ch_in - 32u8 } else { ch_in }
+    match ch {
+        32u8 => 0x0000u32,
+        45u8 => 0x01C0u32,
+        46u8 => 0x0002u32,
+        47u8 => 0x1248u32,
+        58u8 => 0x0410u32,
+        48u8 => 0x7B6Fu32,
+        49u8 => 0x2492u32,
+        50u8 => 0x73E7u32,
+        51u8 => 0x72CFu32,
+        52u8 => 0x5BC9u32,
+        53u8 => 0x79CFu32,
+        54u8 => 0x79EFu32,
+        55u8 => 0x7249u32,
+        56u8 => 0x7BEFu32,
+        57u8 => 0x7BCFu32,
+        65u8 => 0x2BEAu32,
+        66u8 => 0x6BEBu32,
+        67u8 => 0x7927u32,
+        68u8 => 0x6B6Eu32,
+        69u8 => 0x79E7u32,
+        70u8 => 0x79E4u32,
+        71u8 => 0x79AFu32,
+        72u8 => 0x5BEAu32,
+        73u8 => 0x7497u32,
+        74u8 => 0x125Eu32,
+        75u8 => 0x5B6Au32,
+        76u8 => 0x4927u32,
+        77u8 => 0x5FEAu32,
+        78u8 => 0x5FEBu32,
+        79u8 => 0x7B6Fu32,
+        80u8 => 0x7BE4u32,
+        81u8 => 0x7B6Bu32,
+        82u8 => 0x7BEAu32,
+        83u8 => 0x79CFu32,
+        84u8 => 0x7492u32,
+        85u8 => 0x5B6Fu32,
+        86u8 => 0x5B6Au32,
+        87u8 => 0x5BFAu32,
+        88u8 => 0x5AA5u32,
+        89u8 => 0x5AA2u32,
+        90u8 => 0x72A7u32,
+        _ => 0x2AA2u32,
+    }
+}
+
+fn raster_text(inout fb: Vec[u8], w: i32, h: i32, in dl: draw.DrawList, in tc: draw.TextCmd) {
+    if (!math.is_finite_f32(tc.rect.x)) or (!math.is_finite_f32(tc.rect.y)) or
+        (!math.is_finite_f32(tc.rect.z)) or (!math.is_finite_f32(tc.rect.w)) or
+        (!math.is_finite_f32(tc.shift.x)) or (!math.is_finite_f32(tc.shift.y)) or
+        (!math.is_finite_f32(tc.font_size)) {
+        return
+    }
+    let col = unpack_srgb_color(tc.color)
+    if col.a <= 0.002f32 {
+        return
+    }
+    let off = usize.from(tc.text_offset)
+    let len = usize.from(tc.text_len)
+    let tb_len = Vec.len(dl.text_bytes)
+    if (len == 0usize) or (off > tb_len) or (len > (tb_len - off)) {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_for(in dl, tc.clip_slot, w, h)
+    if (cx0 >= cx1) or (cy0 >= cy1) {
+        return
+    }
+    let scale_f = math.clamp_f32(math.round_f32(tc.font_size / 8.0f32), 1.0f32, 64.0f32)
+    let scale = i32.trunc(scale_f)
+    let adv = (scale * 4) + 1
+    let bx_f = math.round_f32(tc.rect.x + tc.shift.x)
+    let by_f = math.round_f32(tc.rect.y + tc.shift.y + math.max_f32(0.0f32, (tc.rect.w - (scale_f * 5.0f32)) * 0.5f32))
+    let lo_bound = -i32.trunc(MAX_CAPTURE_DIM)
+    let hi_bound = i32.trunc(MAX_CAPTURE_DIM)
+    let base_x = clamp_coord_i32(bx_f, lo_bound, hi_bound)
+    let base_y = clamp_coord_i32(by_f, lo_bound, hi_bound)
+    let wu = usize.from(w)
+    let cx0_64 = i64.from(cx0)
+    let cx1_64 = i64.from(cx1)
+    let cy0_64 = i64.from(cy0)
+    let cy1_64 = i64.from(cy1)
+
+    for ci in 0usize..len {
+        let gx64 = i64.from(base_x) + (i64.from(ci) * i64.from(adv))
+        if gx64 >= cx1_64 {
+            break
+        }
+        if (gx64 + i64.from(adv)) <= cx0_64 {
+            continue
+        }
+        let ch = dl.text_bytes[off + ci]
+        let bits = glyph_bits_3x5(ch)
+        if bits == 0u32 {
+            continue
+        }
+        for row in 0..5 {
+            for col_i in 0..3 {
+                let bit_idx = u32.trunc(14 - ((row * 3) + col_i))
+                if ((bits >> bit_idx) & 1u32) != 0u32 {
+                    for sy in 0..scale {
+                        let py64 = i64.from(base_y) + i64.from((row * scale) + sy)
+                        if (py64 < cy0_64) or (py64 >= cy1_64) {
+                            continue
+                        }
+                        for sx in 0..scale {
+                            let px64 = gx64 + i64.from((col_i * scale) + sx)
+                            if (px64 >= cx0_64) and (px64 < cx1_64) {
+                                blend_px(inout fb, wu, usize.trunc(px64), usize.trunc(py64), col.r, col.g, col.b, col.a)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Composites DrawList triangles, filled symbolic icons, and text runs onto an existing RGBA8 buffer.
+// Preserves layer and band order so Vulkan readback matches software output on text and filled icons.
+pub fn composite_tris_and_text_software(
+    inout fb: Vec[u8],
+    in dl: draw.DrawList,
+    width: u32,
+    height: u32,
+) needs Alloc {
+    if !valid_capture_dims(width, height) {
+        return
+    }
+    let expected = usize.from(width) * usize.from(height) * 4usize
+    if Vec.len(fb) < expected {
+        return
+    }
+    let wi = i32.trunc(width)
+    let hi = i32.trunc(height)
+    let max_b = max_draw_band(in dl)
+    let has_imgs = Vec.len(dl.images) > 0usize
+    var icon_dl = draw.DrawList.with_capacity(if has_imgs { 64usize } else { 4usize })
+
+    for pass in 0u32..2u32 {
+        let want_overlay = pass == 1u32
+        for band in 0u32..(max_b + 1u32) {
+            for i in 0usize..Vec.len(dl.tris) {
+                let tr = dl.tris[i]
+                let is_ov = (tr.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(tr.flags) == band) {
+                    raster_tri(inout fb, wi, hi, in dl, in tr)
+                }
+            }
+            if has_imgs {
+                for i in 0usize..Vec.len(dl.images) {
+                    let im = dl.images[i]
+                    let is_ov = (im.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                    if (is_ov != want_overlay) or (cmd_band(im.flags) != band) {
+                        continue
+                    }
+                    match icon_render.decode_icon_texture_id(im.texture_id) {
+                        .Some(ic_id) => {
+                            let r = geom.Rect.new(im.rect.x, im.rect.y, im.rect.z, im.rect.w)
+                            let tc_m2 = unpack_srgb_color(im.tint)
+                            let tc_ui = color.Color.from_srgb(tc_m2.r, tc_m2.g, tc_m2.b, tc_m2.a)
+                            draw.DrawList.clear(inout icon_dl, dl.viewport)
+                            let _ = icon_render.emit_icon(inout icon_dl, draw.DrawLayer.Base, ic_id, r, tc_ui, im.clip_slot)
+                            for k in 0usize..Vec.len(icon_dl.tris) {
+                                raster_tri(inout fb, wi, hi, in dl, in icon_dl.tris[k])
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            for i in 0usize..Vec.len(dl.texts) {
+                let tc = dl.texts[i]
+                let is_ov = (tc.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(tc.flags) == band) {
+                    raster_text(inout fb, wi, hi, in dl, in tc)
+                }
+            }
+        }
+    }
+}
+
+// Deterministic pure-Stria software rasterizer fallback for headless environments without a Vulkan ICD.
+pub fn rasterize_draw_list_software(
+    in dl: draw.DrawList,
+    width: u32,
+    height: u32,
+    clear: color.Color,
+) -> Vec[u8] needs Alloc {
+    if !valid_capture_dims(width, height) {
+        return Vec.[u8].new()
+    }
+    let wu = usize.from(width)
+    let hu = usize.from(height)
+    let total = wu * hu * 4usize
+    var fb = Vec.[u8].with_capacity(total)
+    Vec.resize(inout fb, total, 0u8)
+
+    let cm2 = ui_color_to_m2_srgb(clear)
+    let cr = f32_to_u8_clamped(cm2.r)
+    let cg = f32_to_u8_clamped(cm2.g)
+    let cb = f32_to_u8_clamped(cm2.b)
+    var p: usize = 0usize
+    loop {
+        if p >= total {
+            break
+        }
+        fb[p] = cr
+        fb[p + 1usize] = cg
+        fb[p + 2usize] = cb
+        fb[p + 3usize] = 255u8
+        p = p + 4usize
+    }
+
+    let wi = i32.trunc(width)
+    let hi = i32.trunc(height)
+    let max_b = max_draw_band(in dl)
+    let has_imgs = Vec.len(dl.images) > 0usize
+    var icon_dl = draw.DrawList.with_capacity(if has_imgs { 64usize } else { 4usize })
+
+    // Base layer pass, then overlay layer pass, each in ascending band order.
+    for pass in 0u32..2u32 {
+        let want_overlay = pass == 1u32
+        for band in 0u32..(max_b + 1u32) {
+            for i in 0usize..Vec.len(dl.quads) {
+                let q = dl.quads[i]
+                let is_ov = (q.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(q.flags) == band) {
+                    raster_quad(inout fb, wi, hi, in dl, in q)
+                }
+            }
+            for i in 0usize..Vec.len(dl.tris) {
+                let tr = dl.tris[i]
+                let is_ov = (tr.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(tr.flags) == band) {
+                    raster_tri(inout fb, wi, hi, in dl, in tr)
+                }
+            }
+            for i in 0usize..Vec.len(dl.strokes) {
+                let sc = dl.strokes[i]
+                let is_ov = (sc.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(sc.flags) == band) {
+                    raster_stroke(inout fb, wi, hi, in dl, in sc)
+                }
+            }
+            if has_imgs {
+                for i in 0usize..Vec.len(dl.images) {
+                    let im = dl.images[i]
+                    let is_ov = (im.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                    if (is_ov != want_overlay) or (cmd_band(im.flags) != band) {
+                        continue
+                    }
+                    match icon_render.decode_icon_texture_id(im.texture_id) {
+                        .Some(ic_id) => {
+                            let r = geom.Rect.new(im.rect.x, im.rect.y, im.rect.z, im.rect.w)
+                            let tc_m2 = unpack_srgb_color(im.tint)
+                            let tc_ui = color.Color.from_srgb(tc_m2.r, tc_m2.g, tc_m2.b, tc_m2.a)
+                            draw.DrawList.clear(inout icon_dl, dl.viewport)
+                            let _ = icon_render.emit_icon(inout icon_dl, draw.DrawLayer.Base, ic_id, r, tc_ui, im.clip_slot)
+                            for k in 0usize..Vec.len(icon_dl.tris) {
+                                raster_tri(inout fb, wi, hi, in dl, in icon_dl.tris[k])
+                            }
+                            for k in 0usize..Vec.len(icon_dl.strokes) {
+                                raster_stroke(inout fb, wi, hi, in dl, in icon_dl.strokes[k])
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            for i in 0usize..Vec.len(dl.texts) {
+                let tc = dl.texts[i]
+                let is_ov = (tc.flags & draw.QUAD_LAYER_OVERLAY) != 0u32
+                if (is_ov == want_overlay) and (cmd_band(tc.flags) == band) {
+                    raster_text(inout fb, wi, hi, in dl, in tc)
+                }
+            }
+        }
+    }
+    fb
+}
+
+// One-shot Vulkan offscreen render helper returning None when no Vulkan ICD is available.
+pub fn try_render_vulkan_offscreen(
+    in enc: sdf_enc.SdfFrameEncoder,
+    in dl: draw.DrawList,
+    width: u32,
+    height: u32,
+    clear: color.Color,
+) -> Option[Vec[u8]] needs Alloc {
+    if !valid_capture_dims(width, height) {
+        return Option.[Vec[u8]].None
+    }
+    var sess = VulkanCaptureSession.try_open()
+    defer VulkanCaptureSession.destroy(inout sess)
+    if !VulkanCaptureSession.is_active(in sess) {
+        return Option.[Vec[u8]].None
+    }
+    VulkanCaptureSession.render(inout sess, in enc, in dl, width, height, clear)
+}
+
+// Captures DrawList to PNG using an optional pre-created VulkanCaptureSession or software fallback.
+pub fn capture_draw_list_png_with_session(
+    in dl: draw.DrawList,
+    width: u32,
+    height: u32,
+    clear: color.Color,
+    prefer_vulkan: bool,
+    inout vk_sess: VulkanCaptureSession,
+) -> CaptureResult needs Alloc {
+    if !valid_capture_dims(width, height) {
+        return CaptureResult.{
+            width: 0u32,
+            height: 0u32,
+            backend: CaptureBackend.SoftwareSdf,
+            rgba8: Vec.[u8].new(),
+            png_bytes: Vec.[u8].new(),
+            sdf_runs: 0usize,
+            quad_count: Vec.len(dl.quads),
+            stroke_count: Vec.len(dl.strokes),
+            text_count: Vec.len(dl.texts),
+        }
+    }
+    var enc = sdf_enc.SdfFrameEncoder.new()
+    draw_list_to_sdf_encoder(in dl, inout enc)
+    let sdf_runs = Vec.len(enc.runs)
+
+    var backend = CaptureBackend.SoftwareSdf
+    var rgba = Vec.[u8].new()
+    if prefer_vulkan {
+        var used_gpu = false
+        if VulkanCaptureSession.is_active(in vk_sess) {
+            match VulkanCaptureSession.render(inout vk_sess, in enc, in dl, width, height, clear) {
+                .Some(gpu_fb) => {
+                    rgba = move gpu_fb
+                    backend = CaptureBackend.VulkanOffscreen
+                    used_gpu = true
+                }
+                .None => {}
+            }
+        } else {
+            match try_render_vulkan_offscreen(in enc, in dl, width, height, clear) {
+                .Some(gpu_fb) => {
+                    rgba = move gpu_fb
+                    backend = CaptureBackend.VulkanOffscreen
+                    used_gpu = true
+                }
+                .None => {}
+            }
+        }
+        if !used_gpu {
+            rgba = rasterize_draw_list_software(in dl, width, height, clear)
+        }
+    } else {
+        rgba = rasterize_draw_list_software(in dl, width, height, clear)
+    }
+
+    let png_bytes = png_enc.encode_png_rgba8(width, height, Vec.as_slice(rgba)) catch |_| {
+        Vec.[u8].new()
+    }
+    CaptureResult.{
+        width: width,
+        height: height,
+        backend: backend,
+        rgba8: move rgba,
+        png_bytes: move png_bytes,
+        sdf_runs: sdf_runs,
+        quad_count: Vec.len(dl.quads),
+        stroke_count: Vec.len(dl.strokes),
+        text_count: Vec.len(dl.texts),
+    }
+}
+
+// Encodes DrawList to SdfFrameEncoder, renders via Vulkan or software fallback, and writes PNG bytes.
+pub fn capture_draw_list_png(
+    in dl: draw.DrawList,
+    width: u32,
+    height: u32,
+    clear: color.Color,
+    prefer_vulkan: bool,
+) -> CaptureResult needs Alloc {
+    var none_sess = VulkanCaptureSession.none()
+    capture_draw_list_png_with_session(in dl, width, height, clear, prefer_vulkan, inout none_sess)
+}
+
+// Measures pixel color diversity of an RGBA8 buffer to verify screenshots are non-blank.
+pub fn measure_pixel_variance(rgba8: view [u8]) -> PixelVariance {
+    let total_bytes = Slice.len(rgba8)
+    let total_px = total_bytes / 4usize
+    if total_px == 0usize {
+        return PixelVariance.{ distinct_buckets: 0usize, non_bg_pixels: 0usize, total_pixels: 0usize }
+    }
+    let bg_r = rgba8[0usize]
+    let bg_g = rgba8[1usize]
+    let bg_b = rgba8[2usize]
+    var seen_mask: u64 = 0u64
+    var uniq_buckets: usize = 0usize
+    var non_bg: usize = 0usize
+    for i in 0usize..total_px {
+        let off = i * 4usize
+        let r = rgba8[off]
+        let g = rgba8[off + 1usize]
+        let b = rgba8[off + 2usize]
+        if (r != bg_r) or (g != bg_g) or (b != bg_b) {
+            non_bg = non_bg + 1usize
+        }
+        let bkt = u64.from(((r >> 6u8) << 4u8) | ((g >> 6u8) << 2u8) | (b >> 6u8))
+        let bit = 1u64 << bkt
+        if (seen_mask & bit) == 0u64 {
+            seen_mask = seen_mask | bit
+            uniq_buckets = uniq_buckets + 1usize
+        }
+    }
+    PixelVariance.{
+        distinct_buckets: uniq_buckets,
+        non_bg_pixels: non_bg,
+        total_pixels: total_px,
+    }
+}
+
+// Decodes PNG bytes via stria_codecs and checks dimensions and non-blank pixel variance.
+pub fn verify_png_roundtrip(png_bytes: view [u8], expected_w: u32, expected_h: u32) -> bool needs Alloc {
+    if (!valid_capture_dims(expected_w, expected_h)) or (Slice.len(png_bytes) < 24usize) {
+        return false
+    }
+    let img = png_dec.decode_png_rgba8(png_bytes) catch |_| {
+        return false
+    }
+    if (img.width != expected_w) or (img.height != expected_h) {
+        return false
+    }
+    let pv = measure_pixel_variance(Vec.as_slice(img.pixels))
+    (pv.non_bg_pixels > 0usize) and (pv.distinct_buckets >= 2usize)
+}

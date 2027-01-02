@@ -1,32 +1,47 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// Pure-Stria OpenType 1.9 / TrueType / CFF font parsing, rasterization, atlas packing, and text layout.
+// Pure-Stria OpenType 1.9 / TrueType / CFF font parsing, shaping, rasterization, atlas packing, and text layout.
 //
-// Module layout (unidirectional dependency DAG: core -> sfnt -> outline -> raster -> {atlas, layout}):
-// - core/{error,types}      : FontError, FontLimits, GlyphId, metrics, OutlinePath, BitmapR8, BitmapRgb8
-// - sfnt/{container,tables} : SFNT/TTC parser, head, hhea, hmtx, maxp, OS/2, post, name, cmap (0/4/6/10/12/13/14), kern, GPOS
-// - outline/{glyf,cff,font} : TrueType glyf (simple+compound), OpenType CFF 1.0 Type 2 CharStrings, high-level Font
-// - raster/{flatten,analytic,sdf} : Adaptive Bezier flattener, analytic scanline coverage, SDF R8, and MSDF RGB8
-// - atlas/{skyline,glyph}         : Skyline Bottom-Left 2D packer and GPU-ready FontAtlas with UV cache and dirty tracking
-// - layout/layout           : UTF-8 text shaping, kerning, word wrapping, alignment, measurement, and caret hit-testing
+// Module layout (unidirectional dependency DAG: core -> sfnt -> outline -> {catalog, raster, layout}, raster -> atlas):
+// - core/{error,types}      : FontError, FontLimits, GlyphId, metrics, OutlinePath, BitmapR8/Rgb8/Rgba8, ColorRgba8, LcdFilter
+// - sfnt/{container,tables,opentype,color,variation} : SFNT/TTC, cmap/kern/GPOS/GSUB/GDEF, COLR/CPAL/CBDT/CBLC, fvar/avar/gvar/HVAR
+// - outline/{glyf,cff,font} : TrueType glyf (simple+compound+gvar), OpenType CFF 1.0, high-level Font
+// - catalog/catalog         : System font discovery, Fontconfig XML aliases, SoA FontCatalog, FallbackChain
+// - raster/{flatten,analytic,sdf,lcd,color} : Adaptive flattener, analytic R8, SDF/MSDF, 3x LCD FIR RGB/BGR, COLR/CBDT RGBA8
+// - atlas/{skyline,glyph}   : Skyline 2D packer and GPU-ready FontAtlas (4-subpixel-bin R8/LCD, SDF/MSDF, ColorRgba8)
+// - layout/{layout,bidi,linebreak,shaper,rich} : UAX #9 BiDi, UAX #14 line breaking, GSUB/GPOS shaper, rich text & selection
 
 module stria_font
 
 import atlas/glyph as glyph_atlas
 import atlas/skyline as skyline
+import catalog/catalog as font_catalog
 import core/error as core_error
 import core/types as core_types
+import layout/bidi as text_bidi
 import layout/layout as text_layout
+import layout/linebreak as text_linebreak
+import layout/rich as text_rich
+import layout/shaper as text_shaper
 import outline/cff as outline_cff
 import outline/font as outline_font
 import outline/glyf as outline_glyf
 import raster/analytic as raster_analytic
+import raster/color as raster_color
 import raster/flatten as raster_flatten
+import raster/lcd as raster_lcd
 import raster/sdf as raster_sdf
+import sfnt/color as sfnt_color
 import sfnt/container as sfnt_container
+import sfnt/opentype as sfnt_opentype
 import sfnt/tables as sfnt_tables
+import sfnt/variation as sfnt_variation
+import std/compress/deflate as deflate
+import std/fs/ops as fs_ops
 import std/math as math
+import std/mem as mem
+import std/testing/temp_dir as temp_dir
 
 pub const VERSION_MAJOR: u32 = 0u32
 pub const VERSION_MINOR: u32 = 1u32
@@ -44,6 +59,11 @@ pub type OutlineBBox = core_types.OutlineBBox
 pub type OutlinePath = core_types.OutlinePath
 pub type BitmapR8 = core_types.BitmapR8
 pub type BitmapRgb8 = core_types.BitmapRgb8
+pub type BitmapRgba8 = core_types.BitmapRgba8
+pub type ColorRgba8 = core_types.ColorRgba8
+pub type SubpixelOrder = core_types.SubpixelOrder
+pub type LcdFilter = core_types.LcdFilter
+pub type VariationSetting = core_types.VariationSetting
 
 // SFNT re-exports.
 pub type TableRecord = sfnt_container.TableRecord
@@ -58,6 +78,21 @@ pub type VariationGlyph = sfnt_tables.VariationGlyph
 pub type CmapTable = sfnt_tables.CmapTable
 pub type KernTable = sfnt_tables.KernTable
 pub type GposKern = sfnt_tables.GposKern
+pub type GdefTable = sfnt_opentype.GdefTable
+pub type GsubTable = sfnt_opentype.GsubTable
+pub type GposTable = sfnt_opentype.GposTable
+pub type GlyphItem = sfnt_opentype.GlyphItem
+pub type CpalTable = sfnt_color.CpalTable
+pub type ColrTable = sfnt_color.ColrTable
+pub type ColrLayer = sfnt_color.ColrLayer
+pub type CbdtTable = sfnt_color.CbdtTable
+pub type ColorBitmapStrike = sfnt_color.ColorBitmapStrike
+pub type ColorBitmapGlyph = sfnt_color.ColorBitmapGlyph
+pub type VariationAxis = sfnt_variation.VariationAxis
+pub type FvarTable = sfnt_variation.FvarTable
+pub type AvarTable = sfnt_variation.AvarTable
+pub type GvarTable = sfnt_variation.GvarTable
+pub type HvarTable = sfnt_variation.HvarTable
 
 // Outline & Font re-exports.
 pub type GlyfSource = outline_glyf.GlyfSource
@@ -65,26 +100,52 @@ pub type CffIndex = outline_cff.CffIndex
 pub type CffFont = outline_cff.CffFont
 pub type Font = outline_font.Font
 
+// System font catalog re-exports.
+pub type FontSlant = font_catalog.FontSlant
+pub type FontEntry = font_catalog.FontEntry
+pub type FontAlias = font_catalog.FontAlias
+pub type FontconfigConfig = font_catalog.FontconfigConfig
+pub type FontCatalog = font_catalog.FontCatalog
+pub type FallbackChain = font_catalog.FallbackChain
+
 // Rasterizer re-exports.
 pub type LineSeg = raster_flatten.LineSeg
 pub type PixelBounds = raster_flatten.PixelBounds
 pub type RasterScratch = raster_analytic.RasterScratch
+pub type LcdScratch = raster_lcd.LcdScratch
 
 // Atlas re-exports.
 pub type SkylineNode = skyline.SkylineNode
 pub type PackedRect = skyline.PackedRect
 pub type SkylinePacker = skyline.SkylinePacker
 pub type AtlasFormat = glyph_atlas.AtlasFormat
+pub type AtlasStorageKind = glyph_atlas.AtlasStorageKind
 pub type DirtyRect = glyph_atlas.DirtyRect
 pub type GlyphAtlasEntry = glyph_atlas.GlyphAtlasEntry
 pub type FontAtlas = glyph_atlas.FontAtlas
 
-// Layout re-exports.
+// Layout, BiDi, line breaking, shaping, and rich text re-exports.
 pub type TextAlign = text_layout.TextAlign
 pub type LayoutOptions = text_layout.LayoutOptions
 pub type PositionedGlyph = text_layout.PositionedGlyph
 pub type LineMetrics = text_layout.LineMetrics
 pub type TextLayout = text_layout.TextLayout
+pub type BidiDirection = text_bidi.BidiDirection
+pub type BidiClass = text_bidi.BidiClass
+pub type BidiRun = text_bidi.BidiRun
+pub type BidiParagraph = text_bidi.BidiParagraph
+pub type LineBreakKind = text_linebreak.LineBreakKind
+pub type LineBreakOpportunity = text_linebreak.LineBreakOpportunity
+pub type ShapeOptions = text_shaper.ShapeOptions
+pub type ShapedGlyph = text_shaper.ShapedGlyph
+pub type TextSpan = text_rich.TextSpan
+pub type RichText = text_rich.RichText
+pub type RichLayoutOptions = text_rich.RichLayoutOptions
+pub type SelectionRect = text_rich.SelectionRect
+pub type HitTestResult = text_rich.HitTestResult
+pub type RichGlyph = text_rich.RichGlyph
+pub type RichLine = text_rich.RichLine
+pub type RichLayout = text_rich.RichLayout
 
 // Convenience top-level facades.
 pub fn collection_face_count(data: view [u8]) -> u32 fails FontError {
@@ -148,6 +209,53 @@ pub fn layout_text(in font: Font, text: Str, in opts: LayoutOptions) -> TextLayo
 
 pub fn measure_text(in font: Font, text: Str, in opts: LayoutOptions) -> (f32, f32) needs Alloc {
     text_layout.measure_text(in font, text, in opts)
+}
+
+pub fn rasterize_lcd_glyph(
+    in font: Font,
+    gid: GlyphId,
+    px_size: f32,
+    subpx_x: f32,
+    in filter: LcdFilter,
+    order: SubpixelOrder,
+    inout scratch: LcdScratch,
+) -> (GlyphMetrics, BitmapRgb8) needs Alloc fails FontError {
+    raster_lcd.rasterize_lcd_glyph(in font, gid, px_size, subpx_x, in filter, order, inout scratch)?
+}
+
+pub fn rasterize_color_glyph(
+    in font: Font,
+    gid: GlyphId,
+    px_size: f32,
+    palette_index: u16,
+    foreground: ColorRgba8,
+    inout scratch: RasterScratch,
+) -> (GlyphMetrics, BitmapRgba8) needs Alloc fails FontError {
+    raster_color.rasterize_color_glyph(in font, gid, px_size, palette_index, foreground, inout scratch)?
+}
+
+pub fn subpixel_bin_from_x(x: f32) -> (i32, u8) {
+    glyph_atlas.subpixel_bin_from_x(x)
+}
+
+pub fn resolve_bidi(text: Str, base_dir: BidiDirection) -> BidiParagraph needs Alloc {
+    text_bidi.resolve_bidi(text, base_dir)
+}
+
+pub fn find_line_breaks(text: Str) -> Vec[LineBreakOpportunity] needs Alloc {
+    text_linebreak.find_line_breaks(text)
+}
+
+pub fn shape_run(in font: Font, text: Str, px_size: f32, in opts: ShapeOptions) -> Vec[ShapedGlyph] needs Alloc {
+    text_shaper.shape_run(in font, text, px_size, in opts)
+}
+
+pub fn layout_rich_text(fonts: view [Font], in rich: RichText, in opts: RichLayoutOptions) -> RichLayout needs Alloc {
+    text_rich.layout_rich_text(fonts, in rich, in opts)
+}
+
+pub fn parse_fontconfig_xml(xml_text: Str) -> FontconfigConfig needs Alloc {
+    font_catalog.parse_fontconfig_xml(xml_text)
 }
 
 test "stria_font version constants" {
@@ -1178,4 +1286,2623 @@ test "inline utf8 layout parity on ascii multibyte crlf tabs and invalid bytes" 
         assert((edge_lay.glyphs[i].codepoint == 0xFFFDu32) and (edge_lay.glyphs[i].char_byte_offset == i))
     }
     assert((edge_lay.glyphs[9usize].codepoint == 86u32) and (edge_lay.glyphs[9usize].char_byte_offset == 9usize))
+}
+
+// ---- Desktop typography test helpers & comprehensive suite ----
+
+struct SynthTable {
+    tag: u32,
+    data: Vec[u8],
+}
+
+fn assemble_sfnt(in tables: Vec[SynthTable]) -> Vec[u8] needs Alloc {
+    let n = Vec.len(tables)
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    for i in 1usize..n {
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            if tables[order[j - 1usize]].tag <= tables[order[j]].tag {
+                break
+            }
+            let tmp = order[j - 1usize]
+            order[j - 1usize] = order[j]
+            order[j] = tmp
+            j = j - 1usize
+        }
+    }
+
+    var out = Vec.[u8].new()
+    tb_u32(inout out, sfnt_container.SFNT_TRUETYPE)
+    tb_u16(inout out, u16.trunc(n))
+    tb_u16(inout out, 128u16)
+    tb_u16(inout out, 3u16)
+    tb_u16(inout out, 0u16)
+
+    var cur_off: usize = 12usize + (n * 16usize)
+    for i in 0usize..n {
+        let idx = order[i]
+        let tlen = Vec.len(tables[idx].data)
+        let pad = (4usize - (tlen & 3usize)) & 3usize
+        tb_u32(inout out, tables[idx].tag)
+        tb_u32(inout out, 0u32)
+        tb_u32(inout out, u32.trunc(cur_off))
+        tb_u32(inout out, u32.trunc(tlen))
+        cur_off = cur_off + tlen + pad
+    }
+    for i in 0usize..n {
+        let idx = order[i]
+        let tlen = Vec.len(tables[idx].data)
+        let pad = (4usize - (tlen & 3usize)) & 3usize
+        Vec.extend_from_slice(inout out, Vec.as_slice(tables[idx].data))
+        for _ in 0usize..pad {
+            Vec.push(inout out, 0u8)
+        }
+    }
+    move out
+}
+
+fn push_rect_glyf(inout glyf_b: Vec[u8], x0: i16, y0: i16, x1: i16, y1: i16) needs Alloc {
+    tb_i16(inout glyf_b, 1i16)
+    tb_i16(inout glyf_b, x0)
+    tb_i16(inout glyf_b, y0)
+    tb_i16(inout glyf_b, x1)
+    tb_i16(inout glyf_b, y1)
+    tb_u16(inout glyf_b, 3u16)
+    tb_u16(inout glyf_b, 0u16)
+    for _ in 0usize..4usize {
+        Vec.push(inout glyf_b, 0x01u8)
+    }
+    // Points CW in Y-up: (x0,y0), (x0,y1), (x1,y1), (x1,y0)
+    tb_i16(inout glyf_b, x0)
+    tb_i16(inout glyf_b, 0i16)
+    tb_i16(inout glyf_b, x1 - x0)
+    tb_i16(inout glyf_b, 0i16)
+    tb_i16(inout glyf_b, y0)
+    tb_i16(inout glyf_b, y1 - y0)
+    tb_i16(inout glyf_b, 0i16)
+    tb_i16(inout glyf_b, y0 - y1)
+}
+
+fn make_basic_head(upem: u16, long_loca: bool) -> Vec[u8] needs Alloc {
+    var head = Vec.[u8].new()
+    Vec.resize(inout head, 54usize, 0u8)
+    head[12usize] = 0x5Fu8
+    head[13usize] = 0x0Fu8
+    head[14usize] = 0x3Cu8
+    head[15usize] = 0xF5u8
+    head[18usize] = u8.trunc((upem >> 8u16) & 0xFFu16)
+    head[19usize] = u8.trunc(upem & 0xFFu16)
+    head[51usize] = if long_loca { 1u8 } else { 0u8 }
+    move head
+}
+
+fn make_basic_hhea(num_hm: u16) -> Vec[u8] needs Alloc {
+    var hhea = Vec.[u8].new()
+    Vec.resize(inout hhea, 36usize, 0u8)
+    hhea[4usize] = 0x03u8
+    hhea[5usize] = 0x20u8 // asc 800
+    hhea[6usize] = 0xFFu8
+    hhea[7usize] = 0x38u8 // desc -200
+    hhea[34usize] = u8.trunc((num_hm >> 8u16) & 0xFFu16)
+    hhea[35usize] = u8.trunc(num_hm & 0xFFu16)
+    move hhea
+}
+
+fn make_basic_maxp(num_glyphs: u16) -> Vec[u8] needs Alloc {
+    var maxp = Vec.[u8].new()
+    tb_u32(inout maxp, 0x0001_0000u32)
+    tb_u16(inout maxp, num_glyphs)
+    move maxp
+}
+
+fn make_basic_hmtx(num_glyphs: u16, adv: u16, lsb: i16) -> Vec[u8] needs Alloc {
+    var hmtx = Vec.[u8].new()
+    for _ in 0u16..num_glyphs {
+        tb_u16(inout hmtx, adv)
+        tb_i16(inout hmtx, lsb)
+    }
+    move hmtx
+}
+
+// Builds a Format 12 cmap from sorted (codepoint, gid) pairs.
+fn make_cmap12(cps: view [u32], gids: view [u32]) -> Vec[u8] needs Alloc {
+    let count = Slice.len(cps)
+    var cmap = Vec.[u8].new()
+    tb_u16(inout cmap, 0u16)
+    tb_u16(inout cmap, 1u16)
+    tb_u16(inout cmap, 3u16)
+    tb_u16(inout cmap, 10u16)
+    tb_u32(inout cmap, 12u32)
+    tb_u16(inout cmap, 12u16)
+    tb_u16(inout cmap, 0u16)
+    tb_u32(inout cmap, u32.trunc(16usize + (count * 12usize)))
+    tb_u32(inout cmap, 0u32)
+    tb_u32(inout cmap, u32.trunc(count))
+    for i in 0usize..count {
+        tb_u32(inout cmap, cps[i])
+        tb_u32(inout cmap, cps[i])
+        tb_u32(inout cmap, gids[i])
+    }
+    move cmap
+}
+
+fn make_name_table(family: Str, subfamily: Str) -> Vec[u8] needs Alloc {
+    let flen = Slice.len(family)
+    let slen = Slice.len(subfamily)
+    var name_t = Vec.[u8].new()
+    tb_u16(inout name_t, 0u16)
+    tb_u16(inout name_t, 2u16)
+    tb_u16(inout name_t, 30u16)
+    // Record 0: Windows Unicode BMP family (nameID=1)
+    tb_u16(inout name_t, 3u16)
+    tb_u16(inout name_t, 1u16)
+    tb_u16(inout name_t, 0x0409u16)
+    tb_u16(inout name_t, 1u16)
+    tb_u16(inout name_t, u16.trunc(flen * 2usize))
+    tb_u16(inout name_t, 0u16)
+    // Record 1: Windows Unicode BMP subfamily (nameID=2)
+    tb_u16(inout name_t, 3u16)
+    tb_u16(inout name_t, 1u16)
+    tb_u16(inout name_t, 0x0409u16)
+    tb_u16(inout name_t, 2u16)
+    tb_u16(inout name_t, u16.trunc(slen * 2usize))
+    tb_u16(inout name_t, u16.trunc(flen * 2usize))
+    for i in 0usize..flen {
+        tb_u16(inout name_t, u16.from(family[i]))
+    }
+    for i in 0usize..slen {
+        tb_u16(inout name_t, u16.from(subfamily[i]))
+    }
+    move name_t
+}
+
+fn make_os2_table(weight: u16, italic: bool) -> Vec[u8] needs Alloc {
+    var os2 = Vec.[u8].new()
+    Vec.resize(inout os2, 96usize, 0u8)
+    os2[1usize] = 4u8
+    os2[4usize] = u8.trunc((weight >> 8u16) & 0xFFu16)
+    os2[5usize] = u8.trunc(weight & 0xFFu16)
+    os2[6usize] = 0u8
+    os2[7usize] = 5u8 // width = normal
+    var fs: u16 = 0x0080u16 // USE_TYPO_METRICS
+    if italic {
+        fs = fs | 0x0001u16
+    }
+    if weight >= 700u16 {
+        fs = fs | 0x0020u16
+    }
+    os2[62usize] = u8.trunc((fs >> 8u16) & 0xFFu16)
+    os2[63usize] = u8.trunc(fs & 0xFFu16)
+    // typoAscender=800, typoDescender=-200, typoLineGap=0
+    os2[68usize] = 0x03u8
+    os2[69usize] = 0x20u8
+    os2[70usize] = 0xFFu8
+    os2[71usize] = 0x38u8
+    move os2
+}
+
+fn make_post_table(is_mono: bool) -> Vec[u8] needs Alloc {
+    var post = Vec.[u8].new()
+    Vec.resize(inout post, 32usize, 0u8)
+    post[1usize] = 3u8
+    if is_mono {
+        post[15usize] = 1u8
+    }
+    move post
+}
+
+// Builds a synthetic TTF with GSUB (Single, Multiple, Alternate, Ligature) + GPOS (Single, PairPos2, MarkToBase, MarkToMark) + GDEF.
+fn build_synthetic_shaping_ttf() -> Vec[u8] needs Alloc {
+    // Glyphs (14):
+    // 0=.notdef, 1=' '(32), 2='A'(65), 3='V'(86), 4='f'(102), 5='i'(105), 6='l'(108),
+    // 7=fi_lig, 8=fl_lig, 9='a'(97), 10=a_alt, 11='x'(120), 12='y'(121), 13=acute(0x0301), 14=dot(0x0307)
+    let num_g: u16 = 15u16
+    let cps: [u32; 11] = [32u32, 65u32, 86u32, 97u32, 102u32, 105u32, 108u32, 120u32, 121u32, 0x0301u32, 0x0307u32]
+    let gids: [u32; 11] = [1u32, 2u32, 3u32, 9u32, 4u32, 5u32, 6u32, 11u32, 12u32, 13u32, 14u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    for g in 0u16..num_g {
+        tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+        if g >= 2u16 {
+            push_rect_glyf(inout glyf_b, 50i16, 0i16, 550i16, 700i16)
+        }
+    }
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    var hmtx = Vec.[u8].new()
+    for g in 0u16..num_g {
+        let adv: u16 = if (g == 13u16) or (g == 14u16) { 0u16 } else if g == 1u16 { 300u16 } else { 600u16 }
+        tb_u16(inout hmtx, adv)
+        tb_i16(inout hmtx, 50i16)
+    }
+
+    // GDEF: ClassDef Format 1 covering gids 2..=14:
+    // 2('A')=1 Base, 3('V')=1 Base, 4..12=1 Base, 13(acute)=3 Mark, 14(dot)=3 Mark
+    var gdef = Vec.[u8].new()
+    tb_u16(inout gdef, 1u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 12u16) // glyphClassDefOffset
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 0u16)
+    // ClassDef1 at 12: start=2, count=13
+    tb_u16(inout gdef, 1u16)
+    tb_u16(inout gdef, 2u16)
+    tb_u16(inout gdef, 13u16)
+    for g in 2u16..15u16 {
+        let cls: u16 = if g >= 13u16 { 3u16 } else { 1u16 }
+        tb_u16(inout gdef, cls)
+    }
+
+    // ---- GSUB ----
+    // ScriptList @ 10 (DFLT -> LangSys with features 0, 1, 2, 3)
+    // FeatureList: feat0='liga'(L0), feat1='calt'(L1), feat2='ccmp'(L2), feat3='rlig'(L3)
+    // Lookup 0 (Type 4 LigatureSubst): f(4)+i(5)->7, f(4)+l(6)->8
+    // Lookup 1 (Type 1 SingleSubst fmt 2): a(9)->10
+    // Lookup 2 (Type 2 MultipleSubst): x(11)->[12, 12]
+    // Lookup 3 (Type 3 AlternateSubst): y(12)->[2, 3]
+    var gsub = Vec.[u8].new()
+    tb_u16(inout gsub, 1u16)
+    tb_u16(inout gsub, 0u16)
+    tb_u16(inout gsub, 10u16) // ScriptList
+    tb_u16(inout gsub, 30u16) // FeatureList
+    tb_u16(inout gsub, 88u16) // LookupList
+    // ScriptList @ 10 (20 bytes): count=1, DFLT->8, Script@18 (defLang=4, count=0), LangSys@22 (0, 0xFFFF, count=4, [0,1,2,3]) -> wait 22+14=36, let's place carefully!
+    Vec.clear(inout gsub)
+    // Build sub-sections independently so offsets are exact.
+    var s_list = Vec.[u8].new()
+    tb_u16(inout s_list, 1u16)
+    tb_u32(inout s_list, sfnt_opentype.TAG_SCRIPT_DFLT)
+    tb_u16(inout s_list, 8u16)
+    // Script @ +8
+    tb_u16(inout s_list, 4u16)
+    tb_u16(inout s_list, 0u16)
+    // LangSys @ +12
+    tb_u16(inout s_list, 0u16)
+    tb_u16(inout s_list, 0xFFFFu16)
+    tb_u16(inout s_list, 4u16)
+    tb_u16(inout s_list, 0u16)
+    tb_u16(inout s_list, 1u16)
+    tb_u16(inout s_list, 2u16)
+    tb_u16(inout s_list, 3u16)
+
+    var f_list = Vec.[u8].new()
+    tb_u16(inout f_list, 4u16)
+    let f_tags: [u32; 4] = [
+        sfnt_opentype.TAG_FEAT_LIGA,
+        sfnt_opentype.TAG_FEAT_CALT,
+        sfnt_opentype.TAG_FEAT_CCMP,
+        sfnt_opentype.TAG_FEAT_RLIG,
+    ]
+    let f_base = 2usize + (4usize * 6usize)
+    for fi in 0usize..4usize {
+        tb_u32(inout f_list, f_tags[fi])
+        tb_u16(inout f_list, u16.trunc(f_base + (fi * 6usize)))
+    }
+    for fi in 0usize..4usize {
+        tb_u16(inout f_list, 0u16)
+        tb_u16(inout f_list, 1u16)
+        tb_u16(inout f_list, u16.trunc(fi))
+    }
+
+    // Lookup 0: LigatureSubst (f+i->7, f+l->8)
+    var l0 = Vec.[u8].new()
+    tb_u16(inout l0, 4u16) // type 4
+    tb_u16(inout l0, 0u16) // flag
+    tb_u16(inout l0, 1u16) // subCount
+    tb_u16(inout l0, 8u16) // subOff -> @8
+    // Subtable @ 8 (relative to subtable = 0):
+    // fmt=1, cov=8, setCount=1, setOff[0]=14
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 8u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 14u16)
+    // Coverage1 @ sub+8: fmt=1, count=1, glyph=4('f') (6 bytes -> ends @ sub+14)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 4u16)
+    // LigatureSet @ sub+14: ligCount=2, off[0]=6, off[1]=12
+    tb_u16(inout l0, 2u16)
+    tb_u16(inout l0, 6u16)
+    tb_u16(inout l0, 12u16)
+    // Ligature 0 (f+i->7): ligGlyph=7, compCount=2, comp[0]=5('i') (6 bytes)
+    tb_u16(inout l0, 7u16)
+    tb_u16(inout l0, 2u16)
+    tb_u16(inout l0, 5u16)
+    // Ligature 1 (f+l->8): ligGlyph=8, compCount=2, comp[0]=6('l') (6 bytes)
+    tb_u16(inout l0, 8u16)
+    tb_u16(inout l0, 2u16)
+    tb_u16(inout l0, 6u16)
+
+    // Lookup 1: SingleSubst fmt 2 (a(9) -> a_alt(10))
+    var l1 = Vec.[u8].new()
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 0u16)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 8u16)
+    // Subtable: fmt=2, cov=8, glyphCount=1, subst[0]=10
+    tb_u16(inout l1, 2u16)
+    tb_u16(inout l1, 8u16)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 10u16)
+    // Coverage1 @ sub+8: glyph=9('a')
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 9u16)
+
+    // Lookup 2: MultipleSubst (x(11) -> [12, 12])
+    var l2 = Vec.[u8].new()
+    tb_u16(inout l2, 2u16)
+    tb_u16(inout l2, 0u16)
+    tb_u16(inout l2, 1u16)
+    tb_u16(inout l2, 8u16)
+    // Subtable: fmt=1, cov=8, seqCount=1, seqOff[0]=14
+    tb_u16(inout l2, 1u16)
+    tb_u16(inout l2, 8u16)
+    tb_u16(inout l2, 1u16)
+    tb_u16(inout l2, 14u16)
+    // Coverage1 @ sub+8: glyph=11('x')
+    tb_u16(inout l2, 1u16)
+    tb_u16(inout l2, 1u16)
+    tb_u16(inout l2, 11u16)
+    // Sequence @ sub+14: count=2, [12, 12]
+    tb_u16(inout l2, 2u16)
+    tb_u16(inout l2, 12u16)
+    tb_u16(inout l2, 12u16)
+
+    // Lookup 3: AlternateSubst (y(12) -> [2, 3])
+    var l3 = Vec.[u8].new()
+    tb_u16(inout l3, 3u16)
+    tb_u16(inout l3, 0u16)
+    tb_u16(inout l3, 1u16)
+    tb_u16(inout l3, 8u16)
+    // Subtable: fmt=1, cov=8, setCount=1, setOff[0]=14
+    tb_u16(inout l3, 1u16)
+    tb_u16(inout l3, 8u16)
+    tb_u16(inout l3, 1u16)
+    tb_u16(inout l3, 14u16)
+    // Coverage1 @ sub+8: glyph=12('y')
+    tb_u16(inout l3, 1u16)
+    tb_u16(inout l3, 1u16)
+    tb_u16(inout l3, 12u16)
+    // AlternateSet @ sub+14: count=2, [2, 3]
+    tb_u16(inout l3, 2u16)
+    tb_u16(inout l3, 2u16)
+    tb_u16(inout l3, 3u16)
+
+    var l_list = Vec.[u8].new()
+    tb_u16(inout l_list, 4u16)
+    let lo0 = 2usize + (4usize * 2usize)
+    let lo1 = lo0 + Vec.len(l0)
+    let lo2 = lo1 + Vec.len(l1)
+    let lo3 = lo2 + Vec.len(l2)
+    tb_u16(inout l_list, u16.trunc(lo0))
+    tb_u16(inout l_list, u16.trunc(lo1))
+    tb_u16(inout l_list, u16.trunc(lo2))
+    tb_u16(inout l_list, u16.trunc(lo3))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l0))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l1))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l2))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l3))
+
+    let gs_s_off: usize = 10usize
+    let gs_f_off = gs_s_off + Vec.len(s_list)
+    let gs_l_off = gs_f_off + Vec.len(f_list)
+    tb_u16(inout gsub, 1u16)
+    tb_u16(inout gsub, 0u16)
+    tb_u16(inout gsub, u16.trunc(gs_s_off))
+    tb_u16(inout gsub, u16.trunc(gs_f_off))
+    tb_u16(inout gsub, u16.trunc(gs_l_off))
+    Vec.extend_from_slice(inout gsub, Vec.as_slice(s_list))
+    Vec.extend_from_slice(inout gsub, Vec.as_slice(f_list))
+    Vec.extend_from_slice(inout gsub, Vec.as_slice(l_list))
+
+    // ---- GPOS ----
+    // Features: feat0='kern'(L0 SinglePos, L1 PairPos fmt2), feat1='mark'(L2 MarkToBase), feat2='mkmk'(L3 MarkToMark)
+    var gp_s = Vec.[u8].new()
+    tb_u16(inout gp_s, 1u16)
+    tb_u32(inout gp_s, sfnt_opentype.TAG_SCRIPT_DFLT)
+    tb_u16(inout gp_s, 8u16)
+    tb_u16(inout gp_s, 4u16)
+    tb_u16(inout gp_s, 0u16)
+    tb_u16(inout gp_s, 0u16)
+    tb_u16(inout gp_s, 0xFFFFu16)
+    tb_u16(inout gp_s, 3u16)
+    tb_u16(inout gp_s, 0u16)
+    tb_u16(inout gp_s, 1u16)
+    tb_u16(inout gp_s, 2u16)
+
+    var gp_f = Vec.[u8].new()
+    tb_u16(inout gp_f, 3u16)
+    let gf_base = 2usize + (3usize * 6usize)
+    tb_u32(inout gp_f, sfnt_opentype.TAG_FEAT_KERN)
+    tb_u16(inout gp_f, u16.trunc(gf_base))
+    tb_u32(inout gp_f, sfnt_opentype.TAG_FEAT_MARK)
+    tb_u16(inout gp_f, u16.trunc(gf_base + 8usize))
+    tb_u32(inout gp_f, sfnt_opentype.TAG_FEAT_MKMK)
+    tb_u16(inout gp_f, u16.trunc(gf_base + 14usize))
+    // feat0 (kern): 2 lookups [0, 1] (8 bytes)
+    tb_u16(inout gp_f, 0u16)
+    tb_u16(inout gp_f, 2u16)
+    tb_u16(inout gp_f, 0u16)
+    tb_u16(inout gp_f, 1u16)
+    // feat1 (mark): 1 lookup [2] (6 bytes)
+    tb_u16(inout gp_f, 0u16)
+    tb_u16(inout gp_f, 1u16)
+    tb_u16(inout gp_f, 2u16)
+    // feat2 (mkmk): 1 lookup [3] (6 bytes)
+    tb_u16(inout gp_f, 0u16)
+    tb_u16(inout gp_f, 1u16)
+    tb_u16(inout gp_f, 3u16)
+
+    // GPOS Lookup 0: SinglePos fmt 1 on 'A'(2): xPlacement = +15 (vf=0x0001)
+    var p0 = Vec.[u8].new()
+    tb_u16(inout p0, 1u16)
+    tb_u16(inout p0, 0u16)
+    tb_u16(inout p0, 1u16)
+    tb_u16(inout p0, 8u16)
+    tb_u16(inout p0, 1u16) // fmt 1
+    tb_u16(inout p0, 8u16) // cov @ sub+8
+    tb_u16(inout p0, 0x0001u16) // xPlacement
+    tb_i16(inout p0, 15i16)
+    // Coverage1 @ sub+8: glyph 2 ('A')
+    tb_u16(inout p0, 1u16)
+    tb_u16(inout p0, 1u16)
+    tb_u16(inout p0, 2u16)
+
+    // GPOS Lookup 1: PairPos fmt 2 (IGNORE_MARKS=0x0008!) class1(2)=1, class2(3)=1 -> xAdvance = -80
+    var p1 = Vec.[u8].new()
+    tb_u16(inout p1, 2u16)
+    tb_u16(inout p1, sfnt_opentype.LOOKUP_FLAG_IGNORE_MARKS)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 8u16)
+    // Subtable @ 8 (header 16 bytes + 2x2 matrix of i16 (8 bytes) = 24):
+    // cov @ 24 (6 bytes -> 30), cd1 @ 30 (8 bytes -> 38), cd2 @ 38 (8 bytes -> 46)
+    tb_u16(inout p1, 2u16) // fmt 2
+    tb_u16(inout p1, 24u16) // cov
+    tb_u16(inout p1, 0x0004u16) // vf1 = xAdvance
+    tb_u16(inout p1, 0u16) // vf2 = 0
+    tb_u16(inout p1, 30u16) // cd1
+    tb_u16(inout p1, 38u16) // cd2
+    tb_u16(inout p1, 2u16) // c1Count
+    tb_u16(inout p1, 2u16) // c2Count
+    // Class matrix [0,0]=0, [0,1]=0, [1,0]=0, [1,1]=-80
+    tb_i16(inout p1, 0i16)
+    tb_i16(inout p1, 0i16)
+    tb_i16(inout p1, 0i16)
+    tb_i16(inout p1, -80i16)
+    // Cov @ 24: glyph 2 ('A')
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 2u16)
+    // ClassDef1 @ 30 (fmt 1, start=2, count=1, cls=1)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 2u16)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 1u16)
+    // ClassDef2 @ 38 (fmt 1, start=3, count=1, cls=1)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 3u16)
+    tb_u16(inout p1, 1u16)
+    tb_u16(inout p1, 1u16)
+
+    // GPOS Lookup 2: MarkToBase (Type 4): mark 13(acute) anchor (100, 500) -> base 2('A') anchor (300, 720)
+    var p2 = Vec.[u8].new()
+    tb_u16(inout p2, 4u16)
+    tb_u16(inout p2, 0u16)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 8u16)
+    // Subtable (12 bytes): fmt=1, markCov=12, baseCov=18, classCount=1, markArr=24, baseArr=36
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 12u16)
+    tb_u16(inout p2, 18u16)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 24u16)
+    tb_u16(inout p2, 36u16)
+    // markCov @ 12: glyph 13
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 13u16)
+    // baseCov @ 18: glyph 2
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 2u16)
+    // MarkArray @ 24 (12 bytes -> ends @ 36): count=1, (class=0, anchorOff=6), Anchor1(100, 500)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 0u16)
+    tb_u16(inout p2, 6u16)
+    tb_u16(inout p2, 1u16)
+    tb_i16(inout p2, 100i16)
+    tb_i16(inout p2, 500i16)
+    // BaseArray @ 36 (10 bytes): count=1, anchorOff=4, Anchor1(300, 720)
+    tb_u16(inout p2, 1u16)
+    tb_u16(inout p2, 4u16)
+    tb_u16(inout p2, 1u16)
+    tb_i16(inout p2, 300i16)
+    tb_i16(inout p2, 720i16)
+
+    // GPOS Lookup 3: MarkToMark (Type 6): mark1 14(dot) anchor (50, 520) -> mark2 13(acute) anchor (100, 620)
+    var p3 = Vec.[u8].new()
+    tb_u16(inout p3, 6u16)
+    tb_u16(inout p3, 0u16)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 8u16)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 12u16)
+    tb_u16(inout p3, 18u16)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 24u16)
+    tb_u16(inout p3, 36u16)
+    // mark1Cov @ 12: glyph 14
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 14u16)
+    // mark2Cov @ 18: glyph 13
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 13u16)
+    // Mark1Array @ 24: anchor (50, 520)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 0u16)
+    tb_u16(inout p3, 6u16)
+    tb_u16(inout p3, 1u16)
+    tb_i16(inout p3, 50i16)
+    tb_i16(inout p3, 520i16)
+    // Mark2Array @ 36: anchor (100, 620)
+    tb_u16(inout p3, 1u16)
+    tb_u16(inout p3, 4u16)
+    tb_u16(inout p3, 1u16)
+    tb_i16(inout p3, 100i16)
+    tb_i16(inout p3, 620i16)
+
+    var gp_l = Vec.[u8].new()
+    tb_u16(inout gp_l, 4u16)
+    let po0 = 2usize + (4usize * 2usize)
+    let po1 = po0 + Vec.len(p0)
+    let po2 = po1 + Vec.len(p1)
+    let po3 = po2 + Vec.len(p2)
+    tb_u16(inout gp_l, u16.trunc(po0))
+    tb_u16(inout gp_l, u16.trunc(po1))
+    tb_u16(inout gp_l, u16.trunc(po2))
+    tb_u16(inout gp_l, u16.trunc(po3))
+    Vec.extend_from_slice(inout gp_l, Vec.as_slice(p0))
+    Vec.extend_from_slice(inout gp_l, Vec.as_slice(p1))
+    Vec.extend_from_slice(inout gp_l, Vec.as_slice(p2))
+    Vec.extend_from_slice(inout gp_l, Vec.as_slice(p3))
+
+    var gpos = Vec.[u8].new()
+    let gp_s_off: usize = 10usize
+    let gp_f_off = gp_s_off + Vec.len(gp_s)
+    let gp_l_off = gp_f_off + Vec.len(gp_f)
+    tb_u16(inout gpos, 1u16)
+    tb_u16(inout gpos, 0u16)
+    tb_u16(inout gpos, u16.trunc(gp_s_off))
+    tb_u16(inout gpos, u16.trunc(gp_f_off))
+    tb_u16(inout gpos, u16.trunc(gp_l_off))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(gp_s))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(gp_f))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(gp_l))
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(num_g) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(num_g) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: move hmtx })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GDEF, data: move gdef })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GSUB, data: move gsub })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GPOS, data: move gpos })
+    assemble_sfnt(in tbls)
+}
+
+test "gsub ligatures single multiple alternate and gpos pair mark to base mark to mark" {
+    let bytes = build_synthetic_shaping_ttf()
+    let font = load_font(Vec.as_slice(bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let opts = ShapeOptions.default_ltr()
+
+    // 1. GSUB: "fi fl a x"
+    // 'f'(4)+'i'(5) -> fi_lig(7)
+    // ' '(1)
+    // 'f'(4)+'l'(6) -> fl_lig(8)
+    // ' '(1)
+    // 'a'(9) -> a_alt(10)
+    // ' '(1)
+    // 'x'(11) -> [12, 12] -> AlternateSubst lookup 3 turns both 12 -> 2!
+    let shaped = shape_run(in font, "fi fl a x", 20.0f32, in opts)
+    assert(Vec.len(shaped) == 8usize)
+    assert((shaped[0usize].glyph_id.id == 7u16) and (shaped[0usize].cluster == 0usize))
+    assert(shaped[1usize].glyph_id.id == 1u16)
+    assert((shaped[2usize].glyph_id.id == 8u16) and (shaped[2usize].cluster == 3usize))
+    assert(shaped[3usize].glyph_id.id == 1u16)
+    assert((shaped[4usize].glyph_id.id == 10u16) and (shaped[4usize].cluster == 6usize))
+    assert(shaped[5usize].glyph_id.id == 1u16)
+    assert((shaped[6usize].glyph_id.id == 2u16) and (shaped[6usize].cluster == 8usize))
+    assert((shaped[7usize].glyph_id.id == 2u16) and (shaped[7usize].cluster == 8usize))
+
+    // 2. GPOS: "A" + U+0301 (acute) + U+0307 (dot) + "V"
+    // UTF-8: 'A'(0x41), 0xCC 0x81 (U+0301), 0xCC 0x87 (U+0307), 'V'(0x56)
+    let mark_bytes: [u8; 6] = [65u8, 0xCCu8, 0x81u8, 0xCCu8, 0x87u8, 86u8]
+    let gp = shape_run(in font, Slice.as_view(mark_bytes), 20.0f32, in opts)
+    assert(Vec.len(gp) == 4usize)
+    // 'A': SinglePos xPlacement=+15, PairPos (IGNORE_MARKS skips 0301 & 0307!) xAdvance = 600 - 80 = 520!
+    assert((gp[0usize].x_offset_units == 15) and (gp[0usize].x_advance_units == 520))
+    // acute(13) attached to 'A'(0): base(300,720) - mark(100,500) = (200,220). x_off = (15 + 200) - 520 = -305, y_off = 220.
+    assert((gp[1usize].attach_base == 0) and (gp[1usize].x_offset_units == -305) and (gp[1usize].y_offset_units == 220))
+    // dot(14) MarkToMark attached to acute(1): mark2(100,620) - mark1(50,520) = (50,100). x_off = -305 + 50 = -255, y_off = 220 + 100 = 320.
+    assert((gp[2usize].attach_base == 1) and (gp[2usize].x_offset_units == -255) and (gp[2usize].y_offset_units == 320))
+
+    // 3. Direct ChainingContextSubst Format 3 check: replace glyph 12 ('y') with 10 only when preceded by 2 ('A') and followed by 3 ('V').
+    // Build minimal GSUB with Lookup 0 (SingleSubst 12->10) and Lookup 1 (ChainingContextSubst fmt 3: bt=[2], in=[12], la=[3] -> apply L0 at seq 0).
+    var cc_s = Vec.[u8].new()
+    tb_u16(inout cc_s, 1u16)
+    tb_u32(inout cc_s, sfnt_opentype.TAG_SCRIPT_DFLT)
+    tb_u16(inout cc_s, 8u16)
+    tb_u16(inout cc_s, 4u16)
+    tb_u16(inout cc_s, 0u16)
+    tb_u16(inout cc_s, 0u16)
+    tb_u16(inout cc_s, 0xFFFFu16)
+    tb_u16(inout cc_s, 1u16)
+    tb_u16(inout cc_s, 0u16)
+
+    var cc_f = Vec.[u8].new()
+    tb_u16(inout cc_f, 1u16)
+    tb_u32(inout cc_f, sfnt_opentype.TAG_FEAT_CALT)
+    tb_u16(inout cc_f, 8u16)
+    tb_u16(inout cc_f, 0u16)
+    tb_u16(inout cc_f, 1u16)
+    tb_u16(inout cc_f, 1u16) // feature 'calt' invokes Lookup 1 only
+
+    // Lookup 0: SingleSubst fmt 2 (12 -> 10)
+    var cc_l0 = Vec.[u8].new()
+    tb_u16(inout cc_l0, 1u16)
+    tb_u16(inout cc_l0, 0u16)
+    tb_u16(inout cc_l0, 1u16)
+    tb_u16(inout cc_l0, 8u16)
+    tb_u16(inout cc_l0, 2u16)
+    tb_u16(inout cc_l0, 8u16)
+    tb_u16(inout cc_l0, 1u16)
+    tb_u16(inout cc_l0, 10u16)
+    tb_u16(inout cc_l0, 1u16)
+    tb_u16(inout cc_l0, 1u16)
+    tb_u16(inout cc_l0, 12u16)
+
+    // Lookup 1: ChainingContextSubst (Type 6, fmt 3)
+    // Header (20 bytes): fmt=3, btCount=1, btCov=20, inCount=1, inCov=26, laCount=1, laCov=32, seqCount=1, (seqIdx=0, lookupIdx=0)
+    var cc_l1 = Vec.[u8].new()
+    tb_u16(inout cc_l1, 6u16)
+    tb_u16(inout cc_l1, 0u16)
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 8u16)
+    tb_u16(inout cc_l1, 3u16) // fmt 3
+    tb_u16(inout cc_l1, 1u16) // btCount
+    tb_u16(inout cc_l1, 20u16) // btCov
+    tb_u16(inout cc_l1, 1u16) // inCount
+    tb_u16(inout cc_l1, 26u16) // inCov
+    tb_u16(inout cc_l1, 1u16) // laCount
+    tb_u16(inout cc_l1, 32u16) // laCov
+    tb_u16(inout cc_l1, 1u16) // seqCount
+    tb_u16(inout cc_l1, 0u16) // seqIdx
+    tb_u16(inout cc_l1, 0u16) // lookupIdx = 0
+    // btCov @ 20: glyph 2
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 2u16)
+    // inCov @ 26: glyph 12
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 12u16)
+    // laCov @ 32: glyph 3
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 1u16)
+    tb_u16(inout cc_l1, 3u16)
+
+    var cc_ll = Vec.[u8].new()
+    tb_u16(inout cc_ll, 2u16)
+    tb_u16(inout cc_ll, 6u16)
+    tb_u16(inout cc_ll, u16.trunc(6usize + Vec.len(cc_l0)))
+    Vec.extend_from_slice(inout cc_ll, Vec.as_slice(cc_l0))
+    Vec.extend_from_slice(inout cc_ll, Vec.as_slice(cc_l1))
+
+    var cc_gsub = Vec.[u8].new()
+    let cs_o: usize = 10usize
+    let cf_o = cs_o + Vec.len(cc_s)
+    let cl_o = cf_o + Vec.len(cc_f)
+    tb_u16(inout cc_gsub, 1u16)
+    tb_u16(inout cc_gsub, 0u16)
+    tb_u16(inout cc_gsub, u16.trunc(cs_o))
+    tb_u16(inout cc_gsub, u16.trunc(cf_o))
+    tb_u16(inout cc_gsub, u16.trunc(cl_o))
+    Vec.extend_from_slice(inout cc_gsub, Vec.as_slice(cc_s))
+    Vec.extend_from_slice(inout cc_gsub, Vec.as_slice(cc_f))
+    Vec.extend_from_slice(inout cc_gsub, Vec.as_slice(cc_ll))
+
+    let cc_rec = TableRecord.{ tag: sfnt_container.TAG_GSUB, checksum: 0u32, offset: 0usize, length: Vec.len(cc_gsub) }
+    let cc_tbl = match sfnt_opentype.parse_gsub(Vec.as_slice(cc_gsub), in cc_rec) {
+        .Some(t) => t,
+        .None => {
+            assert(false)
+            return
+        },
+    }
+    var cc_items = Vec.[GlyphItem].new()
+    Vec.push(inout cc_items, GlyphItem.new(2u16, 0usize, 65u32, 600))
+    Vec.push(inout cc_items, GlyphItem.new(12u16, 1usize, 121u32, 600))
+    Vec.push(inout cc_items, GlyphItem.new(3u16, 2usize, 86u32, 600))
+    Vec.push(inout cc_items, GlyphItem.new(12u16, 3usize, 121u32, 600))
+    let cc_feats: [u32; 1] = [sfnt_opentype.TAG_FEAT_CALT]
+    GsubTable.apply(
+        in cc_tbl,
+        Vec.as_slice(cc_gsub),
+        Option.[GdefTable].None,
+        sfnt_opentype.TAG_SCRIPT_DFLT,
+        Slice.as_view(cc_feats),
+        inout cc_items,
+    )
+    // First 12 (between 2 and 3) substitutes to 10. Trailing 12 (no lookahead 3) stays 12.
+    assert((cc_items[1usize].glyph_id == 10u16) and (cc_items[3usize].glyph_id == 12u16))
+}
+
+test "bidi uax9 simd ascii fast path rtl mixed runs mirroring and l2 reordering" {
+    // 1. Pure ASCII >= 16 bytes triggers SIMD u8x16 fast path.
+    let ascii = "The quick brown fox jumps over 42 lazy dogs."
+    let p_ascii = resolve_bidi(ascii, BidiDirection.Auto)
+    assert(p_ascii.is_ascii_ltr and (p_ascii.base_level == 0u8))
+    assert(Vec.len(p_ascii.runs) == 1usize)
+    assert(!BidiRun.is_rtl(in p_ascii.runs[0usize]))
+
+    // 2. Mixed LTR + Hebrew RTL + LTR: "AB " + U+05D0 (0xD7 0x90) + U+05D1 (0xD7 0x91) + " CD"
+    let mixed: [u8; 10] = [65u8, 66u8, 32u8, 0xD7u8, 0x90u8, 0xD7u8, 0x91u8, 32u8, 67u8, 68u8]
+    let p_mix = resolve_bidi(Slice.as_view(mixed), BidiDirection.Ltr)
+    assert(!p_mix.is_ascii_ltr)
+    assert(Vec.len(p_mix.levels) == 8usize)
+    assert((p_mix.levels[0usize] == 0u8) and (p_mix.levels[3usize] == 1u8) and (p_mix.levels[4usize] == 1u8) and (p_mix.levels[6usize] == 0u8))
+
+    // L2 reorder reverses indices 3 and 4 while keeping 0..2 and 5..7 LTR.
+    var order = Vec.[usize].new()
+    text_bidi.reorder_indices_by_levels(Vec.as_slice(p_mix.levels), inout order)
+    assert((order[0usize] == 0usize) and (order[3usize] == 4usize) and (order[4usize] == 3usize) and (order[7usize] == 7usize))
+
+    // 3. Arabic AL + European digits: U+0627 (0xD8 0xA7) + " 12" -> Auto base_level=1, digits level=2.
+    let arab: [u8; 5] = [0xD8u8, 0xA7u8, 32u8, 49u8, 50u8]
+    let p_arab = resolve_bidi(Slice.as_view(arab), BidiDirection.Auto)
+    assert(p_arab.base_level == 1u8)
+    assert((p_arab.levels[0usize] == 1u8) and (p_arab.levels[2usize] == 2u8) and (p_arab.levels[3usize] == 2u8))
+
+    // 4. Mirroring check.
+    assert(text_bidi.bidi_mirror_codepoint(40u32) == 41u32)
+    assert(text_bidi.bidi_mirror_codepoint(41u32) == 40u32)
+    assert(text_bidi.bidi_mirror_codepoint(91u32) == 93u32)
+}
+
+test "linebreak uax14 mandatory spaces hyphens nbsp wj punctuation and cjk" {
+    // 1. Spaces and hyphens.
+    let b1 = find_line_breaks("well-known path")
+    match text_linebreak.break_kind_at(Vec.as_slice(b1), 5usize) {
+        .Some(_) => {},
+        .None => assert(false),
+    }
+    match text_linebreak.break_kind_at(Vec.as_slice(b1), 11usize) {
+        .Some(_) => {},
+        .None => assert(false),
+    }
+    // No break mid-word.
+    match text_linebreak.break_kind_at(Vec.as_slice(b1), 2usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // 2. CRLF does not break between CR and LF, mandatory break after LF.
+    let b_nl = find_line_breaks("a\r\nb\nc")
+    match text_linebreak.break_kind_at(Vec.as_slice(b_nl), 2usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match text_linebreak.break_kind_at(Vec.as_slice(b_nl), 3usize) {
+        .Some(k) => match k { .Mandatory => {}, .Allowed => assert(false) },
+        .None => assert(false),
+    }
+
+    // 3. NBSP (U+00A0 = 0xC2 0xA0) and WJ (U+2060 = 0xE2 0x81 0xA0) forbid breaks.
+    let nbsp_s: [u8; 8] = [102u8, 111u8, 111u8, 0xC2u8, 0xA0u8, 98u8, 97u8, 114u8]
+    let b_nbsp = find_line_breaks(Slice.as_view(nbsp_s))
+    assert(Vec.len(b_nbsp) == 1usize) // Only final mandatory break at byte 8.
+
+    let wj_s: [u8; 9] = [102u8, 111u8, 111u8, 0xE2u8, 0x81u8, 0xA0u8, 98u8, 97u8, 114u8]
+    let b_wj = find_line_breaks(Slice.as_view(wj_s))
+    assert(Vec.len(b_wj) == 1usize)
+
+    // 4. CJK ideographs U+4E2D U+6587 U+6D4B allow break between every character.
+    let cjk_s: [u8; 9] = [0xE4u8, 0xB8u8, 0xADu8, 0xE6u8, 0x96u8, 0x87u8, 0xE6u8, 0xB5u8, 0x8Bu8]
+    let b_cjk = find_line_breaks(Slice.as_view(cjk_s))
+    assert(Vec.len(b_cjk) == 3usize)
+    assert((b_cjk[0usize].byte_offset == 3usize) and (b_cjk[1usize].byte_offset == 6usize) and (b_cjk[2usize].byte_offset == 9usize))
+}
+
+fn push_png_chunk(inout out: Vec[u8], ctype: u32, payload: view [u8]) needs Alloc {
+    tb_u32(inout out, u32.trunc(Slice.len(payload)))
+    tb_u32(inout out, ctype)
+    Vec.extend_from_slice(inout out, payload)
+    tb_u32(inout out, 0u32) // CRC ignored by embedded decoder
+}
+
+// Encodes a valid 4x4 RGBA8 PNG image using std/compress/deflate.
+fn make_synthetic_rgba_png_4x4() -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].new()
+    tb_u32(inout out, 0x8950_4E47u32)
+    tb_u32(inout out, 0x0D0A_1A0Au32)
+    var ihdr = Vec.[u8].new()
+    tb_u32(inout ihdr, 4u32)
+    tb_u32(inout ihdr, 4u32)
+    Vec.push(inout ihdr, 8u8) // bit depth
+    Vec.push(inout ihdr, 6u8) // RGBA
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, 0u8)
+    push_png_chunk(inout out, 0x4948_4452u32, Vec.as_slice(ihdr))
+
+    // 4 scanlines: filter byte 0 + 4 * 4 bytes = 17 bytes per row. Fill with gold RGBA (255, 200, 40, 255).
+    var raw = Vec.[u8].new()
+    for _ in 0usize..4usize {
+        Vec.push(inout raw, 0u8)
+        for _ in 0usize..4usize {
+            Vec.push(inout raw, 255u8)
+            Vec.push(inout raw, 200u8)
+            Vec.push(inout raw, 40u8)
+            Vec.push(inout raw, 255u8)
+        }
+    }
+    let z = deflate.zlib_compress(Vec.as_slice(raw))
+    push_png_chunk(inout out, 0x4944_4154u32, Vec.as_slice(z))
+    let empty_end = Vec.[u8].new()
+    push_png_chunk(inout out, 0x4945_4E44u32, Vec.as_slice(empty_end))
+    move out
+}
+
+fn build_synthetic_colr_ttf(family: Str) -> Vec[u8] needs Alloc {
+    // Glyphs: 0=.notdef, 1=emoji base (U+1F600), 2=outer layer (0..800), 3=inner layer (250..550)
+    let cps: [u32; 1] = [0x1F600u32]
+    let gids: [u32; 1] = [1u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    tb_u32(inout loca, 0u32)
+    tb_u32(inout loca, 0u32) // 1: empty base
+    push_rect_glyf(inout glyf_b, 0i16, 0i16, 800i16, 800i16)
+    let g3_off = Vec.len(glyf_b)
+    tb_u32(inout loca, 0u32) // 2: outer
+    push_rect_glyf(inout glyf_b, 250i16, 250i16, 550i16, 550i16)
+    tb_u32(inout loca, u32.trunc(g3_off)) // 3: inner
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    // CPAL v0: 1 palette, 2 entries: [0]=Red BGRA(0,0,255,255), [1]=Blue50% BGRA(255,0,0,128)
+    var cpal = Vec.[u8].new()
+    tb_u16(inout cpal, 0u16)
+    tb_u16(inout cpal, 2u16)
+    tb_u16(inout cpal, 1u16)
+    tb_u16(inout cpal, 2u16)
+    tb_u32(inout cpal, 14u32)
+    tb_u16(inout cpal, 0u16)
+    // Color 0 (Red in BGRA)
+    Vec.push(inout cpal, 0u8)
+    Vec.push(inout cpal, 0u8)
+    Vec.push(inout cpal, 255u8)
+    Vec.push(inout cpal, 255u8)
+    // Color 1 (Semi-transparent Blue in BGRA)
+    Vec.push(inout cpal, 255u8)
+    Vec.push(inout cpal, 0u8)
+    Vec.push(inout cpal, 0u8)
+    Vec.push(inout cpal, 128u8)
+
+    // COLR v0: 1 base glyph (gid=1, firstLayer=0, numLayers=2), layers: (2, pal=0), (3, pal=1)
+    var colr = Vec.[u8].new()
+    tb_u16(inout colr, 0u16)
+    tb_u16(inout colr, 1u16)
+    tb_u32(inout colr, 14u32)
+    tb_u32(inout colr, 20u32)
+    tb_u16(inout colr, 2u16)
+    // BaseGlyphRecord @ 14
+    tb_u16(inout colr, 1u16)
+    tb_u16(inout colr, 0u16)
+    tb_u16(inout colr, 2u16)
+    // LayerRecords @ 20
+    tb_u16(inout colr, 2u16)
+    tb_u16(inout colr, 0u16)
+    tb_u16(inout colr, 3u16)
+    tb_u16(inout colr, 1u16)
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(4u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(4u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: make_basic_hmtx(4u16, 800u16, 0i16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CPAL, data: move cpal })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_COLR, data: move colr })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_NAME, data: make_name_table(family, "Regular") })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_OS2, data: make_os2_table(400u16, false) })
+    assemble_sfnt(in tbls)
+}
+
+fn build_synthetic_cbdt_emoji_ttf() -> Vec[u8] needs Alloc {
+    // Bitmap-only emoji font (NO glyf/loca/CFF!): gid 1 = U+1F525 (4x4 gold PNG strike at ppem=32).
+    let cps: [u32; 1] = [0x1F525u32]
+    let gids: [u32; 1] = [1u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    let png = make_synthetic_rgba_png_4x4()
+    // CBDT: 4-byte version (3.0) + Format 17 glyph @ offset 4: SmallMetrics(5) + dataLen(4) + png
+    var cbdt = Vec.[u8].new()
+    tb_u16(inout cbdt, 3u16)
+    tb_u16(inout cbdt, 0u16)
+    Vec.push(inout cbdt, 4u8) // height
+    Vec.push(inout cbdt, 4u8) // width
+    Vec.push(inout cbdt, 1u8) // bearingX
+    Vec.push(inout cbdt, 4u8) // bearingY
+    Vec.push(inout cbdt, 32u8) // advance
+    tb_u32(inout cbdt, u32.trunc(Vec.len(png)))
+    Vec.extend_from_slice(inout cbdt, Vec.as_slice(png))
+    let g1_size = 9usize + Vec.len(png)
+
+    // CBLC: header (8) + 1 BitmapSizeTable (48 -> ends @ 56) + IndexSubTableArray (8 -> ends @ 64) + IndexSubTable1 (16 -> ends @ 80)
+    var cblc = Vec.[u8].new()
+    tb_u16(inout cblc, 3u16)
+    tb_u16(inout cblc, 0u16)
+    tb_u32(inout cblc, 1u32) // numSizes
+    var bst = Vec.[u8].new()
+    Vec.resize(inout bst, 48usize, 0u8)
+    // indexSubTableArrayOffset = 56
+    bst[3usize] = 56u8
+    // numberOfIndexSubTables = 1
+    bst[11usize] = 1u8
+    // startGlyphIndex = 1, endGlyphIndex = 1, ppemX = 32, ppemY = 32
+    bst[41usize] = 1u8
+    bst[43usize] = 1u8
+    bst[44usize] = 32u8
+    bst[45usize] = 32u8
+    Vec.extend_from_slice(inout cblc, Vec.as_slice(bst))
+    // IndexSubTableArray @ 56: firstGlyph=1, lastGlyph=1, additionalOffset=8 (subtable @ 64)
+    tb_u16(inout cblc, 1u16)
+    tb_u16(inout cblc, 1u16)
+    tb_u32(inout cblc, 8u32)
+    // IndexSubTable1 @ 64: indexFormat=1, imageFormat=17, imageDataOffset=4, offsets=[0, g1_size]
+    tb_u16(inout cblc, 1u16)
+    tb_u16(inout cblc, 17u16)
+    tb_u32(inout cblc, 4u32)
+    tb_u32(inout cblc, 0u32)
+    tb_u32(inout cblc, u32.trunc(g1_size))
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: make_basic_hmtx(2u16, 1000u16, 0i16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CBLC, data: move cblc })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CBDT, data: move cbdt })
+    assemble_sfnt(in tbls)
+}
+
+test "color emoji colr cpal compositing cbdt png decoding and color atlas" {
+    // 1. COLR v0 + CPAL layered compositing.
+    let colr_bytes = build_synthetic_colr_ttf("EmojiColr")
+    let colr_font = load_font(Vec.as_slice(colr_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Font.has_color_tables(in colr_font))
+    let g_emo = Font.glyph_id(in colr_font, 0x1F600u32)
+    assert(Font.has_colr_glyph(in colr_font, g_emo))
+
+    var scratch = RasterScratch.new()
+    let (mc, bmp) = rasterize_color_glyph(in colr_font, g_emo, 40.0f32, 0u16, ColorRgba8.white(), inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert((mc.width >= 30u32) and (mc.height >= 30u32))
+    let rim = BitmapRgba8.get_pixel(in bmp, 2u32, mc.height / 2u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((rim[0usize] == 255u8) and (rim[1usize] == 0u8) and (rim[2usize] == 0u8) and (rim[3usize] == 255u8))
+    let center = BitmapRgba8.get_pixel(in bmp, mc.width / 2u32, mc.height / 2u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    // Semi-transparent blue (a=128) over opaque red -> both R (~127) and B (~128) present, A=255!
+    assert((center[0usize] >= 120u8) and (center[0usize] <= 135u8))
+    assert((center[2usize] >= 120u8) and (center[2usize] <= 135u8))
+    assert(center[3usize] == 255u8)
+
+    // Pack into ColorRgba8 FontAtlas.
+    let lim = FontLimits.default_limits()
+    var catlas = FontAtlas.new_color(64u32, 64u32, 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FontAtlas.bytes_per_pixel(in catlas) == 4usize)
+    let ce = FontAtlas.get_or_rasterize_color(inout catlas, in colr_font, g_emo, 32.0f32, 0u16, ColorRgba8.white()) catch |_| {
+        assert(false)
+        return
+    }
+    assert((ce.width > 0u32) and (ce.u1 > ce.u0) and (ce.v1 > ce.v0))
+
+    // 2. Bitmap-only CBDT/CBLC embedded PNG strike decoding & bilinear downscale.
+    let cbdt_bytes = build_synthetic_cbdt_emoji_ttf()
+    let cbdt_font = load_font(Vec.as_slice(cbdt_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let g_fire = Font.glyph_id(in cbdt_font, 0x1F525u32)
+    assert(Font.has_cbdt_glyph(in cbdt_font, g_fire, 32.0f32))
+    let (m32, b32) = rasterize_color_glyph(in cbdt_font, g_fire, 32.0f32, 0u16, ColorRgba8.white(), inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert((m32.width == 4u32) and (m32.height == 4u32))
+    let p32 = BitmapRgba8.get_pixel(in b32, 1u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((p32[0usize] == 255u8) and (p32[1usize] == 200u8) and (p32[2usize] == 40u8) and (p32[3usize] == 255u8))
+
+    let (m16, b16) = rasterize_color_glyph(in cbdt_font, g_fire, 16.0f32, 0u16, ColorRgba8.white(), inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+    assert((m16.width == 2u32) and (m16.height == 2u32))
+    let p16 = BitmapRgba8.get_pixel(in b16, 0u32, 0u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((p16[0usize] == 255u8) and (p16[1usize] == 200u8) and (p16[2usize] == 40u8) and (p16[3usize] == 255u8))
+}
+
+fn build_synthetic_variable_ttf() -> Vec[u8] needs Alloc {
+    // 2 glyphs: 0=.notdef, 1='H' rect (50,0)-(550,700)
+    // fvar: wght min=100, default=400, max=900
+    // avar: maps normalized 0.5 -> 0.75 (0x2000 -> 0x3000)
+    // gvar: glyph 1 tuple peak wght=+1.0 (0x4000), private points [2, 3], dx=[+100, +100], dy=[0, 0]
+    let cps: [u32; 1] = [72u32]
+    let gids: [u32; 1] = [1u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    tb_u32(inout loca, 0u32)
+    tb_u32(inout loca, 0u32)
+    push_rect_glyf(inout glyf_b, 50i16, 0i16, 550i16, 700i16)
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    // fvar v1.0: header (16) + 1 axis (20) = 36 bytes
+    var fvar = Vec.[u8].new()
+    tb_u16(inout fvar, 1u16)
+    tb_u16(inout fvar, 0u16)
+    tb_u16(inout fvar, 16u16) // axesArrayOffset
+    tb_u16(inout fvar, 2u16)
+    tb_u16(inout fvar, 1u16) // axisCount
+    tb_u16(inout fvar, 20u16) // axisSize
+    tb_u16(inout fvar, 0u16) // instanceCount
+    tb_u16(inout fvar, 8u16) // instanceSize
+    tb_u32(inout fvar, sfnt_variation.TAG_AXIS_WGHT)
+    tb_u32(inout fvar, 100u32 << 16u32)
+    tb_u32(inout fvar, 400u32 << 16u32)
+    tb_u32(inout fvar, 900u32 << 16u32)
+    tb_u16(inout fvar, 0u16)
+    tb_u16(inout fvar, 256u16)
+
+    // avar v1.0: 1 axis with 4 pairs: (-1->-1), (0->0), (0.5->0.75), (1->1)
+    var avar = Vec.[u8].new()
+    tb_u16(inout avar, 1u16)
+    tb_u16(inout avar, 0u16)
+    tb_u16(inout avar, 0u16)
+    tb_u16(inout avar, 1u16) // axisCount
+    tb_u16(inout avar, 4u16) // positionMapCount
+    tb_i16(inout avar, -16384i16)
+    tb_i16(inout avar, -16384i16)
+    tb_i16(inout avar, 0i16)
+    tb_i16(inout avar, 0i16)
+    tb_i16(inout avar, 8192i16) // 0.5
+    tb_i16(inout avar, 12288i16) // 0.75
+    tb_i16(inout avar, 16384i16)
+    tb_i16(inout avar, 16384i16)
+
+    // gvar v1.0 (long offsets flags=1):
+    // Header (20) + 3 u32 offsets (12) = 32 -> dataArrayOffset = 32
+    // Glyph 1 GlyphVariationData:
+    //   tvCount=1, dataOffset=10 (4 + 4 hdr + 2 peak)
+    //   TupleHeader: varDataSize=10, tupleIndex = EMBEDDED_PEAK(0x8000) | PRIVATE_PTS(0x2000) = 0xA000, peak=+1.0 (0x4000)
+    //   Serialized tuple data (10 bytes):
+    //     packed points: count=2, run_ctrl=1 (2 byte deltas), pt0=2, d_pt1=1 -> points [2, 3] (4 bytes)
+    //     packed dx: ctrl=1 (2 i8 deltas), 100, 100 (3 bytes)
+    //     packed dy: ctrl=0x81 (2 zero deltas) (1 byte)
+    //     total serialized = 8 bytes
+    var gvd = Vec.[u8].new()
+    tb_u16(inout gvd, 1u16)
+    tb_u16(inout gvd, 10u16)
+    tb_u16(inout gvd, 8u16) // varDataSize
+    tb_u16(inout gvd, 0xA000u16) // EMBEDDED_PEAK | PRIVATE_POINT_NUMBERS
+    tb_i16(inout gvd, 16384i16) // peak = +1.0
+    // Private point numbers [0, 2] -> leaves points 1 and 3 untouched for IUP interpolation!
+    Vec.push(inout gvd, 2u8)
+    Vec.push(inout gvd, 1u8) // run_len = 2, byte mode
+    Vec.push(inout gvd, 0u8) // pt 0
+    Vec.push(inout gvd, 2u8) // +2 -> pt 2
+    // X deltas [0, +100]:
+    Vec.push(inout gvd, 1u8) // run_len = 2, i8 mode
+    Vec.push(inout gvd, 0u8)
+    Vec.push(inout gvd, 100u8)
+    // Y deltas [0, 0]:
+    Vec.push(inout gvd, 0x81u8) // ZERO run_len = 2
+
+    var gvar = Vec.[u8].new()
+    tb_u16(inout gvar, 1u16)
+    tb_u16(inout gvar, 0u16)
+    tb_u16(inout gvar, 1u16) // axisCount
+    tb_u16(inout gvar, 0u16) // sharedTupleCount
+    tb_u32(inout gvar, 32u32) // sharedTuplesOffset
+    tb_u16(inout gvar, 2u16) // glyphCount
+    tb_u16(inout gvar, 1u16) // flags: long u32 offsets
+    tb_u32(inout gvar, 32u32) // dataArrayOffset
+    tb_u32(inout gvar, 0u32) // g0 start
+    tb_u32(inout gvar, 0u32) // g1 start
+    tb_u32(inout gvar, u32.trunc(Vec.len(gvd))) // g1 end
+    Vec.extend_from_slice(inout gvar, Vec.as_slice(gvd))
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: make_basic_hmtx(2u16, 600u16, 50i16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_FVAR, data: move fvar })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_AVAR, data: move avar })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GVAR, data: move gvar })
+    assemble_sfnt(in tbls)
+}
+
+test "variable fonts fvar avar gvar outline delta interpolation" {
+    let bytes = build_synthetic_variable_ttf()
+    var font = load_font(Vec.as_slice(bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Font.is_variable(in font))
+    assert(Font.variation_axis_count(in font) == 1usize)
+    match Font.find_variation_axis(in font, sfnt_variation.TAG_AXIS_WGHT) {
+        .Some(ax) => assert((ax.min_value == 100.0f32) and (ax.default_value == 400.0f32) and (ax.max_value == 900.0f32)),
+        .None => assert(false),
+    }
+
+    let gh = Font.glyph_id(in font, 72u32)
+    // Default weight (400): x_min=50, x_max=550.
+    let p_def = Font.glyph_outline(in font, gh) catch |_| {
+        assert(false)
+        return
+    }
+    let bb_def = OutlinePath.bounds(in p_def)
+    assert((bb_def.x_min == 50.0f32) and (bb_def.x_max == 550.0f32))
+
+    // Bold weight (900 -> norm +1.0): p0 stays at 50, p2 moves +100 to 650. IUP keeps p1 at 50 and moves p3 to 650.
+    let bold_set: [VariationSetting; 1] = [VariationSetting.new(sfnt_variation.TAG_AXIS_WGHT, 900.0f32)]
+    Font.set_variations(inout font, Slice.as_view(bold_set))
+    let p_bold = Font.glyph_outline(in font, gh) catch |_| {
+        assert(false)
+        return
+    }
+    let bb_bold = OutlinePath.bounds(in p_bold)
+    assert((bb_bold.x_min > 49.5f32) and (bb_bold.x_min < 50.5f32))
+    assert((bb_bold.x_max > 649.5f32) and (bb_bold.x_max < 650.5f32))
+
+    // Intermediate weight (650 -> raw norm 0.5 -> avar maps to 0.75!): x_max = 550 + 75 = 625!
+    let mid_set: [VariationSetting; 1] = [VariationSetting.new(sfnt_variation.TAG_AXIS_WGHT, 650.0f32)]
+    Font.set_variations(inout font, Slice.as_view(mid_set))
+    let p_mid = Font.glyph_outline(in font, gh) catch |_| {
+        assert(false)
+        return
+    }
+    let bb_mid = OutlinePath.bounds(in p_mid)
+    assert((bb_mid.x_min > 49.5f32) and (bb_mid.x_min < 50.5f32))
+    assert((bb_mid.x_max > 624.5f32) and (bb_mid.x_max < 625.5f32))
+
+    Font.reset_variations(inout font)
+    let p_rst = Font.glyph_outline(in font, gh) catch |_| {
+        assert(false)
+        return
+    }
+    assert(OutlinePath.bounds(in p_rst).x_max == 550.0f32)
+}
+
+fn build_synthetic_rich_bidi_ttf(family: Str, weight: u16, italic: bool, is_mono: bool) -> Vec[u8] needs Alloc {
+    // Glyphs: 0=.notdef, 1=' ', 2='A', 3='B', 4='C', 5='D', 6=Alef(0x05D0), 7=Bet(0x05D1), 8=ellipsis(0x2026)
+    let cps: [u32; 8] = [32u32, 65u32, 66u32, 67u32, 68u32, 0x05D0u32, 0x05D1u32, 0x2026u32]
+    let gids: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    for g in 0u16..9u16 {
+        tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+        if g >= 2u16 {
+            push_rect_glyf(inout glyf_b, 50i16, 0i16, 550i16, 700i16)
+        }
+    }
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    var hmtx = Vec.[u8].new()
+    for g in 0u16..9u16 {
+        let adv: u16 = if g == 1u16 { 400u16 } else { 500u16 }
+        tb_u16(inout hmtx, adv)
+        tb_i16(inout hmtx, 50i16)
+    }
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(9u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(9u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: move hmtx })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_NAME, data: make_name_table(family, if weight >= 700u16 { "Bold" } else { "Regular" }) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_OS2, data: make_os2_table(weight, italic) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_POST, data: make_post_table(is_mono) })
+    assemble_sfnt(in tbls)
+}
+
+test "rich multi-style text ellipsis selection rects and bidi hit testing" {
+    let fbytes = build_synthetic_rich_bidi_ttf("UiSans", 400u16, false, false)
+    let font = load_font(Vec.as_slice(fbytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var fonts = Vec.[Font].new()
+    Vec.push(inout fonts, move font)
+
+    // 1. Multi-style spans + multi-line ellipsis fitting exact max_width=45px & max_lines=2.
+    // At 20px each char advance = 10px, space = 8px.
+    var rt = RichText.new()
+    RichText.push_span(inout rt, "ABCD ", 0usize, 20.0f32, ColorRgba8.rgb(255u8, 0u8, 0u8))
+    RichText.push_styled_span(
+        inout rt,
+        "ABCD ABCD ABCD",
+        0usize,
+        20.0f32,
+        700u16,
+        false,
+        ColorRgba8.rgb(0u8, 128u8, 255u8),
+        false,
+        ColorRgba8.transparent(),
+        true,
+        false,
+        0.0f32,
+    )
+    let ell_opts = RichLayoutOptions.wrapped_ellipsis(45.0f32, 2u32, TextAlign.Left)
+    let lay_ell = layout_rich_text(Vec.as_slice(fonts), in rt, in ell_opts)
+    assert(lay_ell.truncated)
+    assert(Vec.len(lay_ell.lines) == 2usize)
+    assert(lay_ell.lines[1usize].truncated)
+    assert(lay_ell.lines[1usize].width <= 45.01f32)
+    let last_g = lay_ell.glyphs[lay_ell.lines[1usize].glyph_end - 1usize]
+    assert(last_g.codepoint == 0x2026u32)
+    assert(last_g.underline)
+
+    // 2. BiDi selection_rects & hit_test on "AB " + Alef(0x05D0) + Bet(0x05D1) + " CD".
+    let bidi_raw: [u8; 10] = [65u8, 66u8, 32u8, 0xD7u8, 0x90u8, 0xD7u8, 0x91u8, 32u8, 67u8, 68u8]
+    var rt_bidi = RichText.with_direction(BidiDirection.Ltr)
+    RichText.push_span(inout rt_bidi, Slice.as_view(bidi_raw), 0usize, 20.0f32, ColorRgba8.white())
+    let def_opts = RichLayoutOptions.default_options()
+    let lay_bidi = layout_rich_text(Vec.as_slice(fonts), in rt_bidi, in def_opts)
+    assert(Vec.len(lay_bidi.lines) == 1usize)
+    assert(Vec.len(lay_bidi.glyphs) == 8usize)
+    // Visual order: A(0..1), B(1..2), ' '(2..3), Bet(5..7 RTL), Alef(3..5 RTL), ' '(7..8), C(8..9), D(9..10)
+    assert((lay_bidi.glyphs[3usize].codepoint == 0x05D1u32) and lay_bidi.glyphs[3usize].is_rtl)
+    assert((lay_bidi.glyphs[4usize].codepoint == 0x05D0u32) and lay_bidi.glyphs[4usize].is_rtl)
+
+    // Logical selection [1..5) ("B " + Alef) splits across visual Bet(5..7) into 2 disjoint rects!
+    let sel_rects = RichLayout.selection_rects(in lay_bidi, 1usize, 5usize)
+    assert(Vec.len(sel_rects) == 2usize)
+    assert((sel_rects[0usize].width > 17.5f32) and (sel_rects[1usize].width > 9.5f32))
+    assert(sel_rects[1usize].x > (sel_rects[0usize].x + sel_rects[0usize].width + 5.0f32))
+
+    // Hit test on LTR 'A' left half -> byte 0 trailing=false. Right half -> byte 1 trailing=true.
+    let ht_l = RichLayout.hit_test(in lay_bidi, 2.0f32, 5.0f32)
+    assert((ht_l.byte_offset == 0usize) and (!ht_l.trailing) and ht_l.is_inside)
+    let ht_r = RichLayout.hit_test(in lay_bidi, 8.0f32, 5.0f32)
+    assert((ht_r.byte_offset == 1usize) and ht_r.trailing and ht_r.is_inside)
+
+    // Hit test on RTL Alef (glyph 4, byte 3..5): right half -> logical start (3, trailing=false), left half -> logical end (5, trailing=true).
+    let alef_g = lay_bidi.glyphs[4usize]
+    let ht_rtl_start = RichLayout.hit_test(in lay_bidi, alef_g.x + (alef_g.advance * 0.8f32), 5.0f32)
+    assert((ht_rtl_start.byte_offset == 3usize) and (!ht_rtl_start.trailing))
+    let ht_rtl_end = RichLayout.hit_test(in lay_bidi, alef_g.x + (alef_g.advance * 0.2f32), 5.0f32)
+    assert((ht_rtl_end.byte_offset == 5usize) and ht_rtl_end.trailing)
+}
+
+test "four subpixel bin atlas keying and simd lcd subpixel fir filter" {
+    // 1. 4-bin quantization check.
+    let (px0, b0) = subpixel_bin_from_x(10.02f32)
+    let (px1, b1) = subpixel_bin_from_x(10.26f32)
+    let (px2, b2) = subpixel_bin_from_x(10.51f32)
+    let (px3, b3) = subpixel_bin_from_x(10.74f32)
+    let (px4, b4) = subpixel_bin_from_x(10.92f32)
+    assert((px0 == 10) and (b0 == 0u8))
+    assert((px1 == 10) and (b1 == 1u8))
+    assert((px2 == 10) and (b2 == 2u8))
+    assert((px3 == 10) and (b3 == 3u8))
+    assert((px4 == 11) and (b4 == 0u8))
+
+    // 2. SIMD 5-tap FIR parity against scalar reference across odd/unaligned pixel widths.
+    let filt = LcdFilter.binomial()
+    let widths: [usize; 5] = [1usize, 2usize, 3usize, 7usize, 13usize]
+    for wi in 0usize..5usize {
+        let sub_w = widths[wi] * 3usize
+        let h: usize = 2usize
+        let stride = sub_w + 1usize
+        var acc = Vec.[f32].new()
+        Vec.resize(inout acc, stride * h, 0.0f32)
+        for row in 0usize..h {
+            acc[(row * stride) + 1usize] = 1.0f32
+            if sub_w >= 4usize {
+                acc[(row * stride) + (sub_w - 2usize)] = -1.0f32
+            }
+        }
+        var sub_cov = Vec.[f32].new()
+        Vec.resize(inout sub_cov, sub_w + 4usize, 0.0f32)
+        var got_rgb = Vec.[u8].new()
+        Vec.resize(inout got_rgb, sub_w * h, 0u8)
+        var got_bgr = Vec.[u8].new()
+        Vec.resize(inout got_bgr, sub_w * h, 0u8)
+        {
+            var cov_m = Vec.as_mut_slice(inout sub_cov)
+            var rgb_m = Vec.as_mut_slice(inout got_rgb)
+            raster_lcd.fir_filter_lcd_rows(Vec.as_slice(acc), sub_w, h, in filt, SubpixelOrder.Rgb, inout cov_m, inout rgb_m)
+        }
+        {
+            var cov_m = Vec.as_mut_slice(inout sub_cov)
+            var bgr_m = Vec.as_mut_slice(inout got_bgr)
+            raster_lcd.fir_filter_lcd_rows(Vec.as_slice(acc), sub_w, h, in filt, SubpixelOrder.Bgr, inout cov_m, inout bgr_m)
+        }
+        // Verify SIMD 5-tap FIR output matches exact scalar 5-tap FIR reference byte-for-byte!
+        for row in 0usize..h {
+            var s_cov = Vec.[f32].new()
+            Vec.resize(inout s_cov, sub_w + 4usize, 0.0f32)
+            var sum: f32 = 0.0f32
+            for sx in 0usize..sub_w {
+                sum = sum + acc[(row * stride) + sx]
+                let a = math.abs_f32(sum)
+                s_cov[sx + 2usize] = if a > 1.0f32 { 1.0f32 } else { a }
+            }
+            for fx in 0usize..sub_w {
+                let s = (s_cov[fx] * filt.weights[0usize]) +
+                (s_cov[fx + 1usize] * filt.weights[1usize]) +
+                (s_cov[fx + 2usize] * filt.weights[2usize]) +
+                (s_cov[fx + 3usize] * filt.weights[3usize]) +
+                (s_cov[fx + 4usize] * filt.weights[4usize])
+                let cl = if s < 0.0f32 { 0.0f32 } else if s > 1.0f32 { 1.0f32 } else { s }
+                let q = i32.trunc((cl * 255.0f32) + 0.5f32)
+                let expected = u8.trunc(if q > 255 { 255 } else if q < 0 { 0 } else { q })
+                assert(got_rgb[(row * sub_w) + fx] == expected)
+            }
+        }
+
+        // Verify BGR swaps R and B per pixel cleanly against RGB.
+        for row in 0usize..h {
+            for px in 0usize..widths[wi] {
+                let o = (row * sub_w) + (px * 3usize)
+                assert(got_bgr[o] == got_rgb[o + 2usize])
+                assert(got_bgr[o + 1usize] == got_rgb[o + 1usize])
+                assert(got_bgr[o + 2usize] == got_rgb[o])
+            }
+        }
+    }
+
+    // 3. LcdRgb8 & LcdBgr8 FontAtlas 4-subpixel-bin keying.
+    let ttf_bytes = build_full_synthetic_ttf()
+    let font = load_font(Vec.as_slice(ttf_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let ga = Font.glyph_id(in font, 65u32)
+    let lim = FontLimits.default_limits()
+    var lcd_atlas = FontAtlas.new_lcd(128u32, 64u32, SubpixelOrder.Rgb, filt, 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FontAtlas.bytes_per_pixel(in lcd_atlas) == 3usize)
+    let (_, e0) = FontAtlas.get_or_rasterize_subpixel(inout lcd_atlas, in font, ga, 20.0f32, 0.0f32) catch |_| {
+        assert(false)
+        return
+    }
+    let (_, e1) = FontAtlas.get_or_rasterize_subpixel(inout lcd_atlas, in font, ga, 20.0f32, 0.25f32) catch |_| {
+        assert(false)
+        return
+    }
+    let (_, e2) = FontAtlas.get_or_rasterize_subpixel(inout lcd_atlas, in font, ga, 20.0f32, 0.50f32) catch |_| {
+        assert(false)
+        return
+    }
+    let (_, e3) = FontAtlas.get_or_rasterize_subpixel(inout lcd_atlas, in font, ga, 20.0f32, 0.75f32) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FontAtlas.entry_count(in lcd_atlas) == 4usize)
+    assert((e0.width > 0u32) and (e1.width > 0u32) and (e2.width > 0u32) and (e3.width > 0u32))
+    assert(e0.x != e1.x)
+
+    // 4. Direct rasterize_lcd_glyph API parity check (RGB vs BGR channel swap).
+    var lcd_s = LcdScratch.new()
+    let (m_rgb, b_rgb) = rasterize_lcd_glyph(in font, ga, 20.0f32, 0.25f32, in filt, SubpixelOrder.Rgb, inout lcd_s) catch |_| {
+        assert(false)
+        return
+    }
+    let (m_bgr, b_bgr) = rasterize_lcd_glyph(in font, ga, 20.0f32, 0.25f32, in filt, SubpixelOrder.Bgr, inout lcd_s) catch |_| {
+        assert(false)
+        return
+    }
+    assert((m_rgb.width == m_bgr.width) and (m_rgb.height == m_bgr.height) and (m_rgb.width > 0u32))
+    let p_rgb = BitmapRgb8.get_pixel(in b_rgb, m_rgb.width / 2u32, m_rgb.height / 2u32) catch |_| [0u8, 0u8, 0u8]
+    assert((p_rgb[0usize] == 255u8) and (p_rgb[1usize] == 255u8) and (p_rgb[2usize] == 255u8))
+    var saw_asymmetric_edge = false
+    for py in 0u32..m_rgb.height {
+        for px in 0u32..m_rgb.width {
+            let pr = BitmapRgb8.get_pixel(in b_rgb, px, py) catch |_| {
+                assert(false)
+                [0u8, 0u8, 0u8]
+            }
+            let pb = BitmapRgb8.get_pixel(in b_bgr, px, py) catch |_| {
+                assert(false)
+                [0u8, 0u8, 0u8]
+            }
+            assert((pb[0usize] == pr[2usize]) and (pb[1usize] == pr[1usize]) and (pb[2usize] == pr[0usize]))
+            if pr[0usize] != pr[2usize] {
+                saw_asymmetric_edge = true
+            }
+        }
+    }
+    assert(saw_asymmetric_edge)
+
+    // 5. fir_filter_lcd_rows overflow and zero-size guards return safely without writing out of bounds.
+    let tiny_acc: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    var tiny_cov = Vec.[f32].new()
+    Vec.resize(inout tiny_cov, 4usize, 0.0f32)
+    var tiny_out = Vec.[u8].new()
+    Vec.resize(inout tiny_out, 4usize, 7u8)
+    var tiny_cov_m = Vec.as_mut_slice(inout tiny_cov)
+    var tiny_out_m = Vec.as_mut_slice(inout tiny_out)
+    raster_lcd.fir_filter_lcd_rows(Slice.as_view(tiny_acc), 0usize, 1usize, in filt, SubpixelOrder.Rgb, inout tiny_cov_m, inout tiny_out_m)
+    raster_lcd.fir_filter_lcd_rows(Slice.as_view(tiny_acc), usize.MAX, 1usize, in filt, SubpixelOrder.Rgb, inout tiny_cov_m, inout tiny_out_m)
+    raster_lcd.fir_filter_lcd_rows(Slice.as_view(tiny_acc), 3usize, usize.MAX, in filt, SubpixelOrder.Rgb, inout tiny_cov_m, inout tiny_out_m)
+    assert(tiny_out[0usize] == 7u8)
+}
+
+test "font catalog tempdir discovery fontconfig aliases css matching and fallback chain" {
+    var tmp = temp_dir.TempDir.new("stria_font_cat") catch |_| {
+        assert(false)
+        return
+    }
+    let p_reg = temp_dir.TempDir.join(in tmp, "UiSans-Regular.ttf")
+    let p_bold = temp_dir.TempDir.join(in tmp, "UiSans-Bold.ttf")
+    let p_mono = temp_dir.TempDir.join(in tmp, "CodeMono-Regular.ttf")
+    let p_emo = temp_dir.TempDir.join(in tmp, "ColorEmoji.ttf")
+
+    let b_reg = build_synthetic_rich_bidi_ttf("UiSans", 400u16, false, false)
+    let b_bold = build_synthetic_rich_bidi_ttf("UiSans", 700u16, false, false)
+    let b_mono = build_synthetic_rich_bidi_ttf("CodeMono", 400u16, false, true)
+    let b_emo = build_synthetic_colr_ttf("ColorEmoji")
+
+    fs_ops.write_file(String.as_str(p_reg), Vec.as_slice(b_reg)) catch |_| { assert(false) }
+    fs_ops.write_file(String.as_str(p_bold), Vec.as_slice(b_bold)) catch |_| { assert(false) }
+    fs_ops.write_file(String.as_str(p_mono), Vec.as_slice(b_mono)) catch |_| { assert(false) }
+    fs_ops.write_file(String.as_str(p_emo), Vec.as_slice(b_emo)) catch |_| { assert(false) }
+
+    var cat = FontCatalog.new()
+    let fc_xml = "<?xml version=\"1.0\"?><!-- comment --><fontconfig><alias><family>sans-serif</family><prefer><family>UiSans</family></prefer></alias><alias><family>emoji</family><prefer><family>ColorEmoji</family></prefer></alias><match target=\"pattern\"><test name=\"family\"><string>monospace</string></test><edit name=\"family\" mode=\"assign\"><string>CodeMono</string></edit></match></fontconfig>"
+    FontCatalog.apply_fontconfig_xml(inout cat, fc_xml, false)
+    assert(FontCatalog.alias_count(in cat) == 3usize)
+
+    let found = FontCatalog.scan_directory(inout cat, temp_dir.TempDir.path(in tmp))
+    assert(found == 4usize)
+    assert(FontCatalog.face_count(in cat) == 4usize)
+
+    match FontCatalog.resolve_family(in cat, "sans-serif", 700u16, false, false) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "UiSans") and (e.weight == 700u16)),
+        .None => assert(false),
+    }
+    match FontCatalog.resolve_family(in cat, "sans-serif", 400u16, false, false) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "UiSans") and (e.weight == 400u16)),
+        .None => assert(false),
+    }
+    match FontCatalog.resolve_family(in cat, "monospace", 400u16, false, true) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "CodeMono") and e.is_monospace),
+        .None => assert(false),
+    }
+    match FontCatalog.resolve_family(in cat, "emoji", 400u16, false, false) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "ColorEmoji") and e.is_color),
+        .None => assert(false),
+    }
+
+    let chain = FontCatalog.build_fallback_chain(in cat, "UiSans", 400u16, false, false)
+    assert(FallbackChain.len(in chain) >= 2usize)
+    match FallbackChain.resolve_codepoint(in chain, 65u32) {
+        .Some((fi, gid)) => assert((fi == 0usize) and (gid.id == 2u16)),
+        .None => assert(false),
+    }
+    match FallbackChain.resolve_codepoint(in chain, 0x1F600u32) {
+        .Some((fi, gid)) => assert((fi > 0usize) and (gid.id == 1u16)),
+        .None => assert(false),
+    }
+
+    temp_dir.TempDir.cleanup(move tmp)
+}
+
+fn run_all_desktop_subsystems_once() needs Alloc {
+    let shape_bytes = build_synthetic_shaping_ttf()
+    let sfont = load_font(Vec.as_slice(shape_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let sopts = ShapeOptions.default_ltr()
+    let _ = shape_run(in sfont, "fi fl a x", 18.0f32, in sopts)
+
+    let var_bytes = build_synthetic_variable_ttf()
+    var vfont = load_font(Vec.as_slice(var_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let vset: [VariationSetting; 1] = [VariationSetting.new(sfnt_variation.TAG_AXIS_WGHT, 650.0f32)]
+    Font.set_variations(inout vfont, Slice.as_view(vset))
+    let _ = Font.glyph_outline(in vfont, Font.glyph_id(in vfont, 72u32)) catch |_| {
+        assert(false)
+        OutlinePath.new()
+    }
+
+    let colr_bytes = build_synthetic_colr_ttf("EmojiMem")
+    let cfont = load_font(Vec.as_slice(colr_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var scratch = RasterScratch.new()
+    let _ = rasterize_color_glyph(in cfont, Font.glyph_id(in cfont, 0x1F600u32), 24.0f32, 0u16, ColorRgba8.white(), inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+
+    let cbdt_bytes = build_synthetic_cbdt_emoji_ttf()
+    let bfont = load_font(Vec.as_slice(cbdt_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = rasterize_color_glyph(in bfont, Font.glyph_id(in bfont, 0x1F525u32), 16.0f32, 0u16, ColorRgba8.white(), inout scratch) catch |_| {
+        assert(false)
+        return
+    }
+
+    let lim = FontLimits.default_limits()
+    var lcd_a = FontAtlas.new_lcd(64u32, 64u32, SubpixelOrder.Rgb, LcdFilter.binomial(), 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    let _ = FontAtlas.get_or_rasterize_subpixel(inout lcd_a, in sfont, Font.glyph_id(in sfont, 65u32), 16.0f32, 0.25f32) catch |_| {
+        assert(false)
+        return
+    }
+
+    var cat = FontCatalog.new()
+    let _ = FontCatalog.index_font_bytes(inout cat, "mem://emoji.ttf", Vec.as_slice(colr_bytes))
+    FontCatalog.apply_fontconfig_xml(inout cat, "<fontconfig><alias><family>emoji</family><prefer><family>EmojiMem</family></prefer></alias></fontconfig>", false)
+    let _ = FontCatalog.resolve_family(in cat, "emoji", 400u16, false, false)
+
+    let bidi_mem: [u8; 10] = [72u8, 105u8, 32u8, 0xD7u8, 0x90u8, 0xD7u8, 0x91u8, 32u8, 49u8, 50u8]
+    let _ = resolve_bidi(Slice.as_view(bidi_mem), BidiDirection.Auto)
+    let lb_mem: [u8; 12] = [119u8, 45u8, 107u8, 32u8, 0xE4u8, 0xB8u8, 0xADu8, 0xE6u8, 0x96u8, 0x87u8, 10u8, 97u8]
+    let _ = find_line_breaks(Slice.as_view(lb_mem))
+
+    var fonts = Vec.[Font].new()
+    Vec.push(inout fonts, move sfont)
+    var rt = RichText.new()
+    RichText.push_span(inout rt, "AV fi fl", 0usize, 18.0f32, ColorRgba8.white())
+    let ropts = RichLayoutOptions.wrapped_ellipsis(40.0f32, 1u32, TextAlign.Left)
+    let rlay = layout_rich_text(Vec.as_slice(fonts), in rt, in ropts)
+    let _ = RichLayout.selection_rects(in rlay, 0usize, 4usize)
+    let _ = RichLayout.hit_test(in rlay, 10.0f32, 5.0f32)
+}
+
+test "zero leaks across all desktop typography subsystems under TestingAllocator" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta {
+        run_all_desktop_subsystems_once()
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+// ---- Review regression tests ----
+
+test "gsub expansion dos cap context matched_positions shift null classdef and variation selector" {
+    // 1. Recursive ChainingContext + MultipleSubst (1 -> 1, 1) must hit ops/items cap without hanging or OOM.
+    var s_list = Vec.[u8].new()
+    tb_u16(inout s_list, 1u16)
+    tb_u32(inout s_list, sfnt_opentype.TAG_SCRIPT_DFLT)
+    tb_u16(inout s_list, 8u16)
+    tb_u16(inout s_list, 4u16)
+    tb_u16(inout s_list, 0u16)
+    tb_u16(inout s_list, 0u16)
+    tb_u16(inout s_list, 0xFFFFu16)
+    tb_u16(inout s_list, 1u16)
+    tb_u16(inout s_list, 0u16)
+
+    var f_list = Vec.[u8].new()
+    tb_u16(inout f_list, 1u16)
+    tb_u32(inout f_list, sfnt_opentype.TAG_FEAT_CALT)
+    tb_u16(inout f_list, 8u16)
+    tb_u16(inout f_list, 0u16)
+    tb_u16(inout f_list, 1u16)
+    tb_u16(inout f_list, 1u16)
+
+    // Lookup 0: MultipleSubst 1 -> [1, 1]
+    var l0 = Vec.[u8].new()
+    tb_u16(inout l0, 2u16)
+    tb_u16(inout l0, 0u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 8u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 8u16) // cov @ 8
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 14u16) // seq0 @ 14
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 2u16)
+    tb_u16(inout l0, 1u16)
+    tb_u16(inout l0, 1u16)
+
+    // Lookup 1: ContextSubst fmt 3 invoking L0 and recursively L1 at seqIdx 0
+    var l1 = Vec.[u8].new()
+    tb_u16(inout l1, 5u16)
+    tb_u16(inout l1, 0u16)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 8u16)
+    tb_u16(inout l1, 3u16) // fmt 3
+    tb_u16(inout l1, 1u16) // glyphCount
+    tb_u16(inout l1, 2u16) // seqLookupCount
+    tb_u16(inout l1, 16u16) // cov0 @ 16
+    tb_u16(inout l1, 0u16)
+    tb_u16(inout l1, 0u16) // L0 at seq 0
+    tb_u16(inout l1, 0u16)
+    tb_u16(inout l1, 1u16) // L1 at seq 0 (recursive!)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 1u16)
+    tb_u16(inout l1, 1u16)
+
+    var l_list = Vec.[u8].new()
+    tb_u16(inout l_list, 2u16)
+    tb_u16(inout l_list, 6u16)
+    tb_u16(inout l_list, u16.trunc(6usize + Vec.len(l0)))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l0))
+    Vec.extend_from_slice(inout l_list, Vec.as_slice(l1))
+
+    var dos_gsub = Vec.[u8].new()
+    let s_off: usize = 10usize
+    let f_off = s_off + Vec.len(s_list)
+    let l_off = f_off + Vec.len(f_list)
+    tb_u16(inout dos_gsub, 1u16)
+    tb_u16(inout dos_gsub, 0u16)
+    tb_u16(inout dos_gsub, u16.trunc(s_off))
+    tb_u16(inout dos_gsub, u16.trunc(f_off))
+    tb_u16(inout dos_gsub, u16.trunc(l_off))
+    Vec.extend_from_slice(inout dos_gsub, Vec.as_slice(s_list))
+    Vec.extend_from_slice(inout dos_gsub, Vec.as_slice(f_list))
+    Vec.extend_from_slice(inout dos_gsub, Vec.as_slice(l_list))
+
+    let dos_rec = TableRecord.{ tag: sfnt_container.TAG_GSUB, checksum: 0u32, offset: 0usize, length: Vec.len(dos_gsub) }
+    let dos_tbl = match sfnt_opentype.parse_gsub(Vec.as_slice(dos_gsub), in dos_rec) {
+        .Some(t) => t,
+        .None => {
+            assert(false)
+            return
+        },
+    }
+    var dos_items = Vec.[GlyphItem].new()
+    Vec.push(inout dos_items, GlyphItem.new(1u16, 0usize, 65u32, 500))
+    let calt_feats: [u32; 1] = [sfnt_opentype.TAG_FEAT_CALT]
+    GsubTable.apply(
+        in dos_tbl,
+        Vec.as_slice(dos_gsub),
+        Option.[GdefTable].None,
+        sfnt_opentype.TAG_SCRIPT_DFLT,
+        Slice.as_view(calt_feats),
+        inout dos_items,
+    )
+    assert((Vec.len(dos_items) > 1usize) and (Vec.len(dos_items) <= 4096usize))
+
+    // 2. ContextSubst fmt 2 with NULL ClassDef offset (rel == 0 -> class 0) AND matched_positions shift after MultipleSubst.
+    // Input glyphs: [2, 3]. ContextSubst fmt 2 matches coverage [2] and classSeq [0] (since ClassDef off = 0 -> glyph 3 has class 0!).
+    // SequenceLookupRecords: (seqIdx=0 -> L0: 2 -> [20, 21]), (seqIdx=1 -> L1: 3 -> 30).
+    // After L0 expands index 0 by +1, L1 must apply to shifted index 2 (glyph 3 -> 30), producing [20, 21, 30].
+    var sh_f = Vec.[u8].new()
+    tb_u16(inout sh_f, 1u16)
+    tb_u32(inout sh_f, sfnt_opentype.TAG_FEAT_CALT)
+    tb_u16(inout sh_f, 8u16)
+    tb_u16(inout sh_f, 0u16)
+    tb_u16(inout sh_f, 1u16)
+    tb_u16(inout sh_f, 2u16) // invoke Lookup 2
+
+    // L0: MultipleSubst 2 -> [20, 21]
+    var sl0 = Vec.[u8].new()
+    tb_u16(inout sl0, 2u16)
+    tb_u16(inout sl0, 0u16)
+    tb_u16(inout sl0, 1u16)
+    tb_u16(inout sl0, 8u16)
+    tb_u16(inout sl0, 1u16)
+    tb_u16(inout sl0, 8u16)
+    tb_u16(inout sl0, 1u16)
+    tb_u16(inout sl0, 14u16)
+    tb_u16(inout sl0, 1u16)
+    tb_u16(inout sl0, 1u16)
+    tb_u16(inout sl0, 2u16)
+    tb_u16(inout sl0, 2u16)
+    tb_u16(inout sl0, 20u16)
+    tb_u16(inout sl0, 21u16)
+
+    // L1: SingleSubst fmt 2 (3 -> 30)
+    var sl1 = Vec.[u8].new()
+    tb_u16(inout sl1, 1u16)
+    tb_u16(inout sl1, 0u16)
+    tb_u16(inout sl1, 1u16)
+    tb_u16(inout sl1, 8u16)
+    tb_u16(inout sl1, 2u16)
+    tb_u16(inout sl1, 8u16)
+    tb_u16(inout sl1, 1u16)
+    tb_u16(inout sl1, 30u16)
+    tb_u16(inout sl1, 1u16)
+    tb_u16(inout sl1, 1u16)
+    tb_u16(inout sl1, 3u16)
+
+    // L2: ContextSubst fmt 2 with NULL ClassDef offset (0)
+    var sl2 = Vec.[u8].new()
+    tb_u16(inout sl2, 5u16)
+    tb_u16(inout sl2, 0u16)
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 8u16)
+    // Subtable @ 8: fmt=2, cov=10, classDef=0 (NULL!), classSeqRuleSetCount=1, ruleSet0=16
+    tb_u16(inout sl2, 2u16)
+    tb_u16(inout sl2, 10u16)
+    tb_u16(inout sl2, 0u16) // NULL ClassDef offset -> every glyph is class 0
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 16u16)
+    // cov @ 10: [2] (6 bytes -> ends at 16)
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 2u16)
+    // ClassSeqRuleSet @ 16: count=1, rule0 @ +4 (20)
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 4u16)
+    // ClassSeqRule @ 20: glyphCount=2, seqLookupCount=2, inputClass[0]=0, (seq0,L0), (seq1,L1)
+    tb_u16(inout sl2, 2u16)
+    tb_u16(inout sl2, 2u16)
+    tb_u16(inout sl2, 0u16)
+    tb_u16(inout sl2, 0u16)
+    tb_u16(inout sl2, 0u16)
+    tb_u16(inout sl2, 1u16)
+    tb_u16(inout sl2, 1u16)
+
+    var sh_ll = Vec.[u8].new()
+    tb_u16(inout sh_ll, 3u16)
+    let sh_o0: usize = 8usize
+    let sh_o1 = sh_o0 + Vec.len(sl0)
+    let sh_o2 = sh_o1 + Vec.len(sl1)
+    tb_u16(inout sh_ll, u16.trunc(sh_o0))
+    tb_u16(inout sh_ll, u16.trunc(sh_o1))
+    tb_u16(inout sh_ll, u16.trunc(sh_o2))
+    Vec.extend_from_slice(inout sh_ll, Vec.as_slice(sl0))
+    Vec.extend_from_slice(inout sh_ll, Vec.as_slice(sl1))
+    Vec.extend_from_slice(inout sh_ll, Vec.as_slice(sl2))
+
+    var sh_gsub = Vec.[u8].new()
+    let sh_s: usize = 10usize
+    let sh_fo = sh_s + Vec.len(s_list)
+    let sh_lo = sh_fo + Vec.len(sh_f)
+    tb_u16(inout sh_gsub, 1u16)
+    tb_u16(inout sh_gsub, 0u16)
+    tb_u16(inout sh_gsub, u16.trunc(sh_s))
+    tb_u16(inout sh_gsub, u16.trunc(sh_fo))
+    tb_u16(inout sh_gsub, u16.trunc(sh_lo))
+    Vec.extend_from_slice(inout sh_gsub, Vec.as_slice(s_list))
+    Vec.extend_from_slice(inout sh_gsub, Vec.as_slice(sh_f))
+    Vec.extend_from_slice(inout sh_gsub, Vec.as_slice(sh_ll))
+
+    let sh_rec = TableRecord.{ tag: sfnt_container.TAG_GSUB, checksum: 0u32, offset: 0usize, length: Vec.len(sh_gsub) }
+    let sh_tbl = match sfnt_opentype.parse_gsub(Vec.as_slice(sh_gsub), in sh_rec) {
+        .Some(t) => t,
+        .None => {
+            assert(false)
+            return
+        },
+    }
+    var sh_items = Vec.[GlyphItem].new()
+    Vec.push(inout sh_items, GlyphItem.new(2u16, 0usize, 65u32, 500))
+    Vec.push(inout sh_items, GlyphItem.new(3u16, 1usize, 66u32, 500))
+    GsubTable.apply(
+        in sh_tbl,
+        Vec.as_slice(sh_gsub),
+        Option.[GdefTable].None,
+        sfnt_opentype.TAG_SCRIPT_DFLT,
+        Slice.as_view(calt_feats),
+        inout sh_items,
+    )
+    assert(Vec.len(sh_items) == 3usize)
+    assert((sh_items[0usize].glyph_id == 20u16) and (sh_items[1usize].glyph_id == 21u16) and (sh_items[2usize].glyph_id == 30u16))
+
+    // 3. Unmatched Variation Selector (U+FE0F) after 'A' must be consumed and NOT emit .notdef!
+    let shape_bytes = build_synthetic_shaping_ttf()
+    let sfont = load_font(Vec.as_slice(shape_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    // UTF-8: 'A' (0x41) + U+FE0F (0xEF 0xB8 0x8F)
+    let vs_bytes: [u8; 4] = [65u8, 0xEFu8, 0xB8u8, 0x8Fu8]
+    let vs_shaped = shape_run(in sfont, Slice.as_view(vs_bytes), 16.0f32, in ShapeOptions.default_ltr())
+    assert(Vec.len(vs_shaped) == 1usize)
+    assert(vs_shaped[0usize].glyph_id.id == 2u16)
+}
+
+test "bidi fsi pdi bound bd16 nested brackets bn skipping mid-line l1 and linebreak lb9 zwj" {
+    // 1. FSI + "123" + PDI + Alef(U+05D0) + Bet(U+05D1): FSI must stop at PDI and resolve isolate as LTR (level 0)!
+    // UTF-8: FSI=E2 81 A8, "123", PDI=E2 81 A9, Alef=D7 90, Bet=D7 91
+    let fsi_raw: [u8; 13] = [
+        0xE2u8, 0x81u8, 0xA8u8,
+        49u8, 50u8, 51u8,
+        0xE2u8, 0x81u8, 0xA9u8,
+        0xD7u8, 0x90u8, 0xD7u8, 0x91u8,
+    ]
+    let fsi_p = resolve_bidi(Slice.as_view(fsi_raw), BidiDirection.Ltr)
+    // Inside FSI..PDI, '1','2','3' are at indices 1,2,3 and must be LTR (level 2 or 0, even!).
+    assert((fsi_p.levels[1usize] & 1u8) == 0u8)
+    assert((fsi_p.levels[2usize] & 1u8) == 0u8)
+    assert((fsi_p.levels[3usize] & 1u8) == 0u8)
+
+    // 2. BD16 nested brackets: in RTL context, "x ((a))" has preceding L + enclosed L -> both pairs resolve to L (even).
+    // Meanwhile "Alef ((a)) Bet" has preceding R -> both pairs resolve to e = R (odd) per UAX #9 N0.
+    let br_l_raw: [u8; 7] = [120u8, 32u8, 40u8, 40u8, 97u8, 41u8, 41u8]
+    let br_l_p = resolve_bidi(Slice.as_view(br_l_raw), BidiDirection.Rtl)
+    assert(br_l_p.base_level == 1u8)
+    assert((br_l_p.levels[2usize] & 1u8) == 0u8)
+    assert((br_l_p.levels[3usize] & 1u8) == 0u8)
+    assert((br_l_p.levels[5usize] & 1u8) == 0u8)
+    assert((br_l_p.levels[6usize] & 1u8) == 0u8)
+    let br_r_raw: [u8; 11] = [0xD7u8, 0x90u8, 32u8, 40u8, 40u8, 97u8, 41u8, 41u8, 32u8, 0xD7u8, 0x91u8]
+    let br_r_p = resolve_bidi(Slice.as_view(br_r_raw), BidiDirection.Rtl)
+    assert((br_r_p.levels[2usize] & 1u8) == 1u8)
+    assert((br_r_p.levels[3usize] & 1u8) == 1u8)
+    assert((br_r_p.levels[5usize] & 1u8) == 1u8)
+    assert((br_r_p.levels[6usize] & 1u8) == 1u8)
+
+    // 3. W4/W5/N1 skipping BN (PDF U+202C = E2 80 AC): "1" + PDF + "." + "2" keeps '.' as EN (not ON).
+    // In an RTL base, EN resolves to level 2. Leaving '.' as ON would turn it to level 1 via N1.
+    // Actually in RTL, EN is treated as R for N1, so test "1" + PDF + "." + "2" in LTR base with RTL surroundings,
+    // or verify in RTL base: Alef + " 1" + PDF + "." + "2 " + Bet -> "1.2" stays LTR run (all level 2, even)!
+    let bn_raw: [u8; 13] = [
+        0xD7u8, 0x90u8, 32u8, 49u8,
+        0xE2u8, 0x80u8, 0xACu8,
+        46u8, 50u8, 32u8, 0xD7u8, 0x91u8, 32u8,
+    ]
+    let bn_p = resolve_bidi(Slice.as_view(bn_raw), BidiDirection.Rtl)
+    // Indices: 0=Alef(1), 1=' '(1), 2='1'(2), 3=PDF(BN), 4='.'(2 via W4 skipping BN!), 5='2'(2)
+    assert(bn_p.levels[2usize] == 2u8)
+    assert(bn_p.levels[4usize] == 2u8)
+    assert(bn_p.levels[5usize] == 2u8)
+
+    // 4. L1 mid-line S (TAB '\t') resets preceding WS to base_level.
+    // UTF-8: Alef(D7 90) + ' ' + '\t' + Bet(D7 91) in LTR paragraph (base_level = 0).
+    let tab_raw: [u8; 6] = [0xD7u8, 0x90u8, 32u8, 9u8, 0xD7u8, 0x91u8]
+    let tab_p = resolve_bidi(Slice.as_view(tab_raw), BidiDirection.Ltr)
+    let tab_runs = text_bidi.reorder_line_runs(in tab_p, 0usize, 4usize)
+    // Space (byte 2..3) and tab (byte 3..4) must be reset to LTR level 0 by L1!
+    var found_ltr_ws = false
+    for r in 0usize..Vec.len(tab_runs) {
+        if (tab_runs[r].byte_start <= 2usize) and (tab_runs[r].byte_end >= 4usize) and (tab_runs[r].level == 0u8) {
+            found_ltr_ws = true
+        }
+    }
+    assert(found_ltr_ws)
+
+    // 5. UAX #14 LB9: ZWJ (U+200D = E2 80 8D) preserves prev_base (so "A" + ZWJ + "B" has no break after ZWJ).
+    let zwj_raw: [u8; 5] = [65u8, 0xE2u8, 0x80u8, 0x8Du8, 66u8]
+    let zwj_brks = find_line_breaks(Slice.as_view(zwj_raw))
+    assert(Vec.len(zwj_brks) == 1usize)
+    assert(zwj_brks[0usize].byte_offset == 5usize)
+}
+
+test "rtl gpos mark positioning script inference one-to-many cluster and empty line ellipsis" {
+    // 1. Build a Hebrew font with GPOS MarkToBase registered ONLY under 'hebr' script (NOT 'latn'!).
+    // Glyphs: 0=.notdef, 1=' ', 2=Alef(0x05D0 adv=600), 3=Qamats(0x05B8 adv=0, mark), 4=ellipsis(0x2026 adv=500)
+    // Base anchor on Alef=(300, 700), Mark anchor on Qamats=(100, 500) -> dx=+200, dy=+200.
+    let cps: [u32; 4] = [32u32, 0x05B8u32, 0x05D0u32, 0x2026u32]
+    let gids: [u32; 4] = [1u32, 3u32, 2u32, 4u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    for g in 0u16..5u16 {
+        tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+        if g >= 2u16 {
+            push_rect_glyf(inout glyf_b, 50i16, 0i16, 550i16, 700i16)
+        }
+    }
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    var hmtx = Vec.[u8].new()
+    for g in 0u16..5u16 {
+        let adv: u16 = if g == 3u16 { 0u16 } else if g == 4u16 { 500u16 } else { 600u16 }
+        tb_u16(inout hmtx, adv)
+        tb_i16(inout hmtx, 50i16)
+    }
+
+    // GDEF: glyph 2=base(1), glyph 3=mark(3)
+    var gdef = Vec.[u8].new()
+    tb_u16(inout gdef, 1u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 12u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 0u16)
+    tb_u16(inout gdef, 2u16)
+    tb_u16(inout gdef, 2u16)
+    tb_u16(inout gdef, 2u16)
+    tb_u16(inout gdef, 2u16)
+    tb_u16(inout gdef, 1u16)
+    tb_u16(inout gdef, 3u16)
+    tb_u16(inout gdef, 3u16)
+    tb_u16(inout gdef, 3u16)
+
+    // GPOS with ONLY 'hebr' script tag and 'mark' feature invoking Lookup 0 (MarkToBase).
+    var ps = Vec.[u8].new()
+    tb_u16(inout ps, 1u16)
+    tb_u32(inout ps, sfnt_opentype.TAG_SCRIPT_HEBR)
+    tb_u16(inout ps, 8u16)
+    tb_u16(inout ps, 4u16)
+    tb_u16(inout ps, 0u16)
+    tb_u16(inout ps, 0u16)
+    tb_u16(inout ps, 0xFFFFu16)
+    tb_u16(inout ps, 1u16)
+    tb_u16(inout ps, 0u16)
+
+    var pf = Vec.[u8].new()
+    tb_u16(inout pf, 1u16)
+    tb_u32(inout pf, sfnt_opentype.TAG_FEAT_MARK)
+    tb_u16(inout pf, 8u16)
+    tb_u16(inout pf, 0u16)
+    tb_u16(inout pf, 1u16)
+    tb_u16(inout pf, 0u16)
+
+    var pl0 = Vec.[u8].new()
+    tb_u16(inout pl0, 4u16) // MarkToBase
+    tb_u16(inout pl0, 0u16)
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 8u16)
+    // Subtable @ 8: fmt=1, markCov=12, baseCov=18, classCount=1, markArr=24, baseArr=36
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 12u16)
+    tb_u16(inout pl0, 18u16)
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 24u16)
+    tb_u16(inout pl0, 36u16)
+    // markCov @ 12: [3]
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 3u16)
+    // baseCov @ 18: [2]
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 2u16)
+    // markArr @ 24: count=1, (class=0, anchorOff=6 -> @30)
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 0u16)
+    tb_u16(inout pl0, 6u16)
+    // markAnchor @ 30: (100, 500)
+    tb_u16(inout pl0, 1u16)
+    tb_i16(inout pl0, 100i16)
+    tb_i16(inout pl0, 500i16)
+    // baseArr @ 36: count=1, anchorOff=4 -> @40
+    tb_u16(inout pl0, 1u16)
+    tb_u16(inout pl0, 4u16)
+    // baseAnchor @ 40: (300, 700)
+    tb_u16(inout pl0, 1u16)
+    tb_i16(inout pl0, 300i16)
+    tb_i16(inout pl0, 700i16)
+
+    var pll = Vec.[u8].new()
+    tb_u16(inout pll, 1u16)
+    tb_u16(inout pll, 4u16)
+    Vec.extend_from_slice(inout pll, Vec.as_slice(pl0))
+
+    var gpos = Vec.[u8].new()
+    let pso: usize = 10usize
+    let pfo = pso + Vec.len(ps)
+    let plo = pfo + Vec.len(pf)
+    tb_u16(inout gpos, 1u16)
+    tb_u16(inout gpos, 0u16)
+    tb_u16(inout gpos, u16.trunc(pso))
+    tb_u16(inout gpos, u16.trunc(pfo))
+    tb_u16(inout gpos, u16.trunc(plo))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(ps))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(pf))
+    Vec.extend_from_slice(inout gpos, Vec.as_slice(pll))
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(5u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(5u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: move hmtx })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GDEF, data: move gdef })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GPOS, data: move gpos })
+    let heb_bytes = assemble_sfnt(in tbls)
+    let hfont = load_font(Vec.as_slice(heb_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var hfonts = Vec.[Font].new()
+    Vec.push(inout hfonts, move hfont)
+
+    // UTF-8: Alef(0x05D0 = D7 90) + Qamats(0x05B8 = D6 B8)
+    let heb_txt: [u8; 4] = [0xD7u8, 0x90u8, 0xD6u8, 0xB8u8]
+    var hrt = RichText.with_direction(BidiDirection.Auto)
+    RichText.push_span(inout hrt, Slice.as_view(heb_txt), 0usize, 100.0f32, ColorRgba8.white())
+    let hlay = layout_rich_text(Vec.as_slice(hfonts), in hrt, in RichLayoutOptions.default_options())
+    assert(Vec.len(hlay.glyphs) == 2usize)
+    // Visual RTL order: Qamats(index 0, x=0, advance=0), Alef(index 1, x=0, advance=60).
+    // Because infer_script_tag picked 'hebr' AND RTL mark offset uses +dx (not dx - base_adv),
+    // Qamats sits at x + x_offset = 0 + 20 = +20 (directly on Alef, NOT -40 to its left!).
+    let qamats_g = hlay.glyphs[0usize]
+    let alef_g = hlay.glyphs[1usize]
+    assert((qamats_g.glyph_id.id == 3u16) and (alef_g.glyph_id.id == 2u16))
+    assert((qamats_g.x_offset > 19.5f32) and (qamats_g.x_offset < 20.5f32))
+    assert((qamats_g.y_offset > 19.5f32) and (qamats_g.y_offset < 20.5f32))
+
+    // 2. 1-to-N MultipleSubst ('x' -> 'A','A') in RichText preserves full byte range on both glyphs.
+    let sh_bytes = build_synthetic_shaping_ttf()
+    let sfont = load_font(Vec.as_slice(sh_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var sfonts = Vec.[Font].new()
+    Vec.push(inout sfonts, move sfont)
+    var rt_1n = RichText.new()
+    RichText.push_span(inout rt_1n, "xA", 0usize, 20.0f32, ColorRgba8.white())
+    let lay_1n = layout_rich_text(Vec.as_slice(sfonts), in rt_1n, in RichLayoutOptions.default_options())
+    assert(Vec.len(lay_1n.glyphs) == 3usize)
+    assert((lay_1n.glyphs[0usize].byte_start == 0usize) and (lay_1n.glyphs[0usize].byte_end == 1usize))
+    assert((lay_1n.glyphs[1usize].byte_start == 0usize) and (lay_1n.glyphs[1usize].byte_end == 1usize))
+    assert((lay_1n.glyphs[2usize].byte_start == 1usize) and (lay_1n.glyphs[2usize].byte_end == 2usize))
+
+    // 3. Empty truncated last line synthesizes ellipsis cleanly (max_width too narrow for any glyph).
+    let heb_two: [u8; 5] = [0xD7u8, 0x90u8, 32u8, 0xD7u8, 0x90u8]
+    var hrt_two = RichText.with_direction(BidiDirection.Auto)
+    RichText.push_span(inout hrt_two, Slice.as_view(heb_two), 0usize, 100.0f32, ColorRgba8.white())
+    let tiny_opts = RichLayoutOptions.wrapped_ellipsis(5.0f32, 1u32, TextAlign.Left)
+    let lay_tiny = layout_rich_text(Vec.as_slice(hfonts), in hrt_two, in tiny_opts)
+    assert(lay_tiny.truncated)
+    assert(Vec.len(lay_tiny.lines) == 1usize)
+    assert(Vec.len(lay_tiny.glyphs) == 1usize)
+    assert(lay_tiny.glyphs[0usize].codepoint == 0x2026u32)
+}
+
+test "variable font hvar and gvar phantom h_metrics compound deltas iup equal coords and bad shared tuple" {
+    // 1. Build a variable font with 3 glyphs:
+    //    g0=.notdef, g1='H' simple rect (50,0)-(550,700) with phantom-1 adv delta +120 and phantom-0 lsb delta +10,
+    //    g2='C' compound referencing g1 at (20, 0) with gvar component-0 dx=+40 and phantom-1 adv delta +60.
+    //    Also include an out-of-range shared tuple header (with intermediate region!) before the valid tuple on g1.
+    let cps: [u32; 2] = [67u32, 72u32]
+    let gids: [u32; 2] = [2u32, 1u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var glyf_b = Vec.[u8].new()
+    var loca = Vec.[u8].new()
+    tb_u32(inout loca, 0u32)
+    tb_u32(inout loca, 0u32)
+    // g1: simple rect (50,0)-(550,700)
+    push_rect_glyf(inout glyf_b, 50i16, 0i16, 550i16, 700i16)
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+    // g2: compound glyph referencing g1 with offset (20, 0), flags = ARGS_ARE_XY_VALUES (0x0002)
+    tb_i16(inout glyf_b, -1i16)
+    tb_i16(inout glyf_b, 70i16)
+    tb_i16(inout glyf_b, 0i16)
+    tb_i16(inout glyf_b, 570i16)
+    tb_i16(inout glyf_b, 700i16)
+    tb_u16(inout glyf_b, 0x0002u16) // ARGS_ARE_XY_VALUES, signed i8 args
+    tb_u16(inout glyf_b, 1u16) // glyphIndex = 1
+    Vec.push(inout glyf_b, 20u8) // dx = 20
+    Vec.push(inout glyf_b, 0u8) // dy = 0
+    loop {
+        if (Vec.len(glyf_b) & 3usize) == 0usize {
+            break
+        }
+        Vec.push(inout glyf_b, 0u8)
+    }
+    tb_u32(inout loca, u32.trunc(Vec.len(glyf_b)))
+
+    var fvar = Vec.[u8].new()
+    tb_u16(inout fvar, 1u16)
+    tb_u16(inout fvar, 0u16)
+    tb_u16(inout fvar, 16u16)
+    tb_u16(inout fvar, 2u16)
+    tb_u16(inout fvar, 1u16)
+    tb_u16(inout fvar, 20u16)
+    tb_u16(inout fvar, 0u16)
+    tb_u16(inout fvar, 8u16)
+    tb_u32(inout fvar, sfnt_variation.TAG_AXIS_WGHT)
+    tb_u32(inout fvar, 100u32 << 16u32)
+    tb_u32(inout fvar, 400u32 << 16u32)
+    tb_u32(inout fvar, 900u32 << 16u32)
+    tb_u16(inout fvar, 0u16)
+    tb_u16(inout fvar, 256u16)
+
+    // g1 gvd: 2 tuples!
+    //   Tuple 0: bad shared index 5 (sharedTupleCount=0) WITH INTERMEDIATE_REGION(0x4000), varDataSize=2 (dummy bytes)
+    //   Tuple 1: EMBEDDED_PEAK(0x8000) | PRIVATE_PTS(0x2000), peak=+1.0, points [0, 2, 4, 5] -> dx=[0, 100, 10, 120], dy=[0,0,0,0]
+    var gvd1 = Vec.[u8].new()
+    tb_u16(inout gvd1, 2u16)
+    // Header size: 4 + (4 + 4 region = 8) + (4 + 2 peak = 6) = 18 bytes
+    tb_u16(inout gvd1, 18u16)
+    // Tuple 0 header: varDataSize=2, tupleIndex = 0x4000 | 5 (out of range shared index!)
+    tb_u16(inout gvd1, 2u16)
+    tb_u16(inout gvd1, 0x4005u16)
+    tb_i16(inout gvd1, 0i16) // intermediateStart
+    tb_i16(inout gvd1, 16384i16) // intermediateEnd
+    // Tuple 1 header: varDataSize=12, EMBEDDED_PEAK | PRIVATE_PTS
+    tb_u16(inout gvd1, 12u16)
+    tb_u16(inout gvd1, 0xA000u16)
+    tb_i16(inout gvd1, 16384i16)
+    // Tuple 0 serialized dummy data (2 bytes)
+    Vec.push(inout gvd1, 0u8)
+    Vec.push(inout gvd1, 0u8)
+    // Tuple 1 serialized data (12 bytes):
+    //   points: count=4, run_ctrl=3 (4 bytes): 0, +2(=2), +2(=4 phantom0), +1(=5 phantom1) -> 6 bytes
+    Vec.push(inout gvd1, 4u8)
+    Vec.push(inout gvd1, 3u8)
+    Vec.push(inout gvd1, 0u8)
+    Vec.push(inout gvd1, 2u8)
+    Vec.push(inout gvd1, 2u8)
+    Vec.push(inout gvd1, 1u8)
+    //   dx: ctrl=3 (4 i8s): 0, 100, 10, 120 -> 5 bytes
+    Vec.push(inout gvd1, 3u8)
+    Vec.push(inout gvd1, 0u8)
+    Vec.push(inout gvd1, 100u8)
+    Vec.push(inout gvd1, 10u8)
+    Vec.push(inout gvd1, 120u8)
+    //   dy: 0x83 (4 zero deltas) -> 1 byte
+    Vec.push(inout gvd1, 0x83u8)
+
+    // g2 gvd (compound with 1 component + 4 phantoms = 5 points: pt 0=comp0, pt 1=phantom0, pt 2=phantom1):
+    //   Tuple 0: EMBEDDED_PEAK | PRIVATE_PTS, peak=+1.0, points [0, 2] -> dx=[40, 60], dy=[0, 0]
+    var gvd2 = Vec.[u8].new()
+    tb_u16(inout gvd2, 1u16)
+    tb_u16(inout gvd2, 10u16)
+    tb_u16(inout gvd2, 8u16)
+    tb_u16(inout gvd2, 0xA000u16)
+    tb_i16(inout gvd2, 16384i16)
+    Vec.push(inout gvd2, 2u8)
+    Vec.push(inout gvd2, 1u8)
+    Vec.push(inout gvd2, 0u8)
+    Vec.push(inout gvd2, 2u8) // pt 0 (comp0) and pt 2 (phantom1 = advance)
+    Vec.push(inout gvd2, 1u8)
+    Vec.push(inout gvd2, 40u8)
+    Vec.push(inout gvd2, 60u8)
+    Vec.push(inout gvd2, 0x81u8)
+
+    var gvar = Vec.[u8].new()
+    // Header (20) + 4 u32 offsets (16) = 36
+    tb_u16(inout gvar, 1u16)
+    tb_u16(inout gvar, 0u16)
+    tb_u16(inout gvar, 1u16)
+    tb_u16(inout gvar, 0u16)
+    tb_u32(inout gvar, 36u32)
+    tb_u16(inout gvar, 3u16)
+    tb_u16(inout gvar, 1u16)
+    tb_u32(inout gvar, 36u32)
+    tb_u32(inout gvar, 0u32)
+    tb_u32(inout gvar, 0u32)
+    tb_u32(inout gvar, u32.trunc(Vec.len(gvd1)))
+    tb_u32(inout gvar, u32.trunc(Vec.len(gvd1) + Vec.len(gvd2)))
+    Vec.extend_from_slice(inout gvar, Vec.as_slice(gvd1))
+    Vec.extend_from_slice(inout gvar, Vec.as_slice(gvd2))
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(3u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(3u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: make_basic_hmtx(3u16, 600u16, 50i16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_b })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_FVAR, data: move fvar })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GVAR, data: move gvar })
+    let v_gvar_only = assemble_sfnt(in tbls)
+
+    var f1 = load_font(Vec.as_slice(v_gvar_only)) catch |_| {
+        assert(false)
+        return
+    }
+    let gh = Font.glyph_id(in f1, 72u32)
+    let gc = Font.glyph_id(in f1, 67u32)
+    let hm_def = Font.h_metrics(in f1, gh) catch |_| {
+        assert(false)
+        return
+    }
+    assert((hm_def.advance_width == 600u16) and (hm_def.left_side_bearing == 50i16))
+
+    let bold_s: [VariationSetting; 1] = [VariationSetting.new(sfnt_variation.TAG_AXIS_WGHT, 900.0f32)]
+    Font.set_variations(inout f1, Slice.as_view(bold_s))
+    // gvar phantom fallback updates h_metrics (Tuple 0 bad shared index was skipped WITHOUT desyncing Tuple 1!).
+    // advance = 600 + (120 - 10) = 710, left_side_bearing = 50 + 10 = 60.
+    let hm_h = Font.h_metrics(in f1, gh) catch |_| {
+        assert(false)
+        return
+    }
+    assert((hm_h.advance_width == 710u16) and (hm_h.left_side_bearing == 60i16))
+    // Simple glyph outline also shifted by phantom-0 (-10): x_min = 50 - 10 = 40, x_max = 650 - 10 = 640.
+    let out_h = Font.glyph_outline(in f1, gh) catch |_| {
+        assert(false)
+        return
+    }
+    let bbh = OutlinePath.bounds(in out_h)
+    assert((bbh.x_min > 39.5f32) and (bbh.x_min < 40.5f32))
+    assert((bbh.x_max > 639.5f32) and (bbh.x_max < 640.5f32))
+
+    // Compound glyph g2: base offset (20) + comp0 delta (+40) + child g1 (40..640) = 100..700, advance = 600 + 60 = 660.
+    let hm_c = Font.h_metrics(in f1, gc) catch |_| {
+        assert(false)
+        return
+    }
+    assert(hm_c.advance_width == 660u16)
+    let out_c = Font.glyph_outline(in f1, gc) catch |_| {
+        assert(false)
+        return
+    }
+    let bbc = OutlinePath.bounds(in out_c)
+    assert((bbc.x_min > 99.5f32) and (bbc.x_min < 100.5f32))
+    assert((bbc.x_max > 699.5f32) and (bbc.x_max < 700.5f32))
+
+    // 2. Add an explicit HVAR table (advance delta for g1 = +200, overriding gvar phantom +110!).
+    var hvar = Vec.[u8].new()
+    // HVAR header (20 bytes): v1.0, ivsOff=20, advMapOff=0 (direct gid), lsbMapOff=0, rsbMapOff=0
+    tb_u16(inout hvar, 1u16)
+    tb_u16(inout hvar, 0u16)
+    tb_u32(inout hvar, 20u32)
+    tb_u32(inout hvar, 0u32)
+    tb_u32(inout hvar, 0u32)
+    tb_u32(inout hvar, 0u32)
+    // ItemVariationStore @ 20: fmt=1, regionListOff=12 (at 32), dataCount=1, dataOff[0]=22 (at 42)
+    tb_u16(inout hvar, 1u16)
+    tb_u32(inout hvar, 12u32)
+    tb_u16(inout hvar, 1u16)
+    tb_u32(inout hvar, 22u32)
+    // VariationRegionList @ 32 (10 bytes): axisCount=1, regionCount=1, region0=(0, +1, +1)
+    tb_u16(inout hvar, 1u16)
+    tb_u16(inout hvar, 1u16)
+    tb_i16(inout hvar, 0i16)
+    tb_i16(inout hvar, 16384i16)
+    tb_i16(inout hvar, 16384i16)
+    // ItemVariationData @ 42: itemCount=3, wordDeltaCount=1, regionIdxCount=1, regionIdx[0]=0, deltas=[0, +200, +90]
+    tb_u16(inout hvar, 3u16)
+    tb_u16(inout hvar, 1u16)
+    tb_u16(inout hvar, 1u16)
+    tb_u16(inout hvar, 0u16)
+    tb_i16(inout hvar, 0i16)
+    tb_i16(inout hvar, 200i16)
+    tb_i16(inout hvar, 90i16)
+
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HVAR, data: move hvar })
+    let v_with_hvar = assemble_sfnt(in tbls)
+    var f2 = load_font(Vec.as_slice(v_with_hvar)) catch |_| {
+        assert(false)
+        return
+    }
+    Font.set_variations(inout f2, Slice.as_view(bold_s))
+    let hm2_h = Font.h_metrics(in f2, Font.glyph_id(in f2, 72u32)) catch |_| {
+        assert(false)
+        return
+    }
+    let hm2_c = Font.h_metrics(in f2, Font.glyph_id(in f2, 67u32)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(hm2_h.advance_width == 800u16)
+    assert(hm2_c.advance_width == 690u16)
+}
+
+fn build_synthetic_cbdt_edge_ttf() -> Vec[u8] needs Alloc {
+    // 2x2 PNG with left column opaque red (255,0,0,255) and right column transparent black (0,0,0,0) at 4ppem.
+    var png = Vec.[u8].new()
+    tb_u32(inout png, 0x8950_4E47u32)
+    tb_u32(inout png, 0x0D0A_1A0Au32)
+    var ihdr = Vec.[u8].new()
+    tb_u32(inout ihdr, 2u32)
+    tb_u32(inout ihdr, 2u32)
+    Vec.push(inout ihdr, 8u8)
+    Vec.push(inout ihdr, 6u8)
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, 0u8)
+    Vec.push(inout ihdr, 0u8)
+    push_png_chunk(inout png, 0x4948_4452u32, Vec.as_slice(ihdr))
+
+    var raw = Vec.[u8].new()
+    for _ in 0usize..2usize {
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 255u8)
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 255u8)
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 0u8)
+        Vec.push(inout raw, 0u8)
+    }
+    let z = deflate.zlib_compress(Vec.as_slice(raw))
+    push_png_chunk(inout png, 0x4944_4154u32, Vec.as_slice(z))
+    let empty_end = Vec.[u8].new()
+    push_png_chunk(inout png, 0x4945_4E44u32, Vec.as_slice(empty_end))
+
+    let cps: [u32; 1] = [0x1F525u32]
+    let gids: [u32; 1] = [1u32]
+    let cmap = make_cmap12(Slice.as_view(cps), Slice.as_view(gids))
+
+    var cbdt = Vec.[u8].new()
+    tb_u16(inout cbdt, 3u16)
+    tb_u16(inout cbdt, 0u16)
+    Vec.push(inout cbdt, 2u8)
+    Vec.push(inout cbdt, 2u8)
+    Vec.push(inout cbdt, 0u8)
+    Vec.push(inout cbdt, 2u8)
+    Vec.push(inout cbdt, 2u8)
+    tb_u32(inout cbdt, u32.trunc(Vec.len(png)))
+    Vec.extend_from_slice(inout cbdt, Vec.as_slice(png))
+    let cbdt_end = Vec.len(cbdt)
+
+    var cblc = Vec.[u8].new()
+    tb_u16(inout cblc, 3u16)
+    tb_u16(inout cblc, 0u16)
+    tb_u32(inout cblc, 1u32)
+    tb_u32(inout cblc, 56u32)
+    tb_u32(inout cblc, 24u32)
+    tb_u32(inout cblc, 1u32)
+    tb_u32(inout cblc, 0u32)
+    for _ in 0usize..24usize {
+        Vec.push(inout cblc, 0u8)
+    }
+    tb_u16(inout cblc, 1u16)
+    tb_u16(inout cblc, 1u16)
+    Vec.push(inout cblc, 4u8)
+    Vec.push(inout cblc, 4u8)
+    Vec.push(inout cblc, 32u8)
+    Vec.push(inout cblc, 1u8)
+    tb_u16(inout cblc, 1u16)
+    tb_u16(inout cblc, 1u16)
+    tb_u32(inout cblc, 8u32)
+    tb_u16(inout cblc, 1u16)
+    tb_u16(inout cblc, 17u16)
+    tb_u32(inout cblc, 4u32)
+    tb_u32(inout cblc, 0u32)
+    tb_u32(inout cblc, u32.trunc(cbdt_end - 4usize))
+
+    var loca = Vec.[u8].new()
+    tb_u32(inout loca, 0u32)
+    tb_u32(inout loca, 0u32)
+    tb_u32(inout loca, 0u32)
+    let glyf_empty = Vec.[u8].new()
+
+    var tbls = Vec.[SynthTable].new()
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HEAD, data: make_basic_head(1000u16, true) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HHEA, data: make_basic_hhea(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_MAXP, data: make_basic_maxp(2u16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_HMTX, data: make_basic_hmtx(2u16, 1000u16, 0i16) })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CMAP, data: move cmap })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_LOCA, data: move loca })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_GLYF, data: move glyf_empty })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CBLC, data: move cblc })
+    Vec.push(inout tbls, SynthTable.{ tag: sfnt_container.TAG_CBDT, data: move cbdt })
+    assemble_sfnt(in tbls)
+}
+
+test "color atlas distinct foreground cache keys 4bpp grow clear cbdt limit and premultiplied resize" {
+    // 1. COLR glyph with foreground palette index 0xFFFF cached under TWO foreground colors must produce 2 distinct entries!
+    let colr_bytes = build_synthetic_colr_ttf("ColrKey")
+    let cfont = load_font(Vec.as_slice(colr_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let gid = Font.glyph_id(in cfont, 0x1F600u32)
+    let lim = FontLimits.default_limits()
+    var catlas = FontAtlas.new_color(32u32, 32u32, 1u32, in lim) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FontAtlas.bytes_per_pixel(in catlas) == 4usize)
+    let red = ColorRgba8.rgb(255u8, 0u8, 0u8)
+    let blue = ColorRgba8.rgb(0u8, 0u8, 255u8)
+    let er = FontAtlas.get_or_rasterize_color(inout catlas, in cfont, gid, 16.0f32, 0u16, red) catch |_| {
+        assert(false)
+        return
+    }
+    let eb = FontAtlas.get_or_rasterize_color(inout catlas, in cfont, gid, 16.0f32, 0u16, blue) catch |_| {
+        assert(false)
+        return
+    }
+    assert(FontAtlas.entry_count(in catlas) == 2usize)
+    assert((er.x != eb.x) or (er.y != eb.y))
+    match FontAtlas.lookup_color(in catlas, gid, 160u32, 0u16, red) {
+        .Some(e) => assert((e.x == er.x) and (e.y == er.y)),
+        .None => assert(false),
+    }
+    match FontAtlas.lookup_color(in catlas, gid, 160u32, 0u16, blue) {
+        .Some(e) => assert((e.x == eb.x) and (e.y == eb.y)),
+        .None => assert(false),
+    }
+    // Trigger 4-bpp grow (32x32 -> 64x64) and verify pixel parity + clear!
+    let ebig = FontAtlas.get_or_rasterize_color(inout catlas, in cfont, gid, 28.0f32, 0u16, red) catch |_| {
+        assert(false)
+        return
+    }
+    assert((FontAtlas.width(in catlas) >= 64u32) and (ebig.width > 0u32))
+    assert(FontAtlas.entry_count(in catlas) == 3usize)
+    FontAtlas.clear(inout catlas)
+    assert(FontAtlas.entry_count(in catlas) == 0usize)
+
+    // 2. CBDT oversized px_size must fail cleanly with FontError.LimitExceeded (no unchecked float truncation).
+    let cbdt_bytes = build_synthetic_cbdt_emoji_ttf()
+    let bfont = load_font(Vec.as_slice(cbdt_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    var scratch = RasterScratch.new()
+    var hit_limit = false
+    let _ = rasterize_color_glyph(
+        in bfont,
+        Font.glyph_id(in bfont, 0x1F525u32),
+        100000.0f32,
+        0u16,
+        ColorRgba8.white(),
+        inout scratch,
+    ) catch |e| {
+        match e {
+            .LimitExceeded => {
+                hit_limit = true
+            },
+            _ => {},
+        }
+        (
+            GlyphMetrics.{
+                advance_width: 0.0f32,
+                left_side_bearing: 0.0f32,
+                width: 0u32,
+                height: 0u32,
+                bearing_x: 0,
+                bearing_y: 0,
+            },
+            BitmapRgba8.empty(),
+        )
+    }
+    assert(hit_limit)
+
+    // 3. Premultiplied bilinear resize via CBDT upscaling (2x2 @ 4ppem -> 4x4 @ 8ppem):
+    // red opaque pixel next to transparent black (0,0,0,0) keeps pure red RGB (no dark edge halo).
+    let edge_bytes = build_synthetic_cbdt_edge_ttf()
+    let efont = load_font(Vec.as_slice(edge_bytes)) catch |_| {
+        assert(false)
+        return
+    }
+    let (_, edge_dst) = rasterize_color_glyph(
+        in efont,
+        Font.glyph_id(in efont, 0x1F525u32),
+        8.0f32,
+        0u16,
+        ColorRgba8.white(),
+        inout scratch,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    assert((edge_dst.width == 4u32) and (edge_dst.height == 4u32))
+    let mid_p = BitmapRgba8.get_pixel(in edge_dst, 2u32, 1u32) catch |_| [0u8, 0u8, 0u8, 0u8]
+    assert((mid_p[3usize] > 0u8) and (mid_p[3usize] < 255u8))
+    assert((mid_p[0usize] >= 240u8) and (mid_p[1usize] == 0u8) and (mid_p[2usize] == 0u8))
+}
+
+test "malformed binary parsers reject truncated and invalid opentype color and variation tables" {
+    let tiny: [u8; 4] = [0u8, 1u8, 0u8, 0u8]
+    let empty_v = Slice.sub(Slice.as_view(tiny), 0usize, 0usize)
+    let bogus: [u8; 16] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let rec_empty = TableRecord.{ tag: 0u32, checksum: 0u32, offset: 0usize, length: 0usize }
+    let rec_tiny = TableRecord.{ tag: 0u32, checksum: 0u32, offset: 0usize, length: 4usize }
+    let rec_bogus = TableRecord.{ tag: 0u32, checksum: 0u32, offset: 0usize, length: 16usize }
+    let lim = FontLimits.default_limits()
+
+    assert(match sfnt_opentype.parse_gsub(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_opentype.parse_gpos(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_opentype.parse_gdef(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_color.parse_cpal(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_color.parse_colr(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_color.parse_cblc_cbdt(Slice.as_view(tiny), in rec_tiny, in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_variation.parse_fvar(Slice.as_view(tiny)) { .None => true, .Some(_) => false })
+    assert(match sfnt_variation.parse_avar(Slice.as_view(tiny)) { .None => true, .Some(_) => false })
+    assert(match sfnt_variation.parse_gvar(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_variation.parse_hvar(Slice.as_view(tiny), in rec_tiny) { .None => true, .Some(_) => false })
+    assert(match sfnt_variation.parse_hvar(Slice.as_view(bogus), in rec_bogus) { .None => true, .Some(_) => false })
+    assert(match sfnt_color.parse_colr(empty_v, in rec_empty) { .None => true, .Some(_) => false })
+
+    var png_failed = false
+    let _ = sfnt_color.decode_png_rgba8(Slice.as_view(bogus), 0, 0, in lim) catch |_| {
+        png_failed = true
+        BitmapRgba8.empty()
+    }
+    assert(png_failed)
+}
+
+test "font catalog nested subdirs symlinks xdg prefix tilde comments cdata and compare not_eq" {
+    var tmp = temp_dir.TempDir.new("stria_font_cat_edge") catch |_| {
+        assert(false)
+        return
+    }
+    // Create nested subdir, font inside nested subdir, symlink to external font file, and symlink to external dir.
+    let sub_dir = temp_dir.TempDir.join(in tmp, "nested")
+    let ext_dir = temp_dir.TempDir.join(in tmp, "external")
+    let scan_root = temp_dir.TempDir.join(in tmp, "scanroot")
+    let scan_nested = temp_dir.TempDir.join(in tmp, "scanroot/sub")
+    fs_ops.mkdir_all(String.as_str(sub_dir)) catch |_| { assert(false) }
+    fs_ops.mkdir_all(String.as_str(ext_dir)) catch |_| { assert(false) }
+    fs_ops.mkdir_all(String.as_str(scan_nested)) catch |_| { assert(false) }
+
+    let f_nested = temp_dir.TempDir.join(in tmp, "scanroot/sub/NestedSans.ttf")
+    let f_ext = temp_dir.TempDir.join(in tmp, "external/LinkedMono.ttf")
+    let f_ext_dir_font = temp_dir.TempDir.join(in tmp, "nested/CycleSkip.ttf")
+    let b_nested = build_synthetic_rich_bidi_ttf("NestedSans", 400u16, false, false)
+    let b_ext = build_synthetic_rich_bidi_ttf("LinkedMono", 400u16, false, true)
+    let b_cycle = build_synthetic_rich_bidi_ttf("CycleSkip", 400u16, false, false)
+    fs_ops.write_file(String.as_str(f_nested), Vec.as_slice(b_nested)) catch |_| { assert(false) }
+    fs_ops.write_file(String.as_str(f_ext), Vec.as_slice(b_ext)) catch |_| { assert(false) }
+    fs_ops.write_file(String.as_str(f_ext_dir_font), Vec.as_slice(b_cycle)) catch |_| { assert(false) }
+
+    // Symlink to font file inside scanroot (MUST be indexed) and symlink to directory (MUST NOT be recursed!).
+    let sym_file = temp_dir.TempDir.join(in tmp, "scanroot/LinkedMono.ttf")
+    let sym_dir = temp_dir.TempDir.join(in tmp, "scanroot/dir_link")
+    fs_ops.symlink(String.as_str(f_ext), String.as_str(sym_file)) catch |_| { assert(false) }
+    fs_ops.symlink(String.as_str(sub_dir), String.as_str(sym_dir)) catch |_| { assert(false) }
+
+    var cat = FontCatalog.new()
+    let found = FontCatalog.scan_directory(inout cat, String.as_str(scan_root))
+    assert(found == 2usize)
+    match FontCatalog.resolve_family(in cat, "NestedSans", 400u16, false, false) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "NestedSans")),
+        .None => assert(false),
+    }
+    match FontCatalog.resolve_family(in cat, "LinkedMono", 400u16, false, true) {
+        .Some(e) => assert(Str.eq(String.as_str(e.family), "LinkedMono") and e.is_monospace),
+        .None => assert(false),
+    }
+
+    // Fontconfig XML edge cases: inline comment, CDATA, XML entities, ~///fonts tilde, prefix="xdg", and compare="not_eq" ignored!
+    let edge_xml = "<fontconfig><dir>~///fonts</dir><dir prefix=\"xdg\">fonts</dir><alias><family>sans<!-- mid -->-serif</family><prefer><family><![CDATA[Nested & Sans]]></family></prefer></alias><match><test name=\"family\" compare=\"not_eq\"><string>ignored-fam</string></test><edit name=\"family\"><string>BadTarget</string></edit></match><match><test name=\"family\" compare=\"eq\"><string>ui&amp;code</string></test><edit name=\"family\"><string>LinkedMono</string></edit></match></fontconfig>"
+    let cfg = font_catalog.parse_fontconfig_xml(edge_xml)
+    assert(Vec.len(cfg.dirs) == 2usize)
+    // Tilde normalization must not leave leading "///" or replace home path.
+    let d0 = String.as_str(cfg.dirs[0usize])
+    assert((Slice.len(d0) > 6usize) and (!Str.eq(Slice.sub(d0, 0usize, 2usize), "//")))
+    // Only 2 aliases: sans-serif -> "Nested & Sans", and ui&code -> "LinkedMono" (compare="not_eq" was skipped!).
+    assert(Vec.len(cfg.aliases) == 2usize)
+    assert(Str.eq(String.as_str(cfg.aliases[0usize].family), "sans-serif"))
+    assert(Str.eq(String.as_str(cfg.aliases[0usize].targets[0usize]), "Nested & Sans"))
+    assert(Str.eq(String.as_str(cfg.aliases[1usize].family), "ui&code"))
+    assert(Str.eq(String.as_str(cfg.aliases[1usize].targets[0usize]), "LinkedMono"))
+
+    temp_dir.TempDir.cleanup(move tmp)
 }

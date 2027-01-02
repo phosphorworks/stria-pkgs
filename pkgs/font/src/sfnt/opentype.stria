@@ -1,0 +1,2136 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// OpenType GSUB, GPOS, and GDEF layout table parsers and lookup evaluators.
+// Supports GSUB Types 1, 2, 3, 4, 5, 6, 7 (Extension) and
+// GPOS Types 1, 2, 4 (MarkToBase), 6 (MarkToMark), 9 (Extension).
+
+module sfnt/opentype
+
+import core/types as cty
+import sfnt/container as sfnt
+import std/algo as algo
+import std/encoding/bin as bin
+import std/slice as slice
+
+// Standard OpenType Script and Feature tags.
+pub const TAG_SCRIPT_DFLT: u32 = 0x4446_4C54u32
+pub const TAG_SCRIPT_LATN: u32 = 0x6C61_746Eu32
+pub const TAG_SCRIPT_ARAB: u32 = 0x6172_6162u32
+pub const TAG_SCRIPT_HEBR: u32 = 0x6865_6272u32
+pub const TAG_SCRIPT_HANI: u32 = 0x6861_6E69u32
+pub const TAG_SCRIPT_GREK: u32 = 0x6772_656Bu32
+pub const TAG_SCRIPT_CYRL: u32 = 0x6379_726Cu32
+
+pub const TAG_FEAT_LIGA: u32 = 0x6C69_6761u32
+pub const TAG_FEAT_CLIG: u32 = 0x636C_6967u32
+pub const TAG_FEAT_RLIG: u32 = 0x726C_6967u32
+pub const TAG_FEAT_CALT: u32 = 0x6361_6C74u32
+pub const TAG_FEAT_CCMP: u32 = 0x6363_6D70u32
+pub const TAG_FEAT_KERN: u32 = 0x6B65_726Eu32
+pub const TAG_FEAT_MARK: u32 = 0x6D61_726Bu32
+pub const TAG_FEAT_MKMK: u32 = 0x6D6B_6D6Bu32
+pub const TAG_FEAT_DLIG: u32 = 0x646C_6967u32
+pub const TAG_FEAT_SMCP: u32 = 0x736D_6370u32
+
+// GDEF glyph classes.
+pub const GDEF_CLASS_UNKNOWN: u16 = 0u16
+pub const GDEF_CLASS_BASE: u16 = 1u16
+pub const GDEF_CLASS_LIGATURE: u16 = 2u16
+pub const GDEF_CLASS_MARK: u16 = 3u16
+pub const GDEF_CLASS_COMPONENT: u16 = 4u16
+
+// LookupFlag bits.
+pub const LOOKUP_FLAG_RTL: u16 = 0x0001u16
+pub const LOOKUP_FLAG_IGNORE_BASE_GLYPHS: u16 = 0x0002u16
+pub const LOOKUP_FLAG_IGNORE_LIGATURES: u16 = 0x0004u16
+pub const LOOKUP_FLAG_IGNORE_MARKS: u16 = 0x0008u16
+pub const LOOKUP_FLAG_USE_MARK_FILTERING_SET: u16 = 0x0010u16
+pub const LOOKUP_FLAG_MARK_ATTACH_TYPE_MASK: u16 = 0xFF00u16
+
+const MAX_FEATURES_COLLECT: usize = 2048usize
+const MAX_LOOKUPS_COLLECT: usize = 2048usize
+const MAX_CONTEXT_DEPTH: u32 = 8u32
+const MAX_MULTI_EXPANSION: usize = 64usize
+const MIN_ITEMS_CAP: usize = 4096usize
+const HARD_MAX_ITEMS_CAP: usize = 65536usize
+const MIN_OPS_BUDGET: usize = 4096usize
+const HARD_MAX_OPS_BUDGET: usize = 1048576usize
+
+// ---- Shared OpenType Layout primitives ----
+
+pub fn coverage_index(tbl: view [u8], cov_off: usize, gid: u16) -> Option[usize] {
+    let n = Slice.len(tbl)
+    if (cov_off + 4usize) > n {
+        return Option.[usize].None
+    }
+    let fmt = bin.read_u16_be(tbl, cov_off)
+    let count = usize.from(bin.read_u16_be(tbl, cov_off + 2usize))
+    if fmt == 1u16 {
+        if count > ((n - cov_off - 4usize) / 2usize) {
+            return Option.[usize].None
+        }
+        var lo: usize = 0usize
+        var hi: usize = count
+        loop {
+            if lo >= hi {
+                return Option.[usize].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let g = bin.read_u16_be(tbl, cov_off + 4usize + (mid * 2usize))
+            if gid < g {
+                hi = mid
+            } else if gid > g {
+                lo = mid + 1usize
+            } else {
+                return Option.[usize].Some(mid)
+            }
+        }
+    }
+    if fmt == 2u16 {
+        if count > ((n - cov_off - 4usize) / 6usize) {
+            return Option.[usize].None
+        }
+        var lo: usize = 0usize
+        var hi: usize = count
+        loop {
+            if lo >= hi {
+                return Option.[usize].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let ro = cov_off + 4usize + (mid * 6usize)
+            let start_g = bin.read_u16_be(tbl, ro)
+            let end_g = bin.read_u16_be(tbl, ro + 2usize)
+            if gid < start_g {
+                hi = mid
+            } else if gid > end_g {
+                lo = mid + 1usize
+            } else {
+                let start_cov = usize.from(bin.read_u16_be(tbl, ro + 4usize))
+                return Option.[usize].Some(start_cov + usize.from(gid - start_g))
+            }
+        }
+    }
+    Option.[usize].None
+}
+
+pub fn class_def_lookup(tbl: view [u8], cd_off: usize, gid: u16) -> u16 {
+    let n = Slice.len(tbl)
+    if (cd_off + 4usize) > n {
+        return 0u16
+    }
+    let fmt = bin.read_u16_be(tbl, cd_off)
+    if fmt == 1u16 {
+        if (cd_off + 6usize) > n {
+            return 0u16
+        }
+        let start_g = bin.read_u16_be(tbl, cd_off + 2usize)
+        let count = bin.read_u16_be(tbl, cd_off + 4usize)
+        if (gid < start_g) or ((gid - start_g) >= count) {
+            return 0u16
+        }
+        let off = cd_off + 6usize + (usize.from(gid - start_g) * 2usize)
+        if (off + 2usize) > n {
+            return 0u16
+        }
+        return bin.read_u16_be(tbl, off)
+    }
+    if fmt == 2u16 {
+        let count = usize.from(bin.read_u16_be(tbl, cd_off + 2usize))
+        if count > ((n - cd_off - 4usize) / 6usize) {
+            return 0u16
+        }
+        var lo: usize = 0usize
+        var hi: usize = count
+        loop {
+            if lo >= hi {
+                return 0u16
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let ro = cd_off + 4usize + (mid * 6usize)
+            let start_g = bin.read_u16_be(tbl, ro)
+            let end_g = bin.read_u16_be(tbl, ro + 2usize)
+            if gid < start_g {
+                hi = mid
+            } else if gid > end_g {
+                lo = mid + 1usize
+            } else {
+                return bin.read_u16_be(tbl, ro + 4usize)
+            }
+        }
+    }
+    0u16
+}
+
+fn class_def_rel_lookup(tbl: view [u8], sub_off: usize, rel: usize, gid: u16) -> u16 {
+    if rel == 0usize {
+        return 0u16
+    }
+    class_def_lookup(tbl, sub_off + rel, gid)
+}
+
+fn sort_and_dedup_u16(inout v: Vec[u16]) {
+    var new_len: usize = Vec.len(v)
+    {
+        var s = Vec.as_mut_slice(inout v)
+        algo.sort.[u16](inout s)
+        new_len = slice.dedup.[u16](inout s)
+    }
+    Vec.truncate(inout v, new_len)
+}
+
+fn tag_in_slice(tags: view [u32], target: u32) -> bool {
+    for i in 0usize..Slice.len(tags) {
+        if tags[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_langsys_features(tbl: view [u8], lang_off: usize, inout feat_indices: Vec[u16]) needs Alloc {
+    let n = Slice.len(tbl)
+    if (lang_off + 6usize) > n {
+        return
+    }
+    let req = bin.read_u16_be(tbl, lang_off + 2usize)
+    if (req != 0xFFFFu16) and (Vec.len(feat_indices) < MAX_FEATURES_COLLECT) {
+        Vec.push(inout feat_indices, req)
+    }
+    let count = usize.from(bin.read_u16_be(tbl, lang_off + 4usize))
+    if count > ((n - lang_off - 6usize) / 2usize) {
+        return
+    }
+    for i in 0usize..count {
+        if Vec.len(feat_indices) >= MAX_FEATURES_COLLECT {
+            break
+        }
+        Vec.push(inout feat_indices, bin.read_u16_be(tbl, lang_off + 6usize + (i * 2usize)))
+    }
+}
+
+fn collect_script_lookups(
+    tbl: view [u8],
+    script_list_off: usize,
+    feat_list_off: usize,
+    feat_count: usize,
+    script_tag: u32,
+    feature_tags: view [u32],
+    inout lookups: Vec[u16],
+) needs Alloc {
+    let n = Slice.len(tbl)
+    if (script_list_off == 0usize) or ((script_list_off + 2usize) > n) {
+        return
+    }
+    let script_count = usize.from(bin.read_u16_be(tbl, script_list_off))
+    if script_count > ((n - script_list_off - 2usize) / 6usize) {
+        return
+    }
+    var feat_indices = Vec.[u16].new()
+    for i in 0usize..script_count {
+        let rec_off = script_list_off + 2usize + (i * 6usize)
+        if bin.read_u32_be(tbl, rec_off) != script_tag {
+            continue
+        }
+        let rel = usize.from(bin.read_u16_be(tbl, rec_off + 4usize))
+        if rel == 0usize {
+            continue
+        }
+        let s_off = script_list_off + rel
+        if (s_off + 4usize) > n {
+            continue
+        }
+        let def_lang = usize.from(bin.read_u16_be(tbl, s_off))
+        if def_lang != 0usize {
+            collect_langsys_features(tbl, s_off + def_lang, inout feat_indices)
+        }
+        break
+    }
+    if Vec.len(feat_indices) == 0usize {
+        return
+    }
+    sort_and_dedup_u16(inout feat_indices)
+    for k in 0usize..Vec.len(feat_indices) {
+        let fi = usize.from(feat_indices[k])
+        if fi >= feat_count {
+            continue
+        }
+        let rec_off = feat_list_off + 2usize + (fi * 6usize)
+        let ftag = bin.read_u32_be(tbl, rec_off)
+        if !tag_in_slice(feature_tags, ftag) {
+            continue
+        }
+        let f_rel = usize.from(bin.read_u16_be(tbl, rec_off + 4usize))
+        if f_rel == 0usize {
+            continue
+        }
+        let f_off = feat_list_off + f_rel
+        if (f_off + 4usize) > n {
+            continue
+        }
+        let l_count = usize.from(bin.read_u16_be(tbl, f_off + 2usize))
+        if l_count > ((n - f_off - 4usize) / 2usize) {
+            continue
+        }
+        for j in 0usize..l_count {
+            if Vec.len(lookups) >= MAX_LOOKUPS_COLLECT {
+                return
+            }
+            Vec.push(inout lookups, bin.read_u16_be(tbl, f_off + 4usize + (j * 2usize)))
+        }
+    }
+}
+
+// Collects sorted, deduplicated lookup indices for script_tag and feature_tags from a GSUB or GPOS table.
+pub fn collect_feature_lookups(
+    tbl: view [u8],
+    script_tag: u32,
+    feature_tags: view [u32],
+) -> Vec[u16] needs Alloc {
+    var lookups = Vec.[u16].new()
+    let n = Slice.len(tbl)
+    if (n < 10usize) or (Slice.len(feature_tags) == 0usize) {
+        return move lookups
+    }
+    let script_list_off = usize.from(bin.read_u16_be(tbl, 4usize))
+    let feat_list_off = usize.from(bin.read_u16_be(tbl, 6usize))
+    if (script_list_off == 0usize) or (feat_list_off == 0usize) or ((feat_list_off + 2usize) > n) {
+        return move lookups
+    }
+    let feat_count = usize.from(bin.read_u16_be(tbl, feat_list_off))
+    if feat_count > ((n - feat_list_off - 2usize) / 6usize) {
+        return move lookups
+    }
+
+    collect_script_lookups(tbl, script_list_off, feat_list_off, feat_count, script_tag, feature_tags, inout lookups)
+    if (Vec.len(lookups) == 0usize) and (script_tag != TAG_SCRIPT_DFLT) {
+        collect_script_lookups(tbl, script_list_off, feat_list_off, feat_count, TAG_SCRIPT_DFLT, feature_tags, inout lookups)
+    }
+    if (Vec.len(lookups) == 0usize) and (script_tag != TAG_SCRIPT_LATN) {
+        collect_script_lookups(tbl, script_list_off, feat_list_off, feat_count, TAG_SCRIPT_LATN, feature_tags, inout lookups)
+    }
+    if Vec.len(lookups) == 0usize {
+        for fi in 0usize..feat_count {
+            let rec_off = feat_list_off + 2usize + (fi * 6usize)
+            let ftag = bin.read_u32_be(tbl, rec_off)
+            if !tag_in_slice(feature_tags, ftag) {
+                continue
+            }
+            let f_rel = usize.from(bin.read_u16_be(tbl, rec_off + 4usize))
+            if f_rel == 0usize {
+                continue
+            }
+            let f_off = feat_list_off + f_rel
+            if (f_off + 4usize) > n {
+                continue
+            }
+            let l_count = usize.from(bin.read_u16_be(tbl, f_off + 2usize))
+            if l_count > ((n - f_off - 4usize) / 2usize) {
+                continue
+            }
+            for j in 0usize..l_count {
+                if Vec.len(lookups) >= MAX_LOOKUPS_COLLECT {
+                    break
+                }
+                Vec.push(inout lookups, bin.read_u16_be(tbl, f_off + 4usize + (j * 2usize)))
+            }
+        }
+    }
+    sort_and_dedup_u16(inout lookups)
+    move lookups
+}
+
+// ---- GDEF ----
+
+@flat
+pub struct GdefTable {
+    table_offset: usize,
+    table_length: usize,
+    glyph_class_def_off: usize,
+    mark_attach_class_def_off: usize,
+    mark_glyph_sets_def_off: usize,
+}
+
+pub fn parse_gdef(font_data: view [u8], in rec: sfnt.TableRecord) -> Option[GdefTable] {
+    if rec.length < 12usize {
+        return Option.[GdefTable].None
+    }
+    let gdef = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let major = bin.read_u16_be(gdef, 0usize)
+    let minor = bin.read_u16_be(gdef, 2usize)
+    if major != 1u16 {
+        return Option.[GdefTable].None
+    }
+    let gcd_off = usize.from(bin.read_u16_be(gdef, 4usize))
+    let mac_off = usize.from(bin.read_u16_be(gdef, 10usize))
+    var mgs_off: usize = 0usize
+    if (minor >= 2u16) and (rec.length >= 14usize) {
+        mgs_off = usize.from(bin.read_u16_be(gdef, 12usize))
+    }
+    if (gcd_off >= rec.length) or (mac_off >= rec.length) or (mgs_off >= rec.length) {
+        return Option.[GdefTable].None
+    }
+    Option.[GdefTable].Some(GdefTable.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        glyph_class_def_off: gcd_off,
+        mark_attach_class_def_off: mac_off,
+        mark_glyph_sets_def_off: mgs_off,
+    })
+}
+
+impl GdefTable {
+    pub fn glyph_class(in self: Self, font_data: view [u8], gid: u16) -> u16 {
+        if self.glyph_class_def_off == 0usize {
+            return GDEF_CLASS_UNKNOWN
+        }
+        let gdef = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        class_def_lookup(gdef, self.glyph_class_def_off, gid)
+    }
+
+    pub fn mark_attach_class(in self: Self, font_data: view [u8], gid: u16) -> u16 {
+        if self.mark_attach_class_def_off == 0usize {
+            return 0u16
+        }
+        let gdef = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        class_def_lookup(gdef, self.mark_attach_class_def_off, gid)
+    }
+
+    pub fn in_mark_filtering_set(in self: Self, font_data: view [u8], set_idx: u16, gid: u16) -> bool {
+        if self.mark_glyph_sets_def_off == 0usize {
+            return true
+        }
+        let gdef = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        let n = Slice.len(gdef)
+        let off = self.mark_glyph_sets_def_off
+        if (off + 4usize) > n {
+            return true
+        }
+        if bin.read_u16_be(gdef, off) != 1u16 {
+            return true
+        }
+        let count = usize.from(bin.read_u16_be(gdef, off + 2usize))
+        let si = usize.from(set_idx)
+        if (si >= count) or (count > ((n - off - 4usize) / 4usize)) {
+            return true
+        }
+        let cov_rel = usize.from(bin.read_u32_be(gdef, off + 4usize + (si * 4usize)))
+        if (cov_rel == 0usize) or (cov_rel > (n - off)) {
+            return false
+        }
+        match coverage_index(gdef, off + cov_rel, gid) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+}
+
+fn should_skip_glyph(
+    font_data: view [u8],
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    gid: u16,
+) -> bool {
+    let mask = LOOKUP_FLAG_IGNORE_BASE_GLYPHS |
+    LOOKUP_FLAG_IGNORE_LIGATURES |
+    LOOKUP_FLAG_IGNORE_MARKS |
+    LOOKUP_FLAG_USE_MARK_FILTERING_SET |
+    LOOKUP_FLAG_MARK_ATTACH_TYPE_MASK
+    if (lookup_flag & mask) == 0u16 {
+        return false
+    }
+    let gd = match gdef {
+        .Some(t) => t,
+        .None => {
+            return false
+        },
+    }
+    let gclass = GdefTable.glyph_class(in gd, font_data, gid)
+    if ((lookup_flag & LOOKUP_FLAG_IGNORE_BASE_GLYPHS) != 0u16) and (gclass == GDEF_CLASS_BASE) {
+        return true
+    }
+    if ((lookup_flag & LOOKUP_FLAG_IGNORE_LIGATURES) != 0u16) and (gclass == GDEF_CLASS_LIGATURE) {
+        return true
+    }
+    if ((lookup_flag & LOOKUP_FLAG_IGNORE_MARKS) != 0u16) and (gclass == GDEF_CLASS_MARK) {
+        return true
+    }
+    if gclass == GDEF_CLASS_MARK {
+        let attach_type = (lookup_flag & LOOKUP_FLAG_MARK_ATTACH_TYPE_MASK) >> 8u16
+        if attach_type != 0u16 {
+            if GdefTable.mark_attach_class(in gd, font_data, gid) != attach_type {
+                return true
+            }
+        }
+        if (lookup_flag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) != 0u16 {
+            if !GdefTable.in_mark_filtering_set(in gd, font_data, mark_filter_set, gid) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn read_mark_filter_set(tbl: view [u8], l_off: usize, l_flag: u16, sub_count: usize) -> u16 {
+    if (l_flag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) == 0u16 {
+        return 0u16
+    }
+    let mf_off = l_off + 6usize + (sub_count * 2usize)
+    if (mf_off + 2usize) <= Slice.len(tbl) {
+        bin.read_u16_be(tbl, mf_off)
+    } else {
+        0u16
+    }
+}
+
+// ---- GSUB ----
+
+// One glyph entry in a GSUB/GPOS shaping buffer.
+@flat
+pub struct GlyphItem {
+    glyph_id: u16,
+    cluster: usize,
+    codepoint: u32,
+    x_advance: i32,
+    y_advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+    attach_base: i32,
+}
+
+impl GlyphItem {
+    pub fn new(glyph_id: u16, cluster: usize, codepoint: u32, x_advance: i32) -> Self {
+        Self.{
+            glyph_id: glyph_id,
+            cluster: cluster,
+            codepoint: codepoint,
+            x_advance: x_advance,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            attach_base: -1,
+        }
+    }
+}
+
+@flat
+pub struct GsubTable {
+    table_offset: usize,
+    table_length: usize,
+    lookup_list_offset: usize,
+    lookup_count: usize,
+}
+
+pub fn parse_gsub(font_data: view [u8], in rec: sfnt.TableRecord) -> Option[GsubTable] {
+    if rec.length < 10usize {
+        return Option.[GsubTable].None
+    }
+    let gsub = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let major = bin.read_u16_be(gsub, 0usize)
+    if major != 1u16 {
+        return Option.[GsubTable].None
+    }
+    let lookup_list_off = usize.from(bin.read_u16_be(gsub, 8usize))
+    if (lookup_list_off == 0usize) or ((lookup_list_off + 2usize) > rec.length) {
+        return Option.[GsubTable].None
+    }
+    let lookup_count = usize.from(bin.read_u16_be(gsub, lookup_list_off))
+    if lookup_count > ((rec.length - lookup_list_off - 2usize) / 2usize) {
+        return Option.[GsubTable].None
+    }
+    Option.[GsubTable].Some(GsubTable.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        lookup_list_offset: lookup_list_off,
+        lookup_count: lookup_count,
+    })
+}
+
+fn eval_single_subst(gsub: view [u8], sub_off: usize, gid: u16) -> Option[u16] {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return Option.[u16].None
+    }
+    let fmt = bin.read_u16_be(gsub, sub_off)
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+    let cov_idx = match coverage_index(gsub, cov_off, gid) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[u16].None
+        },
+    }
+    if fmt == 1u16 {
+        let delta = bin.read_i16_be(gsub, sub_off + 4usize)
+        let out_gid = u16.trunc((i32.from(gid) + i32.from(delta)) & 0xFFFF)
+        return Option.[u16].Some(out_gid)
+    }
+    if fmt == 2u16 {
+        let count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+        if (cov_idx >= count) or (count > ((n - sub_off - 6usize) / 2usize)) {
+            return Option.[u16].None
+        }
+        return Option.[u16].Some(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+    }
+    Option.[u16].None
+}
+
+fn eval_alternate_subst(gsub: view [u8], sub_off: usize, gid: u16, alt_index: usize) -> Option[u16] {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return Option.[u16].None
+    }
+    if bin.read_u16_be(gsub, sub_off) != 1u16 {
+        return Option.[u16].None
+    }
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+    let cov_idx = match coverage_index(gsub, cov_off, gid) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[u16].None
+        },
+    }
+    let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+    if (cov_idx >= set_count) or (set_count > ((n - sub_off - 6usize) / 2usize)) {
+        return Option.[u16].None
+    }
+    let set_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+    if (set_off + 2usize) > n {
+        return Option.[u16].None
+    }
+    let gcount = usize.from(bin.read_u16_be(gsub, set_off))
+    if (gcount == 0usize) or (gcount > ((n - set_off - 2usize) / 2usize)) {
+        return Option.[u16].None
+    }
+    let pick = if alt_index < gcount { alt_index } else { 0usize }
+    Option.[u16].Some(bin.read_u16_be(gsub, set_off + 2usize + (pick * 2usize)))
+}
+
+fn eval_multiple_subst(gsub: view [u8], sub_off: usize, gid: u16, inout out_gids: Vec[u16]) -> bool needs Alloc {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return false
+    }
+    if bin.read_u16_be(gsub, sub_off) != 1u16 {
+        return false
+    }
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+    let cov_idx = match coverage_index(gsub, cov_off, gid) {
+        .Some(idx) => idx,
+        .None => {
+            return false
+        },
+    }
+    let seq_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+    if (cov_idx >= seq_count) or (seq_count > ((n - sub_off - 6usize) / 2usize)) {
+        return false
+    }
+    let seq_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+    if (seq_off + 2usize) > n {
+        return false
+    }
+    let gcount = usize.from(bin.read_u16_be(gsub, seq_off))
+    if (gcount == 0usize) or (gcount > MAX_MULTI_EXPANSION) or (gcount > ((n - seq_off - 2usize) / 2usize)) {
+        return false
+    }
+    Vec.clear(inout out_gids)
+    for i in 0usize..gcount {
+        Vec.push(inout out_gids, bin.read_u16_be(gsub, seq_off + 2usize + (i * 2usize)))
+    }
+    true
+}
+
+fn next_non_ignored(
+    font_data: view [u8],
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    items: view [GlyphItem],
+    from_idx: usize,
+) -> Option[usize] {
+    let len = Slice.len(items)
+    var i = from_idx
+    loop {
+        if i >= len {
+            return Option.[usize].None
+        }
+        if !should_skip_glyph(font_data, gdef, lookup_flag, mark_filter_set, items[i].glyph_id) {
+            return Option.[usize].Some(i)
+        }
+        i = i + 1usize
+    }
+}
+
+fn prev_non_ignored(
+    font_data: view [u8],
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    items: view [GlyphItem],
+    before_idx: usize,
+) -> Option[usize] {
+    if before_idx == 0usize {
+        return Option.[usize].None
+    }
+    var i = before_idx - 1usize
+    loop {
+        if !should_skip_glyph(font_data, gdef, lookup_flag, mark_filter_set, items[i].glyph_id) {
+            return Option.[usize].Some(i)
+        }
+        if i == 0usize {
+            return Option.[usize].None
+        }
+        i = i - 1usize
+    }
+}
+
+// Evaluates LigatureSubst Format 1 at position pos and records matched component indices.
+fn eval_ligature_subst(
+    font_data: view [u8],
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    gsub: view [u8],
+    sub_off: usize,
+    items: view [GlyphItem],
+    pos: usize,
+    inout matched_indices: Vec[usize],
+) -> Option[u16] needs Alloc {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return Option.[u16].None
+    }
+    if bin.read_u16_be(gsub, sub_off) != 1u16 {
+        return Option.[u16].None
+    }
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+    let cov_idx = match coverage_index(gsub, cov_off, items[pos].glyph_id) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[u16].None
+        },
+    }
+    let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+    if (cov_idx >= set_count) or (set_count > ((n - sub_off - 6usize) / 2usize)) {
+        return Option.[u16].None
+    }
+    let set_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+    if (set_off + 2usize) > n {
+        return Option.[u16].None
+    }
+    let lig_count = usize.from(bin.read_u16_be(gsub, set_off))
+    if lig_count > ((n - set_off - 2usize) / 2usize) {
+        return Option.[u16].None
+    }
+    for l in 0usize..lig_count {
+        let lig_off = set_off + usize.from(bin.read_u16_be(gsub, set_off + 2usize + (l * 2usize)))
+        if (lig_off + 4usize) > n {
+            continue
+        }
+        let lig_gid = bin.read_u16_be(gsub, lig_off)
+        let comp_count = usize.from(bin.read_u16_be(gsub, lig_off + 2usize))
+        if (comp_count == 0usize) or ((comp_count - 1usize) > ((n - lig_off - 4usize) / 2usize)) {
+            continue
+        }
+        Vec.clear(inout matched_indices)
+        Vec.push(inout matched_indices, pos)
+        var cur = pos + 1usize
+        var matched = true
+        for c in 1usize..comp_count {
+            let expected = bin.read_u16_be(gsub, lig_off + 4usize + ((c - 1usize) * 2usize))
+            match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, items, cur) {
+                .Some(next_i) => {
+                    if items[next_i].glyph_id != expected {
+                        matched = false
+                        break
+                    }
+                    Vec.push(inout matched_indices, next_i)
+                    cur = next_i + 1usize
+                },
+                .None => {
+                    matched = false
+                    break
+                },
+            }
+        }
+        if matched {
+            return Option.[u16].Some(lig_gid)
+        }
+    }
+    Option.[u16].None
+}
+
+// Applies SequenceLookupRecord entries using exact matched glyph positions and shifting later entries on length change.
+fn apply_seq_lookup_records(
+    font_data: view [u8],
+    in gsub_tbl: GsubTable,
+    gdef: Option[GdefTable],
+    gsub: view [u8],
+    rec_off: usize,
+    rec_count: usize,
+    inout matched_positions: Vec[usize],
+    depth: u32,
+    items_cap: usize,
+    inout ops_budget: usize,
+    inout items: Vec[GlyphItem],
+) needs Alloc {
+    let n = Slice.len(gsub)
+    if (depth >= MAX_CONTEXT_DEPTH) or (ops_budget == 0usize) or (rec_count > ((n - rec_off) / 4usize)) {
+        return
+    }
+    for r in 0usize..rec_count {
+        if ops_budget == 0usize {
+            break
+        }
+        let ro = rec_off + (r * 4usize)
+        let seq_idx = usize.from(bin.read_u16_be(gsub, ro))
+        let lookup_idx = bin.read_u16_be(gsub, ro + 2usize)
+        if seq_idx >= Vec.len(matched_positions) {
+            continue
+        }
+        let target_pos = matched_positions[seq_idx]
+        if target_pos >= Vec.len(items) {
+            continue
+        }
+        let prev_len = Vec.len(items)
+        let _ = apply_gsub_lookup_at(
+            font_data,
+            in gsub_tbl,
+            gdef,
+            lookup_idx,
+            target_pos,
+            depth + 1u32,
+            items_cap,
+            inout ops_budget,
+            inout items,
+        )
+        let new_len = Vec.len(items)
+        if new_len != prev_len {
+            if new_len > prev_len {
+                let delta = new_len - prev_len
+                for m in 0usize..Vec.len(matched_positions) {
+                    if matched_positions[m] > target_pos {
+                        matched_positions[m] = matched_positions[m] + delta
+                    }
+                }
+            } else {
+                let delta = prev_len - new_len
+                for m in 0usize..Vec.len(matched_positions) {
+                    if matched_positions[m] > target_pos {
+                        if matched_positions[m] >= (target_pos + delta) {
+                            matched_positions[m] = matched_positions[m] - delta
+                        } else {
+                            matched_positions[m] = target_pos
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eval_context_subst(
+    font_data: view [u8],
+    in gsub_tbl: GsubTable,
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    gsub: view [u8],
+    sub_off: usize,
+    pos: usize,
+    depth: u32,
+    items_cap: usize,
+    inout ops_budget: usize,
+    inout items: Vec[GlyphItem],
+) -> bool needs Alloc {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return false
+    }
+    let fmt = bin.read_u16_be(gsub, sub_off)
+    var matched_positions = Vec.[usize].new()
+
+    if fmt == 1u16 {
+        let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+        let cov_idx = match coverage_index(gsub, cov_off, items[pos].glyph_id) {
+            .Some(idx) => idx,
+            .None => {
+                return false
+            },
+        }
+        let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+        if (cov_idx >= set_count) or (set_count > ((n - sub_off - 6usize) / 2usize)) {
+            return false
+        }
+        let set_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+        if (set_off + 2usize) > n {
+            return false
+        }
+        let rule_count = usize.from(bin.read_u16_be(gsub, set_off))
+        if rule_count > ((n - set_off - 2usize) / 2usize) {
+            return false
+        }
+        for r in 0usize..rule_count {
+            let r_off = set_off + usize.from(bin.read_u16_be(gsub, set_off + 2usize + (r * 2usize)))
+            if (r_off + 4usize) > n {
+                continue
+            }
+            let glyph_count = usize.from(bin.read_u16_be(gsub, r_off))
+            let seq_count = usize.from(bin.read_u16_be(gsub, r_off + 2usize))
+            if (glyph_count == 0usize) or (((glyph_count - 1usize) * 2usize) > (n - r_off - 4usize)) {
+                continue
+            }
+            Vec.clear(inout matched_positions)
+            Vec.push(inout matched_positions, pos)
+            var cur = pos + 1usize
+            var ok = true
+            for k in 1usize..glyph_count {
+                let want = bin.read_u16_be(gsub, r_off + 4usize + ((k - 1usize) * 2usize))
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), cur) {
+                    .Some(ni) => {
+                        if items[ni].glyph_id != want {
+                            ok = false
+                            break
+                        }
+                        Vec.push(inout matched_positions, ni)
+                        cur = ni + 1usize
+                    },
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if ok {
+                let rec_off = r_off + 4usize + ((glyph_count - 1usize) * 2usize)
+                apply_seq_lookup_records(
+                    font_data,
+                    in gsub_tbl,
+                    gdef,
+                    gsub,
+                    rec_off,
+                    seq_count,
+                    inout matched_positions,
+                    depth,
+                    items_cap,
+                    inout ops_budget,
+                    inout items,
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    if fmt == 2u16 {
+        if (sub_off + 8usize) > n {
+            return false
+        }
+        let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+        match coverage_index(gsub, cov_off, items[pos].glyph_id) {
+            .Some(_) => {},
+            .None => {
+                return false
+            },
+        }
+        let cd_rel = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+        let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 6usize))
+        let cls = usize.from(class_def_rel_lookup(gsub, sub_off, cd_rel, items[pos].glyph_id))
+        if (cls >= set_count) or (set_count > ((n - sub_off - 8usize) / 2usize)) {
+            return false
+        }
+        let rel = usize.from(bin.read_u16_be(gsub, sub_off + 8usize + (cls * 2usize)))
+        if rel == 0usize {
+            return false
+        }
+        let set_off = sub_off + rel
+        if (set_off + 2usize) > n {
+            return false
+        }
+        let rule_count = usize.from(bin.read_u16_be(gsub, set_off))
+        if rule_count > ((n - set_off - 2usize) / 2usize) {
+            return false
+        }
+        for r in 0usize..rule_count {
+            let r_off = set_off + usize.from(bin.read_u16_be(gsub, set_off + 2usize + (r * 2usize)))
+            if (r_off + 4usize) > n {
+                continue
+            }
+            let glyph_count = usize.from(bin.read_u16_be(gsub, r_off))
+            let seq_count = usize.from(bin.read_u16_be(gsub, r_off + 2usize))
+            if (glyph_count == 0usize) or (((glyph_count - 1usize) * 2usize) > (n - r_off - 4usize)) {
+                continue
+            }
+            Vec.clear(inout matched_positions)
+            Vec.push(inout matched_positions, pos)
+            var cur = pos + 1usize
+            var ok = true
+            for k in 1usize..glyph_count {
+                let want_cls = bin.read_u16_be(gsub, r_off + 4usize + ((k - 1usize) * 2usize))
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), cur) {
+                    .Some(ni) => {
+                        if class_def_rel_lookup(gsub, sub_off, cd_rel, items[ni].glyph_id) != want_cls {
+                            ok = false
+                            break
+                        }
+                        Vec.push(inout matched_positions, ni)
+                        cur = ni + 1usize
+                    },
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if ok {
+                let rec_off = r_off + 4usize + ((glyph_count - 1usize) * 2usize)
+                apply_seq_lookup_records(
+                    font_data,
+                    in gsub_tbl,
+                    gdef,
+                    gsub,
+                    rec_off,
+                    seq_count,
+                    inout matched_positions,
+                    depth,
+                    items_cap,
+                    inout ops_budget,
+                    inout items,
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    if fmt == 3u16 {
+        let glyph_count = usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+        let seq_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+        if (glyph_count == 0usize) or ((glyph_count * 2usize) > (n - sub_off - 6usize)) {
+            return false
+        }
+        var cur = pos
+        for k in 0usize..glyph_count {
+            let check_idx = if k == 0usize {
+                pos
+            } else {
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), cur) {
+                    .Some(ni) => ni,
+                    .None => {
+                        return false
+                    },
+                }
+            }
+            let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (k * 2usize)))
+            match coverage_index(gsub, cov_off, items[check_idx].glyph_id) {
+                .Some(_) => {},
+                .None => {
+                    return false
+                },
+            }
+            Vec.push(inout matched_positions, check_idx)
+            cur = check_idx + 1usize
+        }
+        let rec_off = sub_off + 6usize + (glyph_count * 2usize)
+        apply_seq_lookup_records(
+            font_data,
+            in gsub_tbl,
+            gdef,
+            gsub,
+            rec_off,
+            seq_count,
+            inout matched_positions,
+            depth,
+            items_cap,
+            inout ops_budget,
+            inout items,
+        )
+        return true
+    }
+    false
+}
+
+fn eval_chaining_context_subst(
+    font_data: view [u8],
+    in gsub_tbl: GsubTable,
+    gdef: Option[GdefTable],
+    lookup_flag: u16,
+    mark_filter_set: u16,
+    gsub: view [u8],
+    sub_off: usize,
+    pos: usize,
+    depth: u32,
+    items_cap: usize,
+    inout ops_budget: usize,
+    inout items: Vec[GlyphItem],
+) -> bool needs Alloc {
+    let n = Slice.len(gsub)
+    if (sub_off + 6usize) > n {
+        return false
+    }
+    let fmt = bin.read_u16_be(gsub, sub_off)
+    var matched_positions = Vec.[usize].new()
+
+    if fmt == 3u16 {
+        var off = sub_off + 2usize
+        if (off + 2usize) > n {
+            return false
+        }
+        let bt_count = usize.from(bin.read_u16_be(gsub, off))
+        off = off + 2usize
+        if (bt_count * 2usize) > (n - off) {
+            return false
+        }
+        let bt_off = off
+        off = off + (bt_count * 2usize)
+
+        if (off + 2usize) > n {
+            return false
+        }
+        let in_count = usize.from(bin.read_u16_be(gsub, off))
+        off = off + 2usize
+        if (in_count == 0usize) or ((in_count * 2usize) > (n - off)) {
+            return false
+        }
+        let in_off = off
+        off = off + (in_count * 2usize)
+
+        if (off + 2usize) > n {
+            return false
+        }
+        let la_count = usize.from(bin.read_u16_be(gsub, off))
+        off = off + 2usize
+        if (la_count * 2usize) > (n - off) {
+            return false
+        }
+        let la_off = off
+        off = off + (la_count * 2usize)
+
+        if (off + 2usize) > n {
+            return false
+        }
+        let seq_count = usize.from(bin.read_u16_be(gsub, off))
+        let rec_off = off + 2usize
+
+        var cur = pos
+        for k in 0usize..in_count {
+            let ci = if k == 0usize {
+                pos
+            } else {
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), cur) {
+                    .Some(ni) => ni,
+                    .None => {
+                        return false
+                    },
+                }
+            }
+            let cov = sub_off + usize.from(bin.read_u16_be(gsub, in_off + (k * 2usize)))
+            match coverage_index(gsub, cov, items[ci].glyph_id) {
+                .Some(_) => {},
+                .None => {
+                    return false
+                },
+            }
+            Vec.push(inout matched_positions, ci)
+            cur = ci + 1usize
+        }
+        var bcur = pos
+        for k in 0usize..bt_count {
+            let bi = match prev_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), bcur) {
+                .Some(pi) => pi,
+                .None => {
+                    return false
+                },
+            }
+            let cov = sub_off + usize.from(bin.read_u16_be(gsub, bt_off + (k * 2usize)))
+            match coverage_index(gsub, cov, items[bi].glyph_id) {
+                .Some(_) => {},
+                .None => {
+                    return false
+                },
+            }
+            bcur = bi
+        }
+        var lcur = cur
+        for k in 0usize..la_count {
+            let li = match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), lcur) {
+                .Some(ni) => ni,
+                .None => {
+                    return false
+                },
+            }
+            let cov = sub_off + usize.from(bin.read_u16_be(gsub, la_off + (k * 2usize)))
+            match coverage_index(gsub, cov, items[li].glyph_id) {
+                .Some(_) => {},
+                .None => {
+                    return false
+                },
+            }
+            lcur = li + 1usize
+        }
+        apply_seq_lookup_records(
+            font_data,
+            in gsub_tbl,
+            gdef,
+            gsub,
+            rec_off,
+            seq_count,
+            inout matched_positions,
+            depth,
+            items_cap,
+            inout ops_budget,
+            inout items,
+        )
+        return true
+    }
+
+    if (fmt == 1u16) or (fmt == 2u16) {
+        let cov_off = sub_off + usize.from(bin.read_u16_be(gsub, sub_off + 2usize))
+        let cov_idx = match coverage_index(gsub, cov_off, items[pos].glyph_id) {
+            .Some(idx) => idx,
+            .None => {
+                return false
+            },
+        }
+        var bt_cd_rel: usize = 0usize
+        var in_cd_rel: usize = 0usize
+        var la_cd_rel: usize = 0usize
+        var set_off: usize = 0usize
+        if fmt == 1u16 {
+            let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+            if (cov_idx >= set_count) or (set_count > ((n - sub_off - 6usize) / 2usize)) {
+                return false
+            }
+            let rel = usize.from(bin.read_u16_be(gsub, sub_off + 6usize + (cov_idx * 2usize)))
+            if rel == 0usize {
+                return false
+            }
+            set_off = sub_off + rel
+        } else {
+            if (sub_off + 12usize) > n {
+                return false
+            }
+            bt_cd_rel = usize.from(bin.read_u16_be(gsub, sub_off + 4usize))
+            in_cd_rel = usize.from(bin.read_u16_be(gsub, sub_off + 6usize))
+            la_cd_rel = usize.from(bin.read_u16_be(gsub, sub_off + 8usize))
+            let set_count = usize.from(bin.read_u16_be(gsub, sub_off + 10usize))
+            let cls = usize.from(class_def_rel_lookup(gsub, sub_off, in_cd_rel, items[pos].glyph_id))
+            if (cls >= set_count) or (set_count > ((n - sub_off - 12usize) / 2usize)) {
+                return false
+            }
+            let rel = usize.from(bin.read_u16_be(gsub, sub_off + 12usize + (cls * 2usize)))
+            if rel == 0usize {
+                return false
+            }
+            set_off = sub_off + rel
+        }
+        if (set_off + 2usize) > n {
+            return false
+        }
+        let rule_count = usize.from(bin.read_u16_be(gsub, set_off))
+        if rule_count > ((n - set_off - 2usize) / 2usize) {
+            return false
+        }
+        for r in 0usize..rule_count {
+            var ro = set_off + usize.from(bin.read_u16_be(gsub, set_off + 2usize + (r * 2usize)))
+            if (ro + 2usize) > n {
+                continue
+            }
+            let bt_count = usize.from(bin.read_u16_be(gsub, ro))
+            ro = ro + 2usize
+            if (bt_count * 2usize) > (n - ro) {
+                continue
+            }
+            let bt_vals = ro
+            ro = ro + (bt_count * 2usize)
+            if (ro + 2usize) > n {
+                continue
+            }
+            let in_count = usize.from(bin.read_u16_be(gsub, ro))
+            ro = ro + 2usize
+            if (in_count == 0usize) or (((in_count - 1usize) * 2usize) > (n - ro)) {
+                continue
+            }
+            let in_vals = ro
+            ro = ro + ((in_count - 1usize) * 2usize)
+            if (ro + 2usize) > n {
+                continue
+            }
+            let la_count = usize.from(bin.read_u16_be(gsub, ro))
+            ro = ro + 2usize
+            if (la_count * 2usize) > (n - ro) {
+                continue
+            }
+            let la_vals = ro
+            ro = ro + (la_count * 2usize)
+            if (ro + 2usize) > n {
+                continue
+            }
+            let seq_count = usize.from(bin.read_u16_be(gsub, ro))
+            let rec_off = ro + 2usize
+
+            Vec.clear(inout matched_positions)
+            Vec.push(inout matched_positions, pos)
+            var cur = pos + 1usize
+            var ok = true
+            for k in 1usize..in_count {
+                let want = bin.read_u16_be(gsub, in_vals + ((k - 1usize) * 2usize))
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), cur) {
+                    .Some(ni) => {
+                        let got = if fmt == 1u16 { items[ni].glyph_id } else { class_def_rel_lookup(gsub, sub_off, in_cd_rel, items[ni].glyph_id) }
+                        if got != want {
+                            ok = false
+                            break
+                        }
+                        Vec.push(inout matched_positions, ni)
+                        cur = ni + 1usize
+                    },
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if !ok {
+                continue
+            }
+            var bcur = pos
+            for k in 0usize..bt_count {
+                let want = bin.read_u16_be(gsub, bt_vals + (k * 2usize))
+                match prev_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), bcur) {
+                    .Some(pi) => {
+                        let got = if fmt == 1u16 { items[pi].glyph_id } else { class_def_rel_lookup(gsub, sub_off, bt_cd_rel, items[pi].glyph_id) }
+                        if got != want {
+                            ok = false
+                            break
+                        }
+                        bcur = pi
+                    },
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if !ok {
+                continue
+            }
+            var lcur = cur
+            for k in 0usize..la_count {
+                let want = bin.read_u16_be(gsub, la_vals + (k * 2usize))
+                match next_non_ignored(font_data, gdef, lookup_flag, mark_filter_set, Vec.as_slice(items), lcur) {
+                    .Some(ni) => {
+                        let got = if fmt == 1u16 { items[ni].glyph_id } else { class_def_rel_lookup(gsub, sub_off, la_cd_rel, items[ni].glyph_id) }
+                        if got != want {
+                            ok = false
+                            break
+                        }
+                        lcur = ni + 1usize
+                    },
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if ok {
+                apply_seq_lookup_records(
+                    font_data,
+                    in gsub_tbl,
+                    gdef,
+                    gsub,
+                    rec_off,
+                    seq_count,
+                    inout matched_positions,
+                    depth,
+                    items_cap,
+                    inout ops_budget,
+                    inout items,
+                )
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn apply_gsub_lookup_at(
+    font_data: view [u8],
+    in gsub_tbl: GsubTable,
+    gdef: Option[GdefTable],
+    lookup_index: u16,
+    pos: usize,
+    depth: u32,
+    items_cap: usize,
+    inout ops_budget: usize,
+    inout items: Vec[GlyphItem],
+) -> bool needs Alloc {
+    if (ops_budget == 0usize) or (usize.from(lookup_index) >= gsub_tbl.lookup_count) or (pos >= Vec.len(items)) {
+        return false
+    }
+    ops_budget = ops_budget - 1usize
+
+    let gsub = Slice.sub(font_data, gsub_tbl.table_offset, gsub_tbl.table_offset + gsub_tbl.table_length)
+    let n = Slice.len(gsub)
+    let l_rel = usize.from(bin.read_u16_be(gsub, gsub_tbl.lookup_list_offset + 2usize + (usize.from(lookup_index) * 2usize)))
+    if l_rel == 0usize {
+        return false
+    }
+    let l_off = gsub_tbl.lookup_list_offset + l_rel
+    if (l_off + 6usize) > n {
+        return false
+    }
+    let l_type = bin.read_u16_be(gsub, l_off)
+    let l_flag = bin.read_u16_be(gsub, l_off + 2usize)
+    let sub_count = usize.from(bin.read_u16_be(gsub, l_off + 4usize))
+    if sub_count > ((n - l_off - 6usize) / 2usize) {
+        return false
+    }
+    let mf_set = read_mark_filter_set(gsub, l_off, l_flag, sub_count)
+    if should_skip_glyph(font_data, gdef, l_flag, mf_set, items[pos].glyph_id) {
+        return false
+    }
+
+    var multi_out = Vec.[u16].new()
+    var lig_indices = Vec.[usize].new()
+    for s in 0usize..sub_count {
+        let sub_rel = usize.from(bin.read_u16_be(gsub, l_off + 6usize + (s * 2usize)))
+        if sub_rel == 0usize {
+            continue
+        }
+        var eff_type = l_type
+        var sub_off = l_off + sub_rel
+        if eff_type == 7u16 {
+            if (sub_off + 8usize) > n {
+                continue
+            }
+            if bin.read_u16_be(gsub, sub_off) != 1u16 {
+                continue
+            }
+            eff_type = bin.read_u16_be(gsub, sub_off + 2usize)
+            let ext_rel = usize.from(bin.read_u32_be(gsub, sub_off + 4usize))
+            if (ext_rel == 0usize) or (ext_rel > (n - sub_off)) {
+                continue
+            }
+            sub_off = sub_off + ext_rel
+        }
+
+        if eff_type == 1u16 {
+            match eval_single_subst(gsub, sub_off, items[pos].glyph_id) {
+                .Some(ng) => {
+                    items[pos].glyph_id = ng
+                    return true
+                },
+                .None => {},
+            }
+        } else if eff_type == 2u16 {
+            if eval_multiple_subst(gsub, sub_off, items[pos].glyph_id, inout multi_out) {
+                let extra = Vec.len(multi_out) - 1usize
+                if (Vec.len(items) + extra) > items_cap {
+                    return false
+                }
+                let orig = items[pos]
+                items[pos].glyph_id = multi_out[0usize]
+                if extra > 0usize {
+                    var next_items = Vec.[GlyphItem].with_capacity(Vec.len(items) + extra)
+                    for i in 0usize..(pos + 1usize) {
+                        Vec.push(inout next_items, items[i])
+                    }
+                    for k in 1usize..Vec.len(multi_out) {
+                        Vec.push(
+                            inout next_items,
+                            GlyphItem.{
+                                glyph_id: multi_out[k],
+                                cluster: orig.cluster,
+                                codepoint: orig.codepoint,
+                                x_advance: 0,
+                                y_advance: 0,
+                                x_offset: 0,
+                                y_offset: 0,
+                                attach_base: -1,
+                            },
+                        )
+                    }
+                    for i in (pos + 1usize)..Vec.len(items) {
+                        Vec.push(inout next_items, items[i])
+                    }
+                    items = move next_items
+                }
+                return true
+            }
+        } else if eff_type == 3u16 {
+            match eval_alternate_subst(gsub, sub_off, items[pos].glyph_id, 0usize) {
+                .Some(ng) => {
+                    items[pos].glyph_id = ng
+                    return true
+                },
+                .None => {},
+            }
+        } else if eff_type == 4u16 {
+            match eval_ligature_subst(
+                font_data,
+                gdef,
+                l_flag,
+                mf_set,
+                gsub,
+                sub_off,
+                Vec.as_slice(items),
+                pos,
+                inout lig_indices,
+            ) {
+                .Some(lig_gid) => {
+                    items[pos].glyph_id = lig_gid
+                    if Vec.len(lig_indices) > 1usize {
+                        var next_items = Vec.[GlyphItem].with_capacity(Vec.len(items))
+                        var m_cursor: usize = 1usize
+                        for i in 0usize..Vec.len(items) {
+                            if (m_cursor < Vec.len(lig_indices)) and (lig_indices[m_cursor] == i) {
+                                m_cursor = m_cursor + 1usize
+                                continue
+                            }
+                            Vec.push(inout next_items, items[i])
+                        }
+                        items = move next_items
+                    }
+                    return true
+                },
+                .None => {},
+            }
+        } else if eff_type == 5u16 {
+            if eval_context_subst(
+                font_data,
+                in gsub_tbl,
+                gdef,
+                l_flag,
+                mf_set,
+                gsub,
+                sub_off,
+                pos,
+                depth,
+                items_cap,
+                inout ops_budget,
+                inout items,
+            ) {
+                return true
+            }
+        } else if eff_type == 6u16 {
+            if eval_chaining_context_subst(
+                font_data,
+                in gsub_tbl,
+                gdef,
+                l_flag,
+                mf_set,
+                gsub,
+                sub_off,
+                pos,
+                depth,
+                items_cap,
+                inout ops_budget,
+                inout items,
+            ) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn compute_items_cap(initial_len: usize) -> usize {
+    let scaled = if initial_len > (HARD_MAX_ITEMS_CAP / 8usize) {
+        HARD_MAX_ITEMS_CAP
+    } else {
+        initial_len * 8usize
+    }
+    if scaled < MIN_ITEMS_CAP {
+        MIN_ITEMS_CAP
+    } else if scaled > HARD_MAX_ITEMS_CAP {
+        HARD_MAX_ITEMS_CAP
+    } else {
+        scaled
+    }
+}
+
+fn compute_ops_budget(initial_len: usize) -> usize {
+    let scaled = if initial_len > (HARD_MAX_OPS_BUDGET / 64usize) {
+        HARD_MAX_OPS_BUDGET
+    } else {
+        initial_len * 64usize
+    }
+    if scaled < MIN_OPS_BUDGET {
+        MIN_OPS_BUDGET
+    } else if scaled > HARD_MAX_OPS_BUDGET {
+        HARD_MAX_OPS_BUDGET
+    } else {
+        scaled
+    }
+}
+
+impl GsubTable {
+    // Applies all GSUB lookups for script_tag and feature_tags in lookup-index order under expansion and ops caps.
+    pub fn apply(
+        in self: Self,
+        font_data: view [u8],
+        gdef: Option[GdefTable],
+        script_tag: u32,
+        feature_tags: view [u32],
+        inout items: Vec[GlyphItem],
+    ) needs Alloc {
+        let initial_len = Vec.len(items)
+        if initial_len == 0usize {
+            return
+        }
+        let items_cap = compute_items_cap(initial_len)
+        var ops_budget = compute_ops_budget(initial_len)
+        let gsub = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        let lookups = collect_feature_lookups(gsub, script_tag, feature_tags)
+        for k in 0usize..Vec.len(lookups) {
+            if ops_budget == 0usize {
+                break
+            }
+            let li = lookups[k]
+            var pos: usize = 0usize
+            loop {
+                if (pos >= Vec.len(items)) or (ops_budget == 0usize) {
+                    break
+                }
+                let prev_len = Vec.len(items)
+                let applied = apply_gsub_lookup_at(
+                    font_data,
+                    in self,
+                    gdef,
+                    li,
+                    pos,
+                    0u32,
+                    items_cap,
+                    inout ops_budget,
+                    inout items,
+                )
+                if applied and (Vec.len(items) > prev_len) {
+                    pos = pos + (Vec.len(items) - prev_len) + 1usize
+                } else {
+                    pos = pos + 1usize
+                }
+            }
+        }
+    }
+}
+
+// ---- Full GPOS (SinglePos 1, PairPos 2, MarkToBase 4, MarkToMark 6, Extension 9) ----
+
+@flat
+pub struct ValueRecord {
+    x_placement: i16,
+    y_placement: i16,
+    x_advance: i16,
+    y_advance: i16,
+}
+
+fn value_record_bytes(vf: u16) -> usize {
+    var count: usize = 0usize
+    var bits = vf & 0x00FFu16
+    loop {
+        if bits == 0u16 {
+            break
+        }
+        count = count + usize.from(bits & 1u16)
+        bits = bits >> 1u16
+    }
+    count * 2usize
+}
+
+fn read_value_record(gpos: view [u8], off: usize, vf: u16) -> ValueRecord {
+    let n = Slice.len(gpos)
+    var cur = off
+    var xp: i16 = 0i16
+    var yp: i16 = 0i16
+    var xa: i16 = 0i16
+    var ya: i16 = 0i16
+    if (vf & 0x0001u16) != 0u16 {
+        if (cur + 2usize) <= n {
+            xp = bin.read_i16_be(gpos, cur)
+        }
+        cur = cur + 2usize
+    }
+    if (vf & 0x0002u16) != 0u16 {
+        if (cur + 2usize) <= n {
+            yp = bin.read_i16_be(gpos, cur)
+        }
+        cur = cur + 2usize
+    }
+    if (vf & 0x0004u16) != 0u16 {
+        if (cur + 2usize) <= n {
+            xa = bin.read_i16_be(gpos, cur)
+        }
+        cur = cur + 2usize
+    }
+    if (vf & 0x0008u16) != 0u16 {
+        if (cur + 2usize) <= n {
+            ya = bin.read_i16_be(gpos, cur)
+        }
+    }
+    ValueRecord.{ x_placement: xp, y_placement: yp, x_advance: xa, y_advance: ya }
+}
+
+fn apply_value_record(inout item: GlyphItem, in vr: ValueRecord) {
+    item.x_offset = item.x_offset + i32.from(vr.x_placement)
+    item.y_offset = item.y_offset + i32.from(vr.y_placement)
+    item.x_advance = item.x_advance + i32.from(vr.x_advance)
+    item.y_advance = item.y_advance + i32.from(vr.y_advance)
+}
+
+fn read_anchor(gpos: view [u8], anchor_off: usize) -> Option[(i16, i16)] {
+    let n = Slice.len(gpos)
+    if (anchor_off == 0usize) or ((anchor_off + 6usize) > n) {
+        return Option.[(i16, i16)].None
+    }
+    let fmt = bin.read_u16_be(gpos, anchor_off)
+    if (fmt < 1u16) or (fmt > 3u16) {
+        return Option.[(i16, i16)].None
+    }
+    let x = bin.read_i16_be(gpos, anchor_off + 2usize)
+    let y = bin.read_i16_be(gpos, anchor_off + 4usize)
+    Option.[(i16, i16)].Some((x, y))
+}
+
+@flat
+pub struct GposTable {
+    table_offset: usize,
+    table_length: usize,
+    lookup_list_offset: usize,
+    lookup_count: usize,
+}
+
+pub fn parse_gpos(font_data: view [u8], in rec: sfnt.TableRecord) -> Option[GposTable] {
+    if rec.length < 10usize {
+        return Option.[GposTable].None
+    }
+    let gpos = Slice.sub(font_data, rec.offset, rec.offset + rec.length)
+    let major = bin.read_u16_be(gpos, 0usize)
+    if major != 1u16 {
+        return Option.[GposTable].None
+    }
+    let lookup_list_off = usize.from(bin.read_u16_be(gpos, 8usize))
+    if (lookup_list_off == 0usize) or ((lookup_list_off + 2usize) > rec.length) {
+        return Option.[GposTable].None
+    }
+    let lookup_count = usize.from(bin.read_u16_be(gpos, lookup_list_off))
+    if lookup_count > ((rec.length - lookup_list_off - 2usize) / 2usize) {
+        return Option.[GposTable].None
+    }
+    Option.[GposTable].Some(GposTable.{
+        table_offset: rec.offset,
+        table_length: rec.length,
+        lookup_list_offset: lookup_list_off,
+        lookup_count: lookup_count,
+    })
+}
+
+fn eval_single_pos(gpos: view [u8], sub_off: usize, inout item: GlyphItem) -> bool {
+    let n = Slice.len(gpos)
+    if (sub_off + 6usize) > n {
+        return false
+    }
+    let fmt = bin.read_u16_be(gpos, sub_off)
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 2usize))
+    let vf = bin.read_u16_be(gpos, sub_off + 4usize)
+    let cov_idx = match coverage_index(gpos, cov_off, item.glyph_id) {
+        .Some(idx) => idx,
+        .None => {
+            return false
+        },
+    }
+    let v_sz = value_record_bytes(vf)
+    if fmt == 1u16 {
+        if (sub_off + 6usize + v_sz) > n {
+            return false
+        }
+        let vr = read_value_record(gpos, sub_off + 6usize, vf)
+        apply_value_record(inout item, in vr)
+        return true
+    }
+    if fmt == 2u16 {
+        if (sub_off + 8usize) > n {
+            return false
+        }
+        let count = usize.from(bin.read_u16_be(gpos, sub_off + 6usize))
+        if (cov_idx >= count) or (v_sz == 0usize) {
+            return cov_idx < count
+        }
+        if count > ((n - sub_off - 8usize) / v_sz) {
+            return false
+        }
+        let vr = read_value_record(gpos, sub_off + 8usize + (cov_idx * v_sz), vf)
+        apply_value_record(inout item, in vr)
+        return true
+    }
+    false
+}
+
+fn eval_pair_pos_full(
+    gpos: view [u8],
+    sub_off: usize,
+    left_gid: u16,
+    right_gid: u16,
+) -> Option[(ValueRecord, ValueRecord, bool)] {
+    let n = Slice.len(gpos)
+    if (sub_off + 10usize) > n {
+        return Option.[(ValueRecord, ValueRecord, bool)].None
+    }
+    let fmt = bin.read_u16_be(gpos, sub_off)
+    let cov_off = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 2usize))
+    let vf1 = bin.read_u16_be(gpos, sub_off + 4usize)
+    let vf2 = bin.read_u16_be(gpos, sub_off + 6usize)
+    let cov_idx = match coverage_index(gpos, cov_off, left_gid) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        },
+    }
+    let v1_sz = value_record_bytes(vf1)
+    let v2_sz = value_record_bytes(vf2)
+    let has_v2 = vf2 != 0u16
+
+    if fmt == 1u16 {
+        let ps_count = usize.from(bin.read_u16_be(gpos, sub_off + 8usize))
+        if (cov_idx >= ps_count) or (ps_count > ((n - sub_off - 10usize) / 2usize)) {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let ps_off = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 10usize + (cov_idx * 2usize)))
+        if (ps_off + 2usize) > n {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let pv_count = usize.from(bin.read_u16_be(gpos, ps_off))
+        let rec_sz = 2usize + v1_sz + v2_sz
+        if pv_count > ((n - ps_off - 2usize) / rec_sz) {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        var lo: usize = 0usize
+        var hi: usize = pv_count
+        loop {
+            if lo >= hi {
+                return Option.[(ValueRecord, ValueRecord, bool)].None
+            }
+            let mid = lo + ((hi - lo) >> 1usize)
+            let pvo = ps_off + 2usize + (mid * rec_sz)
+            let second_g = bin.read_u16_be(gpos, pvo)
+            if right_gid < second_g {
+                hi = mid
+            } else if right_gid > second_g {
+                lo = mid + 1usize
+            } else {
+                let vr1 = read_value_record(gpos, pvo + 2usize, vf1)
+                let vr2 = read_value_record(gpos, pvo + 2usize + v1_sz, vf2)
+                return Option.[(ValueRecord, ValueRecord, bool)].Some((vr1, vr2, has_v2))
+            }
+        }
+    }
+
+    if fmt == 2u16 {
+        if (sub_off + 16usize) > n {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let cd1_rel = usize.from(bin.read_u16_be(gpos, sub_off + 8usize))
+        let cd2_rel = usize.from(bin.read_u16_be(gpos, sub_off + 10usize))
+        let c1_count = usize.from(bin.read_u16_be(gpos, sub_off + 12usize))
+        let c2_count = usize.from(bin.read_u16_be(gpos, sub_off + 14usize))
+        let c1 = usize.from(class_def_rel_lookup(gpos, sub_off, cd1_rel, left_gid))
+        let c2 = usize.from(class_def_rel_lookup(gpos, sub_off, cd2_rel, right_gid))
+        if (c1 >= c1_count) or (c2 >= c2_count) {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let rec_sz = v1_sz + v2_sz
+        if rec_sz == 0usize {
+            let zero_vr = ValueRecord.{ x_placement: 0i16, y_placement: 0i16, x_advance: 0i16, y_advance: 0i16 }
+            return Option.[(ValueRecord, ValueRecord, bool)].Some((zero_vr, zero_vr, false))
+        }
+        let idx64 = (u64.from(c1) * u64.from(c2_count)) + u64.from(c2)
+        let n64 = u64.from(n)
+        if idx64 > (n64 / u64.from(rec_sz)) {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let bytes_off = usize.trunc(idx64 * u64.from(rec_sz))
+        if (sub_off + 16usize + bytes_off + rec_sz) > n {
+            return Option.[(ValueRecord, ValueRecord, bool)].None
+        }
+        let base = sub_off + 16usize + bytes_off
+        let vr1 = read_value_record(gpos, base, vf1)
+        let vr2 = read_value_record(gpos, base + v1_sz, vf2)
+        return Option.[(ValueRecord, ValueRecord, bool)].Some((vr1, vr2, has_v2))
+    }
+
+    Option.[(ValueRecord, ValueRecord, bool)].None
+}
+
+// Evaluates GPOS LookupType 4 (MarkToBase) or LookupType 6 (MarkToMark) Format 1.
+fn eval_mark_attach(
+    gpos: view [u8],
+    sub_off: usize,
+    mark_gid: u16,
+    target_gid: u16,
+) -> Option[(i32, i32)] {
+    let n = Slice.len(gpos)
+    if (sub_off + 12usize) > n {
+        return Option.[(i32, i32)].None
+    }
+    if bin.read_u16_be(gpos, sub_off) != 1u16 {
+        return Option.[(i32, i32)].None
+    }
+    let mark_cov = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 2usize))
+    let target_cov = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 4usize))
+    let class_count = usize.from(bin.read_u16_be(gpos, sub_off + 6usize))
+    let mark_arr_off = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 8usize))
+    let target_arr_off = sub_off + usize.from(bin.read_u16_be(gpos, sub_off + 10usize))
+
+    let mark_idx = match coverage_index(gpos, mark_cov, mark_gid) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[(i32, i32)].None
+        },
+    }
+    let target_idx = match coverage_index(gpos, target_cov, target_gid) {
+        .Some(idx) => idx,
+        .None => {
+            return Option.[(i32, i32)].None
+        },
+    }
+
+    if (mark_arr_off + 2usize) > n {
+        return Option.[(i32, i32)].None
+    }
+    let mark_count = usize.from(bin.read_u16_be(gpos, mark_arr_off))
+    if (mark_idx >= mark_count) or (mark_count > ((n - mark_arr_off - 2usize) / 4usize)) {
+        return Option.[(i32, i32)].None
+    }
+    let mr_off = mark_arr_off + 2usize + (mark_idx * 4usize)
+    let mark_class = usize.from(bin.read_u16_be(gpos, mr_off))
+    let mark_anchor_rel = usize.from(bin.read_u16_be(gpos, mr_off + 2usize))
+    if (mark_class >= class_count) or (mark_anchor_rel == 0usize) {
+        return Option.[(i32, i32)].None
+    }
+    let (mx, my) = match read_anchor(gpos, mark_arr_off + mark_anchor_rel) {
+        .Some(a) => a,
+        .None => {
+            return Option.[(i32, i32)].None
+        },
+    }
+
+    if (target_arr_off + 2usize) > n {
+        return Option.[(i32, i32)].None
+    }
+    let target_count = usize.from(bin.read_u16_be(gpos, target_arr_off))
+    if (target_idx >= target_count) or (class_count == 0usize) {
+        return Option.[(i32, i32)].None
+    }
+    let row_bytes = class_count * 2usize
+    if target_count > ((n - target_arr_off - 2usize) / row_bytes) {
+        return Option.[(i32, i32)].None
+    }
+    let ta_rel_off = target_arr_off + 2usize + (target_idx * row_bytes) + (mark_class * 2usize)
+    let target_anchor_rel = usize.from(bin.read_u16_be(gpos, ta_rel_off))
+    if target_anchor_rel == 0usize {
+        return Option.[(i32, i32)].None
+    }
+    let (bx, by) = match read_anchor(gpos, target_arr_off + target_anchor_rel) {
+        .Some(a) => a,
+        .None => {
+            return Option.[(i32, i32)].None
+        },
+    }
+
+    Option.[(i32, i32)].Some((i32.from(bx) - i32.from(mx), i32.from(by) - i32.from(my)))
+}
+
+impl GposTable {
+    // Applies all GPOS lookups for script_tag and feature_tags in lookup-index order (LTR direction).
+    pub fn apply(
+        in self: Self,
+        font_data: view [u8],
+        gdef: Option[GdefTable],
+        script_tag: u32,
+        feature_tags: view [u32],
+        inout items: Vec[GlyphItem],
+    ) needs Alloc {
+        Self.apply_with_dir(in self, font_data, gdef, script_tag, feature_tags, false, inout items)
+    }
+
+    // Applies all GPOS lookups with direction awareness so RTL mark offsets align after visual reversal.
+    pub fn apply_with_dir(
+        in self: Self,
+        font_data: view [u8],
+        gdef: Option[GdefTable],
+        script_tag: u32,
+        feature_tags: view [u32],
+        is_rtl: bool,
+        inout items: Vec[GlyphItem],
+    ) needs Alloc {
+        let item_count = Vec.len(items)
+        if item_count == 0usize {
+            return
+        }
+        let gpos = Slice.sub(font_data, self.table_offset, self.table_offset + self.table_length)
+        let n = Slice.len(gpos)
+        let lookups = collect_feature_lookups(gpos, script_tag, feature_tags)
+
+        for k in 0usize..Vec.len(lookups) {
+            let li = usize.from(lookups[k])
+            if li >= self.lookup_count {
+                continue
+            }
+            let l_rel = usize.from(bin.read_u16_be(gpos, self.lookup_list_offset + 2usize + (li * 2usize)))
+            if l_rel == 0usize {
+                continue
+            }
+            let l_off = self.lookup_list_offset + l_rel
+            if (l_off + 6usize) > n {
+                continue
+            }
+            let l_type = bin.read_u16_be(gpos, l_off)
+            let l_flag = bin.read_u16_be(gpos, l_off + 2usize)
+            let sub_count = usize.from(bin.read_u16_be(gpos, l_off + 4usize))
+            if sub_count > ((n - l_off - 6usize) / 2usize) {
+                continue
+            }
+            let mf_set = read_mark_filter_set(gpos, l_off, l_flag, sub_count)
+
+            var pos: usize = 0usize
+            loop {
+                if pos >= item_count {
+                    break
+                }
+                if should_skip_glyph(font_data, gdef, l_flag, mf_set, items[pos].glyph_id) {
+                    pos = pos + 1usize
+                    continue
+                }
+                var advance_step: usize = 1usize
+                for s in 0usize..sub_count {
+                    let sub_rel = usize.from(bin.read_u16_be(gpos, l_off + 6usize + (s * 2usize)))
+                    if sub_rel == 0usize {
+                        continue
+                    }
+                    var eff_type = l_type
+                    var sub_off = l_off + sub_rel
+                    if eff_type == 9u16 {
+                        if (sub_off + 8usize) > n {
+                            continue
+                        }
+                        if bin.read_u16_be(gpos, sub_off) != 1u16 {
+                            continue
+                        }
+                        eff_type = bin.read_u16_be(gpos, sub_off + 2usize)
+                        let ext_rel = usize.from(bin.read_u32_be(gpos, sub_off + 4usize))
+                        if (ext_rel == 0usize) or (ext_rel > (n - sub_off)) {
+                            continue
+                        }
+                        sub_off = sub_off + ext_rel
+                    }
+
+                    if eff_type == 1u16 {
+                        var it = items[pos]
+                        if eval_single_pos(gpos, sub_off, inout it) {
+                            items[pos] = it
+                            break
+                        }
+                    } else if eff_type == 2u16 {
+                        match next_non_ignored(font_data, gdef, l_flag, mf_set, Vec.as_slice(items), pos + 1usize) {
+                            .Some(next_i) => {
+                                match eval_pair_pos_full(gpos, sub_off, items[pos].glyph_id, items[next_i].glyph_id) {
+                                    .Some((vr1, vr2, has_v2)) => {
+                                        var it1 = items[pos]
+                                        apply_value_record(inout it1, in vr1)
+                                        items[pos] = it1
+                                        if has_v2 {
+                                            var it2 = items[next_i]
+                                            apply_value_record(inout it2, in vr2)
+                                            items[next_i] = it2
+                                            advance_step = (next_i - pos) + 1usize
+                                        }
+                                        break
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    } else if eff_type == 4u16 {
+                        // MarkToBase: scan backwards for preceding base glyph (skipping marks).
+                        var base_idx = Option.[usize].None
+                        if pos > 0usize {
+                            var bi = pos - 1usize
+                            loop {
+                                let gclass = match gdef {
+                                    .Some(gd) => GdefTable.glyph_class(in gd, font_data, items[bi].glyph_id),
+                                    .None => GDEF_CLASS_BASE,
+                                }
+                                if gclass != GDEF_CLASS_MARK {
+                                    base_idx = Option.[usize].Some(bi)
+                                    break
+                                }
+                                if bi == 0usize {
+                                    break
+                                }
+                                bi = bi - 1usize
+                            }
+                        }
+                        match base_idx {
+                            .Some(bi) => {
+                                match eval_mark_attach(gpos, sub_off, items[pos].glyph_id, items[bi].glyph_id) {
+                                    .Some((dx, dy)) => {
+                                        if is_rtl {
+                                            // Visual RTL order places mark before base: base sits right by sum(adv[bi+1..=pos]).
+                                            var rtl_span_adv: i32 = 0
+                                            for m in (bi + 1usize)..(pos + 1usize) {
+                                                rtl_span_adv = rtl_span_adv + items[m].x_advance
+                                            }
+                                            items[pos].x_offset = items[bi].x_offset + dx + rtl_span_adv
+                                        } else {
+                                            // Visual LTR order places base before mark: mark sits right by sum(adv[bi..pos]).
+                                            var ltr_span_adv: i32 = 0
+                                            for m in bi..pos {
+                                                ltr_span_adv = ltr_span_adv + items[m].x_advance
+                                            }
+                                            items[pos].x_offset = (items[bi].x_offset + dx) - ltr_span_adv
+                                        }
+                                        items[pos].y_offset = items[bi].y_offset + dy
+                                        items[pos].attach_base = i32.trunc(bi)
+                                        break
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    } else if eff_type == 6u16 {
+                        // MarkToMark: find preceding non-ignored mark glyph using LookupFlag + GDEF filters.
+                        match prev_non_ignored(font_data, gdef, l_flag, mf_set, Vec.as_slice(items), pos) {
+                            .Some(prev_i) => {
+                                match eval_mark_attach(gpos, sub_off, items[pos].glyph_id, items[prev_i].glyph_id) {
+                                    .Some((dx, dy)) => {
+                                        if is_rtl {
+                                            var rtl_span_adv: i32 = 0
+                                            for m in (prev_i + 1usize)..(pos + 1usize) {
+                                                rtl_span_adv = rtl_span_adv + items[m].x_advance
+                                            }
+                                            items[pos].x_offset = items[prev_i].x_offset + dx + rtl_span_adv
+                                        } else {
+                                            var ltr_span_adv: i32 = 0
+                                            for m in prev_i..pos {
+                                                ltr_span_adv = ltr_span_adv + items[m].x_advance
+                                            }
+                                            items[pos].x_offset = (items[prev_i].x_offset + dx) - ltr_span_adv
+                                        }
+                                        items[pos].y_offset = items[prev_i].y_offset + dy
+                                        items[pos].attach_base = i32.trunc(prev_i)
+                                        break
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                pos = pos + advance_step
+            }
+        }
+    }
+}

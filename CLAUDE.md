@@ -38,7 +38,7 @@ Apps consume individual packages through `git` dependencies with `subdir` or thr
 | `pkgs/vulkan/` | Pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, Wayland/X11 WSI and DMA-BUF helpers, and headless offscreen rendering |
 | `pkgs/vulkan/tools/scanner/` | Pure-Stria Khronos `vk.xml` registry scanner built on `pkgs/xml` |
 | `pkgs/audio/` | Lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA `ioctl` backends, and deterministic offline renderer |
-| `pkgs/font/` | Pure-Stria OpenType 1.9 (`glyf`, CFF Type 2, TTC) parser, `cmap`/`kern`/`GPOS`, analytic/SDF/MSDF rasterizers, skyline glyph atlas, and text layout |
+| `pkgs/font/` | Pure-Stria OpenType 1.9 (`glyf`, CFF, TTC) parser, `GSUB`/`GPOS`, BiDi, UAX #14, color emoji, variable fonts, `FontCatalog`, LCD/SDF/MSDF rasterizers, 4-bin atlas, and rich text layout |
 | `pkgs/bcn/` | Pure-Stria Khronos/D3D BC1 through BC7 texture block codecs (BC1 to BC5, BC6H UF16/SF16, BC7 modes 0 to 7) and pixel conversion |
 | `pkgs/lzma/` | Pure-Stria LZMA1, `.lzma` Alone (exact and streaming EOS), and XZ LZMA2 chunked encoder and decoder |
 | `pkgs/unity/` | Pure-Stria UnityFS/UnityRaw/UnityWeb bundle, SerializedFile, TypeTree, and built-in asset readers built on `pkgs/lzma` and `pkgs/bcn` |

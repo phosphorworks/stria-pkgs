@@ -4,7 +4,7 @@
 # stria-pkgs
 
 This repository provides first-party pure-Stria library packages for XML, Wayland, X11, Vulkan, audio, codecs, and fonts.
-It also includes BCn textures, LZMA, Unity containers, platform shells, 2D rendering, D-Bus, UI engines, widget kits, and `.sui` markup.
+It also includes BCn textures, LZMA, Unity containers, platform shells, 2D rendering, D-Bus, UI engines, widget kits, `.sui` markup, and a UI storybook.
 Every package builds as a member of the root Stria virtual workspace.
 
 ## Libraries
@@ -29,6 +29,7 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_dbus` | `pkgs/dbus/` | Active | Provides a pure-Stria zero-FFI D-Bus v0.43 wire codec, `AF_UNIX` and `SCM_RIGHTS` transport, SASL `EXTERNAL` auth, XML introspection, and client/service connection. |
 | `stria_ui_dsl` | `pkgs/ui_dsl/` | Active | Provides a pure-Stria `.sui` compiler, AOT code generator, bytecode VM, reactive DAG, hot-reloader, formatter, static linter, and LSP server. |
 | `stria_ui_kit` | `pkgs/ui_kit/` | Active | Provides a pure-Stria zero-FFI widget kit with 184 symbolic vector icons, controls, text and `SecretSink` password inputs, overlays, virtualized views, and desktop widgets. |
+| `stria_ui_storybook` | `pkgs/ui_storybook/` | Active | Provides a 456-story widget and `.sui` catalog, interactive gallery shell with inline lint overlay, headless CLI tour runner, and offscreen PNG capture. |
 
 ## Build
 
@@ -90,10 +91,11 @@ ui_inspect = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-c
 dbus = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/dbus" }
 stria_ui_dsl = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_dsl" }
 stria_ui_kit = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_kit" }
+stria_ui_storybook = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/ui_storybook" }
 xml = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/xml" }
 ```
 
-Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, or `stria_2d` also declare `allow_ffi_deps` (for
+Packages that import `stria_vulkan`, `stria_audio`, `stria_platform`, `stria_2d`, or `stria_ui_storybook` also declare `allow_ffi_deps` (for
 example `["vulkan", "audio"]`) in `[package]`. The GPU and audio packages use quarantined FFI dispatch
 modules (`libvulkan.so.1`, `libpipewire-0.3.so.0`, and ALSA `ioctl` pointers).
 

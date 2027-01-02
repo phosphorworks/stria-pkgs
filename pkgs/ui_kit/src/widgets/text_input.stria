@@ -1,0 +1,1268 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Provides TextField, TextArea, and PasswordField widgets backed by a write-only SecretSink.
+// TextField supports cursor, selection, clipboard, UndoStack undo and redo, and validation errors.
+
+module widgets/text_input
+
+import icons/catalog as icons
+import std/crypto/ct as ct
+import std/math as math
+import ui/core/color as color
+import ui/core/geom as geom
+import ui/core/id as id
+import ui/core/style as style
+import ui/input/events as events
+import ui/layout/slab as slab
+import ui/theme/a11y as a11y
+import ui/theme/tokens as tokens
+import widgets/common as common
+import widgets/controls as controls
+
+const TEXT_UNDO_KIND_EDIT: u32 = 1u32
+const MAX_TEXT_HISTORY: usize = 64usize
+pub const SECRET_MAX_BYTES: usize = 256usize
+
+// ---- TextField ----
+
+struct TextSnapshot {
+    text: Vec[u8],
+    cursor: usize,
+}
+
+pub struct TextFieldState {
+    text: Vec[u8],
+    cursor: usize,
+    sel_anchor: usize,
+    placeholder: String,
+    error_msg: String,
+    clipboard: Vec[u8],
+    undo: events.UndoStack,
+    history: Vec[TextSnapshot],
+    history_idx: usize,
+    disabled: bool,
+    focused: bool,
+    show_clear: bool,
+    node_id: id.UiId,
+}
+
+fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+fn prev_char_boundary(bytes: view [u8], pos: usize) -> usize {
+    let n = Slice.len(bytes)
+    var p = if pos > n { n } else { pos }
+    if p == 0usize {
+        return 0usize
+    }
+    p = p - 1usize
+    loop {
+        if (p == 0usize) or (!is_utf8_cont(bytes[p])) {
+            break
+        }
+        p = p - 1usize
+    }
+    p
+}
+
+fn next_char_boundary(bytes: view [u8], pos: usize) -> usize {
+    let n = Slice.len(bytes)
+    if pos >= n {
+        return n
+    }
+    var p = pos + 1usize
+    loop {
+        if (p >= n) or (!is_utf8_cont(bytes[p])) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+fn count_codepoints(bytes: view [u8], start: usize, end: usize) -> usize {
+    let n = Slice.len(bytes)
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    var count: usize = 0usize
+    var i = s
+    loop {
+        if i >= e {
+            break
+        }
+        if !is_utf8_cont(bytes[i]) {
+            count = count + 1usize
+        }
+        i = i + 1usize
+    }
+    count
+}
+
+fn offset_for_codepoint_col(bytes: view [u8], line_start: usize, line_end: usize, target_col: usize) -> usize {
+    var pos = line_start
+    var col: usize = 0usize
+    loop {
+        if (pos >= line_end) or (col >= target_col) {
+            break
+        }
+        pos = next_char_boundary(bytes, pos)
+        if pos > line_end {
+            return line_end
+        }
+        col = col + 1usize
+    }
+    pos
+}
+
+fn clone_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, src[i])
+    }
+    out
+}
+
+fn replace_range_bytes(inout buf: Vec[u8], start: usize, end: usize, insert: view [u8]) needs Alloc {
+    let old_n = Vec.len(buf)
+    let s = if start > old_n { old_n } else { start }
+    let e = if end > old_n { old_n } else if end < s { s } else { end }
+    let ins_n = Slice.len(insert)
+    let tail_n = old_n - e
+    let new_n = s + ins_n + tail_n
+    var next = Vec.[u8].with_capacity(new_n)
+    for i in 0usize..s {
+        Vec.push(inout next, buf[i])
+    }
+    for i in 0usize..ins_n {
+        Vec.push(inout next, insert[i])
+    }
+    for i in e..old_n {
+        Vec.push(inout next, buf[i])
+    }
+    buf = move next
+}
+
+impl TextFieldState {
+    pub fn new(placeholder: Str) -> Self needs Alloc {
+        var hist = Vec.[TextSnapshot].with_capacity(16usize)
+        Vec.push(inout hist, TextSnapshot.{ text: Vec.[u8].new(), cursor: 0usize })
+        Self.{
+            text: Vec.[u8].with_capacity(64usize),
+            cursor: 0usize,
+            sel_anchor: 0usize,
+            placeholder: String.from_str(placeholder),
+            error_msg: String.new(),
+            clipboard: Vec.[u8].with_capacity(64usize),
+            undo: events.UndoStack.with_capacity(MAX_TEXT_HISTORY - 1usize),
+            history: hist,
+            history_idx: 0usize,
+            disabled: false,
+            focused: false,
+            show_clear: true,
+            node_id: id.UiId.root(),
+        }
+    }
+
+    pub fn text_str(in self: Self) -> Str {
+        Vec.as_slice(self.text)
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.text)
+    }
+
+    pub fn set_error(inout self: Self, msg: Str) needs Alloc {
+        self.error_msg = String.from_str(msg)
+    }
+
+    pub fn clear_error(inout self: Self) {
+        String.clear(inout self.error_msg)
+    }
+
+    pub fn has_error(in self: Self) -> bool {
+        Slice.len(String.as_str(self.error_msg)) > 0usize
+    }
+
+    pub fn has_selection(in self: Self) -> bool {
+        self.cursor != self.sel_anchor
+    }
+
+    pub fn selection_range(in self: Self) -> (usize, usize) {
+        if self.cursor <= self.sel_anchor {
+            (self.cursor, self.sel_anchor)
+        } else {
+            (self.sel_anchor, self.cursor)
+        }
+    }
+
+    fn record_history(inout self: Self, now_ns: u64) needs Alloc {
+        // Drop redo branch past history_idx.
+        loop {
+            if Vec.len(self.history) <= (self.history_idx + 1usize) {
+                break
+            }
+            let _ = Vec.pop(inout self.history)
+        }
+        if Vec.len(self.history) >= MAX_TEXT_HISTORY {
+            var trimmed = Vec.[TextSnapshot].with_capacity(MAX_TEXT_HISTORY)
+            let hn = Vec.len(self.history)
+            for i in 1usize..hn {
+                let snap = TextSnapshot.{
+                    text: clone_bytes(Vec.as_slice(self.history[i].text)),
+                    cursor: self.history[i].cursor,
+                }
+                Vec.push(inout trimmed, move snap)
+            }
+            self.history = move trimmed
+            if self.history_idx > 0usize {
+                self.history_idx = self.history_idx - 1usize
+            }
+        }
+        let prev_idx = self.history_idx
+        Vec.push(inout self.history, TextSnapshot.{
+            text: clone_bytes(Vec.as_slice(self.text)),
+            cursor: self.cursor,
+        })
+        self.history_idx = Vec.len(self.history) - 1usize
+        events.UndoStack.push(
+            inout self.undo,
+            events.UndoCommand.i64_edit(
+                TEXT_UNDO_KIND_EDIT,
+                self.node_id,
+                i64.trunc(prev_idx),
+                i64.trunc(self.history_idx),
+                now_ns,
+                false,
+            ),
+        )
+    }
+
+    pub fn set_text(inout self: Self, s: Str, now_ns: u64) needs Alloc {
+        Vec.clear(inout self.text)
+        let n = Slice.len(s)
+        for i in 0usize..n {
+            Vec.push(inout self.text, s[i])
+        }
+        self.cursor = n
+        self.sel_anchor = n
+        Self.record_history(inout self, now_ns)
+    }
+
+    pub fn insert_str(inout self: Self, s: Str, now_ns: u64) needs Alloc {
+        if self.disabled {
+            return
+        }
+        let (lo, hi) = Self.selection_range(self)
+        replace_range_bytes(inout self.text, lo, hi, s)
+        self.cursor = lo + Slice.len(s)
+        self.sel_anchor = self.cursor
+        Self.record_history(inout self, now_ns)
+    }
+
+    pub fn insert_byte(inout self: Self, b: u8, now_ns: u64) needs Alloc {
+        if self.disabled or (b >= 0x80u8) {
+            return
+        }
+        let arr: [u8; 1] = [b]
+        Self.insert_str(inout self, Slice.as_view(arr), now_ns)
+    }
+
+    pub fn delete_backward(inout self: Self, now_ns: u64) -> bool needs Alloc {
+        if self.disabled {
+            return false
+        }
+        if Self.has_selection(self) {
+            let (lo, hi) = Self.selection_range(self)
+            replace_range_bytes(inout self.text, lo, hi, "")
+            self.cursor = lo
+            self.sel_anchor = lo
+            Self.record_history(inout self, now_ns)
+            return true
+        }
+        if self.cursor == 0usize {
+            return false
+        }
+        let end_c = self.cursor
+        let start = prev_char_boundary(Vec.as_slice(self.text), end_c)
+        replace_range_bytes(inout self.text, start, end_c, "")
+        self.cursor = start
+        self.sel_anchor = start
+        Self.record_history(inout self, now_ns)
+        true
+    }
+
+    pub fn delete_forward(inout self: Self, now_ns: u64) -> bool needs Alloc {
+        if self.disabled {
+            return false
+        }
+        if Self.has_selection(self) {
+            let (lo, hi) = Self.selection_range(self)
+            replace_range_bytes(inout self.text, lo, hi, "")
+            self.cursor = lo
+            self.sel_anchor = lo
+            Self.record_history(inout self, now_ns)
+            return true
+        }
+        if self.cursor >= Vec.len(self.text) {
+            return false
+        }
+        let cur = self.cursor
+        let next_c = next_char_boundary(Vec.as_slice(self.text), cur)
+        replace_range_bytes(inout self.text, cur, next_c, "")
+        Self.record_history(inout self, now_ns)
+        true
+    }
+
+    pub fn select_all(inout self: Self) {
+        self.sel_anchor = 0usize
+        self.cursor = Vec.len(self.text)
+    }
+
+    pub fn clear(inout self: Self, now_ns: u64) needs Alloc {
+        if self.disabled or (Vec.len(self.text) == 0usize) {
+            return
+        }
+        Vec.clear(inout self.text)
+        self.cursor = 0usize
+        self.sel_anchor = 0usize
+        Self.record_history(inout self, now_ns)
+    }
+
+    pub fn move_left(inout self: Self, extend: bool) {
+        if (!extend) and Self.has_selection(self) {
+            let (lo, _) = Self.selection_range(self)
+            self.cursor = lo
+            self.sel_anchor = lo
+            return
+        }
+        if self.cursor > 0usize {
+            self.cursor = prev_char_boundary(Vec.as_slice(self.text), self.cursor)
+        }
+        if !extend {
+            self.sel_anchor = self.cursor
+        }
+    }
+
+    pub fn move_right(inout self: Self, extend: bool) {
+        if (!extend) and Self.has_selection(self) {
+            let (_, hi) = Self.selection_range(self)
+            self.cursor = hi
+            self.sel_anchor = hi
+            return
+        }
+        if self.cursor < Vec.len(self.text) {
+            self.cursor = next_char_boundary(Vec.as_slice(self.text), self.cursor)
+        }
+        if !extend {
+            self.sel_anchor = self.cursor
+        }
+    }
+
+    pub fn move_home(inout self: Self, extend: bool) {
+        self.cursor = 0usize
+        if !extend {
+            self.sel_anchor = 0usize
+        }
+    }
+
+    pub fn move_end(inout self: Self, extend: bool) {
+        self.cursor = Vec.len(self.text)
+        if !extend {
+            self.sel_anchor = self.cursor
+        }
+    }
+
+    pub fn copy_selection(inout self: Self) -> bool needs Alloc {
+        if !Self.has_selection(self) {
+            return false
+        }
+        let (lo, hi) = Self.selection_range(self)
+        Vec.clear(inout self.clipboard)
+        for i in lo..hi {
+            Vec.push(inout self.clipboard, self.text[i])
+        }
+        true
+    }
+
+    pub fn cut_selection(inout self: Self, now_ns: u64) -> bool needs Alloc {
+        if self.disabled or (!Self.copy_selection(inout self)) {
+            return false
+        }
+        let (lo, hi) = Self.selection_range(self)
+        replace_range_bytes(inout self.text, lo, hi, "")
+        self.cursor = lo
+        self.sel_anchor = lo
+        Self.record_history(inout self, now_ns)
+        true
+    }
+
+    pub fn paste_clipboard(inout self: Self, now_ns: u64) -> bool needs Alloc {
+        if self.disabled or (Vec.len(self.clipboard) == 0usize) {
+            return false
+        }
+        let clip_copy = clone_bytes(Vec.as_slice(self.clipboard))
+        Self.insert_str(inout self, Vec.as_slice(clip_copy), now_ns)
+        true
+    }
+
+    pub fn undo(inout self: Self) -> bool needs Alloc {
+        if self.disabled or (self.history_idx == 0usize) {
+            return false
+        }
+        var scratch = Vec.[events.UndoCommand].new()
+        events.UndoStack.undo(inout self.undo, inout scratch) catch |_| {
+            return false
+        }
+        self.history_idx = self.history_idx - 1usize
+        self.text = clone_bytes(Vec.as_slice(self.history[self.history_idx].text))
+        self.cursor = self.history[self.history_idx].cursor
+        self.sel_anchor = self.cursor
+        true
+    }
+
+    pub fn redo(inout self: Self) -> bool needs Alloc {
+        if self.disabled or ((self.history_idx + 1usize) >= Vec.len(self.history)) {
+            return false
+        }
+        var scratch = Vec.[events.UndoCommand].new()
+        events.UndoStack.redo(inout self.undo, inout scratch) catch |_| {
+            return false
+        }
+        self.history_idx = self.history_idx + 1usize
+        self.text = clone_bytes(Vec.as_slice(self.history[self.history_idx].text))
+        self.cursor = self.history[self.history_idx].cursor
+        self.sel_anchor = self.cursor
+        true
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, mods: u8, now_ns: u64) -> bool needs Alloc {
+        if self.disabled {
+            return false
+        }
+        let ctrl = (mods & events.MOD_CTRL) != 0u8
+        let shift = (mods & events.MOD_SHIFT) != 0u8
+        if ctrl {
+            match key {
+                .Char(ch) => {
+                    if (ch == 97u8) or (ch == 65u8) {
+                        Self.select_all(inout self)
+                        return true
+                    }
+                    if (ch == 99u8) or (ch == 67u8) {
+                        return Self.copy_selection(inout self)
+                    }
+                    if (ch == 120u8) or (ch == 88u8) {
+                        return Self.cut_selection(inout self, now_ns)
+                    }
+                    if (ch == 118u8) or (ch == 86u8) {
+                        return Self.paste_clipboard(inout self, now_ns)
+                    }
+                    if (ch == 122u8) or (ch == 90u8) {
+                        return if shift { Self.redo(inout self) } else { Self.undo(inout self) }
+                    }
+                    if (ch == 121u8) or (ch == 89u8) {
+                        return Self.redo(inout self)
+                    }
+                    return false
+                }
+                _ => { return false },
+            }
+        }
+        match key {
+            .Left => {
+                Self.move_left(inout self, shift)
+                true
+            }
+            .Right => {
+                Self.move_right(inout self, shift)
+                true
+            }
+            .Home => {
+                Self.move_home(inout self, shift)
+                true
+            }
+            .End => {
+                Self.move_end(inout self, shift)
+                true
+            }
+            .Backspace => Self.delete_backward(inout self, now_ns),
+            .Delete => Self.delete_forward(inout self, now_ns),
+            .Space => {
+                if (mods & (events.MOD_CTRL | events.MOD_ALT | events.MOD_SUPER)) != 0u8 {
+                    return false
+                }
+                Self.insert_byte(inout self, 32u8, now_ns)
+                true
+            }
+            .Char(ch) => {
+                if (mods & (events.MOD_CTRL | events.MOD_ALT | events.MOD_SUPER)) != 0u8 {
+                    return false
+                }
+                if (ch >= 32u8) and (ch <= 126u8) {
+                    Self.insert_byte(inout self, ch, now_ns)
+                    return true
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn text_field(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: TextFieldState,
+    label: Str,
+    width_pt: f32,
+    field_tag: u64,
+    clear_tag: u64,
+) -> u32 needs Alloc {
+    let w = math.max_f32(120.0f32, geom.nonneg_f32(width_pt))
+    let h = common.ControlSize.height(common.ControlSize.Md, t)
+    let has_err = TextFieldState.has_error(state)
+    let bg = if state.disabled { t.colors.surface_muted } else { t.colors.surface }
+    let brd_c = if has_err {
+        t.colors.danger_fg
+    } else if state.focused and (!state.disabled) {
+        t.colors.border_focus
+    } else {
+        t.colors.border
+    }
+    let brd_w = if has_err or (state.focused and (!state.disabled)) { 2.0f32 } else { 1.0f32 }
+
+    let field_sid = style.Style.plain()
+    |> style.Style.with_bg(bg)
+    |> style.Style.with_border(brd_w, brd_c)
+    |> style.Style.with_radius(t.radius.md)
+    |> style.Style.with_flag(common.interactive_flags(state.disabled), true)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g_col = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_gap(t.space.xs),
+    )
+
+    let g_row = slab.DeclSlab.open_container(
+        inout decl,
+        "field",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_min(w, h)
+        |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+        |> slab.BoxSpec.with_gap(t.space.xs)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_style(field_sid)
+        |> slab.BoxSpec.with_action(if state.disabled { 0u64 } else { field_tag })
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.TextInput, common.a11y_interactive_state(state.disabled), if state.disabled { 0u32 } else { a11y.A11Y_ACTION_SET_VALUE }),
+    )
+    let node_idx = g_row.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, if Slice.len(label) > 0usize { label } else { "Text input" })
+
+    let empty = Vec.len(state.text) == 0usize
+    let display = if empty { String.as_str(state.placeholder) } else { Vec.as_slice(state.text) }
+    let fg = common.ensure_aa_text(if empty or state.disabled { t.colors.text_muted } else { t.colors.text }, bg, false)
+    let tsid = common.ellipsis_text_style(inout decl, fg)
+    let _ = slab.DeclSlab.text(
+        inout decl,
+        "txt",
+        if Slice.len(display) > 0usize { display } else { " " },
+        t.types.body,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(tsid),
+    )
+
+    if state.show_clear and (!empty) and (!state.disabled) {
+        let btn_r = math.min_f32(t.radius.sm, geom.nonneg_f32(t.radius.md - (t.space.sm + 2.0f32)))
+        let _ = controls.button(
+            inout decl,
+            t,
+            "clear",
+            controls.ButtonSpec.icon_only(icons.IconId.Close, "Clear text", clear_tag)
+            |> controls.ButtonSpec.with_size(common.ControlSize.Sm)
+            |> controls.ButtonSpec.with_radius(btn_r),
+        )
+    }
+    slab.DeclSlab.end_group(inout decl, move g_row)
+
+    if has_err {
+        let err_fg = common.ensure_aa_text(t.colors.danger_fg, t.colors.bg, false)
+        let esid = common.text_style(inout decl, err_fg)
+        let _ = slab.DeclSlab.text(
+            inout decl,
+            "err",
+            String.as_str(state.error_msg),
+            t.types.caption,
+            slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(esid),
+        )
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g_col)
+    node_idx
+}
+
+// ---- TextArea (multi-line scrolling, Shift+Enter, Tab, line wrap) ----
+
+pub struct TextAreaState {
+    field: TextFieldState,
+    scroll_y: f32,
+    line_wrap: bool,
+    accept_tab: bool,
+}
+
+impl TextAreaState {
+    pub fn new(placeholder: Str) -> Self needs Alloc {
+        var f = TextFieldState.new(placeholder)
+        f.show_clear = false
+        Self.{
+            field: move f,
+            scroll_y: 0.0f32,
+            line_wrap: true,
+            accept_tab: true,
+        }
+    }
+
+    pub fn line_count(in self: Self) -> usize {
+        let txt = Vec.as_slice(self.field.text)
+        let n = Slice.len(txt)
+        var lines: usize = 1usize
+        for i in 0usize..n {
+            if txt[i] == 10u8 {
+                lines = lines + 1usize
+            }
+        }
+        lines
+    }
+
+    pub fn scroll_by(inout self: Self, dy: f32) {
+        if !math.is_finite_f32(dy) {
+            return
+        }
+        self.scroll_y = math.max_f32(0.0f32, self.scroll_y + dy)
+    }
+
+    fn move_vertical(inout self: Self, down: bool, extend: bool) {
+        let txt = Vec.as_slice(self.field.text)
+        let n = Slice.len(txt)
+        let cur = self.field.cursor
+        // Find start of current line and column offset.
+        var line_start = cur
+        loop {
+            if (line_start == 0usize) or (txt[line_start - 1usize] == 10u8) {
+                break
+            }
+            line_start = line_start - 1usize
+        }
+        let col = count_codepoints(txt, line_start, cur)
+
+        if !down {
+            if line_start == 0usize {
+                return
+            }
+            let prev_end = line_start - 1usize
+            var prev_start = prev_end
+            loop {
+                if (prev_start == 0usize) or (txt[prev_start - 1usize] == 10u8) {
+                    break
+                }
+                prev_start = prev_start - 1usize
+            }
+            self.field.cursor = offset_for_codepoint_col(txt, prev_start, prev_end, col)
+        } else {
+            var line_end = cur
+            loop {
+                if (line_end >= n) or (txt[line_end] == 10u8) {
+                    break
+                }
+                line_end = line_end + 1usize
+            }
+            if line_end >= n {
+                return
+            }
+            let next_start = line_end + 1usize
+            var next_end = next_start
+            loop {
+                if (next_end >= n) or (txt[next_end] == 10u8) {
+                    break
+                }
+                next_end = next_end + 1usize
+            }
+            self.field.cursor = offset_for_codepoint_col(txt, next_start, next_end, col)
+        }
+        if !extend {
+            self.field.sel_anchor = self.field.cursor
+        }
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, mods: u8, now_ns: u64) -> bool needs Alloc {
+        if self.field.disabled {
+            return false
+        }
+        let shift = (mods & events.MOD_SHIFT) != 0u8
+        match key {
+            .Enter => {
+                // Both Enter and Shift+Enter insert newline inside multi-line TextArea.
+                TextFieldState.insert_byte(inout self.field, 10u8, now_ns)
+                true
+            }
+            .Tab => {
+                if self.accept_tab {
+                    TextFieldState.insert_str(inout self.field, "    ", now_ns)
+                    return true
+                }
+                false
+            }
+            .Up => {
+                Self.move_vertical(inout self, false, shift)
+                true
+            }
+            .Down => {
+                Self.move_vertical(inout self, true, shift)
+                true
+            }
+            _ => TextFieldState.handle_key(inout self.field, key, mods, now_ns),
+        }
+    }
+}
+
+pub fn text_area(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: TextAreaState,
+    label: Str,
+    width_pt: f32,
+    height_pt: f32,
+    field_tag: u64,
+) -> u32 needs Alloc {
+    let w = math.max_f32(160.0f32, geom.nonneg_f32(width_pt))
+    let h = math.max_f32(72.0f32, geom.nonneg_f32(height_pt))
+    let bg = if state.field.disabled { t.colors.surface_muted } else { t.colors.surface }
+    let has_err = TextFieldState.has_error(state.field)
+    let is_focused = state.field.focused and (!state.field.disabled)
+    let brd_c = if has_err {
+        t.colors.danger_fg
+    } else if is_focused {
+        t.colors.border_focus
+    } else {
+        t.colors.border
+    }
+
+    let box_sid = style.Style.plain()
+    |> style.Style.with_bg(bg)
+    |> style.Style.with_border(if is_focused or has_err { 2.0f32 } else { 1.0f32 }, brd_c)
+    |> style.Style.with_radius(t.radius.md)
+    |> style.Style.with_flag(common.interactive_flags(state.field.disabled) | style.STYLE_CLIP_CHILDREN, true)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g_col = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_gap(t.space.xs),
+    )
+
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        "scroll",
+        slab.NodeKind.Scroll,
+        slab.BoxSpec.fixed(w, h)
+        |> slab.BoxSpec.with_pad(geom.Insets.all(t.space.sm))
+        |> slab.BoxSpec.with_scroll(0.0f32, state.scroll_y)
+        |> slab.BoxSpec.with_style(box_sid)
+        |> slab.BoxSpec.with_action(if state.field.disabled { 0u64 } else { field_tag })
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.MultilineTextInput, common.a11y_interactive_state(state.field.disabled), if state.field.disabled { 0u32 } else { a11y.A11Y_ACTION_SET_VALUE }),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, if Slice.len(label) > 0usize { label } else { "Multi-line text" })
+
+    let empty = Vec.len(state.field.text) == 0usize
+    let display = if empty { String.as_str(state.field.placeholder) } else { Vec.as_slice(state.field.text) }
+    let fg = common.ensure_aa_text(if empty or state.field.disabled { t.colors.text_muted } else { t.colors.text }, bg, false)
+    let tsid = common.text_style(inout decl, fg)
+    let txt_w = if state.line_wrap { geom.Sizing.Fill } else { geom.Sizing.Fit }
+    let _ = slab.DeclSlab.text(
+        inout decl,
+        "content",
+        if Slice.len(display) > 0usize { display } else { " " },
+        t.types.body,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(txt_w) |> slab.BoxSpec.with_style(tsid),
+    )
+    slab.DeclSlab.end_group(inout decl, move g)
+
+    if has_err {
+        let err_fg = common.ensure_aa_text(t.colors.danger_fg, t.colors.bg, false)
+        let esid = common.text_style(inout decl, err_fg)
+        let _ = slab.DeclSlab.text(
+            inout decl,
+            "err",
+            String.as_str(state.field.error_msg),
+            t.types.caption,
+            slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(esid),
+        )
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g_col)
+    node_idx
+}
+
+// ---- Write-only SecretSink & PasswordField ----
+
+@flat
+pub enum SecretRevealPolicy {
+    Forbidden,
+    AllowRevealToggle,
+}
+
+// Write-only move-only secret buffer for passwords and passphrases.
+// Plaintext leaves this struct only through `consume_and_zeroize` or `verify_ct`.
+// Callers must run `defer SecretSink.destroy(inout sink)` or `defer PasswordFieldState.destroy(inout pw)` to scrub memory on exit.
+@flat
+struct SecretBytes256 {
+    data: [u8; 256],
+}
+
+pub struct SecretSink {
+    buf: SecretBytes256,
+    len: usize,
+    destroyed: bool,
+    zeroize_count: u64,
+}
+
+impl SecretSink {
+    pub fn new() -> Self {
+        Self.{
+            buf: SecretBytes256.{ ..zeroed },
+            len: 0usize,
+            destroyed: false,
+            zeroize_count: 0u64,
+        }
+    }
+
+    pub fn len(in self: Self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(in self: Self) -> bool {
+        self.len == 0usize
+    }
+
+    pub fn is_destroyed(in self: Self) -> bool {
+        self.destroyed
+    }
+
+    pub fn zeroize_count(in self: Self) -> u64 {
+        self.zeroize_count
+    }
+
+    pub fn push_byte(inout self: Self, b: u8) -> bool {
+        if self.destroyed or (self.len >= SECRET_MAX_BYTES) {
+            return false
+        }
+        self.buf.data[self.len] = b
+        self.len = self.len + 1usize
+        true
+    }
+
+    pub fn pop_byte(inout self: Self) -> bool {
+        if self.destroyed or (self.len == 0usize) {
+            return false
+        }
+        let new_len = self.len - 1usize
+        self.len = new_len
+        var all = Slice.as_mut(inout self.buf.data)
+        let (_, tail) = Slice.split_at_mut(inout all, new_len)
+        var tail_m = move tail
+        ct.zeroize(inout tail_m)
+        true
+    }
+
+    // Scrubs all 256 backing bytes with a constant-time zeroize barrier.
+    pub fn clear(inout self: Self) {
+        var all = Slice.as_mut(inout self.buf.data)
+        ct.zeroize(inout all)
+        self.len = 0usize
+        self.zeroize_count = self.zeroize_count + 1u64
+    }
+
+    // Zeroizes all backing bytes and blocks further writes to the sink.
+    pub fn destroy(inout self: Self) {
+        Self.clear(inout self)
+        self.destroyed = true
+    }
+
+    // Compares the stored secret against `expected` in constant time without exposing bytes.
+    pub fn verify_ct(in self: Self, expected: view [u8]) -> bool {
+        if self.destroyed {
+            return false
+        }
+        let cur = Slice.sub(Slice.as_view(self.buf.data), 0usize, self.len)
+        ct.eq_bytes(cur, expected)
+    }
+
+    // Passes the secret to `verifier` and immediately scrubs the buffer.
+    pub fn consume_and_zeroize(inout self: Self, inout verifier: fn mut(view [u8]) -> bool) -> bool {
+        if self.destroyed {
+            return false
+        }
+        let ok = verifier(Slice.sub(Slice.as_view(self.buf.data), 0usize, self.len))
+        Self.clear(inout self)
+        ok
+    }
+
+    // Returns true when every backing byte in the buffer is zero.
+    pub fn is_all_zero_backing(in self: Self) -> bool {
+        var acc: u8 = 0u8
+        for i in 0usize..SECRET_MAX_BYTES {
+            acc = acc | self.buf.data[i]
+        }
+        acc == 0u8
+    }
+}
+
+pub struct PasswordFieldState {
+    sink: SecretSink,
+    placeholder: String,
+    error_msg: String,
+    reveal_policy: SecretRevealPolicy,
+    revealed: bool,
+    disabled: bool,
+    focused: bool,
+    submitted: bool,
+}
+
+impl PasswordFieldState {
+    pub fn new(placeholder: Str, policy: SecretRevealPolicy) -> Self needs Alloc {
+        Self.{
+            sink: SecretSink.new(),
+            placeholder: String.from_str(placeholder),
+            error_msg: String.new(),
+            reveal_policy: policy,
+            revealed: false,
+            disabled: false,
+            focused: false,
+            submitted: false,
+        }
+    }
+
+    pub fn toggle_reveal(inout self: Self) -> bool {
+        if self.disabled or SecretSink.is_destroyed(self.sink) {
+            return false
+        }
+        match self.reveal_policy {
+            .Forbidden => {
+                self.revealed = false
+                false
+            }
+            .AllowRevealToggle => {
+                self.revealed = !self.revealed
+                true
+            }
+        }
+    }
+
+    pub fn clear(inout self: Self) {
+        SecretSink.clear(inout self.sink)
+        self.revealed = false
+    }
+
+    pub fn destroy(inout self: Self) {
+        SecretSink.destroy(inout self.sink)
+        self.revealed = false
+    }
+
+    pub fn secret_len(in self: Self) -> usize {
+        SecretSink.len(self.sink)
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, mods: u8) -> bool {
+        if self.disabled or SecretSink.is_destroyed(self.sink) {
+            return false
+        }
+        // Reject modified shortcut chords on password fields.
+        if (mods & (events.MOD_CTRL | events.MOD_ALT | events.MOD_SUPER)) != 0u8 {
+            return false
+        }
+        match key {
+            .Backspace => SecretSink.pop_byte(inout self.sink),
+            .Escape => {
+                Self.clear(inout self)
+                true
+            }
+            .Enter => {
+                self.submitted = true
+                true
+            }
+            .Space => SecretSink.push_byte(inout self.sink, 32u8),
+            .Char(ch) => {
+                if (ch >= 32u8) and (ch <= 126u8) {
+                    return SecretSink.push_byte(inout self.sink, ch)
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+// Emits a PasswordField into DeclSlab.
+// Plaintext bytes from `state.sink` never enter `DeclSlab` or `A11yTree`.
+// With `AllowRevealToggle`, the toggle updates its button state while `DeclSlab` emits masked bullets only.
+pub fn password_field(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: PasswordFieldState,
+    label: Str,
+    width_pt: f32,
+    field_tag: u64,
+    reveal_tag: u64,
+) -> u32 needs Alloc {
+    let w = math.max_f32(140.0f32, geom.nonneg_f32(width_pt))
+    let h = common.ControlSize.height(common.ControlSize.Md, t)
+    let has_err = Slice.len(String.as_str(state.error_msg)) > 0usize
+    let eff_disabled = state.disabled or SecretSink.is_destroyed(state.sink)
+    let bg = if eff_disabled { t.colors.surface_muted } else { t.colors.surface }
+    let brd_c = if has_err {
+        t.colors.danger_fg
+    } else if state.focused and (!eff_disabled) {
+        t.colors.border_focus
+    } else {
+        t.colors.border
+    }
+
+    let field_sid = style.Style.plain()
+    |> style.Style.with_bg(bg)
+    |> style.Style.with_border(if has_err or (state.focused and (!eff_disabled)) { 2.0f32 } else { 1.0f32 }, brd_c)
+    |> style.Style.with_radius(t.radius.md)
+    |> style.Style.with_flag(common.interactive_flags(eff_disabled), true)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g_col = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_gap(t.space.xs),
+    )
+
+    let g_row = slab.DeclSlab.open_container(
+        inout decl,
+        "pw_field",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_min(w, h)
+        |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+        |> slab.BoxSpec.with_gap(t.space.xs)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_style(field_sid)
+        |> slab.BoxSpec.with_action(if eff_disabled { 0u64 } else { field_tag })
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.TextInput, common.a11y_interactive_state(eff_disabled), if eff_disabled { 0u32 } else { a11y.A11Y_ACTION_SET_VALUE }),
+    )
+    let node_idx = g_row.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, if Slice.len(label) > 0usize { label } else { "Password" })
+
+    let slen = SecretSink.len(state.sink)
+    let fg = common.ensure_aa_text(if (slen == 0usize) or eff_disabled { t.colors.text_muted } else { t.colors.text }, bg, false)
+    let tsid = common.ellipsis_text_style(inout decl, fg)
+    if slen == 0usize {
+        let ph = String.as_str(state.placeholder)
+        let _ = slab.DeclSlab.text(
+            inout decl,
+            "mask",
+            if Slice.len(ph) > 0usize { ph } else { "Password" },
+            t.types.body,
+            slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(tsid),
+        )
+    } else {
+        // Emit masked bullets only so plaintext never enters DeclSlab or A11yTree.
+        var mask_buf = common.StackBuf64.empty()
+        common.StackBuf64.push_mask_dots(inout mask_buf, slen)
+        let _ = slab.DeclSlab.text(
+            inout decl,
+            "mask",
+            common.StackBuf64.as_str(in mask_buf),
+            t.types.body,
+            slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(tsid),
+        )
+    }
+
+    match state.reveal_policy {
+        .AllowRevealToggle => {
+            let ic = if state.revealed { icons.IconId.EyeOff } else { icons.IconId.Eye }
+            let rlbl = if state.revealed { "Hide password" } else { "Show password" }
+            let btn_r = math.min_f32(t.radius.sm, geom.nonneg_f32(t.radius.md - (t.space.sm + 2.0f32)))
+            let _ = controls.button(
+                inout decl,
+                t,
+                "reveal",
+                controls.ButtonSpec.icon_only(ic, rlbl, reveal_tag)
+                |> controls.ButtonSpec.with_size(common.ControlSize.Sm)
+                |> controls.ButtonSpec.with_disabled(eff_disabled)
+                |> controls.ButtonSpec.with_radius(btn_r),
+            )
+        }
+        .Forbidden => {}
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g_row)
+
+    if has_err {
+        let err_fg = common.ensure_aa_text(t.colors.danger_fg, t.colors.bg, false)
+        let esid = common.text_style(inout decl, err_fg)
+        let _ = slab.DeclSlab.text(
+            inout decl,
+            "err",
+            String.as_str(state.error_msg),
+            t.types.caption,
+            slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(esid),
+        )
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g_col)
+    node_idx
+}
+
+test "text field selection clipboard undo redo text area and secret sink zeroize" {
+    // 1. TextField typing, selection, cut/copy/paste, undo/redo.
+    var tf = TextFieldState.new("Enter name")
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(65u8), events.MOD_NONE, 1u64))
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(66u8), events.MOD_NONE, 2u64))
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(67u8), events.MOD_NONE, 3u64))
+    assert(TextFieldState.text_str(tf) == "ABC")
+
+    // Select all, copy, move to end, and paste once.
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(97u8), events.MOD_CTRL, 4u64))
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(99u8), events.MOD_CTRL, 5u64))
+    TextFieldState.move_end(inout tf, false)
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(118u8), events.MOD_CTRL, 6u64))
+    assert(TextFieldState.text_str(tf) == "ABCABC")
+
+    // Reject Alt and Super modified characters and guard clear when disabled.
+    assert(!TextFieldState.handle_key(inout tf, events.KeyCode.Char(120u8), events.MOD_ALT, 7u64))
+    assert(!TextFieldState.handle_key(inout tf, events.KeyCode.Space, events.MOD_SUPER, 8u64))
+    assert(TextFieldState.text_str(tf) == "ABCABC")
+    tf.disabled = true
+    TextFieldState.clear(inout tf, 9u64)
+    assert(TextFieldState.text_str(tf) == "ABCABC")
+    tf.disabled = false
+
+    // Undo restores "ABC", redo restores "ABCABC".
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(122u8), events.MOD_CTRL, 10u64))
+    assert(TextFieldState.text_str(tf) == "ABC")
+    assert(TextFieldState.handle_key(inout tf, events.KeyCode.Char(121u8), events.MOD_CTRL, 11u64))
+    assert(TextFieldState.text_str(tf) == "ABCABC")
+
+    // Multi-byte UTF-8 cursor movement, backspace, and delete forward stay on char boundaries.
+    var utf_tf = TextFieldState.new("")
+    TextFieldState.set_text(inout utf_tf, "aé🎉b", 1u64)
+    assert(utf_tf.cursor == 8usize)
+    TextFieldState.move_left(inout utf_tf, false)
+    assert(utf_tf.cursor == 7usize)
+    TextFieldState.move_left(inout utf_tf, false)
+    assert(utf_tf.cursor == 3usize)
+    TextFieldState.move_left(inout utf_tf, false)
+    assert(utf_tf.cursor == 1usize)
+    TextFieldState.move_right(inout utf_tf, false)
+    assert(utf_tf.cursor == 3usize)
+    assert(TextFieldState.delete_forward(inout utf_tf, 2u64))
+    assert(TextFieldState.text_str(utf_tf) == "aéb")
+    assert(TextFieldState.delete_backward(inout utf_tf, 3u64))
+    assert(TextFieldState.text_str(utf_tf) == "ab")
+
+    // History ring overflow (>64 edits) keeps UndoStack and snapshot history synchronized.
+    var htf = TextFieldState.new("")
+    for step in 0usize..75usize {
+        assert(TextFieldState.handle_key(inout htf, events.KeyCode.Char(97u8), events.MOD_NONE, u64.from(step + 1usize) * 1_000_000_000u64))
+    }
+    var undone: usize = 0usize
+    loop {
+        if !TextFieldState.undo(inout htf) {
+            break
+        }
+        undone = undone + 1usize
+    }
+    assert(undone == (MAX_TEXT_HISTORY - 1usize))
+    assert(!TextFieldState.undo(inout htf))
+    var redone: usize = 0usize
+    loop {
+        if !TextFieldState.redo(inout htf) {
+            break
+        }
+        redone = redone + 1usize
+    }
+    assert(redone == (MAX_TEXT_HISTORY - 1usize))
+    assert(!TextFieldState.redo(inout htf))
+    assert(TextFieldState.len(htf) == 75usize)
+
+    // 2. TextArea multiline Enter, Tab, UTF-8 vertical navigation, and error state.
+    var ta = TextAreaState.new("Notes")
+    TextFieldState.set_text(inout ta.field, "aé🎉b\n1234", 1u64)
+    assert(TextAreaState.line_count(ta) == 2usize)
+    ta.field.cursor = 11usize
+    ta.field.sel_anchor = 11usize
+    assert(TextAreaState.handle_key(inout ta, events.KeyCode.Up, events.MOD_NONE, 2u64))
+    assert(ta.field.cursor == 3usize)
+    assert(TextAreaState.handle_key(inout ta, events.KeyCode.Down, events.MOD_NONE, 3u64))
+    assert(ta.field.cursor == 11usize)
+    let len_before = TextFieldState.len(ta.field)
+    assert(TextAreaState.handle_key(inout ta, events.KeyCode.Enter, events.MOD_SHIFT, 4u64))
+    assert(TextAreaState.line_count(ta) == 3usize)
+    assert(TextAreaState.handle_key(inout ta, events.KeyCode.Tab, events.MOD_NONE, 5u64))
+    assert(TextFieldState.len(ta.field) == (len_before + 5usize))
+    TextFieldState.set_error(inout ta.field, "Required")
+    assert(TextFieldState.has_error(ta.field))
+
+    // 3. PasswordField + SecretSink write-only security, pop_byte, policy-gated reveal, explicit zeroize.
+    var pw = PasswordFieldState.new("Unlock", SecretRevealPolicy.Forbidden)
+    defer PasswordFieldState.destroy(inout pw)
+    assert(PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(115u8), events.MOD_NONE))
+    assert(PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(101u8), events.MOD_NONE))
+    assert(PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(99u8), events.MOD_NONE))
+    assert(PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(120u8), events.MOD_NONE))
+    assert(!PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(121u8), events.MOD_ALT))
+    assert(!PasswordFieldState.handle_key(inout pw, events.KeyCode.Space, events.MOD_SUPER))
+    assert(PasswordFieldState.handle_key(inout pw, events.KeyCode.Backspace, events.MOD_NONE))
+    assert(PasswordFieldState.secret_len(pw) == 3usize)
+    assert(!PasswordFieldState.toggle_reveal(inout pw))
+    assert(!pw.revealed)
+    assert(SecretSink.verify_ct(pw.sink, "sec"))
+    assert(!SecretSink.verify_ct(pw.sink, "bad"))
+
+    var pw_allow = PasswordFieldState.new("Pin", SecretRevealPolicy.AllowRevealToggle)
+    defer PasswordFieldState.destroy(inout pw_allow)
+    assert(PasswordFieldState.toggle_reveal(inout pw_allow))
+    assert(pw_allow.revealed)
+    assert(PasswordFieldState.toggle_reveal(inout pw_allow))
+    assert(!pw_allow.revealed)
+
+    // Consume passes bytes transiently and zeroizes immediately.
+    var verified = false
+    var verifier = |secret_view: view [u8]| -> bool {
+        verified = ct.eq_bytes(secret_view, "sec")
+        verified
+    }
+    assert(SecretSink.consume_and_zeroize(inout pw.sink, inout verifier))
+    assert(verified)
+    assert(SecretSink.is_empty(pw.sink))
+    assert(SecretSink.is_all_zero_backing(pw.sink))
+    assert(SecretSink.zeroize_count(pw.sink) == 1u64)
+
+    // Destroy locks out further writes and reveal toggles.
+    PasswordFieldState.destroy(inout pw)
+    assert(!PasswordFieldState.handle_key(inout pw, events.KeyCode.Char(120u8), events.MOD_NONE))
+    assert(!PasswordFieldState.toggle_reveal(inout pw))
+    assert(SecretSink.is_all_zero_backing(pw.sink))
+}

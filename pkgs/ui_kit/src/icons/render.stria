@@ -1,0 +1,907 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria zero-allocation SVG path parser and DrawList vector icon emitter.
+// Supports M/L/H/V/C/S/Q/T/A/Z commands, SIMD f32x2 viewBox mapping, currentColor tinting,
+// analytical StrokeCmd output for stroked icons, and ear-clipped TriCmd output for filled marks.
+
+module icons/render
+
+import icons/catalog as catalog
+import std/math as math
+import ui/core/color as color
+import ui/core/draw as draw
+import ui/core/geom as geom
+import ui/core/style as style
+import ui/layout/slab as slab
+import ui/theme/a11y as a11y
+
+const MAX_POLY_VERTS: usize = 128usize
+const MAX_SUBDIV_ARC: usize = 8usize
+
+@flat
+pub struct IconDrawStats {
+    strokes_emitted: usize,
+    tris_emitted: usize,
+    subpaths: usize,
+}
+
+view struct PathCursor {
+    data: Str,
+    pos: usize,
+    len: usize,
+}
+
+impl PathCursor {
+    fn new(d: Str) -> Self {
+        Self.{ data: d, pos: 0usize, len: Slice.len(d) }
+    }
+
+    fn skip_ws_comma(inout self: Self) {
+        loop {
+            if self.pos >= self.len {
+                break
+            }
+            let b = self.data[self.pos]
+            if (b == 32u8) or (b == 9u8) or (b == 10u8) or (b == 13u8) or (b == 44u8) {
+                self.pos = self.pos + 1usize
+            } else {
+                break
+            }
+        }
+    }
+
+    fn is_cmd(b: u8) -> bool {
+        ((b >= 65u8) and (b <= 90u8) and (b != 69u8)) or
+            ((b >= 97u8) and (b <= 122u8) and (b != 101u8))
+    }
+
+    fn has_more(in self: Self) -> bool {
+        self.pos < self.len
+    }
+
+    fn peek_byte(in self: Self) -> u8 {
+        if self.pos < self.len { self.data[self.pos] } else { 0u8 }
+    }
+
+    fn read_flag(inout self: Self) -> Option[bool] {
+        Self.skip_ws_comma(inout self)
+        if self.pos >= self.len {
+            return Option.[bool].None
+        }
+        let b = self.data[self.pos]
+        if b == 48u8 {
+            self.pos = self.pos + 1usize
+            return Option.[bool].Some(false)
+        }
+        if b == 49u8 {
+            self.pos = self.pos + 1usize
+            return Option.[bool].Some(true)
+        }
+        Option.[bool].None
+    }
+
+    fn read_f32(inout self: Self) -> Option[f32] {
+        Self.skip_ws_comma(inout self)
+        if self.pos >= self.len {
+            return Option.[f32].None
+        }
+        let start = self.pos
+        var sign: f64 = 1.0
+        let first = self.data[self.pos]
+        if first == 45u8 {
+            sign = -1.0
+            self.pos = self.pos + 1usize
+        } else if first == 43u8 {
+            self.pos = self.pos + 1usize
+        }
+
+        var int_part: f64 = 0.0
+        var has_digits = false
+        loop {
+            if self.pos >= self.len {
+                break
+            }
+            let b = self.data[self.pos]
+            if (b >= 48u8) and (b <= 57u8) {
+                has_digits = true
+                int_part = (int_part * 10.0) + f64.from(b - 48u8)
+                self.pos = self.pos + 1usize
+            } else {
+                break
+            }
+        }
+
+        var frac_part: f64 = 0.0
+        var frac_scale: f64 = 1.0
+        if (self.pos < self.len) and (self.data[self.pos] == 46u8) {
+            self.pos = self.pos + 1usize
+            loop {
+                if self.pos >= self.len {
+                    break
+                }
+                let b = self.data[self.pos]
+                if (b >= 48u8) and (b <= 57u8) {
+                    has_digits = true
+                    frac_scale = frac_scale * 0.1
+                    frac_part = frac_part + (f64.from(b - 48u8) * frac_scale)
+                    self.pos = self.pos + 1usize
+                } else {
+                    break
+                }
+            }
+        }
+
+        if !has_digits {
+            self.pos = start
+            return Option.[f32].None
+        }
+
+        var val = sign * (int_part + frac_part)
+        if (self.pos < self.len) and ((self.data[self.pos] == 101u8) or (self.data[self.pos] == 69u8)) {
+            let exp_save = self.pos
+            self.pos = self.pos + 1usize
+            var exp_sign: i32 = 1
+            if self.pos < self.len {
+                if self.data[self.pos] == 45u8 {
+                    exp_sign = -1
+                    self.pos = self.pos + 1usize
+                } else if self.data[self.pos] == 43u8 {
+                    self.pos = self.pos + 1usize
+                }
+            }
+            var exp_val: i32 = 0
+            var exp_digits = false
+            loop {
+                if self.pos >= self.len {
+                    break
+                }
+                let b = self.data[self.pos]
+                if (b >= 48u8) and (b <= 57u8) {
+                    exp_digits = true
+                    if exp_val < 30 {
+                        exp_val = (exp_val * 10) + i32.from(b - 48u8)
+                    }
+                    self.pos = self.pos + 1usize
+                } else {
+                    break
+                }
+            }
+            if exp_digits {
+                val = val * math.powi(10.0, exp_sign * exp_val)
+            } else {
+                self.pos = exp_save
+            }
+        }
+
+        let out = f32.from(val)
+        if !math.is_finite_f32(out) {
+            return Option.[f32].Some(0.0f32)
+        }
+        Option.[f32].Some(out)
+    }
+}
+
+@flat
+struct StackPoly {
+    pts: [f32x2; 128],
+    len: usize,
+}
+
+impl StackPoly {
+    fn empty() -> Self {
+        Self.{ ..zeroed }
+    }
+
+    fn clear(inout self: Self) {
+        self.len = 0usize
+    }
+
+    fn push(inout self: Self, p: f32x2) {
+        if self.len > 0usize {
+            let prev = self.pts[self.len - 1usize]
+            let d = p - prev
+            if ((d.x * d.x) + (d.y * d.y)) < 1.0e-5f32 {
+                return
+            }
+        }
+        if self.len < MAX_POLY_VERTS {
+            self.pts[self.len] = p
+            self.len = self.len + 1usize
+        }
+    }
+}
+
+// SIMD f32x2 affine viewBox transform with crisp pixel-aligned destination origin.
+@flat
+struct IconXform {
+    view_origin: f32x2,
+    scale: f32x2,
+    dst_origin: f32x2,
+    stroke_w: f32,
+}
+
+impl IconXform {
+    fn build(in meta: catalog.IconMeta, rect: geom.Rect, stroke_width_24: f32) -> Self {
+        let side = math.min_f32(geom.nonneg_f32(rect.w), geom.nonneg_f32(rect.h))
+        let vs = if meta.view_size > 1.0e-4f32 { meta.view_size } else { 24.0f32 }
+        let s = side / vs
+        // Center square icon cleanly inside rect and snap origin to whole pixels for crisp edges.
+        let ox = math.round_f32(rect.x + ((rect.w - side) * 0.5f32))
+        let oy = math.round_f32(rect.y + ((rect.h - side) * 0.5f32))
+        let sw = math.max_f32(geom.nonneg_f32(stroke_width_24) * s, 0.75f32)
+        Self.{
+            view_origin: f32x2.new(meta.view_x, meta.view_y),
+            scale: f32x2.splat(s),
+            dst_origin: f32x2.new(ox, oy),
+            stroke_w: sw,
+        }
+    }
+
+    fn map(xf: Self, p: f32x2) -> f32x2 {
+        vec.fma(p - xf.view_origin, xf.scale, xf.dst_origin)
+    }
+}
+
+fn cross2d(a: f32x2, b: f32x2, c: f32x2) -> f32 {
+    let ab = b - a
+    let ac = c - a
+    (ab.x * ac.y) - (ab.y * ac.x)
+}
+
+fn point_in_tri(p: f32x2, a: f32x2, b: f32x2, c: f32x2) -> bool {
+    let c1 = cross2d(a, b, p)
+    let c2 = cross2d(b, c, p)
+    let c3 = cross2d(c, a, p)
+    let has_neg = (c1 < -1.0e-4f32) or (c2 < -1.0e-4f32) or (c3 < -1.0e-4f32)
+    let has_pos = (c1 > 1.0e-4f32) or (c2 > 1.0e-4f32) or (c3 > 1.0e-4f32)
+    !(has_neg and has_pos)
+}
+
+@flat
+struct IdxBuf128 {
+    idx: [usize; 128],
+}
+
+// Zero-allocation ear-clipping triangulation of a closed contour into DrawList TriCmds.
+fn flush_filled_poly(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    tint: color.Color,
+    clip_slot: u32,
+    inout poly: StackPoly,
+    inout stats: IconDrawStats,
+) needs Alloc {
+    var n = poly.len
+    if n > 1usize {
+        let d = poly.pts[n - 1usize] - poly.pts[0usize]
+        if ((d.x * d.x) + (d.y * d.y)) < 1.0e-5f32 {
+            n = n - 1usize
+        }
+    }
+    if n < 3usize {
+        StackPoly.clear(inout poly)
+        return
+    }
+
+    // Signed area determines winding (positive = CCW in Y-down, negative = CW).
+    var area2: f32 = 0.0f32
+    for i in 0usize..n {
+        let j = (i + 1usize) % n
+        area2 = area2 + ((poly.pts[i].x * poly.pts[j].y) - (poly.pts[j].x * poly.pts[i].y))
+    }
+    let ccw = area2 >= 0.0f32
+
+    var idx_buf = IdxBuf128.{ ..zeroed }
+    for i in 0usize..n {
+        idx_buf.idx[i] = i
+    }
+    var rem = n
+    var guard: usize = 0usize
+    let max_guard = n * n + 4usize
+
+    loop {
+        if (rem <= 3usize) or (guard >= max_guard) {
+            break
+        }
+        guard = guard + 1usize
+        var clipped = false
+        for i in 0usize..rem {
+            let prev = idx_buf.idx[if i == 0usize { rem - 1usize } else { i - 1usize }]
+            let curr = idx_buf.idx[i]
+            let next = idx_buf.idx[(i + 1usize) % rem]
+            let a = poly.pts[prev]
+            let b = poly.pts[curr]
+            let c = poly.pts[next]
+            let cr = cross2d(a, b, c)
+            let is_convex = if ccw { cr > 1.0e-5f32 } else { cr < -1.0e-5f32 }
+            if !is_convex {
+                continue
+            }
+            var contains_other = false
+            for k in 0usize..rem {
+                let vi = idx_buf.idx[k]
+                if (vi == prev) or (vi == curr) or (vi == next) {
+                    continue
+                }
+                if point_in_tri(poly.pts[vi], a, b, c) {
+                    contains_other = true
+                    break
+                }
+            }
+            if !contains_other {
+                draw.DrawList.push_tri(inout dl, layer, a, b, c, tint, tint, tint, clip_slot)
+                stats.tris_emitted = stats.tris_emitted + 1usize
+                for s in i..(rem - 1usize) {
+                    idx_buf.idx[s] = idx_buf.idx[s + 1usize]
+                }
+                rem = rem - 1usize
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            // Fall back to a triangle fan when ear clipping stalls on a degenerate contour.
+            for k in 1usize..(rem - 1usize) {
+                draw.DrawList.push_tri(
+                    inout dl,
+                    layer,
+                    poly.pts[idx_buf.idx[0usize]],
+                    poly.pts[idx_buf.idx[k]],
+                    poly.pts[idx_buf.idx[k + 1usize]],
+                    tint,
+                    tint,
+                    tint,
+                    clip_slot,
+                )
+                stats.tris_emitted = stats.tris_emitted + 1usize
+            }
+            rem = 0usize
+            break
+        }
+    }
+    if rem == 3usize {
+        draw.DrawList.push_tri(
+            inout dl,
+            layer,
+            poly.pts[idx_buf.idx[0usize]],
+            poly.pts[idx_buf.idx[1usize]],
+            poly.pts[idx_buf.idx[2usize]],
+            tint,
+            tint,
+            tint,
+            clip_slot,
+        )
+        stats.tris_emitted = stats.tris_emitted + 1usize
+    }
+    StackPoly.clear(inout poly)
+}
+
+fn emit_line_seg(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    tint: color.Color,
+    clip_slot: u32,
+    xf: IconXform,
+    filled: bool,
+    a: f32x2,
+    b: f32x2,
+    inout poly: StackPoly,
+    inout stats: IconDrawStats,
+) needs Alloc {
+    let pa = IconXform.map(xf, a)
+    let pb = IconXform.map(xf, b)
+    if filled {
+        if poly.len == 0usize {
+            StackPoly.push(inout poly, pa)
+        }
+        StackPoly.push(inout poly, pb)
+    } else {
+        let mid = (pa + pb) * f32x2.splat(0.5f32)
+        draw.DrawList.push_stroke(inout dl, layer, pa, mid, pb, tint, xf.stroke_w, draw.STROKE_LINE, clip_slot)
+        stats.strokes_emitted = stats.strokes_emitted + 1usize
+    }
+}
+
+fn emit_quad_seg(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    tint: color.Color,
+    clip_slot: u32,
+    xf: IconXform,
+    filled: bool,
+    p0: f32x2,
+    p1: f32x2,
+    p2: f32x2,
+    inout poly: StackPoly,
+    inout stats: IconDrawStats,
+) needs Alloc {
+    let q0 = IconXform.map(xf, p0)
+    let q1 = IconXform.map(xf, p1)
+    let q2 = IconXform.map(xf, p2)
+    if filled {
+        if poly.len == 0usize {
+            StackPoly.push(inout poly, q0)
+        }
+        for step in 1usize..5usize {
+            let t = f32.from(step) * 0.25f32
+            let mt = 1.0f32 - t
+            let pt = (q0 * f32x2.splat(mt * mt)) + (q1 * f32x2.splat(2.0f32 * mt * t)) + (q2 * f32x2.splat(t * t))
+            StackPoly.push(inout poly, pt)
+        }
+    } else {
+        draw.DrawList.push_stroke(inout dl, layer, q0, q1, q2, tint, xf.stroke_w, draw.STROKE_QUAD_BEZIER, clip_slot)
+        stats.strokes_emitted = stats.strokes_emitted + 1usize
+    }
+}
+
+// Evaluates a cubic Bezier via midpoint quadratic splitting (2 quadratic arcs per cubic for exact C1 smoothness).
+fn emit_cubic_seg(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    tint: color.Color,
+    clip_slot: u32,
+    xf: IconXform,
+    filled: bool,
+    p0: f32x2,
+    p1: f32x2,
+    p2: f32x2,
+    p3: f32x2,
+    inout poly: StackPoly,
+    inout stats: IconDrawStats,
+) needs Alloc {
+    // Subdivide cubic into 2 quadratic approximations using de Casteljau for tight accuracy.
+    let m01 = (p0 + p1) * f32x2.splat(0.5f32)
+    let m12 = (p1 + p2) * f32x2.splat(0.5f32)
+    let m23 = (p2 + p3) * f32x2.splat(0.5f32)
+    let q01 = (m01 + m12) * f32x2.splat(0.5f32)
+    let q12 = (m12 + m23) * f32x2.splat(0.5f32)
+    let mid = (q01 + q12) * f32x2.splat(0.5f32)
+
+    // Left cubic (p0, m01, q01, mid) -> quadratic control approx = 0.75*(m01+q01) - 0.25*(p0+mid)
+    let c_left = ((m01 + q01) * f32x2.splat(0.75f32)) - ((p0 + mid) * f32x2.splat(0.25f32))
+    let c_right = ((q12 + m23) * f32x2.splat(0.75f32)) - ((mid + p3) * f32x2.splat(0.25f32))
+    emit_quad_seg(inout dl, layer, tint, clip_slot, xf, filled, p0, c_left, mid, inout poly, inout stats)
+    emit_quad_seg(inout dl, layer, tint, clip_slot, xf, filled, mid, c_right, p3, inout poly, inout stats)
+}
+
+// W3C SVG 1.1 F.6.5 endpoint-to-center elliptical arc conversion into quadratic Bezier strokes.
+fn emit_arc_seg(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    tint: color.Color,
+    clip_slot: u32,
+    xf: IconXform,
+    filled: bool,
+    p0: f32x2,
+    rx_in: f32,
+    ry_in: f32,
+    rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    p1: f32x2,
+    inout poly: StackPoly,
+    inout stats: IconDrawStats,
+) needs Alloc {
+    let dp = p1 - p0
+    if ((dp.x * dp.x) + (dp.y * dp.y)) < 1.0e-8f32 {
+        return
+    }
+    var rx = math.abs_f32(rx_in)
+    var ry = math.abs_f32(ry_in)
+    if (rx < 1.0e-5f32) or (ry < 1.0e-5f32) {
+        emit_line_seg(inout dl, layer, tint, clip_slot, xf, filled, p0, p1, inout poly, inout stats)
+        return
+    }
+
+    let phi = math.to_radians_f32(rot_deg)
+    let (sin_p, cos_p) = math.sin_cos_f32(phi)
+    let dx2 = (p0.x - p1.x) * 0.5f32
+    let dy2 = (p0.y - p1.y) * 0.5f32
+    let x1p = (cos_p * dx2) + (sin_p * dy2)
+    let y1p = (-sin_p * dx2) + (cos_p * dy2)
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let lam = (x1p2 / rx2) + (y1p2 / ry2)
+    if lam > 1.0f32 {
+        let s = math.sqrt_f32(lam)
+        rx = rx * s
+        ry = ry * s
+    }
+
+    let rx2_s = rx * rx
+    let ry2_s = ry * ry
+    let num = math.max_f32(0.0f32, ((rx2_s * ry2_s) - (rx2_s * y1p2)) - (ry2_s * x1p2))
+    let den = math.max_f32(1.0e-9f32, (rx2_s * y1p2) + (ry2_s * x1p2))
+    var coef = math.sqrt_f32(num / den)
+    if large_arc == sweep {
+        coef = -coef
+    }
+    let cxp = coef * ((rx * y1p) / ry)
+    let cyp = coef * (-(ry * x1p) / rx)
+
+    let cx = ((cos_p * cxp) - (sin_p * cyp)) + ((p0.x + p1.x) * 0.5f32)
+    let cy = ((sin_p * cxp) + (cos_p * cyp)) + ((p0.y + p1.y) * 0.5f32)
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+
+    let theta1 = math.atan2_f32(uy, ux)
+    var dtheta = math.atan2_f32((ux * vy) - (uy * vx), (ux * vx) + (uy * vy))
+    if (!sweep) and (dtheta > 0.0f32) {
+        dtheta = dtheta - math.TAU_F32
+    } else if sweep and (dtheta < 0.0f32) {
+        dtheta = dtheta + math.TAU_F32
+    }
+
+    let segs_f = math.ceil_f32(math.abs_f32(dtheta) / (math.FRAC_PI_2_F32 * 0.5f32))
+    var segs = usize.from(f32.to_i32_sat(math.max_f32(1.0f32, segs_f)))
+    if segs > MAX_SUBDIV_ARC {
+        segs = MAX_SUBDIV_ARC
+    }
+    let step = dtheta / f32.from(segs)
+    let half_step = step * 0.5f32
+    let sec_half = 1.0f32 / math.max_f32(0.1f32, math.cos_f32(half_step))
+
+    var prev = p0
+    for k in 0usize..segs {
+        let a_mid = theta1 + ((f32.from(k) + 0.5f32) * step)
+        let a_end = theta1 + (f32.from(k + 1usize) * step)
+        let (sm, cm) = math.sin_cos_f32(a_mid)
+        let (se, ce) = math.sin_cos_f32(a_end)
+
+        let cmx = rx * cm * sec_half
+        let cmy = ry * sm * sec_half
+        let ctrl = f32x2.new(((cos_p * cmx) - (sin_p * cmy)) + cx, ((sin_p * cmx) + (cos_p * cmy)) + cy)
+
+        let emx = rx * ce
+        let emy = ry * se
+        let end_pt = if (k + 1usize) == segs {
+            p1
+        } else {
+            f32x2.new(((cos_p * emx) - (sin_p * emy)) + cx, ((sin_p * emx) + (cos_p * emy)) + cy)
+        }
+        emit_quad_seg(inout dl, layer, tint, clip_slot, xf, filled, prev, ctrl, end_pt, inout poly, inout stats)
+        prev = end_pt
+    }
+}
+
+// Emits a symbolic vector icon directly into `dl` using currentColor `tint` and crisp viewBox fitting.
+pub fn emit_icon(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    icon: catalog.IconId,
+    rect: geom.Rect,
+    tint: color.Color,
+    clip_slot: u32,
+) -> IconDrawStats needs Alloc {
+    emit_icon_with_stroke(inout dl, layer, icon, rect, tint, catalog.ICON_DEFAULT_STROKE_24, clip_slot)
+}
+
+pub fn emit_icon_with_stroke(
+    inout dl: draw.DrawList,
+    layer: draw.DrawLayer,
+    icon: catalog.IconId,
+    rect: geom.Rect,
+    tint: color.Color,
+    stroke_width_24: f32,
+    clip_slot: u32,
+) -> IconDrawStats needs Alloc {
+    var stats = IconDrawStats.{ strokes_emitted: 0usize, tris_emitted: 0usize, subpaths: 0usize }
+    if (!geom.Rect.is_finite(rect)) or geom.Rect.is_empty(rect) or (!color.Color.is_visible(tint)) {
+        return stats
+    }
+    let meta = catalog.icon_meta(icon)
+    let xf = IconXform.build(meta, rect, geom.nonneg_f32(stroke_width_24))
+    var cur = PathCursor.new(meta.path_d)
+    var poly = StackPoly.empty()
+
+    var pen = f32x2.splat(0.0f32)
+    var start = f32x2.splat(0.0f32)
+    var last_ctrl = f32x2.splat(0.0f32)
+    var last_cmd: u8 = 0u8
+    var cmd: u8 = 0u8
+
+    loop {
+        PathCursor.skip_ws_comma(inout cur)
+        if !PathCursor.has_more(cur) {
+            break
+        }
+        let peek = PathCursor.peek_byte(cur)
+        if PathCursor.is_cmd(peek) {
+            cmd = peek
+            cur.pos = cur.pos + 1usize
+        } else if cmd == 0u8 {
+            break
+        }
+
+        if (cmd == 77u8) or (cmd == 109u8) {
+            // M / m (subsequent pairs become L / l).
+            let rel = cmd == 109u8
+            let x_opt = PathCursor.read_f32(inout cur)
+            let y_opt = PathCursor.read_f32(inout cur)
+            match (x_opt, y_opt) {
+                (.Some(x), .Some(y)) => {
+                    if meta.filled and (poly.len > 0usize) {
+                        flush_filled_poly(inout dl, layer, tint, clip_slot, inout poly, inout stats)
+                    }
+                    let next = if rel { pen + f32x2.new(x, y) } else { f32x2.new(x, y) }
+                    pen = next
+                    start = next
+                    last_ctrl = next
+                    stats.subpaths = stats.subpaths + 1usize
+                    if meta.filled {
+                        StackPoly.push(inout poly, IconXform.map(xf, next))
+                    }
+                    last_cmd = cmd
+                    cmd = if rel { 108u8 } else { 76u8 }
+                }
+                _ => { break }
+            }
+        } else if (cmd == 76u8) or (cmd == 108u8) {
+            let rel = cmd == 108u8
+            match (PathCursor.read_f32(inout cur), PathCursor.read_f32(inout cur)) {
+                (.Some(x), .Some(y)) => {
+                    let next = if rel { pen + f32x2.new(x, y) } else { f32x2.new(x, y) }
+                    emit_line_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, next, inout poly, inout stats)
+                    pen = next
+                    last_ctrl = next
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 72u8) or (cmd == 104u8) {
+            let rel = cmd == 104u8
+            match PathCursor.read_f32(inout cur) {
+                .Some(x) => {
+                    let next = if rel { f32x2.new(pen.x + x, pen.y) } else { f32x2.new(x, pen.y) }
+                    emit_line_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, next, inout poly, inout stats)
+                    pen = next
+                    last_ctrl = next
+                    last_cmd = cmd
+                }
+                .None => { break }
+            }
+        } else if (cmd == 86u8) or (cmd == 118u8) {
+            let rel = cmd == 118u8
+            match PathCursor.read_f32(inout cur) {
+                .Some(y) => {
+                    let next = if rel { f32x2.new(pen.x, pen.y + y) } else { f32x2.new(pen.x, y) }
+                    emit_line_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, next, inout poly, inout stats)
+                    pen = next
+                    last_ctrl = next
+                    last_cmd = cmd
+                }
+                .None => { break }
+            }
+        } else if (cmd == 67u8) or (cmd == 99u8) {
+            let rel = cmd == 99u8
+            let x1 = PathCursor.read_f32(inout cur)
+            let y1 = PathCursor.read_f32(inout cur)
+            let x2 = PathCursor.read_f32(inout cur)
+            let y2 = PathCursor.read_f32(inout cur)
+            let x3 = PathCursor.read_f32(inout cur)
+            let y3 = PathCursor.read_f32(inout cur)
+            match (x1, y1, x2, y2, x3, y3) {
+                (.Some(ax), .Some(ay), .Some(bx), .Some(by), .Some(cx), .Some(cy)) => {
+                    let c1 = if rel { pen + f32x2.new(ax, ay) } else { f32x2.new(ax, ay) }
+                    let c2 = if rel { pen + f32x2.new(bx, by) } else { f32x2.new(bx, by) }
+                    let dst = if rel { pen + f32x2.new(cx, cy) } else { f32x2.new(cx, cy) }
+                    emit_cubic_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, c1, c2, dst, inout poly, inout stats)
+                    pen = dst
+                    last_ctrl = c2
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 83u8) or (cmd == 115u8) {
+            let rel = cmd == 115u8
+            let x2 = PathCursor.read_f32(inout cur)
+            let y2 = PathCursor.read_f32(inout cur)
+            let x3 = PathCursor.read_f32(inout cur)
+            let y3 = PathCursor.read_f32(inout cur)
+            match (x2, y2, x3, y3) {
+                (.Some(bx), .Some(by), .Some(cx), .Some(cy)) => {
+                    let c1 = if (last_cmd == 67u8) or (last_cmd == 99u8) or (last_cmd == 83u8) or (last_cmd == 115u8) {
+                        (pen * f32x2.splat(2.0f32)) - last_ctrl
+                    } else {
+                        pen
+                    }
+                    let c2 = if rel { pen + f32x2.new(bx, by) } else { f32x2.new(bx, by) }
+                    let dst = if rel { pen + f32x2.new(cx, cy) } else { f32x2.new(cx, cy) }
+                    emit_cubic_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, c1, c2, dst, inout poly, inout stats)
+                    pen = dst
+                    last_ctrl = c2
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 81u8) or (cmd == 113u8) {
+            let rel = cmd == 113u8
+            let x1 = PathCursor.read_f32(inout cur)
+            let y1 = PathCursor.read_f32(inout cur)
+            let x2 = PathCursor.read_f32(inout cur)
+            let y2 = PathCursor.read_f32(inout cur)
+            match (x1, y1, x2, y2) {
+                (.Some(ax), .Some(ay), .Some(bx), .Some(by)) => {
+                    let c1 = if rel { pen + f32x2.new(ax, ay) } else { f32x2.new(ax, ay) }
+                    let dst = if rel { pen + f32x2.new(bx, by) } else { f32x2.new(bx, by) }
+                    emit_quad_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, c1, dst, inout poly, inout stats)
+                    pen = dst
+                    last_ctrl = c1
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 84u8) or (cmd == 116u8) {
+            let rel = cmd == 116u8
+            match (PathCursor.read_f32(inout cur), PathCursor.read_f32(inout cur)) {
+                (.Some(bx), .Some(by)) => {
+                    let c1 = if (last_cmd == 81u8) or (last_cmd == 113u8) or (last_cmd == 84u8) or (last_cmd == 116u8) {
+                        (pen * f32x2.splat(2.0f32)) - last_ctrl
+                    } else {
+                        pen
+                    }
+                    let dst = if rel { pen + f32x2.new(bx, by) } else { f32x2.new(bx, by) }
+                    emit_quad_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, c1, dst, inout poly, inout stats)
+                    pen = dst
+                    last_ctrl = c1
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 65u8) or (cmd == 97u8) {
+            let rel = cmd == 97u8
+            let rx = PathCursor.read_f32(inout cur)
+            let ry = PathCursor.read_f32(inout cur)
+            let rot = PathCursor.read_f32(inout cur)
+            let la = PathCursor.read_flag(inout cur)
+            let sw = PathCursor.read_flag(inout cur)
+            let ex = PathCursor.read_f32(inout cur)
+            let ey = PathCursor.read_f32(inout cur)
+            match (rx, ry, rot, la, sw, ex, ey) {
+                (.Some(arx), .Some(ary), .Some(arot), .Some(ala), .Some(asw), .Some(aex), .Some(aey)) => {
+                    let dst = if rel { pen + f32x2.new(aex, aey) } else { f32x2.new(aex, aey) }
+                    emit_arc_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, arx, ary, arot, ala, asw, dst, inout poly, inout stats)
+                    pen = dst
+                    last_ctrl = dst
+                    last_cmd = cmd
+                }
+                _ => { break }
+            }
+        } else if (cmd == 90u8) or (cmd == 122u8) {
+            let d = start - pen
+            if ((d.x * d.x) + (d.y * d.y)) > 1.0e-5f32 {
+                emit_line_seg(inout dl, layer, tint, clip_slot, xf, meta.filled, pen, start, inout poly, inout stats)
+            }
+            if meta.filled and (poly.len > 0usize) {
+                flush_filled_poly(inout dl, layer, tint, clip_slot, inout poly, inout stats)
+            }
+            pen = start
+            last_ctrl = start
+            last_cmd = cmd
+            cmd = 0u8
+        } else {
+            break
+        }
+    }
+
+    if meta.filled and (poly.len > 0usize) {
+        flush_filled_poly(inout dl, layer, tint, clip_slot, inout poly, inout stats)
+    }
+    stats
+}
+
+// Declares an aligned symbolic icon slot in `DeclSlab` with `texture_id` carrying the encoded IconId.
+// Decorative icons (empty `a11y_label`) pass pointer events through to parent buttons.
+pub fn icon_box(
+    inout decl: slab.DeclSlab,
+    key: Str,
+    icon: catalog.IconId,
+    size: catalog.IconSize,
+    tint: color.Color,
+    a11y_label: Str,
+) -> u32 needs Alloc {
+    let px = math.max_f32(1.0f32, catalog.IconSize.px(size))
+    let decorative = Slice.len(a11y_label) == 0usize
+    let st = style.Style.plain()
+    |> style.Style.with_text_color(tint)
+    |> style.Style.with_flag(style.STYLE_POINTER_PASSTHROUGH, decorative)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+    let a11y_st = if decorative { a11y.A11Y_STATE_HIDDEN } else { 0u32 }
+    let spec = slab.BoxSpec.fixed(px, px)
+    |> slab.BoxSpec.with_style(st)
+    |> slab.BoxSpec.with_a11y(a11y.A11yRole.Image, a11y_st, 0u32)
+    let encoded_id = 0x4943_4F4E_0000_0000u64 | u64.from(catalog.icon_index(icon))
+    let idx = slab.DeclSlab.image(inout decl, key, encoded_id, spec)
+    if !decorative {
+        slab.DeclSlab.set_a11y_label(inout decl, idx, a11y_label)
+    }
+    idx
+}
+
+// Decodes an icon texture_id encoded by `icon_box`, returning `Some(IconId)` when present.
+pub fn decode_icon_texture_id(texture_id: u64) -> Option[catalog.IconId] {
+    if (texture_id & 0xFFFF_FFFF_0000_0000u64) != 0x4943_4F4E_0000_0000u64 {
+        return Option.[catalog.IconId].None
+    }
+    catalog.icon_from_index(usize.trunc(texture_id & 0xFFFF_FFFFu64))
+}
+
+test "all 184 icons render cleanly to DrawList with valid finite primitives" {
+    var dl = draw.DrawList.with_capacity(512usize)
+    let vp = geom.Rect.new(0.0f32, 0.0f32, 200.0f32, 200.0f32)
+    let target = geom.Rect.new(10.0f32, 10.0f32, 24.0f32, 24.0f32)
+    let tint = color.Color.white()
+
+    for i in 0usize..catalog.ICON_COUNT {
+        draw.DrawList.clear(inout dl, vp)
+        match catalog.icon_from_index(i) {
+            .Some(icon) => {
+                let meta = catalog.icon_meta(icon)
+                let stats = emit_icon(inout dl, draw.DrawLayer.Base, icon, target, tint, draw.CLIP_NONE)
+                assert(stats.subpaths >= 1usize)
+                if meta.filled {
+                    assert(stats.tris_emitted >= 1usize)
+                } else {
+                    assert(stats.strokes_emitted >= 1usize)
+                }
+                let sn = draw.DrawList.stroke_count(dl)
+                for k in 0usize..sn {
+                    let s = dl.strokes[k]
+                    assert(math.is_finite_f32(s.p0.x) and math.is_finite_f32(s.p0.y))
+                    assert(math.is_finite_f32(s.p1.x) and math.is_finite_f32(s.p1.y))
+                    assert(math.is_finite_f32(s.p2.x) and math.is_finite_f32(s.p2.y))
+                    assert(s.width > 0.0f32)
+                }
+                let tn = draw.DrawList.tri_count(dl)
+                for k in 0usize..tn {
+                    let tr = dl.tris[k]
+                    assert(math.is_finite_f32(tr.p0.x) and math.is_finite_f32(tr.p0.y))
+                    assert(math.is_finite_f32(tr.p1.x) and math.is_finite_f32(tr.p1.y))
+                    assert(math.is_finite_f32(tr.p2.x) and math.is_finite_f32(tr.p2.y))
+                }
+            }
+            .None => assert(false),
+        }
+    }
+
+    // Verify icon_box encodes and decodes IconId cleanly and marks decorative icons hidden.
+    var decl = slab.DeclSlab.with_capacity(8usize)
+    let _ = icon_box(inout decl, "ico", catalog.IconId.Settings, catalog.IconSize.Md, color.Color.white(), "Settings")
+    let dec_idx = icon_box(inout decl, "dec", catalog.IconId.Wifi, catalog.IconSize.Sm, color.Color.white(), "")
+    assert((decl.cold_meta[usize.from(dec_idx)].a11y_states & a11y.A11Y_STATE_HIDDEN) != 0u32)
+    match decode_icon_texture_id(decl.cold_meta[0usize].texture_id) {
+        .Some(id) => assert(id == catalog.IconId.Settings),
+        .None => assert(false),
+    }
+    match decode_icon_texture_id(0u64) {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+    match decode_icon_texture_id(0x4943_4F4E_0000_FFFFu64) {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+
+    // Verify edge-case guards for empty/NaN rects, transparent tint, and custom/NaN stroke widths.
+    draw.DrawList.clear(inout dl, vp)
+    let s_empty = emit_icon(inout dl, draw.DrawLayer.Base, catalog.IconId.Wifi, geom.Rect.new(0.0f32, 0.0f32, 0.0f32, 24.0f32), tint, draw.CLIP_NONE)
+    assert((s_empty.strokes_emitted == 0usize) and (s_empty.tris_emitted == 0usize))
+    let nan = 0.0f32 / 0.0f32
+    let s_nan = emit_icon(inout dl, draw.DrawLayer.Base, catalog.IconId.Wifi, geom.Rect.new(nan, 0.0f32, 24.0f32, 24.0f32), tint, draw.CLIP_NONE)
+    assert((s_nan.strokes_emitted == 0usize) and (s_nan.tris_emitted == 0usize))
+    let s_trans = emit_icon(inout dl, draw.DrawLayer.Base, catalog.IconId.Wifi, target, color.Color.transparent(), draw.CLIP_NONE)
+    assert((s_trans.strokes_emitted == 0usize) and (s_trans.tris_emitted == 0usize))
+    let s_custom = emit_icon_with_stroke(inout dl, draw.DrawLayer.Base, catalog.IconId.Check, target, tint, 3.0f32, draw.CLIP_NONE)
+    assert(s_custom.strokes_emitted >= 1usize)
+    assert(math.approx_eq_f32(dl.strokes[0usize].width, 3.0f32, 0.01f32))
+    draw.DrawList.clear(inout dl, vp)
+    let s_nan_sw = emit_icon_with_stroke(inout dl, draw.DrawLayer.Base, catalog.IconId.Check, target, tint, nan, draw.CLIP_NONE)
+    assert((s_nan_sw.strokes_emitted >= 1usize) and math.is_finite_f32(dl.strokes[0usize].width) and (dl.strokes[0usize].width >= 0.75f32))
+}

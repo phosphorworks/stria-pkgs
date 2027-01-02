@@ -1,0 +1,1648 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Provides ComboBox, Menu, Popover, Tooltip, Dialog, Drawer, TabBar, TabView, ToastHost, and Breadcrumb.
+// Modal overlays trap focus through FocusManager and propagate their focus scope to body descendants.
+
+module widgets/overlays
+
+import icons/catalog as icons
+import icons/render as icon_render
+import std/math as math
+import ui/core/color as color
+import ui/core/geom as geom
+import ui/core/style as style
+import ui/input/events as events
+import ui/input/focus as focus
+import ui/layout/slab as slab
+import ui/motion/spring as spring
+import ui/theme/a11y as a11y
+import ui/theme/tokens as tokens
+import widgets/common as common
+import widgets/controls as controls
+
+const MAX_MS_FOR_NS: u64 = 18_446_744_073_709u64
+const MAX_TOAST_QUEUE: usize = 64usize
+
+fn ms_to_ns_clamped(ms: u64) -> u64 {
+    let clamped = if ms > MAX_MS_FOR_NS { MAX_MS_FOR_NS } else { ms }
+    clamped * 1_000_000u64
+}
+
+fn propagate_focus_scope(inout decl: slab.DeclSlab, start_idx: usize, scope_id: u32) {
+    if scope_id == 0u32 {
+        return
+    }
+    let end_idx = slab.DeclSlab.node_count(decl)
+    for k in start_idx..end_idx {
+        if decl.cold_meta[k].focus_scope == 0u32 {
+            decl.cold_meta[k].focus_scope = scope_id
+        }
+    }
+}
+
+// ---- ComboBox (searchable dropdown + keyboard nav) ----
+
+@flat
+pub struct ComboBoxState {
+    open: bool,
+    selected: usize,
+    highlighted: usize,
+    disabled: bool,
+    focused: bool,
+    query: common.StackBuf64,
+}
+
+impl ComboBoxState {
+    pub fn new(selected: usize) -> Self {
+        Self.{
+            open: false,
+            selected: selected,
+            highlighted: selected,
+            disabled: false,
+            focused: false,
+            query: common.StackBuf64.empty(),
+        }
+    }
+
+    pub fn toggle(inout self: Self) -> bool {
+        if self.disabled {
+            return false
+        }
+        self.open = !self.open
+        if self.open {
+            self.highlighted = self.selected
+        } else {
+            common.StackBuf64.clear(inout self.query)
+        }
+        true
+    }
+
+    pub fn select(inout self: Self, idx: usize, count: usize) -> bool {
+        if self.disabled or (idx >= count) {
+            return false
+        }
+        self.selected = idx
+        self.highlighted = idx
+        self.open = false
+        common.StackBuf64.clear(inout self.query)
+        true
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, options: view [Str]) -> bool {
+        let n = Slice.len(options)
+        if self.disabled or (n == 0usize) {
+            return false
+        }
+        if !self.open {
+            match key {
+                .Enter | .Space | .Down => {
+                    self.open = true
+                    self.highlighted = if self.selected < n { self.selected } else { 0usize }
+                    return true
+                }
+                _ => { return false },
+            }
+        }
+        let q = common.StackBuf64.as_str(in self.query)
+        match key {
+            .Escape => {
+                self.open = false
+                common.StackBuf64.clear(inout self.query)
+                true
+            }
+            .Down => {
+                let base = self.highlighted % n
+                for step in 1usize..(n + 1usize) {
+                    let cand = (base + step) % n
+                    if common.str_contains_icase(options[cand], q) {
+                        self.highlighted = cand
+                        return true
+                    }
+                }
+                false
+            }
+            .Up => {
+                let base = self.highlighted % n
+                for step in 1usize..(n + 1usize) {
+                    let cand = (base + n - (step % n)) % n
+                    if common.str_contains_icase(options[cand], q) {
+                        self.highlighted = cand
+                        return true
+                    }
+                }
+                false
+            }
+            .Enter => {
+                if (self.highlighted < n) and common.str_contains_icase(options[self.highlighted], q) {
+                    let hi = self.highlighted
+                    return Self.select(inout self, hi, n)
+                }
+                false
+            }
+            .Backspace => {
+                if self.query.len > 0usize {
+                    self.query.len = self.query.len - 1usize
+                    return true
+                }
+                false
+            }
+            .Space => {
+                common.StackBuf64.push_byte(inout self.query, 32u8)
+                let nq = common.StackBuf64.as_str(in self.query)
+                for i in 0usize..n {
+                    if common.str_contains_icase(options[i], nq) {
+                        self.highlighted = i
+                        break
+                    }
+                }
+                true
+            }
+            .Char(ch) => {
+                if (ch >= 32u8) and (ch <= 126u8) {
+                    common.StackBuf64.push_byte(inout self.query, ch)
+                    let nq = common.StackBuf64.as_str(in self.query)
+                    for i in 0usize..n {
+                        if common.str_contains_icase(options[i], nq) {
+                            self.highlighted = i
+                            break
+                        }
+                    }
+                    return true
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn combo_box(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: ComboBoxState,
+    label: Str,
+    options: view [Str],
+    width_pt: f32,
+    trigger_tag: u64,
+    item_base_tag: u64,
+) -> u32 needs Alloc {
+    let w = math.max_f32(140.0f32, geom.nonneg_f32(width_pt))
+    let h = common.ControlSize.height(common.ControlSize.Md, t)
+    let n = Slice.len(options)
+    let cur_lbl = if state.selected < n { options[state.selected] } else { "Select" }
+
+    let trig_bg = if state.disabled { t.colors.surface_muted } else { t.colors.surface }
+    let is_open = state.open and (!state.disabled)
+    var trig_st = style.Style.plain()
+    |> style.Style.with_bg(trig_bg)
+    |> style.Style.with_hover_bg(if state.disabled { trig_bg } else { t.colors.surface_hover })
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(t.radius.md)
+    |> style.Style.with_flag(common.interactive_flags(state.disabled), true)
+    trig_st = common.apply_focus_ring(trig_st, state.focused and (!state.disabled), t)
+    let trig_sid = slab.DeclSlab.intern_style(inout decl, trig_st)
+
+    let g_col = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w)) |> slab.BoxSpec.with_gap(t.space.xs),
+    )
+
+    var trig_a11y = common.a11y_interactive_state(state.disabled)
+    if is_open {
+        trig_a11y = trig_a11y | a11y.A11Y_STATE_EXPANDED
+    }
+    let g_trig = slab.DeclSlab.open_container(
+        inout decl,
+        "trigger",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_min(w, h)
+        |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+        |> slab.BoxSpec.with_gap(t.space.xs)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_justify(geom.Justify.SpaceBetween)
+        |> slab.BoxSpec.with_style(trig_sid)
+        |> slab.BoxSpec.with_action(if state.disabled { 0u64 } else { trigger_tag })
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Button, trig_a11y, if state.disabled { 0u32 } else { a11y.A11Y_ACTION_CLICK | a11y.A11Y_ACTION_EXPAND }),
+    )
+    let node_idx = g_trig.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, if Slice.len(label) > 0usize { label } else { cur_lbl })
+    let fg = common.ensure_aa_text(if state.disabled { t.colors.text_muted } else { t.colors.text }, trig_bg, false)
+    let lsid = common.ellipsis_text_style(inout decl, fg)
+    let _ = slab.DeclSlab.text(inout decl, "val", cur_lbl, t.types.body, slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(lsid))
+    let _ = icon_render.icon_box(
+        inout decl,
+        "chev",
+        if is_open { icons.IconId.ChevronUp } else { icons.IconId.ChevronDown },
+        icons.IconSize.Sm,
+        fg,
+        "",
+    )
+    slab.DeclSlab.end_group(inout decl, move g_trig)
+
+    if is_open {
+        let drop_pad = t.space.xs
+        let drop_r = t.radius.md
+        let item_r = common.concentric_radius(drop_r, drop_pad, t.radius.sm)
+        let drop_sid = style.Style.plain()
+        |> style.Style.with_bg(t.colors.surface_elevated)
+        |> style.Style.with_border(1.0f32, t.colors.border)
+        |> style.Style.with_radius(drop_r)
+        |> style.Style.with_shadow(style.Shadow.new(12.0f32, 4.0f32, 0.25f32))
+        |> slab.DeclSlab.intern_style(inout decl, _)
+
+        let g_drop = slab.DeclSlab.open_container(
+            inout decl,
+            "list",
+            slab.NodeKind.Column,
+            slab.BoxSpec.fit()
+            |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+            |> slab.BoxSpec.with_pad(geom.Insets.all(drop_pad))
+            |> slab.BoxSpec.with_gap(2.0f32)
+            |> slab.BoxSpec.with_style(drop_sid)
+            |> slab.BoxSpec.with_a11y(a11y.A11yRole.Menu, 0u32, 0u32),
+        )
+        slab.DeclSlab.set_a11y_label(inout decl, g_drop.node, "Options")
+
+        let q = common.StackBuf64.as_str(in state.query)
+        let item_h = common.ControlSize.height(common.ControlSize.Sm, t)
+        for i in 0usize..n {
+            if !common.str_contains_icase(options[i], q) {
+                continue
+            }
+            let is_hi = i == state.highlighted
+            let is_sel = i == state.selected
+            let ibg = if is_hi { t.colors.accent } else if is_sel { t.colors.surface_muted } else { color.Color.transparent() }
+            let ifg = if is_hi {
+                common.ensure_aa_text(t.colors.on_accent, t.colors.accent, false)
+            } else {
+                common.ensure_aa_text(t.colors.text, if is_sel { t.colors.surface_muted } else { t.colors.surface_elevated }, false)
+            }
+            let isid = style.Style.plain()
+            |> style.Style.with_bg(ibg)
+            |> style.Style.with_hover_bg(if is_hi { t.colors.accent } else { t.colors.surface_hover })
+            |> style.Style.with_radius(item_r)
+            |> style.Style.with_flag(style.STYLE_INTERACTIVE | style.STYLE_FOCUSABLE, true)
+            |> slab.DeclSlab.intern_style(inout decl, _)
+
+            let gi = slab.DeclSlab.open_container_idx(
+                inout decl,
+                u64.from(i),
+                slab.NodeKind.Row,
+                slab.BoxSpec.fit()
+                |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+                |> slab.BoxSpec.with_min(common.MIN_HIT_TARGET_PT, item_h)
+                |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+                |> slab.BoxSpec.with_align(geom.Align.Center)
+                |> slab.BoxSpec.with_justify(geom.Justify.SpaceBetween)
+                |> slab.BoxSpec.with_style(isid)
+                |> slab.BoxSpec.with_action(item_base_tag + u64.from(i))
+                |> slab.BoxSpec.with_a11y(a11y.A11yRole.MenuItem, a11y.A11Y_STATE_FOCUSABLE | (if is_sel { a11y.A11Y_STATE_SELECTED } else { 0u32 }), a11y.A11Y_ACTION_CLICK),
+            )
+            slab.DeclSlab.set_a11y_label(inout decl, gi.node, options[i])
+            let itsid = common.ellipsis_text_style(inout decl, ifg)
+            let _ = slab.DeclSlab.text(inout decl, "opt", options[i], t.types.body, slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(itsid))
+            if is_sel {
+                let _ = icon_render.icon_box(inout decl, "chk", icons.IconId.Check, icons.IconSize.Sm, ifg, "")
+            }
+            slab.DeclSlab.end_group(inout decl, move gi)
+        }
+        slab.DeclSlab.end_group(inout decl, move g_drop)
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g_col)
+    node_idx
+}
+
+// ---- Menu & MenuItem (submenus, dividers, shortcut hints, checkable items) ----
+
+@flat
+pub enum MenuItemKind {
+    Action,
+    Checkable(bool),
+    Submenu,
+    Divider,
+}
+
+pub view struct MenuItem {
+    label: Str,
+    shortcut: Str,
+    icon: Option[icons.IconId],
+    kind: MenuItemKind,
+    disabled: bool,
+    action_tag: u64,
+}
+
+impl MenuItem {
+    pub fn action(label: Str, shortcut: Str, action_tag: u64) -> Self {
+        Self.{
+            label: label,
+            shortcut: shortcut,
+            icon: Option.[icons.IconId].None,
+            kind: MenuItemKind.Action,
+            disabled: false,
+            action_tag: action_tag,
+        }
+    }
+
+    pub fn checkable(label: Str, checked: bool, action_tag: u64) -> Self {
+        Self.{
+            label: label,
+            shortcut: "",
+            icon: Option.[icons.IconId].None,
+            kind: MenuItemKind.Checkable(checked),
+            disabled: false,
+            action_tag: action_tag,
+        }
+    }
+
+    pub fn submenu(label: Str, action_tag: u64) -> Self {
+        Self.{
+            label: label,
+            shortcut: "",
+            icon: Option.[icons.IconId].None,
+            kind: MenuItemKind.Submenu,
+            disabled: false,
+            action_tag: action_tag,
+        }
+    }
+
+    pub fn with_disabled(m: Self, disabled: bool) -> Self {
+        var out = m
+        out.disabled = disabled
+        out
+    }
+
+    pub fn divider() -> Self {
+        Self.{
+            label: "",
+            shortcut: "",
+            icon: Option.[icons.IconId].None,
+            kind: MenuItemKind.Divider,
+            disabled: true,
+            action_tag: 0u64,
+        }
+    }
+
+    pub fn with_icon(m: Self, ic: icons.IconId) -> Self {
+        var out = m
+        out.icon = Option.[icons.IconId].Some(ic)
+        out
+    }
+}
+
+@flat
+pub struct MenuState {
+    open: bool,
+    highlighted: usize,
+    submenu_index: Option[usize],
+}
+
+impl MenuState {
+    pub fn new(open: bool) -> Self {
+        Self.{ open: open, highlighted: 0usize, submenu_index: Option.[usize].None }
+    }
+
+    fn is_selectable(in item: MenuItem) -> bool {
+        match item.kind {
+            .Divider => false,
+            _ => !item.disabled,
+        }
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, items: view [MenuItem]) -> Option[u64] {
+        let n = Slice.len(items)
+        if (!self.open) or (n == 0usize) {
+            return Option.[u64].None
+        }
+        match key {
+            .Escape => {
+                self.open = false
+                self.submenu_index = Option.[usize].None
+                Option.[u64].None
+            }
+            .Down => {
+                let base = self.highlighted % n
+                for step in 1usize..(n + 1usize) {
+                    let cand = (base + step) % n
+                    if Self.is_selectable(items[cand]) {
+                        self.highlighted = cand
+                        break
+                    }
+                }
+                Option.[u64].None
+            }
+            .Up => {
+                let base = self.highlighted % n
+                for step in 1usize..(n + 1usize) {
+                    let cand = (base + n - (step % n)) % n
+                    if Self.is_selectable(items[cand]) {
+                        self.highlighted = cand
+                        break
+                    }
+                }
+                Option.[u64].None
+            }
+            .Right => {
+                if (self.highlighted < n) and Self.is_selectable(items[self.highlighted]) {
+                    match items[self.highlighted].kind {
+                        .Submenu => {
+                            self.submenu_index = Option.[usize].Some(self.highlighted)
+                        }
+                        _ => {}
+                    }
+                }
+                Option.[u64].None
+            }
+            .Left => {
+                self.submenu_index = Option.[usize].None
+                Option.[u64].None
+            }
+            .Enter | .Space => {
+                if (self.highlighted < n) and Self.is_selectable(items[self.highlighted]) {
+                    match items[self.highlighted].kind {
+                        .Submenu => {
+                            self.submenu_index = Option.[usize].Some(self.highlighted)
+                            return Option.[u64].None
+                        }
+                        _ => {
+                            self.open = false
+                            return Option.[u64].Some(items[self.highlighted].action_tag)
+                        }
+                    }
+                }
+                Option.[u64].None
+            }
+            _ => Option.[u64].None,
+        }
+    }
+}
+
+pub fn menu_panel(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    items: view [MenuItem],
+    highlighted: usize,
+    width_pt: f32,
+    as_overlay: bool,
+) -> u32 needs Alloc {
+    let w = math.max_f32(180.0f32, geom.nonneg_f32(width_pt))
+    let pad = t.space.xs
+    let outer_r = t.radius.md
+    let item_r = common.concentric_radius(outer_r, pad, t.radius.sm)
+    let mut_panel = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface_elevated)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(outer_r)
+    |> style.Style.with_shadow(style.Shadow.new(16.0f32, 6.0f32, 0.28f32))
+    |> style.Style.with_flag(style.STYLE_OVERLAY, as_overlay)
+    let panel_sid = slab.DeclSlab.intern_style(inout decl, mut_panel)
+
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_pad(geom.Insets.all(pad))
+        |> slab.BoxSpec.with_gap(2.0f32)
+        |> slab.BoxSpec.with_style(panel_sid)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Menu, 0u32, 0u32),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, "Menu")
+
+    let n = Slice.len(items)
+    let row_h = common.ControlSize.height(common.ControlSize.Sm, t)
+    for i in 0usize..n {
+        let it_kind = items[i].kind
+        let it_disabled = items[i].disabled
+        let it_label = items[i].label
+        let it_shortcut = items[i].shortcut
+        let it_icon = items[i].icon
+        let it_action_tag = items[i].action_tag
+        match it_kind {
+            .Divider => {
+                let dsid = style.Style.plain()
+                |> style.Style.with_bg(t.colors.border_subtle)
+                |> slab.DeclSlab.intern_style(inout decl, _)
+                let _ = slab.DeclSlab.box_node_idx(
+                    inout decl,
+                    u64.from(i),
+                    slab.BoxSpec.fit()
+                    |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+                    |> slab.BoxSpec.with_h(geom.Sizing.Fixed(1.0f32))
+                    |> slab.BoxSpec.with_style(dsid)
+                    |> slab.BoxSpec.with_a11y(a11y.A11yRole.Separator, 0u32, 0u32),
+                )
+            }
+            _ => {
+                let is_hi = (i == highlighted) and (!it_disabled)
+                let bg = if is_hi { t.colors.accent } else { color.Color.transparent() }
+                let eff_bg = if is_hi { t.colors.accent } else { t.colors.surface_elevated }
+                let fg = common.ensure_aa_text(
+                    if it_disabled { t.colors.text_muted } else if is_hi { t.colors.on_accent } else { t.colors.text },
+                    eff_bg,
+                    false,
+                )
+                let hint_fg = common.ensure_aa_text(
+                    if is_hi { t.colors.on_accent } else { t.colors.text_muted },
+                    eff_bg,
+                    false,
+                )
+                let rsid = style.Style.plain()
+                |> style.Style.with_bg(bg)
+                |> style.Style.with_hover_bg(if it_disabled { color.Color.transparent() } else if is_hi { t.colors.accent } else { t.colors.surface_hover })
+                |> style.Style.with_radius(item_r)
+                |> style.Style.with_flag(common.interactive_flags(it_disabled), true)
+                |> style.Style.with_flag(style.STYLE_OVERLAY, as_overlay)
+                |> slab.DeclSlab.intern_style(inout decl, _)
+
+                var a11y_st = common.a11y_interactive_state(it_disabled)
+                match it_kind {
+                    .Checkable(chk) => {
+                        if chk {
+                            a11y_st = a11y_st | a11y.A11Y_STATE_CHECKED
+                        }
+                    }
+                    _ => {}
+                }
+
+                let gi = slab.DeclSlab.open_container_idx(
+                    inout decl,
+                    u64.from(i),
+                    slab.NodeKind.Row,
+                    slab.BoxSpec.fit()
+                    |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+                    |> slab.BoxSpec.with_min(common.MIN_HIT_TARGET_PT, row_h)
+                    |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+                    |> slab.BoxSpec.with_gap(t.space.sm)
+                    |> slab.BoxSpec.with_align(geom.Align.Center)
+                    |> slab.BoxSpec.with_style(rsid)
+                    |> slab.BoxSpec.with_action(if it_disabled { 0u64 } else { it_action_tag })
+                    |> slab.BoxSpec.with_a11y(a11y.A11yRole.MenuItem, a11y_st, if it_disabled { 0u32 } else { a11y.A11Y_ACTION_CLICK }),
+                )
+                slab.DeclSlab.set_a11y_label(inout decl, gi.node, it_label)
+
+                match it_kind {
+                    .Checkable(chk) => {
+                        if chk {
+                            let _ = icon_render.icon_box(inout decl, "chk", icons.IconId.Check, icons.IconSize.Sm, fg, "")
+                        }
+                    }
+                    _ => {
+                        match it_icon {
+                            .Some(ic) => {
+                                let _ = icon_render.icon_box(inout decl, "ico", ic, icons.IconSize.Sm, fg, "")
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+
+                let lsid = common.ellipsis_text_style(inout decl, fg)
+                let _ = slab.DeclSlab.text(
+                    inout decl,
+                    "lbl",
+                    it_label,
+                    t.types.body,
+                    slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_style(lsid),
+                )
+
+                if Slice.len(it_shortcut) > 0usize {
+                    let hsid = common.text_style(inout decl, hint_fg)
+                    let _ = slab.DeclSlab.text(inout decl, "sc", it_shortcut, t.types.caption, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(hsid))
+                }
+                match it_kind {
+                    .Submenu => {
+                        let sub_ic = if t.rtl { icons.IconId.ChevronLeft } else { icons.IconId.ChevronRight }
+                        let _ = icon_render.icon_box(inout decl, "sub", sub_ic, icons.IconSize.Sm, fg, "")
+                    }
+                    _ => {}
+                }
+                slab.DeclSlab.end_group(inout decl, move gi)
+            }
+        }
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g)
+    node_idx
+}
+
+// ---- Popover (anchored overlay, dismiss on outside click or Escape) ----
+
+@flat
+pub struct PopoverState {
+    open: bool,
+    x: f32,
+    y: f32,
+    alpha: spring.Sprung,
+}
+
+impl PopoverState {
+    pub fn new(x: f32, y: f32, open: bool, now_ns: u64) -> Self {
+        Self.{
+            open: open,
+            x: geom.nonneg_f32(x),
+            y: geom.nonneg_f32(y),
+            alpha: spring.Sprung.settled(if open { 1.0 } else { 0.0 }, now_ns),
+        }
+    }
+
+    pub fn set_open(inout self: Self, open: bool, now_ns: u64, in t: tokens.ThemeTokens) {
+        self.open = open
+        self.alpha = spring.Sprung.retarget(self.alpha, now_ns, if open { 1.0 } else { 0.0 }, t.motion.snappy, spring.MotionChannel.Fade, t.motion.pref)
+    }
+
+    pub fn handle_outside_click(inout self: Self, popup_rect: geom.Rect, px: f32, py: f32, now_ns: u64, in t: tokens.ThemeTokens) -> bool {
+        if !self.open {
+            return false
+        }
+        if !geom.Rect.contains_point(popup_rect, px, py) {
+            Self.set_open(inout self, false, now_ns, t)
+            return true
+        }
+        false
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode, now_ns: u64, in t: tokens.ThemeTokens) -> bool {
+        if !self.open {
+            return false
+        }
+        match key {
+            .Escape => {
+                Self.set_open(inout self, false, now_ns, t)
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn current_alpha(in self: Self, now_ns: u64) -> f32 {
+        let a = f32.from(spring.Sprung.at(self.alpha, now_ns).pos)
+        if !math.is_finite_f32(a) {
+            return if self.open { 1.0f32 } else { 0.0f32 }
+        }
+        math.clamp_f32(a, 0.0f32, 1.0f32)
+    }
+}
+
+pub fn popover(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: PopoverState,
+    width_pt: f32,
+    now_ns: u64,
+    body: fn(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc,
+) -> Option[u32] needs Alloc {
+    let alpha = PopoverState.current_alpha(state, now_ns)
+    if (!state.open) and (alpha <= 0.01f32) {
+        return Option.[u32].None
+    }
+    let w = math.max_f32(140.0f32, geom.nonneg_f32(width_pt))
+    let sid = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface_elevated)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(t.radius.lg)
+    |> style.Style.with_shadow(style.Shadow.new(18.0f32, 6.0f32, 0.30f32))
+    |> style.Style.with_opacity(alpha)
+    |> style.Style.with_flag(style.STYLE_OVERLAY, true)
+    |> style.Style.with_z(40)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_pad(geom.Insets.all(t.space.lg))
+        |> slab.BoxSpec.with_gap(t.space.sm)
+        |> slab.BoxSpec.with_anchor(slab.AnchorSpec.top_left(state.x, state.y))
+        |> slab.BoxSpec.with_style(sid)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Region, 0u32, a11y.A11Y_ACTION_DISMISS),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, key)
+    body(inout decl, t)
+    slab.DeclSlab.end_group(inout decl, move g)
+    Option.[u32].Some(node_idx)
+}
+
+// ---- Tooltip (hover delay, non-blocking overlay) ----
+
+@flat
+pub struct TooltipState {
+    hovering: bool,
+    hover_start_ns: u64,
+    delay_ns: u64,
+    x: f32,
+    y: f32,
+}
+
+impl TooltipState {
+    pub fn new(delay_ms: u64) -> Self {
+        Self.{
+            hovering: false,
+            hover_start_ns: 0u64,
+            delay_ns: ms_to_ns_clamped(delay_ms),
+            x: 0.0f32,
+            y: 0.0f32,
+        }
+    }
+
+    pub fn begin_hover(inout self: Self, x: f32, y: f32, now_ns: u64) {
+        if !self.hovering {
+            self.hovering = true
+            self.hover_start_ns = now_ns
+        }
+        self.x = geom.nonneg_f32(x)
+        self.y = geom.nonneg_f32(y)
+    }
+
+    pub fn end_hover(inout self: Self) {
+        self.hovering = false
+    }
+
+    pub fn is_visible(in self: Self, now_ns: u64) -> bool {
+        self.hovering and (now_ns >= self.hover_start_ns) and ((now_ns - self.hover_start_ns) >= self.delay_ns)
+    }
+}
+
+pub fn tooltip(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: TooltipState,
+    text: Str,
+    now_ns: u64,
+) -> Option[u32] needs Alloc {
+    if (!TooltipState.is_visible(state, now_ns)) or (Slice.len(text) == 0usize) {
+        return Option.[u32].None
+    }
+    let bg = t.colors.surface_elevated
+    let fg = common.ensure_aa_text(t.colors.text, bg, false)
+    let sid = style.Style.plain()
+    |> style.Style.with_bg(bg)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(t.radius.sm)
+    |> style.Style.with_shadow(style.Shadow.new(8.0f32, 2.0f32, 0.25f32))
+    |> style.Style.with_flag(style.STYLE_OVERLAY | style.STYLE_POINTER_PASSTHROUGH, true)
+    |> style.Style.with_z(80)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.sm, t.space.xs))
+        |> slab.BoxSpec.with_anchor(slab.AnchorSpec.top_left(state.x, state.y))
+        |> slab.BoxSpec.with_style(sid)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Tooltip, 0u32, 0u32),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, text)
+    let tsid = common.text_style(inout decl, fg)
+    let _ = slab.DeclSlab.text(inout decl, "txt", text, t.types.caption, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(tsid))
+    slab.DeclSlab.end_group(inout decl, move g)
+    Option.[u32].Some(node_idx)
+}
+
+// ---- Dialog (modal backdrop with STYLE_BLOCKS_INPUT + FocusManager trap) ----
+
+@flat
+pub struct DialogState {
+    open: bool,
+    focus_scope_id: u32,
+    scope_pushed: bool,
+}
+
+impl DialogState {
+    pub fn new(focus_scope_id: u32) -> Self {
+        Self.{
+            open: false,
+            focus_scope_id: if focus_scope_id == 0u32 { 100u32 } else { focus_scope_id },
+            scope_pushed: false,
+        }
+    }
+
+    pub fn open_modal(inout self: Self, inout fm: focus.FocusManager) needs Alloc {
+        if !self.open {
+            self.open = true
+            let _ = focus.FocusManager.push_scope(inout fm, self.focus_scope_id, true)
+            self.scope_pushed = true
+        }
+    }
+
+    pub fn close_modal(inout self: Self, inout fm: focus.FocusManager) -> bool {
+        if !self.open {
+            return false
+        }
+        self.open = false
+        if self.scope_pushed and focus.FocusManager.is_scope_allowed(fm, self.focus_scope_id) {
+            self.scope_pushed = false
+            return focus.FocusManager.pop_scope(inout fm)
+        }
+        self.scope_pushed = false
+        false
+    }
+}
+
+pub fn dialog(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: DialogState,
+    title: Str,
+    cancel_label: Str,
+    confirm_label: Str,
+    width_pt: f32,
+    cancel_tag: u64,
+    confirm_tag: u64,
+    body: fn(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc,
+) -> Option[u32] needs Alloc {
+    if !state.open {
+        return Option.[u32].None
+    }
+    let w = math.max_f32(280.0f32, geom.nonneg_f32(width_pt))
+    let scrim_sid = style.Style.plain()
+    |> style.Style.with_bg(color.Color.from_linear(0.0f32, 0.0f32, 0.0f32, 0.45f32))
+    |> style.Style.with_flag(style.STYLE_OVERLAY | style.STYLE_BLOCKS_INPUT, true)
+    |> style.Style.with_z(100)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let card_sid = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface_elevated)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_radius(t.radius.lg)
+    |> style.Style.with_shadow(style.Shadow.new(24.0f32, 8.0f32, 0.35f32))
+    |> style.Style.with_flag(style.STYLE_OVERLAY, true)
+    |> style.Style.with_z(101)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let g_scrim = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Stack,
+        slab.BoxSpec.fill()
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_justify(geom.Justify.Center)
+        |> slab.BoxSpec.with_style(scrim_sid)
+        |> slab.BoxSpec.with_focus_scope(state.focus_scope_id)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Dialog, a11y.A11Y_STATE_MODAL, a11y.A11Y_ACTION_DISMISS),
+    )
+    let dlg_idx = g_scrim.node
+    slab.DeclSlab.set_a11y_label(inout decl, dlg_idx, title)
+
+    let g_card = slab.DeclSlab.open_container(
+        inout decl,
+        "card",
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fixed(w))
+        |> slab.BoxSpec.with_pad(geom.Insets.all(t.space.lg))
+        |> slab.BoxSpec.with_gap(t.space.md)
+        |> slab.BoxSpec.with_style(card_sid)
+        |> slab.BoxSpec.with_focus_scope(state.focus_scope_id),
+    )
+
+    // Header row.
+    let g_hdr = slab.DeclSlab.open_container(
+        inout decl,
+        "header",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_justify(geom.Justify.SpaceBetween)
+        |> slab.BoxSpec.with_gap(t.space.sm),
+    )
+    let title_fg = common.ensure_aa_text(t.colors.text, t.colors.surface_elevated, false)
+    let tsid = common.text_style(inout decl, title_fg)
+    let _ = slab.DeclSlab.text(
+        inout decl,
+        "title",
+        title,
+        t.types.title,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_style(tsid) |> slab.BoxSpec.with_a11y(a11y.A11yRole.Heading, 0u32, 0u32),
+    )
+    let close_spec = controls.ButtonSpec.icon_only(icons.IconId.Close, "Close dialog", cancel_tag)
+    |> controls.ButtonSpec.with_size(common.ControlSize.Sm)
+    |> controls.ButtonSpec.with_focus_scope(state.focus_scope_id)
+    let _ = controls.button(inout decl, t, "close", close_spec)
+    slab.DeclSlab.end_group(inout decl, move g_hdr)
+
+    // Body container: propagate the dialog focus scope to unscoped descendants.
+    let g_body = slab.DeclSlab.open_container(
+        inout decl,
+        "body",
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_gap(t.space.sm),
+    )
+    let body_start = slab.DeclSlab.node_count(decl)
+    body(inout decl, t)
+    propagate_focus_scope(inout decl, body_start, state.focus_scope_id)
+    slab.DeclSlab.end_group(inout decl, move g_body)
+
+    // Action footer.
+    let g_ftr = slab.DeclSlab.open_container(
+        inout decl,
+        "footer",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_justify(geom.Justify.End)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_gap(t.space.sm),
+    )
+    if Slice.len(cancel_label) > 0usize {
+        let cs = controls.ButtonSpec.secondary(cancel_label, cancel_tag)
+        |> controls.ButtonSpec.with_focus_scope(state.focus_scope_id)
+        let _ = controls.button(inout decl, t, "cancel", cs)
+    }
+    if Slice.len(confirm_label) > 0usize {
+        let ps = controls.ButtonSpec.primary(confirm_label, confirm_tag)
+        |> controls.ButtonSpec.with_focus_scope(state.focus_scope_id)
+        let _ = controls.button(inout decl, t, "confirm", ps)
+    }
+    slab.DeclSlab.end_group(inout decl, move g_ftr)
+
+    slab.DeclSlab.end_group(inout decl, move g_card)
+    slab.DeclSlab.end_group(inout decl, move g_scrim)
+    Option.[u32].Some(dlg_idx)
+}
+
+// ---- Drawer (edge-sliding overlay) ----
+
+@flat
+pub enum DrawerEdge {
+    Left,
+    Right,
+    Bottom,
+}
+
+@flat
+pub struct DrawerState {
+    open: bool,
+    edge: DrawerEdge,
+    extent_pt: f32,
+    progress: spring.Sprung,
+    focus_scope_id: u32,
+    scope_pushed: bool,
+}
+
+impl DrawerState {
+    pub fn new(edge: DrawerEdge, extent_pt: f32, open: bool, now_ns: u64) -> Self {
+        Self.{
+            open: open,
+            edge: edge,
+            extent_pt: math.max_f32(180.0f32, geom.nonneg_f32(extent_pt)),
+            progress: spring.Sprung.settled(if open { 1.0 } else { 0.0 }, now_ns),
+            focus_scope_id: 120u32,
+            scope_pushed: false,
+        }
+    }
+
+    pub fn with_focus_scope(s: Self, focus_scope_id: u32) -> Self {
+        var out = s
+        out.focus_scope_id = if focus_scope_id == 0u32 { 120u32 } else { focus_scope_id }
+        out
+    }
+
+    pub fn set_open(inout self: Self, open: bool, now_ns: u64, in t: tokens.ThemeTokens) {
+        self.open = open
+        self.progress = spring.Sprung.retarget(self.progress, now_ns, if open { 1.0 } else { 0.0 }, t.motion.gentle, spring.MotionChannel.Reveal, t.motion.pref)
+    }
+
+    pub fn open_modal(inout self: Self, inout fm: focus.FocusManager, now_ns: u64, in t: tokens.ThemeTokens) needs Alloc {
+        if !self.open {
+            Self.set_open(inout self, true, now_ns, t)
+            let _ = focus.FocusManager.push_scope(inout fm, self.focus_scope_id, true)
+            self.scope_pushed = true
+        }
+    }
+
+    pub fn close_modal(inout self: Self, inout fm: focus.FocusManager, now_ns: u64, in t: tokens.ThemeTokens) -> bool {
+        if !self.open {
+            return false
+        }
+        Self.set_open(inout self, false, now_ns, t)
+        if self.scope_pushed and focus.FocusManager.is_scope_allowed(fm, self.focus_scope_id) {
+            self.scope_pushed = false
+            return focus.FocusManager.pop_scope(inout fm)
+        }
+        self.scope_pushed = false
+        false
+    }
+
+    pub fn slide_progress(in self: Self, now_ns: u64) -> f32 {
+        let p = f32.from(spring.Sprung.at(self.progress, now_ns).pos)
+        if !math.is_finite_f32(p) {
+            return if self.open { 1.0f32 } else { 0.0f32 }
+        }
+        math.clamp_f32(p, 0.0f32, 1.0f32)
+    }
+}
+
+pub fn drawer(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: DrawerState,
+    title: Str,
+    close_tag: u64,
+    now_ns: u64,
+    body: fn(inout slab.DeclSlab, in tokens.ThemeTokens) needs Alloc,
+) -> Option[u32] needs Alloc {
+    let prog = DrawerState.slide_progress(state, now_ns)
+    if (!state.open) and (prog <= 0.01f32) {
+        return Option.[u32].None
+    }
+    let drawer_flags = if state.open {
+        style.STYLE_OVERLAY | style.STYLE_BLOCKS_INPUT
+    } else {
+        style.STYLE_OVERLAY | style.STYLE_POINTER_PASSTHROUGH
+    }
+    let panel_sid = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface_elevated)
+    |> style.Style.with_border(1.0f32, t.colors.border)
+    |> style.Style.with_shadow(style.Shadow.new(20.0f32, 0.0f32, 0.30f32))
+    |> style.Style.with_opacity(prog)
+    |> style.Style.with_flag(drawer_flags, true)
+    |> style.Style.with_z(90)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+
+    let (w_sz, h_sz, anc) = match state.edge {
+        .Left => {
+            var a = slab.AnchorSpec.none()
+            a.has_left = true
+            a.has_top = true
+            a.has_bottom = true
+            (geom.Sizing.Fixed(state.extent_pt), geom.Sizing.Fill, a)
+        }
+        .Right => {
+            var a = slab.AnchorSpec.none()
+            a.has_right = true
+            a.has_top = true
+            a.has_bottom = true
+            (geom.Sizing.Fixed(state.extent_pt), geom.Sizing.Fill, a)
+        }
+        .Bottom => {
+            var a = slab.AnchorSpec.none()
+            a.has_left = true
+            a.has_right = true
+            a.has_bottom = true
+            (geom.Sizing.Fill, geom.Sizing.Fixed(state.extent_pt), a)
+        }
+    }
+
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(w_sz)
+        |> slab.BoxSpec.with_h(h_sz)
+        |> slab.BoxSpec.with_pad(geom.Insets.all(t.space.lg))
+        |> slab.BoxSpec.with_gap(t.space.md)
+        |> slab.BoxSpec.with_anchor(anc)
+        |> slab.BoxSpec.with_style(panel_sid)
+        |> slab.BoxSpec.with_focus_scope(state.focus_scope_id)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Dialog, a11y.A11Y_STATE_MODAL, a11y.A11Y_ACTION_DISMISS),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, title)
+
+    let g_hdr = slab.DeclSlab.open_container(
+        inout decl,
+        "hdr",
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_justify(geom.Justify.SpaceBetween),
+    )
+    let title_fg = common.ensure_aa_text(t.colors.text, t.colors.surface_elevated, false)
+    let tsid = common.text_style(inout decl, title_fg)
+    let _ = slab.DeclSlab.text(inout decl, "title", title, t.types.title, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(tsid))
+    let close_spec = controls.ButtonSpec.icon_only(icons.IconId.Close, "Close drawer", close_tag)
+    |> controls.ButtonSpec.with_size(common.ControlSize.Sm)
+    |> controls.ButtonSpec.with_focus_scope(state.focus_scope_id)
+    let _ = controls.button(inout decl, t, "close", close_spec)
+    slab.DeclSlab.end_group(inout decl, move g_hdr)
+
+    let body_start = slab.DeclSlab.node_count(decl)
+    body(inout decl, t)
+    propagate_focus_scope(inout decl, body_start, state.focus_scope_id)
+    slab.DeclSlab.end_group(inout decl, move g)
+    Option.[u32].Some(node_idx)
+}
+
+// ---- TabBar & TabView ----
+
+@flat
+pub struct TabBarState {
+    active: usize,
+    count: usize,
+}
+
+impl TabBarState {
+    pub fn new(count: usize, active: usize) -> Self {
+        let a = if count == 0usize { 0usize } else if active >= count { count - 1usize } else { active }
+        Self.{ active: a, count: count }
+    }
+
+    pub fn select(inout self: Self, idx: usize) -> bool {
+        if (idx >= self.count) or (idx == self.active) {
+            return false
+        }
+        self.active = idx
+        true
+    }
+
+    pub fn handle_key(inout self: Self, key: events.KeyCode) -> bool {
+        if self.count == 0usize {
+            return false
+        }
+        match key {
+            .Right => Self.select(inout self, (self.active + 1usize) % self.count),
+            .Left => Self.select(inout self, if self.active == 0usize { self.count - 1usize } else { self.active - 1usize }),
+            .Home => Self.select(inout self, 0usize),
+            .End => Self.select(inout self, self.count - 1usize),
+            _ => false,
+        }
+    }
+}
+
+pub fn tab_bar(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: TabBarState,
+    labels: view [Str],
+    base_action_tag: u64,
+) -> u32 needs Alloc {
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_gap(t.space.xs)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.TabList, 0u32, 0u32),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, key)
+
+    let n = Slice.len(labels)
+    let tab_h = common.ControlSize.height(common.ControlSize.Md, t)
+    for i in 0usize..n {
+        let sel = i == state.active
+        let bg = if sel { t.colors.surface_elevated } else { color.Color.transparent() }
+        let eff_bg = if sel { t.colors.surface_elevated } else { t.colors.bg }
+        let fg = common.ensure_aa_text(if sel { t.colors.text } else { t.colors.text_muted }, eff_bg, false)
+        let brd = if sel { t.colors.accent } else { t.colors.border_subtle }
+
+        let sid = style.Style.plain()
+        |> style.Style.with_bg(bg)
+        |> style.Style.with_hover_bg(t.colors.surface_hover)
+        |> style.Style.with_border(if sel { 2.0f32 } else { 1.0f32 }, brd)
+        |> style.Style.with_radius(t.radius.md)
+        |> style.Style.with_flag(style.STYLE_INTERACTIVE | style.STYLE_FOCUSABLE, true)
+        |> slab.DeclSlab.intern_style(inout decl, _)
+
+        let gt = slab.DeclSlab.open_container_idx(
+            inout decl,
+            u64.from(i),
+            slab.NodeKind.Row,
+            slab.BoxSpec.fit()
+            |> slab.BoxSpec.with_min(common.MIN_HIT_TARGET_PT, tab_h)
+            |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.md, t.space.xs))
+            |> slab.BoxSpec.with_align(geom.Align.Center)
+            |> slab.BoxSpec.with_justify(geom.Justify.Center)
+            |> slab.BoxSpec.with_style(sid)
+            |> slab.BoxSpec.with_action(base_action_tag + u64.from(i))
+            |> slab.BoxSpec.with_a11y(a11y.A11yRole.Tab, a11y.A11Y_STATE_FOCUSABLE | (if sel { a11y.A11Y_STATE_SELECTED } else { 0u32 }), a11y.A11Y_ACTION_CLICK),
+        )
+        slab.DeclSlab.set_a11y_label(inout decl, gt.node, labels[i])
+        let lsid = common.text_style(inout decl, fg)
+        let _ = slab.DeclSlab.text(inout decl, "lbl", labels[i], t.types.label, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(lsid))
+        slab.DeclSlab.end_group(inout decl, move gt)
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g)
+    node_idx
+}
+
+pub fn tab_view(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: TabBarState,
+    labels: view [Str],
+    base_action_tag: u64,
+    panel_body: fn(inout slab.DeclSlab, in tokens.ThemeTokens, usize) needs Alloc,
+) -> u32 needs Alloc {
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit() |> slab.BoxSpec.with_w(geom.Sizing.Fill) |> slab.BoxSpec.with_gap(t.space.sm),
+    )
+    let node_idx = g.node
+    let _ = tab_bar(inout decl, t, "tabs", state, labels, base_action_tag)
+    let panel_sid = style.Style.plain()
+    |> style.Style.with_bg(t.colors.surface)
+    |> style.Style.with_border(1.0f32, t.colors.border_subtle)
+    |> style.Style.with_radius(t.radius.lg)
+    |> slab.DeclSlab.intern_style(inout decl, _)
+    let gp = slab.DeclSlab.open_container(
+        inout decl,
+        "panel",
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_w(geom.Sizing.Fill)
+        |> slab.BoxSpec.with_pad(geom.Insets.all(t.space.lg))
+        |> slab.BoxSpec.with_gap(t.space.sm)
+        |> slab.BoxSpec.with_style(panel_sid)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.TabPanel, 0u32, 0u32),
+    )
+    slab.DeclSlab.set_a11y_label(inout decl, gp.node, "Tab panel")
+    panel_body(inout decl, t, state.active)
+    slab.DeclSlab.end_group(inout decl, move gp)
+    slab.DeclSlab.end_group(inout decl, move g)
+    node_idx
+}
+
+// ---- Toast & ToastHost (auto-dismiss stack) ----
+
+pub struct ToastItem {
+    id: u64,
+    message: String,
+    tone: controls.ChipTone,
+    expires_ns: u64,
+}
+
+pub struct ToastHostState {
+    toasts: Vec[ToastItem],
+    next_id: u64,
+    max_visible: usize,
+}
+
+impl ToastHostState {
+    pub fn new(max_visible: usize) -> Self needs Alloc {
+        Self.{
+            toasts: Vec.[ToastItem].with_capacity(8usize),
+            next_id: 1u64,
+            max_visible: if max_visible == 0usize { 4usize } else { max_visible },
+        }
+    }
+
+    pub fn push(inout self: Self, msg: Str, tone: controls.ChipTone, duration_ms: u64, now_ns: u64) -> u64 needs Alloc {
+        if Vec.len(self.toasts) >= MAX_TOAST_QUEUE {
+            let n = Vec.len(self.toasts)
+            var trimmed = Vec.[ToastItem].with_capacity(MAX_TOAST_QUEUE)
+            for i in 1usize..n {
+                Vec.push(inout trimmed, ToastItem.{
+                    id: self.toasts[i].id,
+                    message: String.from_str(String.as_str(self.toasts[i].message)),
+                    tone: self.toasts[i].tone,
+                    expires_ns: self.toasts[i].expires_ns,
+                })
+            }
+            self.toasts = move trimmed
+        }
+        let tid = self.next_id
+        self.next_id = self.next_id + 1u64
+        Vec.push(inout self.toasts, ToastItem.{
+            id: tid,
+            message: String.from_str(msg),
+            tone: tone,
+            expires_ns: now_ns +| ms_to_ns_clamped(duration_ms),
+        })
+        tid
+    }
+
+    pub fn dismiss(inout self: Self, tid: u64) -> bool needs Alloc {
+        let n = Vec.len(self.toasts)
+        var exists = false
+        for i in 0usize..n {
+            if self.toasts[i].id == tid {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            return false
+        }
+        var next = Vec.[ToastItem].with_capacity(n - 1usize)
+        for i in 0usize..n {
+            if self.toasts[i].id != tid {
+                Vec.push(inout next, ToastItem.{
+                    id: self.toasts[i].id,
+                    message: String.from_str(String.as_str(self.toasts[i].message)),
+                    tone: self.toasts[i].tone,
+                    expires_ns: self.toasts[i].expires_ns,
+                })
+            }
+        }
+        self.toasts = move next
+        true
+    }
+
+    pub fn tick(inout self: Self, now_ns: u64) -> usize needs Alloc {
+        let n = Vec.len(self.toasts)
+        var expired: usize = 0usize
+        for i in 0usize..n {
+            if now_ns >= self.toasts[i].expires_ns {
+                expired = expired + 1usize
+            }
+        }
+        if expired == 0usize {
+            return 0usize
+        }
+        var kept = Vec.[ToastItem].with_capacity(n - expired)
+        for i in 0usize..n {
+            if now_ns < self.toasts[i].expires_ns {
+                Vec.push(inout kept, ToastItem.{
+                    id: self.toasts[i].id,
+                    message: String.from_str(String.as_str(self.toasts[i].message)),
+                    tone: self.toasts[i].tone,
+                    expires_ns: self.toasts[i].expires_ns,
+                })
+            }
+        }
+        self.toasts = move kept
+        expired
+    }
+
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.toasts)
+    }
+}
+
+pub fn toast_host(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    in state: ToastHostState,
+    dismiss_base_tag: u64,
+) -> u32 needs Alloc {
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Column,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_gap(t.space.sm)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Region, a11y.A11Y_STATE_LIVE_POLITE, 0u32),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, "Notifications")
+
+    let n = Vec.len(state.toasts)
+    let shown = if n < state.max_visible { n } else { state.max_visible }
+    for i in 0usize..shown {
+        let tid = state.toasts[i].id
+        let tone = state.toasts[i].tone
+        let msg_str = String.as_str(state.toasts[i].message)
+        let (bg, fg, ic) = match tone {
+            .Success => (t.colors.success_bg, common.ensure_aa_text(t.colors.success_fg, t.colors.success_bg, false), icons.IconId.CheckCircle),
+            .Warning => (t.colors.warning_bg, common.ensure_aa_text(t.colors.warning_fg, t.colors.warning_bg, false), icons.IconId.Warning),
+            .Danger => (t.colors.danger_bg, common.ensure_aa_text(t.colors.danger_fg, t.colors.danger_bg, false), icons.IconId.Error),
+            _ => (t.colors.surface_elevated, common.ensure_aa_text(t.colors.text, t.colors.surface_elevated, false), icons.IconId.Info),
+        }
+        let tsid = style.Style.plain()
+        |> style.Style.with_bg(bg)
+        |> style.Style.with_border(1.0f32, fg)
+        |> style.Style.with_radius(t.radius.md)
+        |> style.Style.with_shadow(style.Shadow.new(12.0f32, 4.0f32, 0.25f32))
+        |> style.Style.with_flag(style.STYLE_FADE_ENTER | style.STYLE_FADE_EXIT, true)
+        |> slab.DeclSlab.intern_style(inout decl, _)
+
+        let gt = slab.DeclSlab.open_container_idx(
+            inout decl,
+            tid,
+            slab.NodeKind.Row,
+            slab.BoxSpec.fit()
+            |> slab.BoxSpec.with_min(220.0f32, 36.0f32)
+            |> slab.BoxSpec.with_pad(geom.Insets.xy(t.space.md, t.space.sm))
+            |> slab.BoxSpec.with_gap(t.space.sm)
+            |> slab.BoxSpec.with_align(geom.Align.Center)
+            |> slab.BoxSpec.with_style(tsid)
+            |> slab.BoxSpec.with_a11y(a11y.A11yRole.Alert, a11y.A11Y_STATE_LIVE_POLITE, a11y.A11Y_ACTION_DISMISS),
+        )
+        slab.DeclSlab.set_a11y_label(inout decl, gt.node, msg_str)
+        let _ = icon_render.icon_box(inout decl, "ico", ic, icons.IconSize.Sm, fg, "")
+        let msid = common.text_style(inout decl, fg)
+        let _ = slab.DeclSlab.text(inout decl, "msg", msg_str, t.types.body, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(msid))
+        let _ = controls.icon_button(inout decl, t, "dismiss", icons.IconId.Close, "Dismiss notice", common.ControlSize.Sm, false, false, dismiss_base_tag + tid)
+        slab.DeclSlab.end_group(inout decl, move gt)
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g)
+    node_idx
+}
+
+// ---- Breadcrumb ----
+
+pub fn breadcrumb(
+    inout decl: slab.DeclSlab,
+    in t: tokens.ThemeTokens,
+    key: Str,
+    segments: view [Str],
+    base_action_tag: u64,
+) -> u32 needs Alloc {
+    let g = slab.DeclSlab.open_container(
+        inout decl,
+        key,
+        slab.NodeKind.Row,
+        slab.BoxSpec.fit()
+        |> slab.BoxSpec.with_gap(t.space.xs)
+        |> slab.BoxSpec.with_align(geom.Align.Center)
+        |> slab.BoxSpec.with_a11y(a11y.A11yRole.Toolbar, 0u32, 0u32),
+    )
+    let node_idx = g.node
+    slab.DeclSlab.set_a11y_label(inout decl, node_idx, "Breadcrumb")
+
+    let n = Slice.len(segments)
+    for i in 0usize..n {
+        let is_last = (i + 1usize) == n
+        if i > 0usize {
+            let gs = slab.DeclSlab.open_container_idx(inout decl, u64.from(i * 2usize), slab.NodeKind.Row, slab.BoxSpec.fit())
+            let sep_ic = if t.rtl { icons.IconId.ChevronLeft } else { icons.IconId.ChevronRight }
+            let _ = icon_render.icon_box(inout decl, "sep", sep_ic, icons.IconSize.Sm, t.colors.text_muted, "")
+            slab.DeclSlab.end_group(inout decl, move gs)
+        }
+        let gi = slab.DeclSlab.open_container_idx(inout decl, u64.from((i * 2usize) + 1usize), slab.NodeKind.Row, slab.BoxSpec.fit())
+        if is_last {
+            let fg = common.ensure_aa_text(t.colors.text, t.colors.bg, false)
+            let tsid = common.text_style(inout decl, fg)
+            let _ = slab.DeclSlab.text(inout decl, "cur", segments[i], t.types.label, slab.BoxSpec.fit() |> slab.BoxSpec.with_style(tsid))
+        } else {
+            let bspec = controls.ButtonSpec.ghost(segments[i], base_action_tag + u64.from(i))
+            |> controls.ButtonSpec.with_size(common.ControlSize.Sm)
+            let _ = controls.button(inout decl, t, "seg", bspec)
+        }
+        slab.DeclSlab.end_group(inout decl, move gi)
+    }
+
+    slab.DeclSlab.end_group(inout decl, move g)
+    node_idx
+}
+
+test "overlays combobox filter menu nav popover dismiss tooltip delay dialog focus trap and toast expiry" {
+    let t = tokens.ThemeTokens.dark()
+
+    // ComboBox searchable filtering, Space query input, out-of-range highlight safety, and selection.
+    let opts = ["Dark", "Light", "High Contrast"]
+    var cb = ComboBoxState.new(0usize)
+    assert(ComboBoxState.toggle(inout cb))
+    assert(cb.open)
+    cb.highlighted = 99usize
+    assert(ComboBoxState.handle_key(inout cb, events.KeyCode.Down, Slice.as_view(opts)))
+    assert(cb.highlighted == 1usize)
+    assert(ComboBoxState.handle_key(inout cb, events.KeyCode.Char(104u8), Slice.as_view(opts)))
+    assert(ComboBoxState.handle_key(inout cb, events.KeyCode.Space, Slice.as_view(opts)))
+    assert(cb.highlighted == 2usize)
+    assert(ComboBoxState.handle_key(inout cb, events.KeyCode.Enter, Slice.as_view(opts)))
+    assert((!cb.open) and (cb.selected == 2usize))
+
+    // Menu skips dividers, ignores Right on disabled submenus, and triggers selected action.
+    let items = [
+        MenuItem.action("Copy", "Ctrl+C", 10u64),
+        MenuItem.divider(),
+        MenuItem.submenu("More", 20u64),
+        MenuItem.checkable("Word Wrap", true, 30u64),
+        MenuItem.submenu("Disabled Sub", 40u64) |> MenuItem.with_disabled(true),
+    ]
+    var ms = MenuState.new(true)
+    ms.highlighted = 4usize
+    let _ = MenuState.handle_key(inout ms, events.KeyCode.Right, Slice.as_view(items))
+    match ms.submenu_index {
+        .None => {}
+        .Some(_) => assert(false),
+    }
+    ms.highlighted = 0usize
+    let _ = MenuState.handle_key(inout ms, events.KeyCode.Down, Slice.as_view(items))
+    assert(ms.highlighted == 2usize)
+    let _ = MenuState.handle_key(inout ms, events.KeyCode.Right, Slice.as_view(items))
+    match ms.submenu_index {
+        .Some(si) => assert(si == 2usize),
+        .None => assert(false),
+    }
+    let _ = MenuState.handle_key(inout ms, events.KeyCode.Down, Slice.as_view(items))
+    match MenuState.handle_key(inout ms, events.KeyCode.Enter, Slice.as_view(items)) {
+        .Some(tag) => assert(tag == 30u64),
+        .None => assert(false),
+    }
+
+    // Popover outside-click dismiss + Tooltip hover delay + overflow-safe delay_ms clamp.
+    var pop = PopoverState.new(20.0f32, 40.0f32, true, 0u64)
+    assert(!PopoverState.handle_outside_click(inout pop, geom.Rect.new(20.0f32, 40.0f32, 160.0f32, 120.0f32), 50.0f32, 60.0f32, 10u64, t))
+    assert(PopoverState.handle_outside_click(inout pop, geom.Rect.new(20.0f32, 40.0f32, 160.0f32, 120.0f32), 5.0f32, 5.0f32, 20u64, t))
+    assert(!pop.open)
+
+    var tip = TooltipState.new(400u64)
+    TooltipState.begin_hover(inout tip, 10.0f32, 10.0f32, 100_000_000u64)
+    assert(!TooltipState.is_visible(tip, 300_000_000u64))
+    assert(TooltipState.is_visible(tip, 600_000_000u64))
+    let huge_tip = TooltipState.new(u64.MAX)
+    assert(huge_tip.delay_ns == (MAX_MS_FOR_NS * 1_000_000u64))
+
+    // Dialog focus trap push/pop, scope ownership guard, and body descendant scope propagation.
+    var fm = focus.FocusManager.new()
+    var dlg = DialogState.new(42u32)
+    DialogState.open_modal(inout dlg, inout fm)
+    assert(!focus.FocusManager.is_scope_allowed(fm, 0u32))
+    assert(focus.FocusManager.is_scope_allowed(fm, 42u32))
+
+    var decl = slab.DeclSlab.with_capacity(64usize)
+    var body_btn_idx: u32 = 0u32
+    let dlg_body = |inout d: slab.DeclSlab, in th: tokens.ThemeTokens| needs Alloc {
+        let _ = controls.button(inout d, th, "inner_btn", controls.ButtonSpec.secondary("Inner", 77u64))
+    }
+    let _ = dialog(inout decl, t, "dlg_test", dlg, "Test", "Cancel", "OK", 320.0f32, 1u64, 2u64, dlg_body)
+    var found_inner = false
+    for k in 0usize..slab.DeclSlab.node_count(decl) {
+        if decl.action_tag[k] == 77u64 {
+            body_btn_idx = u32.trunc(k)
+            found_inner = true
+            assert(decl.cold_meta[k].focus_scope == 42u32)
+        }
+    }
+    assert(found_inner and (body_btn_idx > 0u32))
+
+    // A nested modal cannot have its scope popped by closing the underlying dialog first.
+    var dlg2 = DialogState.new(99u32)
+    DialogState.open_modal(inout dlg2, inout fm)
+    assert(!DialogState.close_modal(inout dlg, inout fm))
+    assert(focus.FocusManager.is_scope_allowed(fm, 99u32))
+    assert(DialogState.close_modal(inout dlg2, inout fm))
+    assert(focus.FocusManager.is_scope_allowed(fm, 42u32))
+    assert(focus.FocusManager.pop_scope(inout fm))
+    assert(focus.FocusManager.is_scope_allowed(fm, 0u32))
+
+    // Drawer edges (Left/Right/Bottom), modal focus scope, and spring progress.
+    var dr_left = DrawerState.new(DrawerEdge.Left, 240.0f32, false, 0u64) |> DrawerState.with_focus_scope(130u32)
+    DrawerState.open_modal(inout dr_left, inout fm, 10_000_000u64, t)
+    assert(dr_left.open and focus.FocusManager.is_scope_allowed(fm, 130u32))
+    assert(DrawerState.slide_progress(dr_left, 2_000_000_000u64) > 0.99f32)
+    var dr_decl = slab.DeclSlab.with_capacity(64usize)
+    let dr_body = |inout d: slab.DeclSlab, in th: tokens.ThemeTokens| needs Alloc {
+        let _ = controls.button(inout d, th, "dr_btn", controls.ButtonSpec.primary("Action", 88u64))
+    }
+    match drawer(inout dr_decl, t, "dr_l", dr_left, "Navigation", 5u64, 2_000_000_000u64, dr_body) {
+        .Some(di) => {
+            let anc = dr_decl.cold_meta[usize.from(di)].anchor
+            assert(anc.has_left and anc.has_top and anc.has_bottom)
+        }
+        .None => assert(false),
+    }
+    var found_dr_btn = false
+    for k in 0usize..slab.DeclSlab.node_count(dr_decl) {
+        if dr_decl.action_tag[k] == 88u64 {
+            found_dr_btn = true
+            assert(dr_decl.cold_meta[k].focus_scope == 130u32)
+        }
+    }
+    assert(found_dr_btn)
+    assert(DrawerState.close_modal(inout dr_left, inout fm, 2_100_000_000u64, t))
+    assert(focus.FocusManager.is_scope_allowed(fm, 0u32))
+
+    let dr_right = DrawerState.new(DrawerEdge.Right, 240.0f32, true, 0u64)
+    let dr_bottom = DrawerState.new(DrawerEdge.Bottom, 200.0f32, true, 0u64)
+    match drawer(inout dr_decl, t, "dr_r", dr_right, "Inspector", 6u64, 0u64, dr_body) {
+        .Some(di) => {
+            let anc = dr_decl.cold_meta[usize.from(di)].anchor
+            assert(anc.has_right and anc.has_bottom)
+        }
+        .None => assert(false),
+    }
+    match drawer(inout dr_decl, t, "dr_b", dr_bottom, "Console", 7u64, 0u64, dr_body) {
+        .Some(di) => {
+            let anc = dr_decl.cold_meta[usize.from(di)].anchor
+            assert(anc.has_left and anc.has_right and anc.has_bottom)
+        }
+        .None => assert(false),
+    }
+
+    // ToastHost auto-dismiss stack, overflow-safe duration clamp, and queue cap.
+    var th = ToastHostState.new(4usize)
+    let id1 = ToastHostState.push(inout th, "Saved", controls.ChipTone.Success, 1000u64, 0u64)
+    let _ = ToastHostState.push(inout th, "Synced", controls.ChipTone.Neutral, u64.MAX, 0u64)
+    assert(ToastHostState.len(th) == 2usize)
+    assert(ToastHostState.tick(inout th, 1500_000_000u64) == 1usize)
+    assert(ToastHostState.len(th) == 1usize)
+    assert(!ToastHostState.dismiss(inout th, id1))
+    for _ in 0usize..80usize {
+        let _ = ToastHostState.push(inout th, "Burst", controls.ChipTone.Accent, 5000u64, 0u64)
+    }
+    assert(ToastHostState.len(th) == MAX_TOAST_QUEUE)
+}

@@ -56,6 +56,9 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui_dsl`: AOT Stria v0.4 source generator and fuel-metered 8-byte `@flat` bytecode `ExprVm` over a lazy push-pull Reactive DAG.
 - `pkgs/ui_dsl`: Atomic `std/sys/watch` `HotReloader`, `openat(O_NOFOLLOW)` `PathSafety` loader, and static SPIR-V fragment validator.
 - `pkgs/ui_dsl`: Canonical idempotent `.sui` formatter with comment preservation, static linter (`SUI-L001` through `SUI-L009`), and pure-Stria JSON-RPC 2.0 LSP server.
+- `pkgs/ui_kit`: Pure-Stria zero-FFI widget kit (`stria_ui_kit`) with a 184-icon symbolic vector catalog, freedesktop aliases, and SIMD `DrawList` icon rendering.
+- `pkgs/ui_kit`: Action/toggle controls, range inputs, text and write-only zeroizing `SecretSink` password fields, overlays, virtualized views, and desktop settings widgets.
+- `pkgs/ui_kit`: Headless `ui_inspect` verification across Dark, Light, and HighContrast themes, three densities, and RTL with zero lint findings and zero warm-frame heap allocations.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

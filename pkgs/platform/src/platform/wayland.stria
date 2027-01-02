@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// Pure-Stria Wayland platform backend with zero-copy multi-buffered Vulkan DMA-BUF
-// presentation, automatic OffscreenTarget -> wl_shm fallback, dynamic resize,
-// and zero-allocation event translation into stria-platform EventQueue & InputState.
+// Pure-Stria multi-surface Wayland platform backend with zero-copy multi-buffered
+// Vulkan DMA-BUF presentation, automatic SIMD OffscreenTarget -> wl_shm fallback
+// (preserving ARGB8888 alpha for translucent surfaces), Toplevel/Popup/Layer/Lock
+// desktop roles, cursor shape, opaque/input regions, and zero-allocation event routing.
 
 module platform/wayland
 
 import core/error as perr
+import core/surface as csurf
 import gpu/device as gdev
 import gpu/pass as gpass
 import gpu/types as gt
@@ -29,6 +31,7 @@ import wayland/input/xkb/state as xkb_st
 import wayland/net/connection as wl_conn
 import wayland/net/transport as wl_tr
 import wayland/protocol/core as wl_core
+import wayland/protocol/wp/cursor_shape as wl_cursor
 import wayland/surface/dmabuf as wl_dmabuf
 import wayland/surface/shm as wl_shm
 
@@ -49,6 +52,7 @@ struct DmaBufRing {
     width: i32,
     height: i32,
     vk_format: i32,
+    drm_format: u32,
     format: gt.TextureFormat,
 }
 
@@ -76,18 +80,12 @@ fn destroy_dmabuf_ring_slots(
     }
 }
 
-fn dmabuf_format_advertised(
+fn dmabuf_drm_format_advertised(
     advertised: view [wl_dmabuf.FormatModifier],
-    vk_format: i32,
+    drm_fmt: u32,
 ) -> bool {
     if Slice.len(advertised) == 0usize {
         return true
-    }
-    let drm_fmt = match vk_dmabuf.vk_format_to_drm_fourcc(vk_format) {
-        .Some(f) => f,
-        .None => {
-            return false
-        }
     }
     for i in 0usize..Slice.len(advertised) {
         let entry = advertised[i]
@@ -107,6 +105,7 @@ fn create_dmabuf_ring_slots(
     width: i32,
     height: i32,
     vk_format: i32,
+    drm_format: u32,
     slot_count: usize,
 ) -> Option[Vec[DmaBufSlot]] needs Alloc {
     if (width <= 0) or (height <= 0) or (slot_count == 0usize) {
@@ -126,7 +125,8 @@ fn create_dmabuf_ring_slots(
             destroy_dmabuf_ring_slots(inout slots, in gpu, inout conn)
             return .None
         }
-        var desc = wl_dmabuf.DmaBufDesc.new(width, height, exp.drm_format, 0u32)
+        let wire_drm = if drm_format != 0u32 { drm_format } else { exp.drm_format }
+        var desc = wl_dmabuf.DmaBufDesc.new(width, height, wire_drm, 0u32)
         wl_dmabuf.DmaBufDesc.add_plane(
             inout desc,
             exp.fd,
@@ -170,46 +170,95 @@ fn create_dmabuf_ring_slots(
     .Some(move slots)
 }
 
+fn try_create_dmabuf_ring_fmt(
+    in gpu: gdev.GpuDevice,
+    inout cli: wl_client.Client,
+    width: i32,
+    height: i32,
+    vk_format: i32,
+    drm_format: u32,
+    tex_format: gt.TextureFormat,
+    slot_count: usize,
+) -> Option[DmaBufRing] needs Alloc {
+    if !dmabuf_drm_format_advertised(Vec.as_slice(cli.dmabuf_formats), drm_format) {
+        return .None
+    }
+    let dmabuf_id = cli.globals.dmabuf_id
+    match create_dmabuf_ring_slots(in gpu, inout cli.conn, dmabuf_id, width, height, vk_format, drm_format, slot_count) {
+        .Some(slots) => .Some(DmaBufRing.{
+            slots: move slots,
+            width: width,
+            height: height,
+            vk_format: vk_format,
+            drm_format: drm_format,
+            format: tex_format,
+        }),
+        .None => .None,
+    }
+}
+
 fn try_create_dmabuf_ring(
     in gpu: gdev.GpuDevice,
     inout cli: wl_client.Client,
     width: i32,
     height: i32,
+    transparent: bool,
     slot_count: usize,
 ) -> Option[DmaBufRing] needs Alloc {
     if (!gpu.info.supports_dmabuf) or (cli.globals.dmabuf_id == 0u32) or (width <= 0) or (height <= 0) {
         return .None
     }
-    let dmabuf_id = cli.globals.dmabuf_id
-    if dmabuf_format_advertised(Vec.as_slice(cli.dmabuf_formats), raw_en.VK_FORMAT_B8G8R8A8_UNORM) {
-        match create_dmabuf_ring_slots(in gpu, inout cli.conn, dmabuf_id, width, height, raw_en.VK_FORMAT_B8G8R8A8_UNORM, slot_count) {
-            .Some(slots) => {
-                return .Some(DmaBufRing.{
-                    slots: move slots,
-                    width: width,
-                    height: height,
-                    vk_format: raw_en.VK_FORMAT_B8G8R8A8_UNORM,
-                    format: gt.TextureFormat.Bgra8Unorm,
-                })
-            }
+    if !transparent {
+        match try_create_dmabuf_ring_fmt(
+            in gpu,
+            inout cli,
+            width,
+            height,
+            raw_en.VK_FORMAT_B8G8R8A8_UNORM,
+            wl_dmabuf.DRM_FORMAT_XRGB8888,
+            gt.TextureFormat.Bgra8Unorm,
+            slot_count,
+        ) {
+            .Some(ring) => { return .Some(move ring) }
+            .None => {}
+        }
+        match try_create_dmabuf_ring_fmt(
+            in gpu,
+            inout cli,
+            width,
+            height,
+            raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+            wl_dmabuf.DRM_FORMAT_XBGR8888,
+            gt.TextureFormat.Rgba8Unorm,
+            slot_count,
+        ) {
+            .Some(ring) => { return .Some(move ring) }
             .None => {}
         }
     }
-    if dmabuf_format_advertised(Vec.as_slice(cli.dmabuf_formats), raw_en.VK_FORMAT_R8G8B8A8_UNORM) {
-        match create_dmabuf_ring_slots(in gpu, inout cli.conn, dmabuf_id, width, height, raw_en.VK_FORMAT_R8G8B8A8_UNORM, slot_count) {
-            .Some(slots) => {
-                return .Some(DmaBufRing.{
-                    slots: move slots,
-                    width: width,
-                    height: height,
-                    vk_format: raw_en.VK_FORMAT_R8G8B8A8_UNORM,
-                    format: gt.TextureFormat.Rgba8Unorm,
-                })
-            }
-            .None => {}
-        }
+    match try_create_dmabuf_ring_fmt(
+        in gpu,
+        inout cli,
+        width,
+        height,
+        raw_en.VK_FORMAT_B8G8R8A8_UNORM,
+        wl_dmabuf.DRM_FORMAT_ARGB8888,
+        gt.TextureFormat.Bgra8Unorm,
+        slot_count,
+    ) {
+        .Some(ring) => { return .Some(move ring) }
+        .None => {}
     }
-    .None
+    try_create_dmabuf_ring_fmt(
+        in gpu,
+        inout cli,
+        width,
+        height,
+        raw_en.VK_FORMAT_R8G8B8A8_UNORM,
+        wl_dmabuf.DRM_FORMAT_ABGR8888,
+        gt.TextureFormat.Rgba8Unorm,
+        slot_count,
+    )
 }
 
 // ---- OffscreenTarget -> wl_shm fallback swapchain ----
@@ -222,6 +271,7 @@ struct ShmSwapchain {
     row_buf: Vec[u8],
     width: i32,
     height: i32,
+    transparent: bool,
     current_layout: i32,
     frame_open: bool,
 }
@@ -231,6 +281,7 @@ fn create_shm_swapchain(
     inout cli: wl_client.Client,
     width: i32,
     height: i32,
+    transparent: bool,
 ) -> ShmSwapchain needs Alloc fails perr.PlatformError {
     if (width <= 0) or (height <= 0) {
         fail perr.PlatformError.InvalidArgument
@@ -244,12 +295,13 @@ fn create_shm_swapchain(
         fail perr.PlatformError.from_vk(move e)
     }
     let shm_id = cli.globals.shm_id
+    let shm_fmt = if transparent { wl_core.WL_SHM_FORMAT_ARGB8888 } else { wl_core.WL_SHM_FORMAT_XRGB8888 }
     var pool = wl_shm.ShmPool.create(
         inout cli.conn,
         shm_id,
         width,
         height,
-        wl_core.WL_SHM_FORMAT_XRGB8888,
+        shm_fmt,
         2usize,
     ) catch |e| {
         vk_target.OffscreenTarget.destroy(inout target, in gpu.vk_device)
@@ -277,6 +329,7 @@ fn create_shm_swapchain(
         row_buf: move row_buf,
         width: width,
         height: height,
+        transparent: transparent,
         current_layout: raw_en.VK_IMAGE_LAYOUT_UNDEFINED,
         frame_open: false,
     }
@@ -338,6 +391,7 @@ fn upload_rgba8_to_shm(
     slot: usize,
     w: i32,
     h: i32,
+    transparent: bool,
     pixels: view [u8],
     inout row_buf: Vec[u8],
 ) needs Alloc {
@@ -351,8 +405,9 @@ fn upload_rgba8_to_shm(
     }
     for y in 0..h {
         let src_row_off = usize.from(u32.trunc(y)) * row_bytes
+        let src_row = Slice.sub(pixels, src_row_off, src_row_off + row_bytes)
         var rmut = Vec.as_mut_slice(inout row_buf)
-        swizzle_rgba_to_xrgb8888_row(pixels, src_row_off, wu, inout rmut)
+        csurf.swizzle_rgba_to_bgra_simd(src_row, inout rmut, wu, !transparent)
         let _ = wl_shm.ShmPool.write_row(inout pool, slot, y, Vec.as_slice(row_buf)) catch |_| {}
     }
 }
@@ -371,28 +426,93 @@ enum WaylandSwapchain {
     None,
 }
 
+fn destroy_wayland_swapchain(
+    move sc: WaylandSwapchain,
+    in gpu: gdev.GpuDevice,
+    inout conn: wl_conn.Connection,
+) needs Alloc {
+    match move sc {
+        .DmaBuf(ring_in) => {
+            var ring = move ring_in
+            destroy_dmabuf_ring_slots(inout ring.slots, in gpu, inout conn)
+        }
+        .Shm(shm_in) => {
+            var shm_sc = move shm_in
+            vk_sync.Fence.destroy(inout shm_sc.fence, in gpu.vk_device)
+            vk_pool.CommandBuffer.free(inout shm_sc.cmd, in gpu.vk_device)
+            wl_shm.ShmPool.destroy(inout shm_sc.pool, inout conn)
+            vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
+        }
+        .None => {}
+    }
+}
+
+fn create_wayland_swapchain(
+    in gpu: gdev.GpuDevice,
+    inout cli: wl_client.Client,
+    width: i32,
+    height: i32,
+    transparent: bool,
+    prefer_dmabuf: bool,
+    force_shm: bool,
+) -> (WaylandSwapchain, pwin.PresentPath, gt.TextureFormat) needs Alloc fails perr.PlatformError {
+    let slot_count = if gpu.max_frames_in_flight < 2u32 { 2usize } else { usize.from(gpu.max_frames_in_flight) }
+    if prefer_dmabuf and (!force_shm) {
+        match try_create_dmabuf_ring(in gpu, inout cli, width, height, transparent, slot_count) {
+            .Some(ring) => {
+                let fmt = ring.format
+                return (WaylandSwapchain.DmaBuf(move ring), pwin.PresentPath.WaylandDmaBuf, fmt)
+            }
+            .None => {}
+        }
+    }
+    let shm_sc = create_shm_swapchain(in gpu, inout cli, width, height, transparent)?
+    (WaylandSwapchain.Shm(move shm_sc), pwin.PresentPath.WaylandShm, gt.TextureFormat.Rgba8Unorm)
+}
+
 // Linear acquisition outcome for Wayland frames.
 pub linear enum WaylandFrameAcquire {
     Ready(pwin.SwapchainFrame, gpass.GpuCommandBuffer),
     Skip,
 }
 
-// Wayland window and swapchain presenter with raw Client escape hatch.
-pub struct WaylandPresenter {
-    client: wl_client.Client,
-    win_idx: usize,
+struct WaylandSurfaceSlot {
+    surface_id: csurf.SurfaceId,
+    wl_surface_id: u32,
+    role: csurf.SurfaceRole,
     swapchain: WaylandSwapchain,
     present_path: pwin.PresentPath,
     format: gt.TextureFormat,
-    frame_ready: bool,
     present_mode: gt.PresentMode,
+    transparent: bool,
+    frame_ready: bool,
+    was_focused: bool,
+    was_fullscreen: bool,
+}
+
+@flat
+struct WlSlotMeta {
+    alive: bool,
+    surface_id: csurf.SurfaceId,
+    wl_surface_id: u32,
+    present_path: pwin.PresentPath,
+    format: gt.TextureFormat,
+    was_focused: bool,
+    was_fullscreen: bool,
+}
+
+// Multi-surface Wayland presenter owning one Client connection and sharing one GpuDevice.
+pub struct WaylandPresenter {
+    client: wl_client.Client,
+    surfaces: Vec[Option[WaylandSurfaceSlot]],
+    slot_meta: Vec[WlSlotMeta],
+    primary_slot: Option[usize],
+    deferred_events: Vec[wl_ev.WaylandEvent],
     raw_events: Vec[wl_ev.WaylandEvent],
     ordered_events: Vec[wl_ev.WaylandEvent],
     last_mouse_x: f32,
     last_mouse_y: f32,
     has_mouse_pos: bool,
-    was_focused: bool,
-    was_fullscreen: bool,
 }
 
 fn translate_xkb_mods(xkb_mods: u32) -> it.KeyMods {
@@ -463,7 +583,8 @@ pub fn sync_window_from_wl_state(
     win.close_requested = wl_w.closed
 }
 
-fn mark_swapchain_buffer_released(inout sc: WaylandSwapchain, bid: u32) {
+fn mark_swapchain_buffer_released(inout sc: WaylandSwapchain, bid: u32) -> bool {
+    var matched = false
     let taken = core.replace(inout sc, WaylandSwapchain.None)
     match move taken {
         .DmaBuf(ring_in) => {
@@ -471,6 +592,7 @@ fn mark_swapchain_buffer_released(inout sc: WaylandSwapchain, bid: u32) {
             for s in 0usize..Vec.len(ring.slots) {
                 if ring.slots[s].buffer_id == bid {
                     ring.slots[s].busy = false
+                    matched = true
                     break
                 }
             }
@@ -478,22 +600,156 @@ fn mark_swapchain_buffer_released(inout sc: WaylandSwapchain, bid: u32) {
         }
         .Shm(shm_in) => {
             var shm_sc = move shm_in
-            let _ = wl_shm.ShmPool.mark_released(inout shm_sc.pool, bid)
+            if wl_shm.ShmPool.mark_released(inout shm_sc.pool, bid) {
+                matched = true
+            }
             let _ = core.replace(inout sc, WaylandSwapchain.Shm(move shm_sc))
         }
         .None => {}
     }
+    matched
 }
 
 fn clamp_initial_dim(v: i32, fallback: i32) -> i32 {
     if v > 0 { v } else { fallback }
 }
 
+fn build_wl_positioner(in popup: csurf.PopupConfig, width: i32, height: i32) -> wl_win.PopupPositioner {
+    wl_win.PopupPositioner.{
+        width: clamp_initial_dim(width, 128),
+        height: clamp_initial_dim(height, 64),
+        anchor_x: popup.anchor_rect.x,
+        anchor_y: popup.anchor_rect.y,
+        anchor_width: if popup.anchor_rect.width > 0 { popup.anchor_rect.width } else { 1 },
+        anchor_height: if popup.anchor_rect.height > 0 { popup.anchor_rect.height } else { 1 },
+        anchor: csurf.PopupGravity.to_xdg_u32(popup.anchor),
+        gravity: csurf.PopupGravity.to_xdg_u32(popup.gravity),
+        constraint_adjustment: popup.constraint_adjustment,
+        offset_x: popup.offset_x,
+        offset_y: popup.offset_y,
+        reactive: popup.reactive,
+    }
+}
+
+fn build_wl_layer_options(
+    in layer: csurf.LayerConfig,
+    width: i32,
+    height: i32,
+    output_id: u32,
+) -> wl_win.LayerOptions needs Alloc {
+    wl_win.LayerOptions.{
+        namespace: String.from_str(String.as_str(layer.namespace)),
+        layer: csurf.LayerLevel.to_wlr_u32(layer.layer),
+        output_id: output_id,
+        width: if width > 0 { u32.trunc(width) } else { 0u32 },
+        height: if height > 0 { u32.trunc(height) } else { 0u32 },
+        anchor: layer.anchor,
+        exclusive_zone: layer.exclusive_zone,
+        margin_top: layer.margin_top,
+        margin_right: layer.margin_right,
+        margin_bottom: layer.margin_bottom,
+        margin_left: layer.margin_left,
+        keyboard_interactivity: csurf.KeyboardInteractivity.to_wlr_u32(layer.keyboard_interactivity),
+        exclusive_edge: 0u32,
+        fractional_scale: true,
+        viewport: false,
+    }
+}
+
+pub fn cursor_shape_to_wl(shape: csurf.CursorShape) -> Option[u32] {
+    match shape {
+        .Default => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT),
+        .Pointer => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER),
+        .Text => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT),
+        .Crosshair => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR),
+        .Wait => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT),
+        .Progress => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS),
+        .Move => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE),
+        .Grab => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB),
+        .Grabbing => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING),
+        .NotAllowed => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED),
+        .ResizeEW => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE),
+        .ResizeNS => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE),
+        .ResizeNESW => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE),
+        .ResizeNWSE => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE),
+        .ResizeN => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE),
+        .ResizeS => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE),
+        .ResizeE => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE),
+        .ResizeW => .Some(wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE),
+        .Hidden => .None,
+    }
+}
+
+fn ensure_slot_size(
+    inout slot: WaylandSurfaceSlot,
+    inout cli: wl_client.Client,
+    in gpu: gdev.GpuDevice,
+    w: i32,
+    h: i32,
+) needs Alloc fails perr.PlatformError {
+    if (w <= 0) or (h <= 0) {
+        return
+    }
+    let taken = core.replace(inout slot.swapchain, WaylandSwapchain.None)
+    match move taken {
+        .DmaBuf(ring_in) => {
+            var ring = move ring_in
+            if (ring.width != w) or (ring.height != h) {
+                gdev.GpuDevice.wait_idle(in gpu) catch |e| {
+                    let _ = core.replace(inout slot.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                    fail e
+                }
+                let count = Vec.len(ring.slots)
+                let dmabuf_id = cli.globals.dmabuf_id
+                match create_dmabuf_ring_slots(in gpu, inout cli.conn, dmabuf_id, w, h, ring.vk_format, ring.drm_format, count) {
+                    .Some(fresh) => {
+                        destroy_dmabuf_ring_slots(inout ring.slots, in gpu, inout cli.conn)
+                        ring.slots = move fresh
+                        ring.width = w
+                        ring.height = h
+                    }
+                    .None => {
+                        let _ = core.replace(inout slot.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                        fail perr.PlatformError.WindowFailed
+                    }
+                }
+            }
+            let _ = core.replace(inout slot.swapchain, WaylandSwapchain.DmaBuf(move ring))
+        }
+        .Shm(shm_in) => {
+            var shm_sc = move shm_in
+            if (shm_sc.width != w) or (shm_sc.height != h) {
+                gdev.GpuDevice.wait_idle(in gpu) catch |e| {
+                    let _ = core.replace(inout slot.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                    fail e
+                }
+                var fresh_tgt = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, u32.trunc(w), u32.trunc(h)) catch |e| {
+                    let _ = core.replace(inout slot.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.from_vk(move e)
+                }
+                wl_shm.ShmPool.resize(inout shm_sc.pool, inout cli.conn, w, h) catch |e| {
+                    vk_target.OffscreenTarget.destroy(inout fresh_tgt, in gpu.vk_device)
+                    let _ = core.replace(inout slot.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                    fail perr.PlatformError.from_shm(move e)
+                }
+                vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
+                shm_sc.target = move fresh_tgt
+                shm_sc.width = w
+                shm_sc.height = h
+                shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
+                shm_sc.frame_open = false
+            }
+            let _ = core.replace(inout slot.swapchain, WaylandSwapchain.Shm(move shm_sc))
+        }
+        .None => {}
+    }
+}
+
 impl WaylandPresenter {
     pub fn create(
         in cfg: pwin.WindowConfig,
         in gpu: gdev.GpuDevice,
-    ) -> WaylandPresenter needs Alloc fails perr.PlatformError {
+    ) -> (WaylandPresenter, usize, u32) needs Alloc fails perr.PlatformError {
         let init_w = clamp_initial_dim(cfg.width, 640)
         let init_h = clamp_initial_dim(cfg.height, 480)
         var cli = wl_client.Client.connect(cfg.enable_gamepad) catch |e| {
@@ -509,6 +765,7 @@ impl WaylandPresenter {
             wl_client.Client.close(inout cli)
             fail perr.PlatformError.from_wayland(move e)
         }
+        let wl_surf_id = cli.windows[win_idx].surface_id
         if cfg.fullscreen {
             let win_copy = cli.windows[win_idx]
             let _ = wl_win.Window.set_fullscreen(in win_copy, inout cli.conn, 0u32) catch |_| {}
@@ -516,86 +773,441 @@ impl WaylandPresenter {
         }
 
         // Wait for initial compositor xdg_surface.configure before creating swapchain buffers.
+        // Preserve all events received during handshake roundtrips so none are dropped.
         var init_evs = Vec.[wl_ev.WaylandEvent].new()
         var wait_iters: u32 = 0u32
         loop {
-            if cli.windows[win_idx].configured or (wait_iters >= 20u32) {
+            let wi = wl_client.Client.find_window_by_surface(in cli, wl_surf_id) ?? win_idx
+            if cli.windows[wi].configured or (wait_iters >= 20u32) {
                 break
             }
             let _ = wl_client.Client.roundtrip(inout cli) catch |e| {
                 wl_client.Client.close(inout cli)
                 fail perr.PlatformError.from_wayland(move e)
             }
-            Vec.clear(inout init_evs)
             let _ = wl_client.Client.dispatch_pending(inout cli, inout init_evs) catch |_| {}
             wait_iters = wait_iters + 1u32
         }
 
-        let cur_w = if cli.windows[win_idx].width > 0 { cli.windows[win_idx].width } else { init_w }
-        let cur_h = if cli.windows[win_idx].height > 0 { cli.windows[win_idx].height } else { init_h }
-        let slot_count = if gpu.max_frames_in_flight < 2u32 { 2usize } else { usize.from(gpu.max_frames_in_flight) }
-
-        var swapchain = WaylandSwapchain.None
-        var path = pwin.PresentPath.WaylandShm
-        var fmt = gt.TextureFormat.Rgba8Unorm
-        var has_sc = false
-
-        if cfg.prefer_dmabuf and (!cfg.force_shm) {
-            match try_create_dmabuf_ring(in gpu, inout cli, cur_w, cur_h, slot_count) {
-                .Some(ring) => {
-                    fmt = ring.format
-                    path = pwin.PresentPath.WaylandDmaBuf
-                    swapchain = WaylandSwapchain.DmaBuf(move ring)
-                    has_sc = true
-                }
-                .None => {}
-            }
+        let final_wi = wl_client.Client.find_window_by_surface(in cli, wl_surf_id) ?? win_idx
+        let cur_w = if cli.windows[final_wi].width > 0 { cli.windows[final_wi].width } else { init_w }
+        let cur_h = if cli.windows[final_wi].height > 0 { cli.windows[final_wi].height } else { init_h }
+        let (swapchain, path, fmt) = create_wayland_swapchain(
+            in gpu,
+            inout cli,
+            cur_w,
+            cur_h,
+            cfg.transparent,
+            cfg.prefer_dmabuf,
+            cfg.force_shm,
+        ) catch |e| {
+            wl_client.Client.close(inout cli)
+            fail e
         }
-        if !has_sc {
-            let shm_sc = create_shm_swapchain(in gpu, inout cli, cur_w, cur_h) catch |e| {
-                wl_client.Client.close(inout cli)
-                fail e
-            }
-            fmt = gt.TextureFormat.Rgba8Unorm
-            path = pwin.PresentPath.WaylandShm
-            swapchain = WaylandSwapchain.Shm(move shm_sc)
+        if !cfg.transparent {
+            let full_rect: [wl_win.RectI32; 1] = [wl_win.RectI32.{ x: 0, y: 0, width: cur_w, height: cur_h }]
+            let _ = wl_client.Client.set_opaque_region(inout cli, final_wi, Slice.as_view(full_rect)) catch |_| {}
         }
 
-        let init_states = cli.windows[win_idx].states
-        WaylandPresenter.{
-            client: move cli,
-            win_idx: win_idx,
+        let init_states = cli.windows[final_wi].states
+        let init_fs = (init_states & wl_ev.STATE_FULLSCREEN) != 0u32
+        var surfaces = Vec.[Option[WaylandSurfaceSlot]].with_capacity(4usize)
+        var slot_meta = Vec.[WlSlotMeta].with_capacity(4usize)
+        Vec.push(inout surfaces, Option.[WaylandSurfaceSlot].Some(WaylandSurfaceSlot.{
+            surface_id: csurf.surface_id_null(),
+            wl_surface_id: wl_surf_id,
+            role: csurf.SurfaceRole.Toplevel,
             swapchain: move swapchain,
             present_path: path,
             format: fmt,
-            frame_ready: true,
             present_mode: cfg.present_mode,
-            raw_events: Vec.[wl_ev.WaylandEvent].with_capacity(64usize),
-            ordered_events: Vec.[wl_ev.WaylandEvent].with_capacity(64usize),
-            last_mouse_x: 0.0f32,
-            last_mouse_y: 0.0f32,
-            has_mouse_pos: false,
-            was_focused: (init_states & wl_ev.STATE_ACTIVATED) != 0u32,
-            was_fullscreen: (init_states & wl_ev.STATE_FULLSCREEN) != 0u32,
+            transparent: cfg.transparent,
+            frame_ready: true,
+            was_focused: false,
+            was_fullscreen: init_fs,
+        }))
+        Vec.push(inout slot_meta, WlSlotMeta.{
+            alive: true,
+            surface_id: csurf.surface_id_null(),
+            wl_surface_id: wl_surf_id,
+            present_path: path,
+            format: fmt,
+            was_focused: false,
+            was_fullscreen: init_fs,
+        })
+
+        (
+            WaylandPresenter.{
+                client: move cli,
+                surfaces: move surfaces,
+                slot_meta: move slot_meta,
+                primary_slot: Option.[usize].Some(0usize),
+                deferred_events: move init_evs,
+                raw_events: Vec.[wl_ev.WaylandEvent].with_capacity(64usize),
+                ordered_events: Vec.[wl_ev.WaylandEvent].with_capacity(64usize),
+                last_mouse_x: 0.0f32,
+                last_mouse_y: 0.0f32,
+                has_mouse_pos: false,
+            },
+            0usize,
+            wl_surf_id,
+        )
+    }
+
+    pub fn set_slot_surface_id(inout p: WaylandPresenter, slot: usize, sid: csurf.SurfaceId) {
+        if slot >= Vec.len(p.surfaces) {
+            return
+        }
+        p.slot_meta[slot].surface_id = sid
+        let taken = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken {
+            .Some(s_in) => {
+                var s = move s_in
+                s.surface_id = sid
+                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+            }
+            .None => {}
+        }
+    }
+
+    pub fn supports_role(in p: WaylandPresenter, role: csurf.SurfaceRole) -> bool {
+        pwin.backend_supports_role(
+            pwin.PlatformBackendKind.Wayland,
+            wl_client.Client.has_layer_shell(in p.client),
+            wl_client.Client.has_session_lock(in p.client),
+            role,
+        )
+    }
+
+    pub fn raw_fd(in p: WaylandPresenter) -> i32 {
+        wl_client.Client.raw_fd(in p.client)
+    }
+
+    pub fn has_buffered_input(in p: WaylandPresenter) -> bool {
+        (Vec.len(p.deferred_events) > 0usize) or wl_client.Client.has_buffered_input(in p.client)
+    }
+
+    pub fn flush(inout p: WaylandPresenter) needs Alloc fails perr.PlatformError {
+        wl_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+    }
+
+    fn resolve_output_id(in p: WaylandPresenter, monitor_index: i32) -> u32 {
+        if monitor_index < 0 {
+            return 0u32
+        }
+        let idx = usize.from(u32.trunc(monitor_index))
+        if idx < Vec.len(p.client.outputs) {
+            return p.client.outputs[idx].object_id
+        }
+        0u32
+    }
+
+    fn find_slot_by_wl_surface(in p: WaylandPresenter, wl_surf_id: u32) -> Option[usize] {
+        if wl_surf_id == 0u32 {
+            return .None
+        }
+        for i in 0usize..Vec.len(p.slot_meta) {
+            let m = p.slot_meta[i]
+            if m.alive and (m.wl_surface_id == wl_surf_id) {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    fn surface_id_for_wl_surface(in p: WaylandPresenter, wl_surf_id: u32) -> csurf.SurfaceId {
+        match WaylandPresenter.find_slot_by_wl_surface(in p, wl_surf_id) {
+            .Some(slot) => p.slot_meta[slot].surface_id,
+            .None => csurf.surface_id_null(),
+        }
+    }
+
+    fn wl_window_index_for_slot(in p: WaylandPresenter, slot: usize) -> Option[usize] {
+        if (slot >= Vec.len(p.slot_meta)) or (!p.slot_meta[slot].alive) {
+            return .None
+        }
+        wl_client.Client.find_window_by_surface(in p.client, p.slot_meta[slot].wl_surface_id)
+    }
+
+    // Creates an additional Wayland surface (Toplevel, Popup, Layer, or Lock) sharing the same Client and GpuDevice.
+    // Returns (slot, wl_surface_id, present_path, x, y, width, height, scale_120, configured).
+    pub fn create_surface(
+        inout p: WaylandPresenter,
+        in gpu: gdev.GpuDevice,
+        surface_id: csurf.SurfaceId,
+        in cfg: pwin.SurfaceConfig,
+        parent_wl_surface_id: u32,
+    ) -> (usize, u32, pwin.PresentPath, i32, i32, i32, i32, u32, bool) needs Alloc fails perr.PlatformError {
+        if !WaylandPresenter.supports_role(in p, cfg.role) {
+            fail perr.PlatformError.UnsupportedRole
+        }
+        let init_w = clamp_initial_dim(cfg.width, 256)
+        let init_h = clamp_initial_dim(cfg.height, 256)
+        let is_lock_role = match cfg.role {
+            .Lock => true,
+            _ => false,
+        }
+        let win_idx = match cfg.role {
+            .Toplevel => {
+                let wi = wl_client.Client.create_window(
+                    inout p.client,
+                    String.as_str(cfg.title),
+                    String.as_str(cfg.app_id),
+                    init_w,
+                    init_h,
+                ) catch |e| {
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+                if cfg.fullscreen {
+                    let wcopy = p.client.windows[wi]
+                    let _ = wl_win.Window.set_fullscreen(in wcopy, inout p.client.conn, 0u32) catch |_| {}
+                    let _ = wl_client.Client.flush(inout p.client) catch |_| {}
+                }
+                wi
+            }
+            .Popup => {
+                if parent_wl_surface_id == 0u32 {
+                    fail perr.PlatformError.InvalidArgument
+                }
+                let pos = build_wl_positioner(in cfg.popup, init_w, init_h)
+                let pop_opts = wl_win.PopupOptions.{
+                    parent_surface_id: parent_wl_surface_id,
+                    positioner: pos,
+                    grab: cfg.popup.grab,
+                    grab_serial: wl_client.Client.last_input_serial(in p.client),
+                    fractional_scale: true,
+                    viewport: false,
+                }
+                wl_client.Client.create_popup(inout p.client, in pop_opts) catch |e| {
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            }
+            .Layer => {
+                let out_id = WaylandPresenter.resolve_output_id(in p, cfg.layer.monitor_index)
+                let lay_opts = build_wl_layer_options(in cfg.layer, cfg.width, cfg.height, out_id)
+                wl_client.Client.create_layer_surface(inout p.client, in lay_opts) catch |e| {
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            }
+            .Lock => {
+                // Validate output and reject duplicate live Lock surfaces BEFORE calling lock_session.
+                let out_id = if cfg.lock.monitor_index >= 0 {
+                    WaylandPresenter.resolve_output_id(in p, cfg.lock.monitor_index)
+                } else if Vec.len(p.client.outputs) > 0usize {
+                    p.client.outputs[0].object_id
+                } else {
+                    0u32
+                }
+                if out_id == 0u32 {
+                    fail perr.PlatformError.ResourceNotFound
+                }
+                for i in 0usize..Vec.len(p.client.windows) {
+                    if (p.client.windows[i].surface_id != 0u32) and
+                        (p.client.windows[i].lock_surface_id != 0u32) and
+                        (p.client.windows[i].output_id == out_id)
+                    {
+                        fail perr.PlatformError.InvalidState
+                    }
+                }
+                let lock_opts = wl_win.LockSurfaceOptions.default(out_id)
+                wl_client.Client.create_lock_surface(inout p.client, in lock_opts) catch |e| {
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            }
+        }
+
+        let wl_surf_id = p.client.windows[win_idx].surface_id
+        var step_evs = Vec.[wl_ev.WaylandEvent].new()
+        var wait_iters: u32 = 0u32
+        loop {
+            let wi = wl_client.Client.find_window_by_surface(in p.client, wl_surf_id) ?? win_idx
+            if p.client.windows[wi].configured or (wait_iters >= 10u32) {
+                break
+            }
+            if is_lock_role and p.client.session_lock_finished {
+                break
+            }
+            let _ = wl_client.Client.roundtrip(inout p.client) catch |e| {
+                let _ = wl_client.Client.destroy_window(inout p.client, wi) catch |_| {}
+                fail perr.PlatformError.from_wayland(move e)
+            }
+            Vec.clear(inout step_evs)
+            let _ = wl_client.Client.dispatch_pending(inout p.client, inout step_evs) catch |_| {}
+            // Preserve all roundtrip events in deferred_events while immediately servicing
+            // sibling swapchain BufferReleased / FrameDone so no sibling surface ever wedges.
+            var rev = Vec.[wl_ev.WaylandEvent].with_capacity(Vec.len(step_evs))
+            loop {
+                match Vec.pop(inout step_evs) {
+                    .None => { break }
+                    .Some(it_ev) => Vec.push(inout rev, move it_ev),
+                }
+            }
+            loop {
+                match Vec.pop(inout rev) {
+                    .None => { break }
+                    .Some(it_ev) => match move it_ev {
+                        .BufferReleased(bid) => {
+                            WaylandPresenter.mark_any_buffer_released(inout p, bid)
+                        }
+                        .FrameDone(fd_sid, _) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, fd_sid) {
+                                .Some(fslot) => WaylandPresenter.set_slot_frame_ready(inout p, fslot, true),
+                                .None => {}
+                            }
+                        }
+                        other => Vec.push(inout p.deferred_events, move other),
+                    },
+                }
+            }
+            wait_iters = wait_iters + 1u32
+        }
+
+        let final_wi = wl_client.Client.find_window_by_surface(in p.client, wl_surf_id) ?? win_idx
+        let cur_x = p.client.windows[final_wi].x
+        let cur_y = p.client.windows[final_wi].y
+        let cur_w = if p.client.windows[final_wi].width > 0 { p.client.windows[final_wi].width } else { init_w }
+        let cur_h = if p.client.windows[final_wi].height > 0 { p.client.windows[final_wi].height } else { init_h }
+        let cur_scale = if p.client.windows[final_wi].scale_120 > 0u32 { p.client.windows[final_wi].scale_120 } else { 120u32 }
+        let configured = p.client.windows[final_wi].configured
+        let init_states = p.client.windows[final_wi].states
+
+        let (swapchain, path, fmt) = create_wayland_swapchain(
+            in gpu,
+            inout p.client,
+            cur_w,
+            cur_h,
+            cfg.transparent,
+            cfg.prefer_dmabuf,
+            cfg.force_shm,
+        ) catch |e| {
+            let _ = wl_client.Client.destroy_window(inout p.client, final_wi) catch |_| {}
+            fail e
+        }
+        if !cfg.transparent {
+            let full_rect: [wl_win.RectI32; 1] = [wl_win.RectI32.{ x: 0, y: 0, width: cur_w, height: cur_h }]
+            let _ = wl_client.Client.set_opaque_region(inout p.client, final_wi, Slice.as_view(full_rect)) catch |_| {}
+        }
+
+        let init_fs = (init_states & wl_ev.STATE_FULLSCREEN) != 0u32
+        let new_slot = WaylandSurfaceSlot.{
+            surface_id: surface_id,
+            wl_surface_id: wl_surf_id,
+            role: cfg.role,
+            swapchain: move swapchain,
+            present_path: path,
+            format: fmt,
+            present_mode: cfg.present_mode,
+            transparent: cfg.transparent,
+            frame_ready: true,
+            was_focused: false,
+            was_fullscreen: init_fs,
+        }
+        let new_meta = WlSlotMeta.{
+            alive: true,
+            surface_id: surface_id,
+            wl_surface_id: wl_surf_id,
+            present_path: path,
+            format: fmt,
+            was_focused: false,
+            was_fullscreen: init_fs,
+        }
+
+        for i in 0usize..Vec.len(p.slot_meta) {
+            if !p.slot_meta[i].alive {
+                let _ = core.replace(inout p.surfaces[i], Option.[WaylandSurfaceSlot].Some(move new_slot))
+                p.slot_meta[i] = new_meta
+                return (i, wl_surf_id, path, cur_x, cur_y, cur_w, cur_h, cur_scale, configured)
+            }
+        }
+        let slot_idx = Vec.len(p.surfaces)
+        Vec.push(inout p.surfaces, Option.[WaylandSurfaceSlot].Some(move new_slot))
+        Vec.push(inout p.slot_meta, new_meta)
+        (slot_idx, wl_surf_id, path, cur_x, cur_y, cur_w, cur_h, cur_scale, configured)
+    }
+
+    pub fn destroy_surface(inout p: WaylandPresenter, in gpu: gdev.GpuDevice, slot: usize) needs Alloc {
+        if slot >= Vec.len(p.surfaces) {
+            return
+        }
+        p.slot_meta[slot].alive = false
+        match p.primary_slot {
+            .Some(ps) => {
+                if ps == slot {
+                    p.primary_slot = Option.[usize].None
+                }
+            }
+            .None => {}
+        }
+        let taken = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken {
+            .Some(s_in) => {
+                var s = move s_in
+                let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
+                let sc = core.replace(inout s.swapchain, WaylandSwapchain.None)
+                destroy_wayland_swapchain(move sc, in gpu, inout p.client.conn)
+                match wl_client.Client.find_window_by_surface(in p.client, s.wl_surface_id) {
+                    .Some(wi) => {
+                        let _ = wl_client.Client.destroy_window(inout p.client, wi) catch |_| {}
+                    }
+                    .None => {}
+                }
+                let _ = wl_client.Client.flush(inout p.client) catch |_| {}
+            }
+            .None => {}
         }
     }
 
     // Propagates compositor-negotiated initial size, fractional scale, and states into win.
     pub fn sync_initial_window(in p: WaylandPresenter, inout win: pwin.Window) {
-        let wl_w = p.client.windows[p.win_idx]
-        sync_window_from_wl_state(in wl_w, p.was_focused, p.was_fullscreen, inout win)
+        let ps = match p.primary_slot {
+            .Some(idx) => idx,
+            .None => { return }
+        }
+        if (ps >= Vec.len(p.slot_meta)) or (!p.slot_meta[ps].alive) {
+            return
+        }
+        let m = p.slot_meta[ps]
+        match wl_client.Client.find_window_by_surface(in p.client, m.wl_surface_id) {
+            .Some(wi) => {
+                let wl_w = p.client.windows[wi]
+                sync_window_from_wl_state(in wl_w, m.was_focused, m.was_fullscreen, inout win)
+            }
+            .None => {}
+        }
     }
 
     pub fn present_path(in p: WaylandPresenter) -> pwin.PresentPath {
-        p.present_path
+        match p.primary_slot {
+            .Some(ps) => {
+                if (ps < Vec.len(p.slot_meta)) and p.slot_meta[ps].alive {
+                    return p.slot_meta[ps].present_path
+                }
+            }
+            .None => {}
+        }
+        pwin.PresentPath.WaylandShm
     }
 
     pub fn format(in p: WaylandPresenter) -> gt.TextureFormat {
-        p.format
+        match p.primary_slot {
+            .Some(ps) => {
+                if (ps < Vec.len(p.slot_meta)) and p.slot_meta[ps].alive {
+                    return p.slot_meta[ps].format
+                }
+            }
+            .None => {}
+        }
+        gt.TextureFormat.Rgba8Unorm
     }
 
-    pub fn set_title(inout p: WaylandPresenter, title: Str) needs Alloc fails perr.PlatformError {
-        let win_copy = p.client.windows[p.win_idx]
+    pub fn set_title(inout p: WaylandPresenter, slot: usize, title: Str) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let win_copy = p.client.windows[wi]
         wl_win.Window.set_title(in win_copy, inout p.client.conn, title) catch |e| {
             fail perr.PlatformError.from_wayland(move e)
         }
@@ -604,8 +1216,12 @@ impl WaylandPresenter {
         }
     }
 
-    pub fn set_fullscreen(inout p: WaylandPresenter, fullscreen: bool) needs Alloc fails perr.PlatformError {
-        let win_copy = p.client.windows[p.win_idx]
+    pub fn set_fullscreen(inout p: WaylandPresenter, slot: usize, fullscreen: bool) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let win_copy = p.client.windows[wi]
         if fullscreen {
             wl_win.Window.set_fullscreen(in win_copy, inout p.client.conn, 0u32) catch |e| {
                 fail perr.PlatformError.from_wayland(move e)
@@ -620,22 +1236,269 @@ impl WaylandPresenter {
         }
     }
 
-    // Polls Wayland and evdev events in FIFO order into EventQueue & InputState.
+    fn maybe_commit_region(inout p: WaylandPresenter, wi: usize) needs Alloc fails perr.PlatformError {
+        let w = p.client.windows[wi]
+        let is_lock = match w.role {
+            .Lock => true,
+            _ => false,
+        }
+        // Only commit double-buffered region state when the surface is already configured,
+        // has no pending configure ack, has already committed a buffer, and is not a Lock surface
+        // so pre-map and mid-resize region changes commit atomically with the ack + buffer.
+        if w.configured and (!w.has_pending_configure) and w.has_committed_buffer and (!is_lock) {
+            wl_client.Client.commit_surface(inout p.client, wi) catch |e| {
+                fail perr.PlatformError.from_wayland(move e)
+            }
+        }
+        wl_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+    }
+
+    pub fn set_opaque_region(
+        inout p: WaylandPresenter,
+        slot: usize,
+        rects: view [csurf.SurfaceRect],
+    ) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        if Slice.len(rects) == 0usize {
+            wl_client.Client.clear_opaque_region(inout p.client, wi) catch |e| {
+                fail perr.PlatformError.from_wayland(move e)
+            }
+        } else {
+            var wl_rects = Vec.[wl_win.RectI32].with_capacity(Slice.len(rects))
+            for i in 0usize..Slice.len(rects) {
+                let r = rects[i]
+                Vec.push(inout wl_rects, wl_win.RectI32.{ x: r.x, y: r.y, width: r.width, height: r.height })
+            }
+            wl_client.Client.set_opaque_region(inout p.client, wi, Vec.as_slice(wl_rects)) catch |e| {
+                fail perr.PlatformError.from_wayland(move e)
+            }
+        }
+        WaylandPresenter.maybe_commit_region(inout p, wi)?
+    }
+
+    // Sets the input region. An empty slice creates an empty click-through wl_region;
+    // use clear_input_region to reset to NULL (infinite input region).
+    pub fn set_input_region(
+        inout p: WaylandPresenter,
+        slot: usize,
+        rects: view [csurf.SurfaceRect],
+    ) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        var wl_rects = Vec.[wl_win.RectI32].with_capacity(Slice.len(rects))
+        for i in 0usize..Slice.len(rects) {
+            let r = rects[i]
+            Vec.push(inout wl_rects, wl_win.RectI32.{ x: r.x, y: r.y, width: r.width, height: r.height })
+        }
+        wl_client.Client.set_input_region(inout p.client, wi, Vec.as_slice(wl_rects)) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+        WaylandPresenter.maybe_commit_region(inout p, wi)?
+    }
+
+    // Resets the input region to NULL (infinite input region covering the entire surface).
+    pub fn clear_input_region(inout p: WaylandPresenter, slot: usize) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        wl_client.Client.clear_input_region(inout p.client, wi) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+        WaylandPresenter.maybe_commit_region(inout p, wi)?
+    }
+
+    pub fn reposition_popup(
+        inout p: WaylandPresenter,
+        slot: usize,
+        in popup: csurf.PopupConfig,
+        width: i32,
+        height: i32,
+        token: u32,
+    ) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let pos = build_wl_positioner(in popup, width, height)
+        wl_client.Client.reposition_popup(inout p.client, wi, in pos, token) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+        wl_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+    }
+
+    pub fn set_layer_geometry(
+        inout p: WaylandPresenter,
+        slot: usize,
+        in layer: csurf.LayerConfig,
+        width: i32,
+        height: i32,
+    ) needs Alloc fails perr.PlatformError {
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let wu = if width > 0 { u32.trunc(width) } else { 0u32 }
+        let hu = if height > 0 { u32.trunc(height) } else { 0u32 }
+        wl_client.Client.configure_layer_surface(
+            inout p.client,
+            wi,
+            wu,
+            hu,
+            layer.anchor,
+            layer.exclusive_zone,
+            layer.margin_top,
+            layer.margin_right,
+            layer.margin_bottom,
+            layer.margin_left,
+            csurf.KeyboardInteractivity.to_wlr_u32(layer.keyboard_interactivity),
+            Option.[u32].Some(csurf.LayerLevel.to_wlr_u32(layer.layer)),
+            0u32,
+        ) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+        wl_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+    }
+
+    pub fn unlock_session(inout p: WaylandPresenter) needs Alloc fails perr.PlatformError {
+        // Drain pending compositor events first so session_locked / session_lock_finished
+        // reflects the latest state before choosing unlock_and_destroy vs destroy.
+        var drained = core.replace(inout p.deferred_events, Vec.[wl_ev.WaylandEvent].new())
+        let _ = wl_client.Client.read_and_dispatch(inout p.client, inout drained) catch |_| {}
+        let _ = core.replace(inout p.deferred_events, move drained)
+
+        let was_locked = wl_client.Client.is_session_locked(in p.client)
+        wl_client.Client.unlock_session(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+        if was_locked {
+            let _ = wl_client.Client.roundtrip(inout p.client) catch |e| {
+                fail perr.PlatformError.from_wayland(move e)
+            }
+        }
+    }
+
+    pub fn set_cursor_shape(inout p: WaylandPresenter, shape: csurf.CursorShape) needs Alloc fails perr.PlatformError {
+        let serial = wl_client.Client.last_pointer_enter_serial(in p.client)
+        match cursor_shape_to_wl(shape) {
+            .Some(wl_shape) => {
+                if !wl_client.Client.has_cursor_shape(in p.client) {
+                    return
+                }
+                wl_client.Client.set_cursor_shape(inout p.client, serial, wl_shape) catch |e| {
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            }
+            .None => {
+                let ptr_id = p.client.pointer_id
+                if ptr_id != 0u32 {
+                    wl_core.wl_pointer_set_cursor(inout p.client.conn, ptr_id, serial, 0u32, 0, 0) catch |e| {
+                        fail perr.PlatformError.from_wayland(move e)
+                    }
+                }
+            }
+        }
+        wl_client.Client.flush(inout p.client) catch |e| {
+            fail perr.PlatformError.from_wayland(move e)
+        }
+    }
+
+    pub fn monitors(in p: WaylandPresenter) -> Vec[csurf.MonitorInfo] needs Alloc {
+        let count = Vec.len(p.client.outputs)
+        var out = Vec.[csurf.MonitorInfo].with_capacity(count)
+        for i in 0usize..count {
+            let s120 = if p.client.outputs[i].scale > 0 { u32.trunc(p.client.outputs[i].scale) * 120u32 } else { 120u32 }
+            Vec.push(inout out, csurf.MonitorInfo.{
+                name: String.from_str(String.as_str(p.client.outputs[i].name)),
+                x: p.client.outputs[i].x,
+                y: p.client.outputs[i].y,
+                width: p.client.outputs[i].mode_width,
+                height: p.client.outputs[i].mode_height,
+                physical_width_mm: p.client.outputs[i].physical_width_mm,
+                physical_height_mm: p.client.outputs[i].physical_height_mm,
+                refresh_mhz: p.client.outputs[i].refresh_mhz,
+                scale_120: s120,
+                primary: i == 0usize,
+            })
+        }
+        move out
+    }
+
+    fn set_slot_frame_ready(inout p: WaylandPresenter, slot: usize, ready: bool) {
+        if slot >= Vec.len(p.surfaces) {
+            return
+        }
+        let taken = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken {
+            .Some(s_in) => {
+                var s = move s_in
+                s.frame_ready = ready
+                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+            }
+            .None => {}
+        }
+    }
+
+    fn mark_any_buffer_released(inout p: WaylandPresenter, bid: u32) {
+        for i in 0usize..Vec.len(p.surfaces) {
+            let taken = core.replace(inout p.surfaces[i], Option.[WaylandSurfaceSlot].None)
+            match move taken {
+                .Some(s_in) => {
+                    var s = move s_in
+                    let hit = mark_swapchain_buffer_released(inout s.swapchain, bid)
+                    let _ = core.replace(inout p.surfaces[i], Option.[WaylandSurfaceSlot].Some(move s))
+                    if hit {
+                        return
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // Polls or non-blockingly dispatches Wayland and evdev events across all live surfaces in FIFO order.
     pub fn poll_events(
         inout p: WaylandPresenter,
-        inout win: pwin.Window,
+        inout surfaces: csurf.SurfaceTable,
+        inout primary_win: pwin.Window,
+        primary_id: csurf.SurfaceId,
         inout queue: it.EventQueue,
         inout input: istate.InputState,
         timeout_ms: i32,
-    ) needs Alloc fails perr.PlatformError {
+        nonblocking_only: bool,
+    ) -> bool needs Alloc fails perr.PlatformError {
         Vec.clear(inout p.raw_events)
         Vec.clear(inout p.ordered_events)
-        var raw = core.replace(inout p.raw_events, Vec.[wl_ev.WaylandEvent].new())
-        wl_client.Client.poll_events(inout p.client, timeout_ms, inout raw) catch |e| {
-            let _ = core.replace(inout p.raw_events, move raw)
-            fail perr.PlatformError.from_wayland(move e)
+        let had_deferred = Vec.len(p.deferred_events) > 0usize
+        var raw = core.replace(inout p.deferred_events, Vec.[wl_ev.WaylandEvent].new())
+        // When deferred handshake events are queued, deliver them first without polling the
+        // socket so a subsequent PeerClosed cannot mask already-received events.
+        if !had_deferred {
+            if nonblocking_only {
+                wl_client.Client.read_and_dispatch(inout p.client, inout raw) catch |e| {
+                    let _ = core.replace(inout p.deferred_events, move raw)
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            } else {
+                wl_client.Client.poll_events(inout p.client, timeout_ms, inout raw) catch |e| {
+                    let _ = core.replace(inout p.deferred_events, move raw)
+                    fail perr.PlatformError.from_wayland(move e)
+                }
+            }
         }
         let _ = core.replace(inout p.raw_events, move raw)
+        let dispatched_any = Vec.len(p.raw_events) > 0usize
 
         // Reverse into ordered_events so Vec.pop yields exact FIFO order without copying strings.
         loop {
@@ -650,122 +1513,300 @@ impl WaylandPresenter {
                 .None => { break }
                 .Some(ev_item) => {
                     match move ev_item {
-                        .WindowClose(_) => {
-                            win.close_requested = true
-                            push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested)
+                        .WindowClose(wl_sid) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                csurf.surface_table_set_close_requested(inout surfaces, sid, true)
+                                if sid == primary_id {
+                                    primary_win.close_requested = true
+                                }
+                                push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested(sid))
+                            }
                         }
                         .WindowConfigure(cfg_ev) => {
-                            let old_w = win.width
-                            let old_h = win.height
-                            if cfg_ev.width > 0 { win.width = cfg_ev.width }
-                            if cfg_ev.height > 0 { win.height = cfg_ev.height }
-                            if (win.width != old_w) or (win.height != old_h) {
-                                push_and_apply(inout queue, inout input, it.Event.WindowResized(win.width, win.height))
-                                // Buffers match logical dimensions when wp_viewport is not active.
-                                push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(win.width, win.height))
-                            }
-                            let focused = (cfg_ev.states & wl_ev.STATE_ACTIVATED) != 0u32
-                            if focused != p.was_focused {
-                                p.was_focused = focused
-                                win.focused = focused
-                                if focused {
-                                    push_and_apply(inout queue, inout input, it.Event.WindowFocusGained)
-                                } else {
-                                    push_and_apply(inout queue, inout input, it.Event.WindowFocusLost)
-                                }
-                            }
-                            let fs = (cfg_ev.states & wl_ev.STATE_FULLSCREEN) != 0u32
-                            if fs != p.was_fullscreen {
-                                p.was_fullscreen = fs
-                                win.fullscreen = fs
-                                push_and_apply(inout queue, inout input, it.Event.WindowFullscreenChanged(fs))
-                            }
-                            p.frame_ready = true
-                        }
-                        .ScaleChanged(_, scale_120) => {
-                            if (scale_120 > 0u32) and (scale_120 != win.scale_120) {
-                                win.scale_120 = scale_120
-                                push_and_apply(inout queue, inout input, it.Event.WindowScaleChanged(scale_120))
-                            }
-                        }
-                        .FrameDone(_, _) => {
-                            p.frame_ready = true
-                        }
-                        .BufferReleased(bid) => {
-                            mark_swapchain_buffer_released(inout p.swapchain, bid)
-                        }
-                        .Key(ke) => {
-                            let data = it.KeyEventData.{
-                                key: it.KeyCode.from_raw(ke.evdev_key),
-                                keysym: ke.keysym,
-                                mods: translate_xkb_mods(ke.modifiers),
-                                repeat: ke.repeated,
-                                timestamp_ms: ke.time_ms,
-                            }
-                            if ke.pressed {
-                                push_and_apply(inout queue, inout input, it.Event.KeyDown(data))
-                                let utf8_s = String.as_str(ke.utf8)
-                                if Slice.len(utf8_s) > 0usize {
-                                    push_and_apply(inout queue, inout input, it.Event.TextInput(it.TextInputPayload.from_str(utf8_s)))
-                                }
-                            } else {
-                                push_and_apply(inout queue, inout input, it.Event.KeyUp(data))
-                            }
-                        }
-                        .PointerEnter(_, x, y, _) => {
-                            let fx = f32.trunc(x)
-                            let fy = f32.trunc(y)
-                            p.last_mouse_x = fx
-                            p.last_mouse_y = fy
-                            p.has_mouse_pos = true
-                            push_and_apply(inout queue, inout input, it.Event.MouseEntered(fx, fy))
-                        }
-                        .PointerLeave(_, _) => {
-                            push_and_apply(inout queue, inout input, it.Event.MouseLeft)
-                        }
-                        .PointerMotion(pm) => {
-                            let fx = f32.trunc(pm.x)
-                            let fy = f32.trunc(pm.y)
-                            let dx = if p.has_mouse_pos { fx - p.last_mouse_x } else { 0.0f32 }
-                            let dy = if p.has_mouse_pos { fy - p.last_mouse_y } else { 0.0f32 }
-                            p.last_mouse_x = fx
-                            p.last_mouse_y = fy
-                            p.has_mouse_pos = true
-                            push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
-                                x: fx,
-                                y: fy,
-                                dx: dx,
-                                dy: dy,
-                                timestamp_ms: pm.time_ms,
-                            }))
-                        }
-                        .PointerButton(pb) => {
-                            match it.MouseButton.from_evdev(pb.button) {
-                                .Some(btn) => {
-                                    let md = it.MouseButtonData.{
-                                        button: btn,
-                                        x: p.last_mouse_x,
-                                        y: p.last_mouse_y,
-                                        timestamp_ms: pb.time_ms,
-                                    }
-                                    if pb.pressed {
-                                        push_and_apply(inout queue, inout input, it.Event.MouseButtonDown(md))
-                                    } else {
-                                        push_and_apply(inout queue, inout input, it.Event.MouseButtonUp(md))
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, cfg_ev.surface_id) {
+                                .Some(slot) => {
+                                    let taken = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+                                    match move taken {
+                                        .Some(s_in) => {
+                                            var s = move s_in
+                                            let sid = s.surface_id
+                                            let cur_row = csurf.SurfaceTable.get(in surfaces, sid)
+                                            let old_w = match cur_row { .Some(r) => r.width, .None => primary_win.width }
+                                            let old_h = match cur_row { .Some(r) => r.height, .None => primary_win.height }
+                                            let new_w = if cfg_ev.width > 0 { cfg_ev.width } else { old_w }
+                                            let new_h = if cfg_ev.height > 0 { cfg_ev.height } else { old_h }
+                                            csurf.surface_table_set_configured(inout surfaces, sid, true)
+                                            let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                                            if (new_w != old_w) or (new_h != old_h) {
+                                                csurf.surface_table_set_size(inout surfaces, sid, new_w, new_h)
+                                                if sid == primary_id {
+                                                    primary_win.width = new_w
+                                                    primary_win.height = new_h
+                                                    primary_win.dirty = true
+                                                }
+                                                push_and_apply(inout queue, inout input, it.Event.WindowResized(sid, new_w, new_h))
+                                                push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(sid, new_w, new_h))
+                                            }
+                                            let fs = (cfg_ev.states & wl_ev.STATE_FULLSCREEN) != 0u32
+                                            if fs != s.was_fullscreen {
+                                                s.was_fullscreen = fs
+                                                p.slot_meta[slot].was_fullscreen = fs
+                                                csurf.surface_table_set_fullscreen(inout surfaces, sid, fs)
+                                                if sid == primary_id {
+                                                    primary_win.fullscreen = fs
+                                                }
+                                                push_and_apply(inout queue, inout input, it.Event.WindowFullscreenChanged(sid, fs))
+                                            }
+                                            s.frame_ready = true
+                                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                                        }
+                                        .None => {}
                                     }
                                 }
                                 .None => {}
                             }
                         }
-                        .PointerScroll(ps) => {
-                            let dx = if ps.axis == 1u32 { f32.trunc(ps.value) } else { 0.0f32 }
-                            let dy = if ps.axis == 0u32 { f32.trunc(ps.value) } else { 0.0f32 }
-                            if (dx != 0.0f32) or (dy != 0.0f32) {
-                                push_and_apply(inout queue, inout input, it.Event.MouseWheel(it.MouseWheelData.{
+                        .PopupConfigure(pc) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, pc.surface_id) {
+                                .Some(slot) => {
+                                    let sid = WaylandPresenter.surface_id_for_wl_surface(in p, pc.surface_id)
+                                    let cur_row = csurf.SurfaceTable.get(in surfaces, sid)
+                                    let old_w = match cur_row { .Some(r) => r.width, .None => 0 }
+                                    let old_h = match cur_row { .Some(r) => r.height, .None => 0 }
+                                    let new_w = if pc.width > 0 { pc.width } else { old_w }
+                                    let new_h = if pc.height > 0 { pc.height } else { old_h }
+                                    csurf.surface_table_set_configured(inout surfaces, sid, true)
+                                    csurf.surface_table_set_geometry(inout surfaces, sid, pc.x, pc.y, new_w, new_h)
+                                    let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                                    WaylandPresenter.set_slot_frame_ready(inout p, slot, true)
+                                    push_and_apply(inout queue, inout input, it.Event.PopupRepositioned(sid, pc.x, pc.y, new_w, new_h))
+                                    if (new_w != old_w) or (new_h != old_h) {
+                                        push_and_apply(inout queue, inout input, it.Event.WindowResized(sid, new_w, new_h))
+                                        push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(sid, new_w, new_h))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .PopupDone(wl_sid) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                csurf.surface_table_set_close_requested(inout surfaces, sid, true)
+                                push_and_apply(inout queue, inout input, it.Event.PopupDismissed(sid))
+                            }
+                        }
+                        .PopupRepositioned(wl_sid, _) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                            }
+                        }
+                        .LayerConfigure(lc) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, lc.surface_id) {
+                                .Some(slot) => {
+                                    let sid = WaylandPresenter.surface_id_for_wl_surface(in p, lc.surface_id)
+                                    let cur_row = csurf.SurfaceTable.get(in surfaces, sid)
+                                    let old_w = match cur_row { .Some(r) => r.width, .None => 0 }
+                                    let old_h = match cur_row { .Some(r) => r.height, .None => 0 }
+                                    let new_w = if lc.width > 0u32 { i32.trunc(lc.width) } else { old_w }
+                                    let new_h = if lc.height > 0u32 { i32.trunc(lc.height) } else { old_h }
+                                    csurf.surface_table_set_configured(inout surfaces, sid, true)
+                                    let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                                    WaylandPresenter.set_slot_frame_ready(inout p, slot, true)
+                                    if (new_w != old_w) or (new_h != old_h) {
+                                        csurf.surface_table_set_size(inout surfaces, sid, new_w, new_h)
+                                        push_and_apply(inout queue, inout input, it.Event.WindowResized(sid, new_w, new_h))
+                                        push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(sid, new_w, new_h))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .LayerClosed(wl_sid) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                csurf.surface_table_set_close_requested(inout surfaces, sid, true)
+                                push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested(sid))
+                            }
+                        }
+                        .LockConfigure(kc) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, kc.surface_id) {
+                                .Some(slot) => {
+                                    let sid = WaylandPresenter.surface_id_for_wl_surface(in p, kc.surface_id)
+                                    let cur_row = csurf.SurfaceTable.get(in surfaces, sid)
+                                    let old_w = match cur_row { .Some(r) => r.width, .None => 0 }
+                                    let old_h = match cur_row { .Some(r) => r.height, .None => 0 }
+                                    let new_w = if kc.width > 0u32 { i32.trunc(kc.width) } else { old_w }
+                                    let new_h = if kc.height > 0u32 { i32.trunc(kc.height) } else { old_h }
+                                    csurf.surface_table_set_configured(inout surfaces, sid, true)
+                                    let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                                    WaylandPresenter.set_slot_frame_ready(inout p, slot, true)
+                                    if (new_w != old_w) or (new_h != old_h) {
+                                        csurf.surface_table_set_size(inout surfaces, sid, new_w, new_h)
+                                        push_and_apply(inout queue, inout input, it.Event.WindowResized(sid, new_w, new_h))
+                                        push_and_apply(inout queue, inout input, it.Event.WindowPixelSizeChanged(sid, new_w, new_h))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .SessionLocked => {
+                            push_and_apply(inout queue, inout input, it.Event.SessionLocked)
+                        }
+                        .SessionLockFinished => {
+                            push_and_apply(inout queue, inout input, it.Event.SessionLockFinished)
+                        }
+                        .ScaleChanged(wl_sid, scale_120) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) and (scale_120 > 0u32) {
+                                let old_s = match csurf.SurfaceTable.get(in surfaces, sid) { .Some(r) => r.scale_120, .None => 120u32 }
+                                if scale_120 != old_s {
+                                    csurf.surface_table_set_scale(inout surfaces, sid, scale_120)
+                                    let _ = csurf.surface_table_set_dirty(inout surfaces, sid, true)
+                                    if sid == primary_id {
+                                        primary_win.scale_120 = scale_120
+                                        primary_win.dirty = true
+                                    }
+                                    push_and_apply(inout queue, inout input, it.Event.WindowScaleChanged(sid, scale_120))
+                                }
+                            }
+                        }
+                        .FrameDone(wl_sid, _) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, wl_sid) {
+                                .Some(slot) => WaylandPresenter.set_slot_frame_ready(inout p, slot, true),
+                                .None => {}
+                            }
+                        }
+                        .BufferReleased(bid) => {
+                            WaylandPresenter.mark_any_buffer_released(inout p, bid)
+                        }
+                        .KeyboardEnter(wl_sid, _) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, wl_sid) {
+                                .Some(slot) => {
+                                    let sid = p.slot_meta[slot].surface_id
+                                    if csurf.surface_id_is_valid(sid) and (!p.slot_meta[slot].was_focused) {
+                                        p.slot_meta[slot].was_focused = true
+                                        csurf.surface_table_set_focused(inout surfaces, sid, true)
+                                        if sid == primary_id {
+                                            primary_win.focused = true
+                                        }
+                                        push_and_apply(inout queue, inout input, it.Event.WindowFocusGained(sid))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .KeyboardLeave(wl_sid, _) => {
+                            match WaylandPresenter.find_slot_by_wl_surface(in p, wl_sid) {
+                                .Some(slot) => {
+                                    let sid = p.slot_meta[slot].surface_id
+                                    if csurf.surface_id_is_valid(sid) and p.slot_meta[slot].was_focused {
+                                        p.slot_meta[slot].was_focused = false
+                                        csurf.surface_table_set_focused(inout surfaces, sid, false)
+                                        if sid == primary_id {
+                                            primary_win.focused = false
+                                        }
+                                        push_and_apply(inout queue, inout input, it.Event.WindowFocusLost(sid))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .Key(ke) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, ke.surface_id)
+                            if csurf.surface_id_is_valid(sid) {
+                                let data = it.KeyEventData.{
+                                    surface: sid,
+                                    key: it.KeyCode.from_raw(ke.evdev_key),
+                                    keysym: ke.keysym,
+                                    mods: translate_xkb_mods(ke.modifiers),
+                                    repeat: ke.repeated,
+                                    timestamp_ms: ke.time_ms,
+                                }
+                                if ke.pressed {
+                                    push_and_apply(inout queue, inout input, it.Event.KeyDown(data))
+                                    let utf8_s = String.as_str(ke.utf8)
+                                    if Slice.len(utf8_s) > 0usize {
+                                        push_and_apply(inout queue, inout input, it.Event.TextInput(sid, it.TextInputPayload.from_str(utf8_s)))
+                                    }
+                                } else {
+                                    push_and_apply(inout queue, inout input, it.Event.KeyUp(data))
+                                }
+                            }
+                        }
+                        .PointerEnter(wl_sid, x, y, _) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                let fx = f32.trunc(x)
+                                let fy = f32.trunc(y)
+                                p.last_mouse_x = fx
+                                p.last_mouse_y = fy
+                                p.has_mouse_pos = true
+                                push_and_apply(inout queue, inout input, it.Event.MouseEntered(sid, fx, fy))
+                            }
+                        }
+                        .PointerLeave(wl_sid, _) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, wl_sid)
+                            if csurf.surface_id_is_valid(sid) {
+                                push_and_apply(inout queue, inout input, it.Event.MouseLeft(sid))
+                            }
+                        }
+                        .PointerMotion(pm) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, pm.surface_id)
+                            if csurf.surface_id_is_valid(sid) {
+                                let fx = f32.trunc(pm.x)
+                                let fy = f32.trunc(pm.y)
+                                let dx = if p.has_mouse_pos { fx - p.last_mouse_x } else { 0.0f32 }
+                                let dy = if p.has_mouse_pos { fy - p.last_mouse_y } else { 0.0f32 }
+                                p.last_mouse_x = fx
+                                p.last_mouse_y = fy
+                                p.has_mouse_pos = true
+                                push_and_apply(inout queue, inout input, it.Event.MouseMoved(it.MouseMoveData.{
+                                    surface: sid,
+                                    x: fx,
+                                    y: fy,
                                     dx: dx,
                                     dy: dy,
-                                    timestamp_ms: ps.time_ms,
+                                    timestamp_ms: pm.time_ms,
                                 }))
+                            }
+                        }
+                        .PointerButton(pb) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, pb.surface_id)
+                            if csurf.surface_id_is_valid(sid) {
+                                match it.MouseButton.from_evdev(pb.button) {
+                                    .Some(btn) => {
+                                        let md = it.MouseButtonData.{
+                                            surface: sid,
+                                            button: btn,
+                                            x: p.last_mouse_x,
+                                            y: p.last_mouse_y,
+                                            timestamp_ms: pb.time_ms,
+                                        }
+                                        if pb.pressed {
+                                            push_and_apply(inout queue, inout input, it.Event.MouseButtonDown(md))
+                                        } else {
+                                            push_and_apply(inout queue, inout input, it.Event.MouseButtonUp(md))
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .PointerScroll(ps) => {
+                            let sid = WaylandPresenter.surface_id_for_wl_surface(in p, ps.surface_id)
+                            if csurf.surface_id_is_valid(sid) {
+                                let dx = if ps.axis == 1u32 { f32.trunc(ps.value) } else { 0.0f32 }
+                                let dy = if ps.axis == 0u32 { f32.trunc(ps.value) } else { 0.0f32 }
+                                if (dx != 0.0f32) or (dy != 0.0f32) {
+                                    push_and_apply(inout queue, inout input, it.Event.MouseWheel(it.MouseWheelData.{
+                                        surface: sid,
+                                        dx: dx,
+                                        dy: dy,
+                                        timestamp_ms: ps.time_ms,
+                                    }))
+                                }
                             }
                         }
                         .Gamepad(ge) => {
@@ -807,354 +1848,394 @@ impl WaylandPresenter {
                                 }
                             }
                         }
+                        .OutputRemoved(oid) => {
+                            for i in 0usize..Vec.len(p.client.windows) {
+                                let w = p.client.windows[i]
+                                if (w.surface_id != 0u32) and (w.lock_surface_id != 0u32) and (w.output_id == oid) {
+                                    let sid = WaylandPresenter.surface_id_for_wl_surface(in p, w.surface_id)
+                                    if csurf.surface_id_is_valid(sid) {
+                                        csurf.surface_table_set_close_requested(inout surfaces, sid, true)
+                                        push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested(sid))
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
-        if win.focused {
+        if csurf.surface_id_is_valid(istate.InputState.focused_surface(in input)) or primary_win.focused {
             input.mods = translate_xkb_mods(xkb_st.XkbState.effective_mods(in p.client.xkb_state))
         }
-        if p.client.windows[p.win_idx].closed and (!win.close_requested) {
-            win.close_requested = true
-            push_and_apply(inout queue, inout input, it.Event.WindowCloseRequested)
-        }
+        dispatched_any
     }
 
-    // Resizes active swapchain to match window dimensions if needed.
-    fn ensure_size(inout p: WaylandPresenter, in gpu: gdev.GpuDevice, w: i32, h: i32) needs Alloc fails perr.PlatformError {
-        if (w <= 0) or (h <= 0) {
-            return
-        }
-        let taken = core.replace(inout p.swapchain, WaylandSwapchain.None)
-        match move taken {
-            .DmaBuf(ring_in) => {
-                var ring = move ring_in
-                if (ring.width != w) or (ring.height != h) {
-                    let wait_res = gdev.GpuDevice.wait_idle(in gpu) catch |e| {
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                        fail e
-                    }
-                    let _ = wait_res
-                    let count = Vec.len(ring.slots)
-                    let dmabuf_id = p.client.globals.dmabuf_id
-                    match create_dmabuf_ring_slots(in gpu, inout p.client.conn, dmabuf_id, w, h, ring.vk_format, count) {
-                        .Some(fresh) => {
-                            destroy_dmabuf_ring_slots(inout ring.slots, in gpu, inout p.client.conn)
-                            ring.slots = move fresh
-                            ring.width = w
-                            ring.height = h
-                        }
-                        .None => {
-                            let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                            fail perr.PlatformError.WindowFailed
-                        }
-                    }
-                }
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-            }
-            .Shm(shm_in) => {
-                var shm_sc = move shm_in
-                if (shm_sc.width != w) or (shm_sc.height != h) {
-                    gdev.GpuDevice.wait_idle(in gpu) catch |e| {
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                        fail e
-                    }
-                    var fresh_tgt = vk_target.OffscreenTarget.create_rgba8(in gpu.vk_device, u32.trunc(w), u32.trunc(h)) catch |e| {
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                        fail perr.PlatformError.from_vk(move e)
-                    }
-                    wl_shm.ShmPool.resize(inout shm_sc.pool, inout p.client.conn, w, h) catch |e| {
-                        vk_target.OffscreenTarget.destroy(inout fresh_tgt, in gpu.vk_device)
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                        fail perr.PlatformError.from_shm(move e)
-                    }
-                    vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
-                    shm_sc.target = move fresh_tgt
-                    shm_sc.width = w
-                    shm_sc.height = h
-                    shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_UNDEFINED
-                    shm_sc.frame_open = false
-                }
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-            }
-            .None => {}
-        }
-    }
-
-    // Acquires a Wayland swapchain frame and begins its reusable command buffer.
+    // Acquires a Wayland swapchain frame for the given surface slot and begins its command buffer.
     pub fn acquire(
         inout p: WaylandPresenter,
         in gpu: gdev.GpuDevice,
-        in win: pwin.Window,
+        slot: usize,
+        surface_id: csurf.SurfaceId,
+        width: i32,
+        height: i32,
     ) -> WaylandFrameAcquire needs Alloc fails perr.PlatformError {
-        if !p.client.windows[p.win_idx].configured {
+        if slot >= Vec.len(p.surfaces) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        if !p.client.windows[wi].configured {
             return WaylandFrameAcquire.Skip
         }
-        let fifo_paced = match p.present_mode {
-            .Fifo => true,
-            .Mailbox | .Immediate => false,
-        }
-        if fifo_paced and (!p.frame_ready) {
-            return WaylandFrameAcquire.Skip
-        }
-        WaylandPresenter.ensure_size(inout p, in gpu, win.width, win.height)?
-        let taken = core.replace(inout p.swapchain, WaylandSwapchain.None)
-        match move taken {
-            .DmaBuf(ring_in) => {
-                var ring = move ring_in
-                var found: usize = Vec.len(ring.slots)
-                for i in 0usize..Vec.len(ring.slots) {
-                    if !ring.slots[i].busy {
-                        found = i
-                        break
-                    }
+
+        let taken_slot = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken_slot {
+            .None => fail perr.PlatformError.ResourceNotFound,
+            .Some(s_in) => {
+                var s = move s_in
+                let fifo_paced = match s.present_mode {
+                    .Fifo => true,
+                    .Mailbox | .Immediate => false,
                 }
-                if found >= Vec.len(ring.slots) {
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                if fifo_paced and (!s.frame_ready) {
+                    let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
                     return WaylandFrameAcquire.Skip
                 }
-                if ring.slots[found].submitted {
-                    vk_sync.Fence.wait(in ring.slots[found].fence, in gpu.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                        fail perr.PlatformError.from_vk(move e)
-                    }
-                    ring.slots[found].submitted = false
-                }
-                let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in ring.slots[found].cmd) catch |e| {
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                ensure_slot_size(inout s, inout p.client, in gpu, width, height) catch |e| {
+                    let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
                     fail e
                 }
-                ring.slots[found].busy = true
-                let frame = pwin.SwapchainFrame.{
-                    slot_index: found,
-                    image: ring.slots[found].export.image.handle,
-                    view_h: ring.slots[found].export.view_h.handle,
-                    width: u32.trunc(ring.width),
-                    height: u32.trunc(ring.height),
-                    format: ring.format,
-                    current_layout: ring.slots[found].current_layout,
-                }
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                WaylandFrameAcquire.Ready(frame, move cmd)
-            }
-            .Shm(shm_in) => {
-                var shm_sc = move shm_in
-                if shm_sc.frame_open {
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                    return WaylandFrameAcquire.Skip
-                }
-                match wl_shm.ShmPool.acquire_slot(inout shm_sc.pool) {
-                    .Some(shm_slot) => {
-                        let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in shm_sc.cmd) catch |e| {
-                            release_shm_slot_by_index(inout shm_sc, shm_slot)
-                            let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                let taken_sc = core.replace(inout s.swapchain, WaylandSwapchain.None)
+                match move taken_sc {
+                    .DmaBuf(ring_in) => {
+                        var ring = move ring_in
+                        var found: usize = Vec.len(ring.slots)
+                        for i in 0usize..Vec.len(ring.slots) {
+                            if !ring.slots[i].busy {
+                                found = i
+                                break
+                            }
+                        }
+                        if found >= Vec.len(ring.slots) {
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            return WaylandFrameAcquire.Skip
+                        }
+                        if ring.slots[found].submitted {
+                            vk_sync.Fence.wait(in ring.slots[found].fence, in gpu.vk_device, vk_sync.INFINITE_TIMEOUT_NS) catch |e| {
+                                let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                                fail perr.PlatformError.from_vk(move e)
+                            }
+                            ring.slots[found].submitted = false
+                        }
+                        let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in ring.slots[found].cmd) catch |e| {
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
                             fail e
                         }
-                        shm_sc.frame_open = true
+                        ring.slots[found].busy = true
                         let frame = pwin.SwapchainFrame.{
-                            slot_index: shm_slot,
-                            image: shm_sc.target.image.handle,
-                            view_h: shm_sc.target.view_h.handle,
-                            width: u32.trunc(shm_sc.width),
-                            height: u32.trunc(shm_sc.height),
-                            format: gt.TextureFormat.Rgba8Unorm,
-                            current_layout: shm_sc.current_layout,
+                            surface_id: surface_id,
+                            slot_index: found,
+                            image: ring.slots[found].export.image.handle,
+                            view_h: ring.slots[found].export.view_h.handle,
+                            width: u32.trunc(ring.width),
+                            height: u32.trunc(ring.height),
+                            format: ring.format,
+                            current_layout: ring.slots[found].current_layout,
                         }
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                        let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                        let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
                         WaylandFrameAcquire.Ready(frame, move cmd)
                     }
+                    .Shm(shm_in) => {
+                        var shm_sc = move shm_in
+                        if shm_sc.frame_open {
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            return WaylandFrameAcquire.Skip
+                        }
+                        match wl_shm.ShmPool.acquire_slot(inout shm_sc.pool) {
+                            .Some(shm_slot) => {
+                                let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in shm_sc.cmd) catch |e| {
+                                    release_shm_slot_by_index(inout shm_sc, shm_slot)
+                                    let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                                    let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                                    fail e
+                                }
+                                shm_sc.frame_open = true
+                                let frame = pwin.SwapchainFrame.{
+                                    surface_id: surface_id,
+                                    slot_index: shm_slot,
+                                    image: shm_sc.target.image.handle,
+                                    view_h: shm_sc.target.view_h.handle,
+                                    width: u32.trunc(shm_sc.width),
+                                    height: u32.trunc(shm_sc.height),
+                                    format: gt.TextureFormat.Rgba8Unorm,
+                                    current_layout: shm_sc.current_layout,
+                                }
+                                let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                                WaylandFrameAcquire.Ready(frame, move cmd)
+                            }
+                            .None => {
+                                let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                                WaylandFrameAcquire.Skip
+                            }
+                        }
+                    }
                     .None => {
-                        let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                        let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
                         WaylandFrameAcquire.Skip
                     }
                 }
             }
-            .None => WaylandFrameAcquire.Skip,
         }
     }
 
     // Releases a Wayland swapchain slot whose linear command buffer was already discarded.
     pub fn cancel_aborted_target(
         inout p: WaylandPresenter,
+        slot: usize,
         frame: pwin.SwapchainFrame,
     ) {
-        let taken = core.replace(inout p.swapchain, WaylandSwapchain.None)
-        match move taken {
-            .DmaBuf(ring_in) => {
-                var ring = move ring_in
-                if (frame.slot_index < Vec.len(ring.slots)) and
-                    (frame.image == ring.slots[frame.slot_index].export.image.handle) {
-                    ring.slots[frame.slot_index].busy = false
-                }
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-            }
-            .Shm(shm_in) => {
-                var shm_sc = move shm_in
-                if frame.image == shm_sc.target.image.handle {
-                    release_shm_slot_by_index(inout shm_sc, frame.slot_index)
-                }
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-            }
+        if slot >= Vec.len(p.surfaces) {
+            return
+        }
+        let taken_slot = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken_slot {
             .None => {}
+            .Some(s_in) => {
+                var s = move s_in
+                let taken = core.replace(inout s.swapchain, WaylandSwapchain.None)
+                match move taken {
+                    .DmaBuf(ring_in) => {
+                        var ring = move ring_in
+                        if (frame.slot_index < Vec.len(ring.slots)) and
+                            (frame.image == ring.slots[frame.slot_index].export.image.handle) {
+                            ring.slots[frame.slot_index].busy = false
+                        }
+                        let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                    }
+                    .Shm(shm_in) => {
+                        var shm_sc = move shm_in
+                        if frame.image == shm_sc.target.image.handle {
+                            release_shm_slot_by_index(inout shm_sc, frame.slot_index)
+                        }
+                        let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                    }
+                    .None => {}
+                }
+                let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+            }
         }
     }
 
     // Cancels an acquired Wayland frame, resetting its command buffer and releasing its swapchain slot.
     pub fn cancel(
         inout p: WaylandPresenter,
+        slot: usize,
         frame: pwin.SwapchainFrame,
         move cmd: gpass.GpuCommandBuffer,
     ) {
         gpass.GpuCommandBuffer.discard(move cmd)
-        WaylandPresenter.cancel_aborted_target(inout p, frame)
+        WaylandPresenter.cancel_aborted_target(inout p, slot, frame)
     }
 
-    // Finalizes, submits, and commits the frame to the Wayland compositor, releasing the slot on any pre-commit failure.
+    // Finalizes, submits, and commits the frame for `slot` to the Wayland compositor.
     pub fn submit_and_present(
         inout p: WaylandPresenter,
         in gpu: gdev.GpuDevice,
+        slot: usize,
         frame: pwin.SwapchainFrame,
         move cmd: gpass.GpuCommandBuffer,
     ) needs Alloc fails perr.PlatformError {
-        let win_idx = p.win_idx
-        let fifo_paced = match p.present_mode {
-            .Fifo => true,
-            .Mailbox | .Immediate => false,
+        if slot >= Vec.len(p.surfaces) {
+            gpass.GpuCommandBuffer.discard(move cmd)
+            fail perr.PlatformError.ResourceNotFound
         }
-        let taken = core.replace(inout p.swapchain, WaylandSwapchain.None)
-        match move taken {
-            .DmaBuf(ring_in) => {
-                var ring = move ring_in
-                let idx = frame.slot_index
-                if (idx >= Vec.len(ring.slots)) or (frame.image != ring.slots[idx].export.image.handle) {
-                    gpass.GpuCommandBuffer.discard(move cmd)
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                    fail perr.PlatformError.OutOfDate
-                }
-                gpass.GpuCommandBuffer.transition_raw_image(
-                    in cmd,
-                    ring.slots[idx].export.image.handle,
-                    frame.current_layout,
-                    raw_en.VK_IMAGE_LAYOUT_GENERAL,
-                ) catch |e| {
-                    gpass.GpuCommandBuffer.discard(move cmd)
-                    ring.slots[idx].busy = false
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                    fail e
-                }
-                gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in ring.slots[idx].fence) catch |e| {
-                    ring.slots[idx].busy = false
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-                    fail e
-                }
-                ring.slots[idx].current_layout = raw_en.VK_IMAGE_LAYOUT_GENERAL
-                let buf_id = ring.slots[idx].buffer_id
-                let rw = ring.width
-                let rh = ring.height
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.DmaBuf(move ring))
-
-                let cb_id = if fifo_paced {
-                    wl_client.Client.request_frame_callback(inout p.client, win_idx) catch |_| 0u32
-                } else {
-                    0u32
-                }
-                wl_client.Client.attach_damage_commit(inout p.client, win_idx, buf_id, rw, rh) catch |e| {
-                    mark_swapchain_buffer_released(inout p.swapchain, buf_id)
-                    fail perr.PlatformError.from_wayland(move e)
-                }
-                wl_client.Client.flush(inout p.client) catch |e| {
-                    mark_swapchain_buffer_released(inout p.swapchain, buf_id)
-                    fail perr.PlatformError.from_wayland(move e)
-                }
-                if fifo_paced and (cb_id != 0u32) {
-                    p.frame_ready = false
-                }
-            }
-            .Shm(shm_in) => {
-                var shm_sc = move shm_in
-                let slot = frame.slot_index
-                if (!shm_sc.frame_open) or
-                    (frame.image != shm_sc.target.image.handle) or
-                    (slot >= wl_shm.ShmPool.slot_count(in shm_sc.pool)) {
-                    gpass.GpuCommandBuffer.discard(move cmd)
-                    if frame.image == shm_sc.target.image.handle {
-                        release_shm_slot_by_index(inout shm_sc, slot)
-                    }
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                    fail perr.PlatformError.OutOfDate
-                }
-                gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in shm_sc.fence) catch |e| {
-                    release_shm_slot_by_index(inout shm_sc, slot)
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                    fail e
-                }
-                shm_sc.current_layout = frame.current_layout
-                let read_layout = shm_sc.current_layout
-                let pixels = vk_target.OffscreenTarget.readback_rgba(
-                    inout shm_sc.target,
-                    in gpu.vk_device,
-                    in gpu.cmd_pool,
-                    read_layout,
-                ) catch |e| {
-                    release_shm_slot_by_index(inout shm_sc, slot)
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                    fail perr.PlatformError.from_vk(move e)
-                }
-                shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                let sw = shm_sc.width
-                let sh = shm_sc.height
-                var rbuf = core.replace(inout shm_sc.row_buf, Vec.[u8].new())
-                upload_rgba8_to_shm(inout shm_sc.pool, slot, sw, sh, Vec.as_slice(pixels), inout rbuf)
-                let _ = core.replace(inout shm_sc.row_buf, move rbuf)
-                let buf_id = wl_shm.ShmPool.buffer_id(in shm_sc.pool, slot) catch |e| {
-                    release_shm_slot_by_index(inout shm_sc, slot)
-                    let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-                    fail perr.PlatformError.from_shm(move e)
-                }
-                shm_sc.frame_open = false
-                let _ = core.replace(inout p.swapchain, WaylandSwapchain.Shm(move shm_sc))
-
-                let cb_id = if fifo_paced {
-                    wl_client.Client.request_frame_callback(inout p.client, win_idx) catch |_| 0u32
-                } else {
-                    0u32
-                }
-                wl_client.Client.attach_damage_commit(inout p.client, win_idx, buf_id, sw, sh) catch |e| {
-                    mark_swapchain_buffer_released(inout p.swapchain, buf_id)
-                    fail perr.PlatformError.from_wayland(move e)
-                }
-                wl_client.Client.flush(inout p.client) catch |e| {
-                    mark_swapchain_buffer_released(inout p.swapchain, buf_id)
-                    fail perr.PlatformError.from_wayland(move e)
-                }
-                if fifo_paced and (cb_id != 0u32) {
-                    p.frame_ready = false
-                }
-            }
+        let wi = match WaylandPresenter.wl_window_index_for_slot(in p, slot) {
+            .Some(idx) => idx,
             .None => {
                 gpass.GpuCommandBuffer.discard(move cmd)
-                fail perr.PlatformError.InvalidState
+                fail perr.PlatformError.ResourceNotFound
+            }
+        }
+        let taken_slot = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].None)
+        match move taken_slot {
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+                fail perr.PlatformError.ResourceNotFound
+            }
+            .Some(s_in) => {
+                var s = move s_in
+                let fifo_paced = match s.present_mode {
+                    .Fifo => true,
+                    .Mailbox | .Immediate => false,
+                }
+                let taken = core.replace(inout s.swapchain, WaylandSwapchain.None)
+                match move taken {
+                    .DmaBuf(ring_in) => {
+                        var ring = move ring_in
+                        let idx = frame.slot_index
+                        let is_lock = match s.role { .Lock => true, _ => false }
+                        let lock_size_mismatch = is_lock and
+                            ((ring.width != p.client.windows[wi].width) or (ring.height != p.client.windows[wi].height))
+                        if (idx >= Vec.len(ring.slots)) or (frame.image != ring.slots[idx].export.image.handle) or lock_size_mismatch {
+                            gpass.GpuCommandBuffer.discard(move cmd)
+                            if (idx < Vec.len(ring.slots)) and (frame.image == ring.slots[idx].export.image.handle) {
+                                ring.slots[idx].busy = false
+                            }
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.OutOfDate
+                        }
+                        gpass.GpuCommandBuffer.transition_raw_image(
+                            in cmd,
+                            ring.slots[idx].export.image.handle,
+                            frame.current_layout,
+                            raw_en.VK_IMAGE_LAYOUT_GENERAL,
+                        ) catch |e| {
+                            gpass.GpuCommandBuffer.discard(move cmd)
+                            ring.slots[idx].busy = false
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail e
+                        }
+                        gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in ring.slots[idx].fence) catch |e| {
+                            ring.slots[idx].busy = false
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail e
+                        }
+                        ring.slots[idx].current_layout = raw_en.VK_IMAGE_LAYOUT_GENERAL
+                        let buf_id = ring.slots[idx].buffer_id
+                        let rw = ring.width
+                        let rh = ring.height
+                        let _ = core.replace(inout s.swapchain, WaylandSwapchain.DmaBuf(move ring))
+
+                        let cb_id = if fifo_paced {
+                            wl_client.Client.request_frame_callback(inout p.client, wi) catch |_| 0u32
+                        } else {
+                            0u32
+                        }
+                        wl_client.Client.attach_damage_commit(inout p.client, wi, buf_id, rw, rh) catch |e| {
+                            let _ = mark_swapchain_buffer_released(inout s.swapchain, buf_id)
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_wayland(move e)
+                        }
+                        wl_client.Client.flush(inout p.client) catch |e| {
+                            let _ = mark_swapchain_buffer_released(inout s.swapchain, buf_id)
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_wayland(move e)
+                        }
+                        if fifo_paced and (cb_id != 0u32) {
+                            s.frame_ready = false
+                        }
+                        let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                    }
+                    .Shm(shm_in) => {
+                        var shm_sc = move shm_in
+                        let shm_slot = frame.slot_index
+                        let is_lock = match s.role { .Lock => true, _ => false }
+                        let lock_size_mismatch = is_lock and
+                            ((shm_sc.width != p.client.windows[wi].width) or (shm_sc.height != p.client.windows[wi].height))
+                        if (!shm_sc.frame_open) or
+                            (frame.image != shm_sc.target.image.handle) or
+                            (shm_slot >= wl_shm.ShmPool.slot_count(in shm_sc.pool)) or
+                            lock_size_mismatch {
+                            gpass.GpuCommandBuffer.discard(move cmd)
+                            if frame.image == shm_sc.target.image.handle {
+                                release_shm_slot_by_index(inout shm_sc, shm_slot)
+                            }
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.OutOfDate
+                        }
+                        gpass.GpuCommandBuffer.submit_with_fence_and_wait(move cmd, in gpu, in shm_sc.fence) catch |e| {
+                            release_shm_slot_by_index(inout shm_sc, shm_slot)
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail e
+                        }
+                        shm_sc.current_layout = frame.current_layout
+                        let read_layout = shm_sc.current_layout
+                        let pixels = vk_target.OffscreenTarget.readback_rgba(
+                            inout shm_sc.target,
+                            in gpu.vk_device,
+                            in gpu.cmd_pool,
+                            read_layout,
+                        ) catch |e| {
+                            release_shm_slot_by_index(inout shm_sc, shm_slot)
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_vk(move e)
+                        }
+                        shm_sc.current_layout = raw_en.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                        let sw = shm_sc.width
+                        let sh = shm_sc.height
+                        let transp = shm_sc.transparent
+                        var rbuf = core.replace(inout shm_sc.row_buf, Vec.[u8].new())
+                        upload_rgba8_to_shm(inout shm_sc.pool, shm_slot, sw, sh, transp, Vec.as_slice(pixels), inout rbuf)
+                        let _ = core.replace(inout shm_sc.row_buf, move rbuf)
+                        let buf_id = wl_shm.ShmPool.buffer_id(in shm_sc.pool, shm_slot) catch |e| {
+                            release_shm_slot_by_index(inout shm_sc, shm_slot)
+                            let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_shm(move e)
+                        }
+                        shm_sc.frame_open = false
+                        let _ = core.replace(inout s.swapchain, WaylandSwapchain.Shm(move shm_sc))
+
+                        let cb_id = if fifo_paced {
+                            wl_client.Client.request_frame_callback(inout p.client, wi) catch |_| 0u32
+                        } else {
+                            0u32
+                        }
+                        wl_client.Client.attach_damage_commit(inout p.client, wi, buf_id, sw, sh) catch |e| {
+                            let _ = mark_swapchain_buffer_released(inout s.swapchain, buf_id)
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_wayland(move e)
+                        }
+                        wl_client.Client.flush(inout p.client) catch |e| {
+                            let _ = mark_swapchain_buffer_released(inout s.swapchain, buf_id)
+                            let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                            fail perr.PlatformError.from_wayland(move e)
+                        }
+                        if fifo_paced and (cb_id != 0u32) {
+                            s.frame_ready = false
+                        }
+                        let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                    }
+                    .None => {
+                        gpass.GpuCommandBuffer.discard(move cmd)
+                        let _ = core.replace(inout p.surfaces[slot], Option.[WaylandSurfaceSlot].Some(move s))
+                        fail perr.PlatformError.InvalidState
+                    }
+                }
             }
         }
     }
 
     pub fn destroy(inout p: WaylandPresenter, in gpu: gdev.GpuDevice) needs Alloc {
         let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
-        let taken = core.replace(inout p.swapchain, WaylandSwapchain.None)
-        match move taken {
-            .DmaBuf(ring_in) => {
-                var ring = move ring_in
-                destroy_dmabuf_ring_slots(inout ring.slots, in gpu, inout p.client.conn)
+        loop {
+            match Vec.pop(inout p.surfaces) {
+                .None => { break }
+                .Some(opt_s) => match move opt_s {
+                    .Some(s_in) => {
+                        var s = move s_in
+                        let sc = core.replace(inout s.swapchain, WaylandSwapchain.None)
+                        destroy_wayland_swapchain(move sc, in gpu, inout p.client.conn)
+                    }
+                    .None => {}
+                },
             }
-            .Shm(shm_in) => {
-                var shm_sc = move shm_in
-                vk_sync.Fence.destroy(inout shm_sc.fence, in gpu.vk_device)
-                vk_pool.CommandBuffer.free(inout shm_sc.cmd, in gpu.vk_device)
-                wl_shm.ShmPool.destroy(inout shm_sc.pool, inout p.client.conn)
-                vk_target.OffscreenTarget.destroy(inout shm_sc.target, in gpu.vk_device)
-            }
-            .None => {}
         }
         wl_client.Client.close(inout p.client)
     }
@@ -1166,7 +2247,6 @@ test "wayland dpad hat transitions emit only changed direction edges" {
     push_and_apply(inout q, inout inp, it.Event.GamepadAdded(1u32))
     let _ = it.EventQueue.poll(inout q)
 
-    // Press left (-1.0): emits only DpadLeft down, never DpadRight up.
     emit_dpad_hat_events(inout q, inout inp, 1u32, ec.ABS_HAT0X, -1.0f32)
     assert(it.EventQueue.len(in q) == 1usize)
     assert(match it.EventQueue.poll(inout q) {
@@ -1177,7 +2257,6 @@ test "wayland dpad hat transitions emit only changed direction edges" {
         _ => false,
     })
 
-    // Return to neutral (0.0): emits only DpadLeft up, never DpadRight up.
     emit_dpad_hat_events(inout q, inout inp, 1u32, ec.ABS_HAT0X, 0.0f32)
     assert(it.EventQueue.len(in q) == 1usize)
     assert(match it.EventQueue.poll(inout q) {
@@ -1188,15 +2267,23 @@ test "wayland dpad hat transitions emit only changed direction edges" {
         _ => false,
     })
 
-    // Repeated neutral emits nothing.
     emit_dpad_hat_events(inout q, inout inp, 1u32, ec.ABS_HAT0X, 0.0f32)
     assert(it.EventQueue.is_empty(in q))
 }
 
-test "wayland sync_window_from_wl_state and initial dimension clamping preserve compositor state" {
+test "wayland sync_window_from_wl_state cursor mapping and initial dimension clamping" {
     assert(clamp_initial_dim(0, 640) == 640)
     assert(clamp_initial_dim(-100, 480) == 480)
     assert(clamp_initial_dim(1280, 640) == 1280)
+
+    assert(match cursor_shape_to_wl(csurf.CursorShape.Pointer) {
+        .Some(v) => v == wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        .None => false,
+    })
+    assert(match cursor_shape_to_wl(csurf.CursorShape.Hidden) {
+        .None => true,
+        .Some(_) => false,
+    })
 
     let cfg = pwin.WindowConfig.default("wl-test", 800, 600)
     var win = pwin.Window.new(in cfg, pwin.PlatformBackendKind.Wayland, pwin.PresentPath.WaylandDmaBuf)
@@ -1222,13 +2309,12 @@ test "wayland shm slot release recovers cleanly across slot_count + 2 cancel cyc
     defer wl_tr.Transport.close(inout server)
 
     let shm_id = wl_conn.Connection.alloc_id(inout conn, 4u32, 1u32) catch |_| 0u32
-    var pool = wl_shm.ShmPool.create(inout conn, shm_id, 16, 16, wl_core.WL_SHM_FORMAT_XRGB8888, 2usize) catch |_| {
+    var pool = wl_shm.ShmPool.create(inout conn, shm_id, 16, 16, wl_core.WL_SHM_FORMAT_ARGB8888, 2usize) catch |_| {
         assert(false)
         return
     }
     defer wl_shm.ShmPool.destroy(inout pool, inout conn)
 
-    // Acquire and cancel 4 times (> slot_count = 2) verifying slots are released every time.
     for _ in 0..4 {
         let slot = match wl_shm.ShmPool.acquire_slot(inout pool) {
             .Some(i) => i,
@@ -1288,13 +2374,13 @@ test "wayland upload_rgba8_to_shm RGBA to XRGB8888 SIMD parity across odd widths
     }
     var rbuf = Vec.[u8].new()
     // Zero and negative dimensions must return cleanly without wrapping or resizing.
-    upload_rgba8_to_shm(inout pool, 0usize, 0, 3, Vec.as_slice(rgba), inout rbuf)
-    upload_rgba8_to_shm(inout pool, 0usize, -1, 3, Vec.as_slice(rgba), inout rbuf)
-    upload_rgba8_to_shm(inout pool, 0usize, 17, 0, Vec.as_slice(rgba), inout rbuf)
-    upload_rgba8_to_shm(inout pool, 0usize, 17, -4, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 0, 3, false, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, -1, 3, false, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 17, 0, false, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 17, -4, false, Vec.as_slice(rgba), inout rbuf)
     assert(Vec.len(rbuf) == 0usize)
 
-    upload_rgba8_to_shm(inout pool, 0usize, 17, 3, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 17, 3, false, Vec.as_slice(rgba), inout rbuf)
     assert(Vec.len(rbuf) == (17usize * 4usize))
     // Final row in rbuf must match scalar XRGB8888 for row y = 2.
     let row2_off = 2usize * 17usize * 4usize

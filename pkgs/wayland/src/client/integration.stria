@@ -13,15 +13,20 @@ import input/xkb/state as xkb_st
 import net/connection as conn_mod
 import net/transport as tr
 import protocol/core as wl_core
+import protocol/ext/session_lock as ext_lock
+import protocol/wlr/layer_shell as wlr_layer
+import protocol/wp/cursor_shape as wl_cursor
 import protocol/wp/fractional_scale as wl_fscale
 import protocol/wp/linux_drm_syncobj as wl_syncobj
 import protocol/xdg/decoration as xdg_decor
 import protocol/xdg/shell as xdg_shell
 import std/encoding/bin as bin
+import std/mem as mem
 @target(os = .FreeBSD)
 import std/os/freebsd as freebsd
 import std/os/posix as posix
 import std/sys/mmap as mmap
+import std/sys/poller as poller
 import wire/codec as wc
 import wire/types as wt
 
@@ -575,4 +580,608 @@ test "end-to-end client window ping pong deferred ack scale xkb repeat pointer f
         assert(false)
     }
     assert(Vec.len(events) == 0usize)
+}
+
+test "multi-surface popup layer-shell session-lock regions cursor-shape poller and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 1024usize)
+    with Alloc = ta {
+        let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var conn = move c0
+        var server = move s0
+        defer tr.Transport.close(inout server)
+
+        let reg_id = conn_mod.Connection.get_registry(inout conn) catch |_| 0u32
+        let sync1 = conn_mod.Connection.send_sync(inout conn) catch |_| 0u32
+        conn_mod.Connection.flush(inout conn) catch |_| { assert(false) }
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        let _ = tr.Transport.pop_message(inout server) catch |_| .None
+        let _ = tr.Transport.pop_message(inout server) catch |_| .None
+
+        // Advertise compositor, shm, xdg_wm_base, seat, cursor_shape, layer_shell v5, session_lock v1, and 1 output.
+        var w1 = wc.MsgWriter.new()
+        srv_send_global(inout w1, reg_id, 1u32, wl_core.WL_COMPOSITOR_INTERFACE, 7u32)
+        srv_send_global(inout w1, reg_id, 2u32, wl_core.WL_SHM_INTERFACE, 3u32)
+        srv_send_global(inout w1, reg_id, 3u32, xdg_shell.XDG_WM_BASE_INTERFACE, 7u32)
+        srv_send_global(inout w1, reg_id, 4u32, wl_core.WL_SEAT_INTERFACE, 11u32)
+        srv_send_global(inout w1, reg_id, 5u32, wl_cursor.WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE, 2u32)
+        srv_send_global(inout w1, reg_id, 6u32, wlr_layer.ZWLR_LAYER_SHELL_V1_INTERFACE, 5u32)
+        srv_send_global(inout w1, reg_id, 7u32, ext_lock.EXT_SESSION_LOCK_MANAGER_V1_INTERFACE, 1u32)
+        srv_send_global(inout w1, reg_id, 8u32, wl_core.WL_OUTPUT_INTERFACE, 4u32)
+        srv_send_cb_done(inout w1, sync1, 10u32)
+        tr.Transport.enqueue_writer(inout server, in w1) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+        let _ = conn_mod.Connection.poll_and_read(inout conn, 1000) catch |_| 0usize
+        loop {
+            match conn_mod.Connection.next_message(inout conn) catch |_| .None {
+                .Some(_) => {}
+                .None => { break }
+            }
+        }
+
+        var cli = cli_mod.Client.from_ready_connection(move conn, false) catch |_| {
+            assert(false)
+            return
+        }
+        defer cli_mod.Client.close(inout cli)
+
+        assert(cli_mod.Client.has_layer_shell(in cli))
+        assert(cli_mod.Client.has_session_lock(in cli))
+        assert(Vec.len(cli.outputs) == 1usize)
+        let out_id = cli.outputs[0].object_id
+
+        // Create 4 surfaces on ONE Wayland connection: Toplevel, Popup (on Toplevel), Layer, Lock.
+        let top_idx = cli_mod.Client.create_window(inout cli, "Main", "org.example.main", 800, 600) catch |_| 999usize
+        assert(top_idx == 0usize)
+        let top_surf = cli.windows[top_idx].surface_id
+
+        // Set opaque and input regions on toplevel.
+        let op_rects: [win_mod.RectI32; 1] = [win_mod.RectI32.{ x: 0, y: 0, width: 800, height: 600 }]
+        cli_mod.Client.set_opaque_region(inout cli, top_idx, Slice.as_view(op_rects)) catch |_| { assert(false) }
+        cli_mod.Client.set_input_region(inout cli, top_idx, Slice.as_view(op_rects)) catch |_| { assert(false) }
+        cli_mod.Client.clear_opaque_region(inout cli, top_idx) catch |_| { assert(false) }
+
+        var ppos = win_mod.PopupPositioner.default(240, 180, 100, 40)
+        ppos.reactive = true
+        ppos.offset_x = 4
+        ppos.offset_y = 8
+        var pop_opts = win_mod.PopupOptions.default(top_surf, ppos)
+        pop_opts.grab = true
+        pop_opts.grab_serial = 55u32
+        let pop_idx = cli_mod.Client.create_popup(inout cli, in pop_opts) catch |_| 999usize
+        assert(pop_idx == 1usize)
+        let pop_surf = cli.windows[pop_idx].surface_id
+        let pop_xdg_surf = cli.windows[pop_idx].xdg_surface_id
+        let pop_id = cli.windows[pop_idx].xdg_popup_id
+        assert((pop_surf != 0u32) and (pop_xdg_surf != 0u32) and (pop_id != 0u32))
+
+        // Reposition popup with token 77.
+        var ppos2 = win_mod.PopupPositioner.default(260, 200, 120, 40)
+        cli_mod.Client.reposition_popup(inout cli, pop_idx, in ppos2, 77u32) catch |_| { assert(false) }
+
+        // Create layer surface (top panel, exclusive zone 32, on-demand keyboard).
+        var lay_opts = win_mod.LayerOptions.default(
+            "panel",
+            wlr_layer.ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+            wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+            wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+            wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+            0u32,
+            32u32,
+        )
+        lay_opts.output_id = out_id
+        lay_opts.exclusive_zone = 32
+        lay_opts.margin_top = 4
+        lay_opts.keyboard_interactivity = wlr_layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+        lay_opts.exclusive_edge = wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+        let lay_idx = cli_mod.Client.create_layer_surface(inout cli, in lay_opts) catch |_| 999usize
+        assert(lay_idx == 2usize)
+        let lay_surf = cli.windows[lay_idx].surface_id
+        let lay_obj = cli.windows[lay_idx].layer_surface_id
+        assert((lay_surf != 0u32) and (lay_obj != 0u32))
+
+        // Also create a popup parented to the layer surface (exercises zwlr_layer_surface_v1.get_popup).
+        let lpop_opts = win_mod.PopupOptions.default(lay_surf, win_mod.PopupPositioner.default(180, 120, 10, 32))
+        let lpop_idx = cli_mod.Client.create_popup(inout cli, in lpop_opts) catch |_| 999usize
+        assert(lpop_idx == 3usize)
+
+        // Create session lock + lock surface on output.
+        let lock_idx = cli_mod.Client.create_lock_surface(inout cli, in win_mod.LockSurfaceOptions.default(out_id)) catch |_| 999usize
+        assert(lock_idx == 4usize)
+        let lock_surf = cli.windows[lock_idx].surface_id
+        let lock_surf_obj = cli.windows[lock_idx].lock_surface_id
+        let lock_obj = cli.session_lock_id
+        assert((lock_obj != 0u32) and (lock_surf != 0u32) and (lock_surf_obj != 0u32))
+
+        // Verify find_window_by_surface resolves every surface accurately.
+        assert(match cli_mod.Client.find_window_by_surface(in cli, top_surf) { .Some(0usize) => true, _ => false })
+        assert(match cli_mod.Client.find_window_by_surface(in cli, pop_surf) { .Some(1usize) => true, _ => false })
+        assert(match cli_mod.Client.find_window_by_surface(in cli, lay_surf) { .Some(2usize) => true, _ => false })
+        assert(match cli_mod.Client.find_window_by_surface(in cli, lock_surf) { .Some(4usize) => true, _ => false })
+
+        // Verify mock server received expected wire opcodes for popup grab/reposition, layer, lock, and regions.
+        cli_mod.Client.flush(inout cli) catch |_| { assert(false) }
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        var saw_grab = false
+        var saw_repos = false
+        var saw_layer_popup = false
+        var saw_layer_edge = false
+        var saw_lock_req = false
+        var saw_region_add = false
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .None => { break }
+                .Some(m) => {
+                    if (m.object_id == pop_id) and (m.opcode == xdg_shell.XDG_POPUP_REQ_GRAB) { saw_grab = true }
+                    if (m.object_id == pop_id) and (m.opcode == xdg_shell.XDG_POPUP_REQ_REPOSITION) { saw_repos = true }
+                    if (m.object_id == lay_obj) and (m.opcode == wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_GET_POPUP) { saw_layer_popup = true }
+                    if (m.object_id == lay_obj) and (m.opcode == wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_SET_EXCLUSIVE_EDGE) { saw_layer_edge = true }
+                    if (m.object_id == cli.globals.session_lock_mgr_id) and (m.opcode == ext_lock.EXT_SESSION_LOCK_MANAGER_V1_REQ_LOCK) { saw_lock_req = true }
+                    if m.opcode == wl_core.WL_REGION_REQ_ADD { saw_region_add = true }
+                }
+            }
+        }
+        assert(saw_grab and saw_repos and saw_layer_popup and saw_layer_edge and saw_lock_req and saw_region_add)
+
+        // Drive events from mock compositor using std/sys/poller on Client.raw_fd!
+        var pol = poller.Poller.new() catch |_| {
+            assert(false)
+            return
+        }
+        defer poller.Poller.close(inout pol)
+        let wl_fd = cli_mod.Client.raw_fd(in cli)
+        assert(wl_fd >= 0)
+        poller.Poller.register(inout pol, wl_fd, 42u64, poller.READABLE) catch |_| { assert(false) }
+
+        var w2 = wc.MsgWriter.new()
+        // Seat caps with pointer + keyboard so cursor_shape_device is created.
+        let sc = wc.MsgWriter.begin(inout w2, cli.globals.seat_id, wl_core.WL_SEAT_EVT_CAPABILITIES)
+        wc.MsgWriter.put_u32(inout w2, wl_core.WL_SEAT_CAPABILITY_POINTER | wl_core.WL_SEAT_CAPABILITY_KEYBOARD)
+        wc.MsgWriter.finish(inout w2, sc, cli.globals.seat_id, wl_core.WL_SEAT_EVT_CAPABILITIES) catch |_| { assert(false) }
+
+        // Popup configure + repositioned + xdg_surface.configure + popup_done.
+        let spc = wc.MsgWriter.begin(inout w2, pop_id, xdg_shell.XDG_POPUP_EVT_CONFIGURE)
+        wc.MsgWriter.put_i32(inout w2, 120)
+        wc.MsgWriter.put_i32(inout w2, 48)
+        wc.MsgWriter.put_i32(inout w2, 260)
+        wc.MsgWriter.put_i32(inout w2, 200)
+        wc.MsgWriter.finish(inout w2, spc, pop_id, xdg_shell.XDG_POPUP_EVT_CONFIGURE) catch |_| { assert(false) }
+        let spr = wc.MsgWriter.begin(inout w2, pop_id, xdg_shell.XDG_POPUP_EVT_REPOSITIONED)
+        wc.MsgWriter.put_u32(inout w2, 77u32)
+        wc.MsgWriter.finish(inout w2, spr, pop_id, xdg_shell.XDG_POPUP_EVT_REPOSITIONED) catch |_| { assert(false) }
+        let spxc = wc.MsgWriter.begin(inout w2, pop_xdg_surf, xdg_shell.XDG_SURFACE_EVT_CONFIGURE)
+        wc.MsgWriter.put_u32(inout w2, 201u32)
+        wc.MsgWriter.finish(inout w2, spxc, pop_xdg_surf, xdg_shell.XDG_SURFACE_EVT_CONFIGURE) catch |_| { assert(false) }
+
+        // Layer surface configure + closed.
+        let slc = wc.MsgWriter.begin(inout w2, lay_obj, wlr_layer.ZWLR_LAYER_SURFACE_V1_EVT_CONFIGURE)
+        wc.MsgWriter.put_u32(inout w2, 301u32)
+        wc.MsgWriter.put_u32(inout w2, 1920u32)
+        wc.MsgWriter.put_u32(inout w2, 32u32)
+        wc.MsgWriter.finish(inout w2, slc, lay_obj, wlr_layer.ZWLR_LAYER_SURFACE_V1_EVT_CONFIGURE) catch |_| { assert(false) }
+
+        // Session lock surface configure + session locked.
+        let skc = wc.MsgWriter.begin(inout w2, lock_surf_obj, ext_lock.EXT_SESSION_LOCK_SURFACE_V1_EVT_CONFIGURE)
+        wc.MsgWriter.put_u32(inout w2, 401u32)
+        wc.MsgWriter.put_u32(inout w2, 2560u32)
+        wc.MsgWriter.put_u32(inout w2, 1440u32)
+        wc.MsgWriter.finish(inout w2, skc, lock_surf_obj, ext_lock.EXT_SESSION_LOCK_SURFACE_V1_EVT_CONFIGURE) catch |_| { assert(false) }
+        let slk = wc.MsgWriter.begin(inout w2, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_LOCKED)
+        wc.MsgWriter.finish(inout w2, slk, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_LOCKED) catch |_| { assert(false) }
+
+        tr.Transport.enqueue_writer(inout server, in w2) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+        var pevs = Vec.[poller.PollEvent].new()
+        let ready_n = poller.Poller.wait(inout pol, inout pevs, 1000) catch |_| 0usize
+        assert((ready_n == 1usize) and (pevs[0].token == 42u64) and pevs[0].readable)
+
+        var evs = Vec.[ev.WaylandEvent].new()
+        cli_mod.Client.read_and_dispatch(inout cli, inout evs) catch |_| { assert(false) }
+        assert(cli_mod.Client.has_cursor_shape(in cli))
+        assert(cli_mod.Client.is_session_locked(in cli))
+        assert(cli.windows[pop_idx].configured and (cli.windows[pop_idx].x == 120) and (cli.windows[pop_idx].y == 48) and (cli.windows[pop_idx].width == 260))
+        assert(cli.windows[lay_idx].configured and (cli.windows[lay_idx].width == 1920) and (cli.windows[lay_idx].height == 32))
+        assert(cli.windows[lock_idx].configured and (cli.windows[lock_idx].width == 2560) and (cli.windows[lock_idx].height == 1440))
+
+        var saw_pop_cfg = false
+        var saw_pop_rep = false
+        var saw_lay_cfg = false
+        var saw_lock_cfg = false
+        var saw_locked = false
+        loop {
+            match Vec.pop(inout evs) {
+                .None => { break }
+                .Some(item) => match move item {
+                    .PopupConfigure(pc) => {
+                        if (pc.surface_id == pop_surf) and (pc.x == 120) and (pc.y == 48) and (pc.serial == 201u32) {
+                            saw_pop_cfg = true
+                        }
+                    }
+                    .PopupRepositioned(sid, tok) => {
+                        if (sid == pop_surf) and (tok == 77u32) { saw_pop_rep = true }
+                    }
+                    .LayerConfigure(lc) => {
+                        if (lc.surface_id == lay_surf) and (lc.width == 1920u32) and (lc.height == 32u32) and (lc.serial == 301u32) {
+                            saw_lay_cfg = true
+                        }
+                    }
+                    .LockConfigure(kc) => {
+                        if (kc.surface_id == lock_surf) and (kc.width == 2560u32) and (kc.height == 1440u32) and (kc.serial == 401u32) {
+                            saw_lock_cfg = true
+                        }
+                    }
+                    .SessionLocked => { saw_locked = true }
+                    _ => {}
+                },
+            }
+        }
+        assert(saw_pop_cfg and saw_pop_rep and saw_lay_cfg and saw_lock_cfg and saw_locked)
+
+        // Acknowledge configures across all three new roles + set cursor shape + unlock session.
+        cli_mod.Client.ack_configure(inout cli, pop_idx) catch |_| { assert(false) }
+        cli_mod.Client.ack_configure(inout cli, lay_idx) catch |_| { assert(false) }
+        cli_mod.Client.ack_configure(inout cli, lock_idx) catch |_| { assert(false) }
+        cli_mod.Client.set_cursor_shape(inout cli, 88u32, wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER) catch |_| { assert(false) }
+
+        // Test multi-surface pointer & keyboard event routing between top_surf and lay_surf.
+        var w3 = wc.MsgWriter.new()
+        let pe1 = wc.MsgWriter.begin(inout w3, cli.pointer_id, wl_core.WL_POINTER_EVT_ENTER)
+        wc.MsgWriter.put_u32(inout w3, 501u32)
+        wc.MsgWriter.put_object(inout w3, lay_surf)
+        wc.MsgWriter.put_fixed(inout w3, wt.Fixed.from_f64(15.0))
+        wc.MsgWriter.put_fixed(inout w3, wt.Fixed.from_f64(10.0))
+        wc.MsgWriter.finish(inout w3, pe1, cli.pointer_id, wl_core.WL_POINTER_EVT_ENTER) catch |_| { assert(false) }
+        let pm1 = wc.MsgWriter.begin(inout w3, cli.pointer_id, wl_core.WL_POINTER_EVT_MOTION)
+        wc.MsgWriter.put_u32(inout w3, 900u32)
+        wc.MsgWriter.put_fixed(inout w3, wt.Fixed.from_f64(25.0))
+        wc.MsgWriter.put_fixed(inout w3, wt.Fixed.from_f64(12.0))
+        wc.MsgWriter.finish(inout w3, pm1, cli.pointer_id, wl_core.WL_POINTER_EVT_MOTION) catch |_| { assert(false) }
+        let ke1 = wc.MsgWriter.begin(inout w3, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_ENTER)
+        wc.MsgWriter.put_u32(inout w3, 502u32)
+        wc.MsgWriter.put_object(inout w3, pop_surf)
+        let empty_keys = Vec.[u8].new()
+        wc.MsgWriter.put_array(inout w3, Vec.as_slice(empty_keys))
+        wc.MsgWriter.finish(inout w3, ke1, cli.keyboard_id, wl_core.WL_KEYBOARD_EVT_ENTER) catch |_| { assert(false) }
+        let pd1 = wc.MsgWriter.begin(inout w3, pop_id, xdg_shell.XDG_POPUP_EVT_POPUP_DONE)
+        wc.MsgWriter.finish(inout w3, pd1, pop_id, xdg_shell.XDG_POPUP_EVT_POPUP_DONE) catch |_| { assert(false) }
+        let lc1 = wc.MsgWriter.begin(inout w3, lay_obj, wlr_layer.ZWLR_LAYER_SURFACE_V1_EVT_CLOSED)
+        wc.MsgWriter.finish(inout w3, lc1, lay_obj, wlr_layer.ZWLR_LAYER_SURFACE_V1_EVT_CLOSED) catch |_| { assert(false) }
+        tr.Transport.enqueue_writer(inout server, in w3) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+        Vec.clear(inout evs)
+        cli_mod.Client.poll_events(inout cli, 1000, inout evs) catch |_| { assert(false) }
+        assert(cli_mod.Client.last_pointer_enter_serial(in cli) == 501u32)
+        // Enter events must NOT set last_input_serial (only button press / key press / touch down).
+        assert(cli_mod.Client.last_input_serial(in cli) == 0u32)
+
+        // Verify grab rejection when serial is 0, then send a button press and verify last_input_serial updates.
+        var bad_pop = win_mod.PopupOptions.default(top_surf, win_mod.PopupPositioner.default(100, 50, 0, 0))
+        bad_pop.grab = true
+        var grab_rejected = false
+        let _ = cli_mod.Client.create_popup(inout cli, in bad_pop) catch |_| {
+            grab_rejected = true
+            0usize
+        }
+        assert(grab_rejected)
+
+        // Verify invalid layer zero-size without opposite anchors is rejected.
+        let bad_lay = win_mod.LayerOptions.default(
+            "bad-panel",
+            wlr_layer.ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+            wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP,
+            0u32,
+            32u32,
+        )
+        var lay_rejected = false
+        let _ = cli_mod.Client.create_layer_surface(inout cli, in bad_lay) catch |_| {
+            lay_rejected = true
+            0usize
+        }
+        assert(lay_rejected)
+
+        // Verify duplicate lock surface on the same wl_output is rejected.
+        var dup_lock = win_mod.LockSurfaceOptions.default(out_id)
+        var dup_lock_rejected = false
+        let _ = cli_mod.Client.create_lock_surface(inout cli, in dup_lock) catch |_| {
+            dup_lock_rejected = true
+            0usize
+        }
+        assert(dup_lock_rejected)
+
+        var w_btn = wc.MsgWriter.new()
+        let pb_msg = wc.MsgWriter.begin(inout w_btn, cli.pointer_id, wl_core.WL_POINTER_EVT_BUTTON)
+        wc.MsgWriter.put_u32(inout w_btn, 505u32)
+        wc.MsgWriter.put_u32(inout w_btn, 105u32)
+        wc.MsgWriter.put_u32(inout w_btn, 0x110u32)
+        wc.MsgWriter.put_u32(inout w_btn, wl_core.WL_POINTER_BUTTON_STATE_PRESSED)
+        wc.MsgWriter.finish(inout w_btn, pb_msg, cli.pointer_id, wl_core.WL_POINTER_EVT_BUTTON) catch |_| { assert(false) }
+        tr.Transport.enqueue_writer(inout server, in w_btn) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+        var btn_evs = Vec.[ev.WaylandEvent].new()
+        cli_mod.Client.poll_events(inout cli, 1000, inout btn_evs) catch |_| { assert(false) }
+        assert(cli_mod.Client.last_input_serial(in cli) == 505u32)
+
+        var saw_lay_motion = false
+        var saw_pop_kbd_enter = false
+        var saw_pop_done = false
+        var saw_lay_closed = false
+        loop {
+            match Vec.pop(inout evs) {
+                .None => { break }
+                .Some(item) => match move item {
+                    .PointerMotion(pm) => {
+                        if (pm.surface_id == lay_surf) and (pm.x == 25.0) { saw_lay_motion = true }
+                    }
+                    .KeyboardEnter(sid, ser) => {
+                        if (sid == pop_surf) and (ser == 502u32) { saw_pop_kbd_enter = true }
+                    }
+                    .PopupDone(sid) => {
+                        if sid == pop_surf { saw_pop_done = true }
+                    }
+                    .LayerClosed(sid) => {
+                        if sid == lay_surf { saw_lay_closed = true }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        assert(saw_lay_motion and saw_pop_kbd_enter and saw_pop_done and saw_lay_closed)
+
+        // Destroy lock surface and unlock session (must send unlock_and_destroy since locked=true).
+        cli_mod.Client.destroy_window(inout cli, lock_idx) catch |_| { assert(false) }
+        cli_mod.Client.unlock_session(inout cli) catch |_| { assert(false) }
+        assert(!cli_mod.Client.is_session_locked(in cli))
+
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        var saw_ack_pop = false
+        var saw_ack_lay = false
+        var saw_ack_lock = false
+        var saw_cursor_set = false
+        var saw_unlock = false
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .None => { break }
+                .Some(m) => {
+                    if (m.object_id == pop_xdg_surf) and (m.opcode == xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE) { saw_ack_pop = true }
+                    if (m.object_id == lay_obj) and (m.opcode == wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_ACK_CONFIGURE) { saw_ack_lay = true }
+                    if (m.object_id == lock_surf_obj) and (m.opcode == ext_lock.EXT_SESSION_LOCK_SURFACE_V1_REQ_ACK_CONFIGURE) { saw_ack_lock = true }
+                    if (m.object_id == cli.cursor_shape_device_id) and (m.opcode == wl_cursor.WP_CURSOR_SHAPE_DEVICE_V1_REQ_SET_SHAPE) { saw_cursor_set = true }
+                    if (m.object_id == lock_obj) and (m.opcode == ext_lock.EXT_SESSION_LOCK_V1_REQ_UNLOCK_AND_DESTROY) { saw_unlock = true }
+                }
+            }
+        }
+        assert(saw_ack_pop and saw_ack_lay and saw_ack_lock and saw_cursor_set and saw_unlock)
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+test "wayland partial message has_buffered_input and read_and_dispatch protocol error before peer close" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        // 1. Partial message must NOT report has_buffered_input == true (prevents Poller busy-spin).
+        let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var conn = move c0
+        var srv = move s0
+        defer conn_mod.Connection.close(inout conn)
+        defer tr.Transport.close(inout srv)
+
+        // Build a 16-byte wl_display.error message (8-byte header + 8-byte payload? Actually
+        // wl_display.error has object_id(4) + code(4) + str_len(4) + "hi\0\0"(4) = 24 bytes total).
+        var mw = wc.MsgWriter.new()
+        let st = wc.MsgWriter.begin(inout mw, wt.DISPLAY_ID, 0u16)
+        wc.MsgWriter.put_object(inout mw, 7u32)
+        wc.MsgWriter.put_u32(inout mw, 2u32)
+        wc.MsgWriter.put_str(inout mw, "hi")
+        wc.MsgWriter.finish(inout mw, st, wt.DISPLAY_ID, 0u16) catch |_| { assert(false) }
+        let full = wc.MsgWriter.as_bytes(in mw)
+        assert(Slice.len(full) == 24usize)
+
+        // Send only 12 bytes (>= HEADER_SIZE=8, < msg_size=24).
+        let empty_fds = Vec.[i32].new()
+        tr.Transport.enqueue(inout srv, Slice.sub(full, 0usize, 12usize), Vec.as_slice(empty_fds)) catch |_| { assert(false) }
+        tr.Transport.flush(inout srv) catch |_| { assert(false) }
+
+        let n1 = conn_mod.Connection.read_nonblocking(inout conn) catch |_| 0usize
+        assert(n1 == 12usize)
+        assert(!conn_mod.Connection.has_buffered_input(in conn))
+
+        // Send remaining 12 bytes -> now complete message is buffered.
+        tr.Transport.enqueue(inout srv, Slice.sub(full, 12usize, 24usize), Vec.as_slice(empty_fds)) catch |_| { assert(false) }
+        tr.Transport.flush(inout srv) catch |_| { assert(false) }
+        let n2 = conn_mod.Connection.read_nonblocking(inout conn) catch |_| 0usize
+        assert(n2 == 12usize)
+        assert(conn_mod.Connection.has_buffered_input(in conn))
+
+        // 2. Client.read_and_dispatch must decode wl_display.error before surfacing PeerClosed.
+        let (c1, s1) = conn_mod.Connection.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var srv1 = move s1
+        let cli1_res = cli_mod.Client.from_ready_connection(move c1, false) catch |_| {
+            assert(false)
+            return
+        }
+        var cli1 = move cli1_res
+        defer cli_mod.Client.close(inout cli1)
+
+        tr.Transport.enqueue_writer(inout srv1, in mw) catch |_| { assert(false) }
+        tr.Transport.flush(inout srv1) catch |_| { assert(false) }
+        // Close server immediately after sending wl_display.error.
+        tr.Transport.close(inout srv1)
+
+        var evs = Vec.[ev.WaylandEvent].new()
+        var got_proto_err = false
+        cli_mod.Client.read_and_dispatch(inout cli1, inout evs) catch |e| {
+            match e {
+                .Protocol(pe) => {
+                    if (pe.object_id == 7u32) and (pe.code == 2u32) {
+                        got_proto_err = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert(got_proto_err)
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+test "wayland session-lock finished-after-locked and descending create_seq teardown" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 1024usize)
+    with Alloc = ta {
+        let (c0, s0) = conn_mod.Connection.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var conn = move c0
+        var server = move s0
+        defer tr.Transport.close(inout server)
+
+        let reg_id = conn_mod.Connection.get_registry(inout conn) catch |_| 0u32
+        let sync1 = conn_mod.Connection.send_sync(inout conn) catch |_| 0u32
+        conn_mod.Connection.flush(inout conn) catch |_| { assert(false) }
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        let _ = tr.Transport.pop_message(inout server) catch |_| .None
+        let _ = tr.Transport.pop_message(inout server) catch |_| .None
+
+        var w1 = wc.MsgWriter.new()
+        srv_send_global(inout w1, reg_id, 1u32, wl_core.WL_COMPOSITOR_INTERFACE, 7u32)
+        srv_send_global(inout w1, reg_id, 2u32, xdg_shell.XDG_WM_BASE_INTERFACE, 7u32)
+        srv_send_global(inout w1, reg_id, 3u32, ext_lock.EXT_SESSION_LOCK_MANAGER_V1_INTERFACE, 1u32)
+        srv_send_cb_done(inout w1, sync1, 1u32)
+        tr.Transport.enqueue_writer(inout server, in w1) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+        let _ = conn_mod.Connection.poll_and_read(inout conn, 1000) catch |_| 0usize
+        loop {
+            match conn_mod.Connection.next_message(inout conn) catch |_| .None {
+                .Some(_) => {}
+                .None => { break }
+            }
+        }
+
+        var cli = cli_mod.Client.from_ready_connection(move conn, false) catch |_| {
+            assert(false)
+            return
+        }
+
+        // 1. Session lock: `locked` followed by `finished` MUST still send `unlock_and_destroy`.
+        let lock_obj = cli_mod.Client.lock_session(inout cli) catch |_| 0u32
+        assert(lock_obj != 0u32)
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .Some(_) => {}
+                .None => { break }
+            }
+        }
+
+        var wlock = wc.MsgWriter.new()
+        let slk = wc.MsgWriter.begin(inout wlock, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_LOCKED)
+        wc.MsgWriter.finish(inout wlock, slk, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_LOCKED) catch |_| { assert(false) }
+        let sfin = wc.MsgWriter.begin(inout wlock, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_FINISHED)
+        wc.MsgWriter.finish(inout wlock, sfin, lock_obj, ext_lock.EXT_SESSION_LOCK_V1_EVT_FINISHED) catch |_| { assert(false) }
+        tr.Transport.enqueue_writer(inout server, in wlock) catch |_| { assert(false) }
+        tr.Transport.flush(inout server) catch |_| { assert(false) }
+
+        var evs = Vec.[ev.WaylandEvent].new()
+        cli_mod.Client.poll_events(inout cli, 1000, inout evs) catch |_| { assert(false) }
+        assert(cli_mod.Client.is_session_locked(in cli))
+        assert(cli_mod.Client.is_session_lock_finished(in cli))
+
+        cli_mod.Client.unlock_session(inout cli) catch |_| { assert(false) }
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        var saw_unlock_and_destroy = false
+        var saw_plain_destroy = false
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .None => { break }
+                .Some(m) => {
+                    if m.object_id == lock_obj {
+                        if m.opcode == ext_lock.EXT_SESSION_LOCK_V1_REQ_UNLOCK_AND_DESTROY {
+                            saw_unlock_and_destroy = true
+                        }
+                        if m.opcode == ext_lock.EXT_SESSION_LOCK_V1_REQ_DESTROY {
+                            saw_plain_destroy = true
+                        }
+                    }
+                }
+            }
+        }
+        assert(saw_unlock_and_destroy and (!saw_plain_destroy))
+
+        // 2. Descending create_seq teardown after dead-slot reuse:
+        //    Toplevel A (slot 0), Toplevel B (slot 1), Popup P1 on B (slot 2),
+        //    destroy A (frees slot 0), Popup P2 on P1 (reuses slot 0) ->
+        //    Client.close() MUST destroy P2 before P1 before B!
+        let idx_a = cli_mod.Client.create_window(inout cli, "A", "org.example.a", 400, 300) catch |_| 99usize
+        let idx_b = cli_mod.Client.create_window(inout cli, "B", "org.example.b", 400, 300) catch |_| 99usize
+        assert((idx_a == 0usize) and (idx_b == 1usize))
+        let surf_b = cli.windows[idx_b].surface_id
+        let top_b_id = cli.windows[idx_b].xdg_toplevel_id
+
+        let p1_opts = win_mod.PopupOptions.default(surf_b, win_mod.PopupPositioner.default(120, 80, 10, 10))
+        let idx_p1 = cli_mod.Client.create_popup(inout cli, in p1_opts) catch |_| 99usize
+        assert(idx_p1 == 2usize)
+        let surf_p1 = cli.windows[idx_p1].surface_id
+        let pop_p1_id = cli.windows[idx_p1].xdg_popup_id
+
+        cli_mod.Client.destroy_window(inout cli, idx_a) catch |_| { assert(false) }
+
+        let p2_opts = win_mod.PopupOptions.default(surf_p1, win_mod.PopupPositioner.default(80, 60, 5, 5))
+        let idx_p2 = cli_mod.Client.create_popup(inout cli, in p2_opts) catch |_| 99usize
+        assert(idx_p2 == 0usize) // Reused slot 0!
+        let pop_p2_id = cli.windows[idx_p2].xdg_popup_id
+
+        // Drain creation requests before close.
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .Some(_) => {}
+                .None => { break }
+            }
+        }
+
+        // Close client and verify exact wire destroy order: P2 -> P1 -> B.
+        cli_mod.Client.close(inout cli)
+        let _ = tr.Transport.poll_and_read(inout server, 1000) catch |_| 0usize
+        var pos_p2: usize = 9999usize
+        var pos_p1: usize = 9999usize
+        var pos_b: usize = 9999usize
+        var seq: usize = 0usize
+        loop {
+            match tr.Transport.pop_message(inout server) catch |_| .None {
+                .None => { break }
+                .Some(m) => {
+                    if (m.object_id == pop_p2_id) and (m.opcode == xdg_shell.XDG_POPUP_REQ_DESTROY) {
+                        pos_p2 = seq
+                    }
+                    if (m.object_id == pop_p1_id) and (m.opcode == xdg_shell.XDG_POPUP_REQ_DESTROY) {
+                        pos_p1 = seq
+                    }
+                    if (m.object_id == top_b_id) and (m.opcode == xdg_shell.XDG_TOPLEVEL_REQ_DESTROY) {
+                        pos_b = seq
+                    }
+                    seq = seq + 1usize
+                }
+            }
+        }
+        assert((pos_p2 < pos_p1) and (pos_p1 < pos_b) and (pos_b < 9999usize))
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }

@@ -7,10 +7,12 @@
 module platform/headless
 
 import core/error as perr
+import core/surface as csurf
 import gpu/device as gdev
 import gpu/pass as gpass
 import gpu/types as gt
 import platform/window as pwin
+import std/core as core
 import vulkan/commands/pool as vk_pool
 import vulkan/commands/sync as vk_sync
 import vulkan/headless/target as vk_target
@@ -126,10 +128,11 @@ impl HeadlessPresenter {
         p.height = height
     }
 
-    // Acquires the next reusable headless swapchain slot and begins its command buffer (zero alloc).
-    pub fn acquire(
+    // Acquires the next reusable headless swapchain slot for `surface_id` (zero alloc).
+    pub fn acquire_for(
         inout p: HeadlessPresenter,
         in gpu: gdev.GpuDevice,
+        surface_id: csurf.SurfaceId,
     ) -> (pwin.SwapchainFrame, gpass.GpuCommandBuffer) fails perr.PlatformError {
         let count = Vec.len(p.slots)
         if count == 0usize {
@@ -147,6 +150,7 @@ impl HeadlessPresenter {
 
         let cmd = gpass.GpuCommandBuffer.begin_with(in gpu, in p.slots[idx].cmd)?
         let frame = pwin.SwapchainFrame.{
+            surface_id: surface_id,
             slot_index: idx,
             image: p.slots[idx].target.image.handle,
             view_h: p.slots[idx].target.view_h.handle,
@@ -156,6 +160,14 @@ impl HeadlessPresenter {
             current_layout: p.slots[idx].current_layout,
         }
         (frame, move cmd)
+    }
+
+    // Acquires the next reusable headless swapchain slot and begins its command buffer (zero alloc).
+    pub fn acquire(
+        inout p: HeadlessPresenter,
+        in gpu: gdev.GpuDevice,
+    ) -> (pwin.SwapchainFrame, gpass.GpuCommandBuffer) fails perr.PlatformError {
+        HeadlessPresenter.acquire_for(inout p, in gpu, csurf.surface_id_null())?
     }
 
     // Submits the recorded frame command buffer on the slot's reusable fence (zero alloc).
@@ -225,5 +237,216 @@ impl HeadlessPresenter {
         p.has_rendered = false
         p.width = 0u32
         p.height = 0u32
+    }
+}
+
+// Multi-surface headless presenter sharing one GpuDevice across arbitrary surfaces.
+pub struct HeadlessBackend {
+    surfaces: Vec[Option[HeadlessPresenter]],
+    slot_alive: Vec[bool],
+    primary_format: gt.TextureFormat,
+    supported_roles: u32,
+}
+
+impl HeadlessBackend {
+    pub fn create(in gpu: gdev.GpuDevice, width: u32, height: u32) -> (HeadlessBackend, usize) needs Alloc fails perr.PlatformError {
+        let primary = HeadlessPresenter.create(in gpu, width, height)?
+        let fmt = HeadlessPresenter.format(in primary)
+        var surfaces = Vec.[Option[HeadlessPresenter]].with_capacity(4usize)
+        var alive = Vec.[bool].with_capacity(4usize)
+        Vec.push(inout surfaces, Option.[HeadlessPresenter].Some(move primary))
+        Vec.push(inout alive, true)
+        (
+            HeadlessBackend.{
+                surfaces: move surfaces,
+                slot_alive: move alive,
+                primary_format: fmt,
+                supported_roles: csurf.ROLE_MASK_ALL,
+            },
+            0usize,
+        )
+    }
+
+    pub fn format(in b: HeadlessBackend) -> gt.TextureFormat {
+        b.primary_format
+    }
+
+    pub fn supports_role(in b: HeadlessBackend, role: csurf.SurfaceRole) -> bool {
+        csurf.role_supported_in_mask(b.supported_roles, role)
+    }
+
+    pub fn set_supported_roles(inout b: HeadlessBackend, role_mask: u32) {
+        b.supported_roles = role_mask
+    }
+
+    pub fn create_surface(
+        inout b: HeadlessBackend,
+        in gpu: gdev.GpuDevice,
+        role: csurf.SurfaceRole,
+        width: u32,
+        height: u32,
+    ) -> usize needs Alloc fails perr.PlatformError {
+        if !HeadlessBackend.supports_role(in b, role) {
+            fail perr.PlatformError.UnsupportedRole
+        }
+        let pres = HeadlessPresenter.create(in gpu, width, height)?
+        for i in 0usize..Vec.len(b.slot_alive) {
+            if !b.slot_alive[i] {
+                let _ = core.replace(inout b.surfaces[i], Option.[HeadlessPresenter].Some(move pres))
+                b.slot_alive[i] = true
+                return i
+            }
+        }
+        let slot = Vec.len(b.surfaces)
+        Vec.push(inout b.surfaces, Option.[HeadlessPresenter].Some(move pres))
+        Vec.push(inout b.slot_alive, true)
+        slot
+    }
+
+    pub fn destroy_surface(inout b: HeadlessBackend, in gpu: gdev.GpuDevice, slot: usize) {
+        if slot >= Vec.len(b.surfaces) {
+            return
+        }
+        b.slot_alive[slot] = false
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                HeadlessPresenter.destroy(inout hp, in gpu)
+            }
+            .None => {}
+        }
+    }
+
+    pub fn resize_surface(
+        inout b: HeadlessBackend,
+        in gpu: gdev.GpuDevice,
+        slot: usize,
+        width: u32,
+        height: u32,
+    ) needs Alloc fails perr.PlatformError {
+        if slot >= Vec.len(b.surfaces) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                HeadlessPresenter.resize(inout hp, in gpu, width, height) catch |e| {
+                    let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+            }
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+    }
+
+    pub fn acquire(
+        inout b: HeadlessBackend,
+        in gpu: gdev.GpuDevice,
+        slot: usize,
+        surface_id: csurf.SurfaceId,
+    ) -> (pwin.SwapchainFrame, gpass.GpuCommandBuffer) fails perr.PlatformError {
+        if slot >= Vec.len(b.surfaces) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                let pair = HeadlessPresenter.acquire_for(inout hp, in gpu, surface_id) catch |e| {
+                    let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                move pair
+            }
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+    }
+
+    pub fn submit(
+        inout b: HeadlessBackend,
+        in gpu: gdev.GpuDevice,
+        slot: usize,
+        frame: pwin.SwapchainFrame,
+        move cmd: gpass.GpuCommandBuffer,
+    ) fails perr.PlatformError {
+        if slot >= Vec.len(b.surfaces) {
+            gpass.GpuCommandBuffer.discard(move cmd)
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                HeadlessPresenter.submit(inout hp, in gpu, frame, move cmd) catch |e| {
+                    let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+            }
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+                fail perr.PlatformError.ResourceNotFound
+            }
+        }
+    }
+
+    pub fn cancel_aborted_target(inout b: HeadlessBackend, slot: usize, frame: pwin.SwapchainFrame) {
+        if slot >= Vec.len(b.surfaces) {
+            return
+        }
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                HeadlessPresenter.cancel_aborted_target(inout hp, frame)
+                let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+            }
+            .None => {}
+        }
+    }
+
+    pub fn readback_rgba(
+        inout b: HeadlessBackend,
+        in gpu: gdev.GpuDevice,
+        slot: usize,
+    ) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        if slot >= Vec.len(b.surfaces) {
+            fail perr.PlatformError.ResourceNotFound
+        }
+        let taken = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].None)
+        match move taken {
+            .Some(hp_in) => {
+                var hp = move hp_in
+                let px = HeadlessPresenter.readback_rgba(inout hp, in gpu) catch |e| {
+                    let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                    fail e
+                }
+                let _ = core.replace(inout b.surfaces[slot], Option.[HeadlessPresenter].Some(move hp))
+                move px
+            }
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+    }
+
+    pub fn destroy(inout b: HeadlessBackend, in gpu: gdev.GpuDevice) {
+        let _ = gdev.GpuDevice.wait_idle(in gpu) catch |_| {}
+        loop {
+            match Vec.pop(inout b.surfaces) {
+                .None => {
+                    break
+                }
+                .Some(opt_hp) => match move opt_hp {
+                    .Some(hp_in) => {
+                        var hp = move hp_in
+                        HeadlessPresenter.destroy(inout hp, in gpu)
+                    }
+                    .None => {}
+                },
+            }
+        }
     }
 }

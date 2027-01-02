@@ -267,10 +267,8 @@ fn create_shm_swapchain(
         fail perr.PlatformError.from_vk(move e)
     }
     let row_bytes = usize.from(wu) * 4usize
-    var row_buf = Vec.[u8].with_capacity(row_bytes)
-    for _ in 0usize..row_bytes {
-        Vec.push(inout row_buf, 0u8)
-    }
+    var row_buf = Vec.[u8].new()
+    Vec.resize(inout row_buf, row_bytes, 0u8)
     ShmSwapchain.{
         target: move target,
         pool: move pool,
@@ -284,6 +282,57 @@ fn create_shm_swapchain(
     }
 }
 
+// Swizzles a row of tightly packed RGBA8 pixels into little-endian XRGB8888 ([B, G, R, 0xFF]) using u8x16/u32x4 SIMD.
+pub fn swizzle_rgba_to_xrgb8888_row(
+    src: view [u8],
+    src_off: usize,
+    pixel_count: usize,
+    inout dst: view mut [u8],
+) {
+    let row_bytes = pixel_count * 4usize
+    let lim32 = row_bytes & (~31usize)
+    let lim16 = row_bytes & (~15usize)
+    var o: usize = 0usize
+    loop {
+        if o >= lim32 {
+            break
+        }
+        let v0 = bitcast.[u32x4](u8x16.load(src, src_off +% o))
+        let v1 = bitcast.[u32x4](u8x16.load(src, src_off +% o +% 16usize))
+        let a0 = u32.rotr(u32.bswap(v0.x), 8u32) | 0xFF00_0000u32
+        let a1 = u32.rotr(u32.bswap(v0.y), 8u32) | 0xFF00_0000u32
+        let a2 = u32.rotr(u32.bswap(v0.z), 8u32) | 0xFF00_0000u32
+        let a3 = u32.rotr(u32.bswap(v0.w), 8u32) | 0xFF00_0000u32
+        let b0 = u32.rotr(u32.bswap(v1.x), 8u32) | 0xFF00_0000u32
+        let b1 = u32.rotr(u32.bswap(v1.y), 8u32) | 0xFF00_0000u32
+        let b2 = u32.rotr(u32.bswap(v1.z), 8u32) | 0xFF00_0000u32
+        let b3 = u32.rotr(u32.bswap(v1.w), 8u32) | 0xFF00_0000u32
+        u8x16.store(inout dst, o, bitcast.[u8x16](u32x4.new(a0, a1, a2, a3)))
+        u8x16.store(inout dst, o +% 16usize, bitcast.[u8x16](u32x4.new(b0, b1, b2, b3)))
+        o = o +% 32usize
+    }
+    if o < lim16 {
+        let v = bitcast.[u32x4](u8x16.load(src, src_off +% o))
+        let r0 = u32.rotr(u32.bswap(v.x), 8u32) | 0xFF00_0000u32
+        let r1 = u32.rotr(u32.bswap(v.y), 8u32) | 0xFF00_0000u32
+        let r2 = u32.rotr(u32.bswap(v.z), 8u32) | 0xFF00_0000u32
+        let r3 = u32.rotr(u32.bswap(v.w), 8u32) | 0xFF00_0000u32
+        u8x16.store(inout dst, o, bitcast.[u8x16](u32x4.new(r0, r1, r2, r3)))
+        o = o +% 16usize
+    }
+    loop {
+        if o >= row_bytes {
+            break
+        }
+        let s = src_off +% o
+        dst[o] = src[s +% 2usize]
+        dst[o +% 1usize] = src[s +% 1usize]
+        dst[o +% 2usize] = src[s]
+        dst[o +% 3usize] = 0xFFu8
+        o = o +% 4usize
+    }
+}
+
 fn upload_rgba8_to_shm(
     inout pool: wl_shm.ShmPool,
     slot: usize,
@@ -292,25 +341,18 @@ fn upload_rgba8_to_shm(
     pixels: view [u8],
     inout row_buf: Vec[u8],
 ) needs Alloc {
+    if (w <= 0) or (h <= 0) {
+        return
+    }
     let wu = usize.from(u32.trunc(w))
     let row_bytes = wu * 4usize
     if Vec.len(row_buf) != row_bytes {
-        Vec.clear(inout row_buf)
-        for _ in 0usize..row_bytes {
-            Vec.push(inout row_buf, 0u8)
-        }
+        Vec.resize(inout row_buf, row_bytes, 0u8)
     }
     for y in 0..h {
         let src_row_off = usize.from(u32.trunc(y)) * row_bytes
         var rmut = Vec.as_mut_slice(inout row_buf)
-        for x in 0usize..wu {
-            let o = x * 4usize
-            let s = src_row_off + o
-            rmut[o] = pixels[s + 2usize]
-            rmut[o + 1usize] = pixels[s + 1usize]
-            rmut[o + 2usize] = pixels[s]
-            rmut[o + 3usize] = 0xFFu8
-        }
+        swizzle_rgba_to_xrgb8888_row(pixels, src_row_off, wu, inout rmut)
         let _ = wl_shm.ShmPool.write_row(inout pool, slot, y, Vec.as_slice(row_buf)) catch |_| {}
     }
 }
@@ -1200,4 +1242,67 @@ test "wayland shm slot release recovers cleanly across slot_count + 2 cancel cyc
         assert(wl_shm.ShmPool.mark_released(inout pool, bid))
     }
     assert(!wl_shm.ShmPool.has_busy_slots(in pool))
+}
+
+test "wayland upload_rgba8_to_shm RGBA to XRGB8888 SIMD parity across odd widths 0..=33" {
+    for px_n in 0usize..34usize {
+        var src = Vec.[u8].new()
+        Vec.resize(inout src, px_n * 4usize, 0u8)
+        for i in 0usize..Vec.len(src) {
+            src[i] = u8.trunc(((i * 53usize) + 19usize) & 255usize)
+        }
+        var dst = Vec.[u8].new()
+        Vec.resize(inout dst, px_n * 4usize, 0u8)
+        var dmut = Vec.as_mut_slice(inout dst)
+        swizzle_rgba_to_xrgb8888_row(Vec.as_slice(src), 0usize, px_n, inout dmut)
+        for p in 0usize..px_n {
+            let o = p * 4usize
+            assert(dst[o] == src[o + 2usize])
+            assert(dst[o + 1usize] == src[o + 1usize])
+            assert(dst[o + 2usize] == src[o])
+            assert(dst[o + 3usize] == 0xFFu8)
+        }
+    }
+
+    // End-to-end upload_rgba8_to_shm on an odd-width (17x3) wl_shm.ShmPool.
+    let (c0, s0) = wl_conn.Connection.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn = move c0
+    var server = move s0
+    defer wl_conn.Connection.close(inout conn)
+    defer wl_tr.Transport.close(inout server)
+
+    let shm_id = wl_conn.Connection.alloc_id(inout conn, 4u32, 1u32) catch |_| 0u32
+    var pool = wl_shm.ShmPool.create(inout conn, shm_id, 17, 3, wl_core.WL_SHM_FORMAT_XRGB8888, 1usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer wl_shm.ShmPool.destroy(inout pool, inout conn)
+
+    var rgba = Vec.[u8].new()
+    Vec.resize(inout rgba, 17usize * 3usize * 4usize, 0u8)
+    for i in 0usize..Vec.len(rgba) {
+        rgba[i] = u8.trunc(((i * 29usize) + 5usize) & 255usize)
+    }
+    var rbuf = Vec.[u8].new()
+    // Zero and negative dimensions must return cleanly without wrapping or resizing.
+    upload_rgba8_to_shm(inout pool, 0usize, 0, 3, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, -1, 3, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 17, 0, Vec.as_slice(rgba), inout rbuf)
+    upload_rgba8_to_shm(inout pool, 0usize, 17, -4, Vec.as_slice(rgba), inout rbuf)
+    assert(Vec.len(rbuf) == 0usize)
+
+    upload_rgba8_to_shm(inout pool, 0usize, 17, 3, Vec.as_slice(rgba), inout rbuf)
+    assert(Vec.len(rbuf) == (17usize * 4usize))
+    // Final row in rbuf must match scalar XRGB8888 for row y = 2.
+    let row2_off = 2usize * 17usize * 4usize
+    for x in 0usize..17usize {
+        let o = x * 4usize
+        assert(rbuf[o] == rgba[row2_off + o + 2usize])
+        assert(rbuf[o + 1usize] == rgba[row2_off + o + 1usize])
+        assert(rbuf[o + 2usize] == rgba[row2_off + o])
+        assert(rbuf[o + 3usize] == 0xFFu8)
+    }
 }

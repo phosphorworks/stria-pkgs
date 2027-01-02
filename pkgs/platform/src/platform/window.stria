@@ -5,6 +5,7 @@
 
 module platform/window
 
+import core/surface as csurf
 import gpu/types as gt
 import vulkan/raw/handles as raw_h
 
@@ -28,6 +29,28 @@ pub enum PresentPath {
     X11PutImage,
 }
 
+// Pure capability matrix for surface role support across windowing backends.
+pub fn backend_supports_role(
+    backend: PlatformBackendKind,
+    has_layer_shell: bool,
+    has_session_lock: bool,
+    role: csurf.SurfaceRole,
+) -> bool {
+    match backend {
+        .Wayland => match role {
+            .Toplevel | .Popup => true,
+            .Layer => has_layer_shell,
+            .Lock => has_session_lock,
+        },
+        .X11 => match role {
+            .Toplevel | .Popup | .Layer => true,
+            .Lock => false,
+        },
+        .Headless => true,
+        .Auto => false,
+    }
+}
+
 // Window and presentation configuration.
 pub struct WindowConfig {
     title: String,
@@ -36,6 +59,7 @@ pub struct WindowConfig {
     height: i32,
     resizable: bool,
     fullscreen: bool,
+    transparent: bool,
     present_mode: gt.PresentMode,
     backend: PlatformBackendKind,
     enable_gamepad: bool,
@@ -52,6 +76,7 @@ impl WindowConfig {
             height: if height > 0 { height } else { 600 },
             resizable: true,
             fullscreen: false,
+            transparent: false,
             present_mode: gt.PresentMode.Fifo,
             backend: PlatformBackendKind.Auto,
             enable_gamepad: true,
@@ -74,16 +99,121 @@ impl WindowConfig {
     }
 }
 
-// Platform-independent window state and HiDPI scale calculations.
-pub struct Window {
+// Multi-surface creation configuration supporting Toplevel, Popup, Layer, and Lock roles.
+pub struct SurfaceConfig {
     title: String,
     app_id: String,
+    width: i32,
+    height: i32,
+    role: csurf.SurfaceRole,
+    resizable: bool,
+    fullscreen: bool,
+    transparent: bool,
+    decorated: bool,
+    present_mode: gt.PresentMode,
+    prefer_dmabuf: bool,
+    force_shm: bool,
+    popup: csurf.PopupConfig,
+    layer: csurf.LayerConfig,
+    lock: csurf.LockConfig,
+}
+
+impl SurfaceConfig {
+    pub fn from_window_config(in wcfg: WindowConfig) -> SurfaceConfig needs Alloc {
+        SurfaceConfig.{
+            title: String.from_str(String.as_str(wcfg.title)),
+            app_id: String.from_str(String.as_str(wcfg.app_id)),
+            width: if wcfg.width > 0 { wcfg.width } else { 640 },
+            height: if wcfg.height > 0 { wcfg.height } else { 480 },
+            role: csurf.SurfaceRole.Toplevel,
+            resizable: wcfg.resizable,
+            fullscreen: wcfg.fullscreen,
+            transparent: wcfg.transparent,
+            decorated: true,
+            present_mode: wcfg.present_mode,
+            prefer_dmabuf: wcfg.prefer_dmabuf,
+            force_shm: wcfg.force_shm,
+            popup: csurf.PopupConfig.default(csurf.surface_id_null(), csurf.SurfaceRect.new(0, 0, 1, 1)),
+            layer: csurf.LayerConfig.default(String.as_str(wcfg.app_id)),
+            lock: csurf.LockConfig.default(),
+        }
+    }
+
+    pub fn toplevel(title: Str, width: i32, height: i32) -> SurfaceConfig needs Alloc {
+        let wcfg = WindowConfig.default(title, width, height)
+        SurfaceConfig.from_window_config(in wcfg)
+    }
+
+    pub fn popup(
+        parent: csurf.SurfaceId,
+        anchor_rect: csurf.SurfaceRect,
+        width: i32,
+        height: i32,
+    ) -> SurfaceConfig needs Alloc {
+        var cfg = SurfaceConfig.toplevel("", width, height)
+        cfg.role = csurf.SurfaceRole.Popup
+        cfg.resizable = false
+        cfg.transparent = true
+        cfg.decorated = false
+        cfg.popup = csurf.PopupConfig.default(parent, anchor_rect)
+        move cfg
+    }
+
+    pub fn tooltip(
+        parent: csurf.SurfaceId,
+        anchor_rect: csurf.SurfaceRect,
+        width: i32,
+        height: i32,
+    ) -> SurfaceConfig needs Alloc {
+        var cfg = SurfaceConfig.popup(parent, anchor_rect, width, height)
+        cfg.popup = csurf.PopupConfig.tooltip(parent, anchor_rect)
+        move cfg
+    }
+
+    pub fn layer(
+        title: Str,
+        width: i32,
+        height: i32,
+        move layer_cfg: csurf.LayerConfig,
+    ) -> SurfaceConfig needs Alloc {
+        var cfg = SurfaceConfig.toplevel(title, if width > 0 { width } else { 1 }, if height > 0 { height } else { 1 })
+        cfg.width = if width >= 0 { width } else { 0 }
+        cfg.height = if height >= 0 { height } else { 0 }
+        cfg.role = csurf.SurfaceRole.Layer
+        cfg.resizable = false
+        cfg.transparent = true
+        cfg.decorated = false
+        cfg.layer = move layer_cfg
+        move cfg
+    }
+
+    pub fn lock(monitor_index: i32, width: i32, height: i32) -> SurfaceConfig needs Alloc {
+        var cfg = SurfaceConfig.toplevel("Lock", width, height)
+        cfg.role = csurf.SurfaceRole.Lock
+        cfg.resizable = false
+        cfg.transparent = false
+        cfg.decorated = false
+        cfg.lock = csurf.LockConfig.for_monitor(monitor_index)
+        move cfg
+    }
+}
+
+// Platform-independent window state and HiDPI scale calculations.
+pub struct Window {
+    id: csurf.SurfaceId,
+    role: csurf.SurfaceRole,
+    title: String,
+    app_id: String,
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
     scale_120: u32,
     resizable: bool,
     fullscreen: bool,
+    transparent: bool,
     focused: bool,
+    dirty: bool,
     close_requested: bool,
     backend: PlatformBackendKind,
     present_path: PresentPath,
@@ -92,18 +222,48 @@ pub struct Window {
 impl Window {
     pub fn new(in cfg: WindowConfig, active_backend: PlatformBackendKind, path: PresentPath) -> Window needs Alloc {
         Window.{
+            id: csurf.surface_id_null(),
+            role: csurf.SurfaceRole.Toplevel,
             title: String.from_str(String.as_str(cfg.title)),
             app_id: String.from_str(String.as_str(cfg.app_id)),
+            x: 0,
+            y: 0,
             width: if cfg.width > 0 { cfg.width } else { 640 },
             height: if cfg.height > 0 { cfg.height } else { 480 },
             scale_120: 120u32,
             resizable: cfg.resizable,
             fullscreen: cfg.fullscreen,
+            transparent: cfg.transparent,
             focused: true,
+            dirty: true,
             close_requested: false,
             backend: active_backend,
             present_path: path,
         }
+    }
+
+    pub fn id(in w: Window) -> csurf.SurfaceId {
+        w.id
+    }
+
+    pub fn role(in w: Window) -> csurf.SurfaceRole {
+        w.role
+    }
+
+    pub fn x(in w: Window) -> i32 {
+        w.x
+    }
+
+    pub fn y(in w: Window) -> i32 {
+        w.y
+    }
+
+    pub fn is_transparent(in w: Window) -> bool {
+        w.transparent
+    }
+
+    pub fn is_dirty(in w: Window) -> bool {
+        w.dirty
     }
 
     pub fn title(in w: Window) -> Str {
@@ -187,6 +347,7 @@ impl Window {
 // Acquired swapchain frame target metadata passed into render passes and submit_frame.
 @flat
 pub struct SwapchainFrame {
+    surface_id: csurf.SurfaceId,
     slot_index: usize,
     image: raw_h.VkImage,
     view_h: raw_h.VkImageView,
@@ -197,6 +358,10 @@ pub struct SwapchainFrame {
 }
 
 impl SwapchainFrame {
+    pub fn surface_id(in f: SwapchainFrame) -> csurf.SurfaceId {
+        f.surface_id
+    }
+
     pub fn width(in f: SwapchainFrame) -> u32 {
         f.width
     }
@@ -231,4 +396,17 @@ test "window fractional hidpi pixel size calculations" {
     w.scale_120 = 360u32
     assert(Window.pixel_width(in w) == 0x7FFF_FFFFu32)
     assert(i32.trunc(Window.pixel_width(in w)) > 0)
+
+    // Backend role support capability matrix.
+    assert(backend_supports_role(PlatformBackendKind.Wayland, true, true, csurf.SurfaceRole.Toplevel))
+    assert(backend_supports_role(PlatformBackendKind.Wayland, true, true, csurf.SurfaceRole.Popup))
+    assert(backend_supports_role(PlatformBackendKind.Wayland, true, false, csurf.SurfaceRole.Layer))
+    assert(!backend_supports_role(PlatformBackendKind.Wayland, false, false, csurf.SurfaceRole.Layer))
+    assert(!backend_supports_role(PlatformBackendKind.Wayland, true, false, csurf.SurfaceRole.Lock))
+    assert(backend_supports_role(PlatformBackendKind.Wayland, false, true, csurf.SurfaceRole.Lock))
+    assert(backend_supports_role(PlatformBackendKind.X11, false, false, csurf.SurfaceRole.Toplevel))
+    assert(backend_supports_role(PlatformBackendKind.X11, false, false, csurf.SurfaceRole.Popup))
+    assert(backend_supports_role(PlatformBackendKind.X11, false, false, csurf.SurfaceRole.Layer))
+    assert(!backend_supports_role(PlatformBackendKind.X11, true, true, csurf.SurfaceRole.Lock))
+    assert(backend_supports_role(PlatformBackendKind.Headless, false, false, csurf.SurfaceRole.Lock))
 }

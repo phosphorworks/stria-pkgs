@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-// Owned SDL3-style Platform facade combining Window, GpuDevice, swapchain presentation
-// (Wayland DMA-BUF / wl_shm, X11 DRI3+Present / MIT-SHM / PutImage, or Headless),
-// EventQueue, InputState, FrameTimer, AudioEngine, explicit frame loop, and callback-driven run_loop.
+// Owned SDL3-style multi-surface Platform facade combining SoA SurfaceTable
+// surface management (Toplevel/Popup/Layer/Lock), ONE shared GpuDevice across all
+// surfaces (Wayland DMA-BUF/wl_shm, X11 DRI3+Present/MIT-SHM/PutImage, Headless),
+// idle-sleeping std/sys/poller event loop, dirty-surface tracking, InputState,
+// FrameTimer, AudioEngine, explicit frame loop, and callback-driven run_loop.
 
 module app/platform
 
 import audio/engine as aeng
 import core/error as perr
+import core/surface as csurf
 import core/time as ctime
 import gpu/device as gdev
 import gpu/pass as gpass
@@ -21,8 +24,13 @@ import platform/window as pwin
 import platform/x11 as px11
 import std/core as core
 import std/env/vars as env_vars
+import std/os/errno as errno
+import std/sys/poller as poller
 import std/text/str as str_mod
 import vulkan/raw/enums as raw_en
+
+// Reserved internal Poller token for the Wayland/X11 display socket FD.
+const INTERNAL_DISPLAY_FD_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 
 // Top-level configuration for Platform.create.
 pub struct PlatformConfig {
@@ -70,19 +78,24 @@ impl PlatformConfig {
 }
 
 // Acquired frame context pairing the swapchain target with a linear GpuCommandBuffer.
-// Every FrameContext returned by begin_frame must be passed to submit_frame or cancel_frame.
+// Every FrameContext returned by begin_frame / begin_frame_for must be passed to
+// submit_frame or cancel_frame.
 pub linear struct FrameContext {
     target: pwin.SwapchainFrame,
     cmd: gpass.GpuCommandBuffer,
 }
 
-// Result of Platform.begin_frame (linear so acquired FrameContext can never be dropped silently).
+// Result of Platform.begin_frame / begin_frame_for (linear so acquired FrameContext can never be dropped silently).
 pub linear enum FrameAcquire {
     Ready(FrameContext),
     Skip,
 }
 
 impl FrameContext {
+    pub fn surface_id(in f: FrameContext) -> csurf.SurfaceId {
+        f.target.surface_id
+    }
+
     pub fn width(in f: FrameContext) -> u32 {
         f.target.width
     }
@@ -288,7 +301,7 @@ pub fn resolve_backend_order(
 }
 
 enum ActivePresenter {
-    Headless(phead.HeadlessPresenter),
+    Headless(phead.HeadlessBackend),
     Wayland(pwl.WaylandPresenter),
     X11(px11.X11Presenter),
     None,
@@ -296,9 +309,9 @@ enum ActivePresenter {
 
 fn destroy_active_presenter(move pres: ActivePresenter, in gpu: gdev.GpuDevice) needs Alloc {
     match move pres {
-        .Headless(hp_in) => {
-            var hp = move hp_in
-            phead.HeadlessPresenter.destroy(inout hp, in gpu)
+        .Headless(hb_in) => {
+            var hb = move hb_in
+            phead.HeadlessBackend.destroy(inout hb, in gpu)
         }
         .Wayland(wp_in) => {
             var wp = move wp_in
@@ -320,76 +333,120 @@ fn try_create_presenter(
     inout active_backend: pwin.PlatformBackendKind,
     inout present_path: pwin.PresentPath,
     inout sc_fmt: gt.TextureFormat,
+    inout primary_slot: usize,
+    inout primary_native_id: u32,
+    inout display_fd: i32,
+    inout supported_roles: u32,
     inout last_err: perr.PlatformError,
 ) -> bool needs Alloc {
     match kind {
         .Wayland => {
-            let wp = pwl.WaylandPresenter.create(in wcfg, in gpu) catch |e| {
+            let (wp, slot, wl_sid) = pwl.WaylandPresenter.create(in wcfg, in gpu) catch |e| {
                 last_err = e
                 return false
             }
             active_backend = pwin.PlatformBackendKind.Wayland
             present_path = pwl.WaylandPresenter.present_path(in wp)
             sc_fmt = pwl.WaylandPresenter.format(in wp)
+            primary_slot = slot
+            primary_native_id = wl_sid
+            display_fd = pwl.WaylandPresenter.raw_fd(in wp)
+            var rmask = csurf.ROLE_MASK_TOPLEVEL | csurf.ROLE_MASK_POPUP
+            if pwl.WaylandPresenter.supports_role(in wp, csurf.SurfaceRole.Layer) {
+                rmask = rmask | csurf.ROLE_MASK_LAYER
+            }
+            if pwl.WaylandPresenter.supports_role(in wp, csurf.SurfaceRole.Lock) {
+                rmask = rmask | csurf.ROLE_MASK_LOCK
+            }
+            supported_roles = rmask
             let _ = core.replace(inout presenter, ActivePresenter.Wayland(move wp))
             true
         }
         .X11 => {
-            let xp = px11.X11Presenter.create(in wcfg, in gpu) catch |e| {
+            let (xp, slot, wid) = px11.X11Presenter.create(in wcfg, in gpu) catch |e| {
                 last_err = e
                 return false
             }
             active_backend = pwin.PlatformBackendKind.X11
             present_path = px11.X11Presenter.present_path(in xp)
             sc_fmt = px11.X11Presenter.format(in xp)
+            primary_slot = slot
+            primary_native_id = wid
+            display_fd = px11.X11Presenter.raw_fd(in xp)
+            supported_roles = csurf.ROLE_MASK_TOPLEVEL | csurf.ROLE_MASK_POPUP | csurf.ROLE_MASK_LAYER
             let _ = core.replace(inout presenter, ActivePresenter.X11(move xp))
             true
         }
         .Headless => {
             let w = if wcfg.width > 0 { u32.trunc(wcfg.width) } else { 640u32 }
             let h = if wcfg.height > 0 { u32.trunc(wcfg.height) } else { 480u32 }
-            let hp = phead.HeadlessPresenter.create(in gpu, w, h) catch |e| {
+            let (hb, slot) = phead.HeadlessBackend.create(in gpu, w, h) catch |e| {
                 last_err = e
                 return false
             }
             active_backend = pwin.PlatformBackendKind.Headless
             present_path = pwin.PresentPath.HeadlessOffscreen
-            sc_fmt = phead.HeadlessPresenter.format(in hp)
-            let _ = core.replace(inout presenter, ActivePresenter.Headless(move hp))
+            sc_fmt = phead.HeadlessBackend.format(in hb)
+            primary_slot = slot
+            primary_native_id = 0u32
+            display_fd = -1
+            supported_roles = csurf.ROLE_MASK_ALL
+            let _ = core.replace(inout presenter, ActivePresenter.Headless(move hb))
             true
         }
         .Auto => false,
     }
 }
 
-// Zero-global-state owned application platform facade.
+fn init_poller_with_display(display_fd: i32) -> Option[poller.Poller] needs Alloc {
+    var pol = poller.Poller.new() catch |_| {
+        return Option.[poller.Poller].None
+    }
+    if display_fd >= 0 {
+        poller.Poller.register(inout pol, display_fd, INTERNAL_DISPLAY_FD_TOKEN, poller.READABLE) catch |_| {
+            let _ = poller.Poller.close(inout pol)
+            return Option.[poller.Poller].None
+        }
+    }
+    Option.[poller.Poller].Some(move pol)
+}
+
+// Zero-global-state owned multi-surface application platform facade.
 pub struct Platform {
     window: pwin.Window,
+    surfaces: csurf.SurfaceTable,
+    live_surfaces: Vec[csurf.SurfaceId],
+    primary_surface: csurf.SurfaceId,
+    supported_role_mask: u32,
     gpu: gdev.GpuDevice,
     presenter: ActivePresenter,
     audio: Option[aeng.AudioEngine],
     events: it.EventQueue,
     input: istate.InputState,
     timer: ctime.FrameTimer,
+    poller: Option[poller.Poller],
+    poll_scratch: Vec[poller.PollEvent],
+    display_fd: i32,
     swapchain_format: gt.TextureFormat,
     should_quit: bool,
 }
 
 impl Platform {
-    // Creates a threadless headless Platform (ideal for offscreen rendering, CI, and unit tests).
+    // Creates a threadless headless multi-surface Platform sharing one GpuDevice.
     pub fn create_headless(in cfg: PlatformConfig) -> Platform needs Alloc fails perr.PlatformError {
         var gpu = gdev.GpuDevice.create(in cfg.gpu)?
         let w = if cfg.window.width > 0 { u32.trunc(cfg.window.width) } else { 640u32 }
         let h = if cfg.window.height > 0 { u32.trunc(cfg.window.height) } else { 480u32 }
-        var hp = phead.HeadlessPresenter.create(in gpu, w, h) catch |e| {
+        let (hb_in, primary_slot) = phead.HeadlessBackend.create(in gpu, w, h) catch |e| {
             gdev.GpuDevice.destroy(inout gpu)
             fail e
         }
-        let sc_fmt = phead.HeadlessPresenter.format(in hp)
+        var hb = move hb_in
+        let sc_fmt = phead.HeadlessBackend.format(in hb)
 
         let audio_opt = if cfg.enable_audio {
             let ae = aeng.AudioEngine.create_headless(in cfg.audio) catch |e| {
-                phead.HeadlessPresenter.destroy(inout hp, in gpu)
+                phead.HeadlessBackend.destroy(inout hb, in gpu)
                 gdev.GpuDevice.destroy(inout gpu)
                 fail e
             }
@@ -398,15 +455,45 @@ impl Platform {
             Option.[aeng.AudioEngine].None
         }
 
-        let win = pwin.Window.new(in cfg.window, pwin.PlatformBackendKind.Headless, pwin.PresentPath.HeadlessOffscreen)
+        var win = pwin.Window.new(in cfg.window, pwin.PlatformBackendKind.Headless, pwin.PresentPath.HeadlessOffscreen)
+        var surfaces = csurf.SurfaceTable.new(8usize)
+        let primary_id = csurf.surface_table_insert(
+            inout surfaces,
+            csurf.SurfaceRole.Toplevel,
+            0,
+            0,
+            win.width,
+            win.height,
+            win.scale_120,
+            true,
+            true,
+            win.fullscreen,
+            win.transparent,
+            win.resizable,
+            false,
+            true,
+            primary_slot,
+            0u32,
+        )
+        win.id = primary_id
+        var live_surfaces = Vec.[csurf.SurfaceId].with_capacity(8usize)
+        Vec.push(inout live_surfaces, primary_id)
+
         Platform.{
             window: move win,
+            surfaces: move surfaces,
+            live_surfaces: move live_surfaces,
+            primary_surface: primary_id,
+            supported_role_mask: csurf.ROLE_MASK_ALL,
             gpu: move gpu,
-            presenter: ActivePresenter.Headless(move hp),
+            presenter: ActivePresenter.Headless(move hb),
             audio: move audio_opt,
             events: it.EventQueue.with_capacity(cfg.event_queue_capacity, it.OverflowPolicy.DropOldest),
             input: istate.InputState.new(),
             timer: ctime.FrameTimer.new(cfg.max_dt_sec),
+            poller: init_poller_with_display(-1),
+            poll_scratch: Vec.[poller.PollEvent].with_capacity(16usize),
+            display_fd: -1,
             swapchain_format: sc_fmt,
             should_quit: false,
         }
@@ -427,6 +514,10 @@ impl Platform {
         var active_backend = pwin.PlatformBackendKind.Headless
         var present_path = pwin.PresentPath.HeadlessOffscreen
         var sc_fmt = gt.TextureFormat.Rgba8Unorm
+        var primary_slot: usize = 0usize
+        var primary_native_id: u32 = 0u32
+        var display_fd: i32 = -1
+        var supported_roles: u32 = 0u32
         var last_err = perr.PlatformError.InitFailed
         var connected = false
 
@@ -439,6 +530,10 @@ impl Platform {
                 inout active_backend,
                 inout present_path,
                 inout sc_fmt,
+                inout primary_slot,
+                inout primary_native_id,
+                inout display_fd,
+                inout supported_roles,
                 inout last_err,
             ) {
                 connected = true
@@ -477,18 +572,89 @@ impl Platform {
                 let _ = core.replace(inout presenter, move other)
             }
         }
+
+        var surfaces = csurf.SurfaceTable.new(8usize)
+        let primary_id = csurf.surface_table_insert(
+            inout surfaces,
+            csurf.SurfaceRole.Toplevel,
+            win.x,
+            win.y,
+            win.width,
+            win.height,
+            win.scale_120,
+            true,
+            win.focused,
+            win.fullscreen,
+            win.transparent,
+            win.resizable,
+            win.close_requested,
+            true,
+            primary_slot,
+            primary_native_id,
+        )
+        win.id = primary_id
+
+        // Bind the generational primary_id onto slot 0 in the active presenter.
+        let taken_bind = core.replace(inout presenter, ActivePresenter.None)
+        match move taken_bind {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_slot_surface_id(inout wp, primary_slot, primary_id)
+                let _ = core.replace(inout presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.set_slot_surface_id(inout xp, primary_slot, primary_id)
+                let _ = core.replace(inout presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout presenter, move other)
+            }
+        }
+
         let init_quit = win.close_requested
+        var live_surfaces = Vec.[csurf.SurfaceId].with_capacity(8usize)
+        Vec.push(inout live_surfaces, primary_id)
         Platform.{
             window: move win,
+            surfaces: move surfaces,
+            live_surfaces: move live_surfaces,
+            primary_surface: primary_id,
+            supported_role_mask: supported_roles,
             gpu: move gpu,
             presenter: move presenter,
             audio: move audio_opt,
             events: it.EventQueue.with_capacity(cfg.event_queue_capacity, it.OverflowPolicy.DropOldest),
             input: istate.InputState.new(),
             timer: ctime.FrameTimer.new(cfg.max_dt_sec),
+            poller: init_poller_with_display(display_fd),
+            poll_scratch: Vec.[poller.PollEvent].with_capacity(16usize),
+            display_fd: display_fd,
             swapchain_format: sc_fmt,
             should_quit: init_quit,
         }
+    }
+
+    // ---- Surface & backend queries ----
+
+    pub fn primary_surface(in p: Platform) -> csurf.SurfaceId {
+        p.primary_surface
+    }
+
+    pub fn surface_count(in p: Platform) -> usize {
+        csurf.SurfaceTable.len(in p.surfaces)
+    }
+
+    pub fn surface_ids(in p: Platform) -> view [csurf.SurfaceId] {
+        Vec.as_slice(p.live_surfaces)
+    }
+
+    pub fn is_surface_alive(in p: Platform, id: csurf.SurfaceId) -> bool {
+        csurf.SurfaceTable.is_alive(in p.surfaces, id)
+    }
+
+    pub fn surface_info(in p: Platform, id: csurf.SurfaceId) -> Option[csurf.SurfaceInfo] {
+        csurf.surface_table_get_info(in p.surfaces, id)
     }
 
     pub fn swapchain_format(in p: Platform) -> gt.TextureFormat {
@@ -520,6 +686,231 @@ impl Platform {
         }
     }
 
+    pub fn display_fd(in p: Platform) -> i32 {
+        p.display_fd
+    }
+
+    // Returns true if the active backend and compositor support creating surfaces with `role`.
+    pub fn supports_role(in p: Platform, role: csurf.SurfaceRole) -> bool {
+        csurf.role_supported_in_mask(p.supported_role_mask, role)
+    }
+
+    // Restricts or restores supported roles on the Headless backend (useful for capability-matrix tests).
+    pub fn set_headless_supported_roles(inout p: Platform, role_mask: u32) fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                phead.HeadlessBackend.set_supported_roles(inout hb, role_mask)
+                p.supported_role_mask = role_mask
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+                fail perr.PlatformError.Unsupported
+            }
+        }
+    }
+
+    // ---- Dirty-surface damage tracking ----
+
+    pub fn mark_surface_dirty(inout p: Platform, id: csurf.SurfaceId) -> bool {
+        let ok = csurf.surface_table_set_dirty(inout p.surfaces, id, true)
+        if ok and (id == p.primary_surface) {
+            p.window.dirty = true
+        }
+        ok
+    }
+
+    pub fn clear_surface_dirty(inout p: Platform, id: csurf.SurfaceId) -> bool {
+        let ok = csurf.surface_table_set_dirty(inout p.surfaces, id, false)
+        if ok and (id == p.primary_surface) {
+            p.window.dirty = false
+        }
+        ok
+    }
+
+    pub fn is_surface_dirty(in p: Platform, id: csurf.SurfaceId) -> bool {
+        match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(row) => row.dirty,
+            .None => false,
+        }
+    }
+
+    pub fn has_dirty_surfaces(in p: Platform) -> bool {
+        csurf.surface_table_has_dirty(in p.surfaces)
+    }
+
+    pub fn dirty_surfaces(in p: Platform) -> Vec[csurf.SurfaceId] needs Alloc {
+        var out = Vec.[csurf.SurfaceId].with_capacity(Vec.len(p.live_surfaces))
+        for i in 0usize..Vec.len(p.live_surfaces) {
+            let sid = p.live_surfaces[i]
+            if Platform.is_surface_dirty(in p, sid) {
+                Vec.push(inout out, sid)
+            }
+        }
+        move out
+    }
+
+    // ---- Multi-surface lifecycle (sharing one GpuDevice) ----
+
+    // Creates a new surface (Toplevel, Popup, Layer, or Lock) sharing Platform's GpuDevice.
+    // Fails with PlatformError.UnsupportedRole when the backend lacks support for `cfg.role`.
+    pub fn create_surface(
+        inout p: Platform,
+        in cfg: pwin.SurfaceConfig,
+    ) -> csurf.SurfaceId needs Alloc fails perr.PlatformError {
+        if !Platform.supports_role(in p, cfg.role) {
+            fail perr.PlatformError.UnsupportedRole
+        }
+        let req_w = if cfg.width > 0 { cfg.width } else { 256 }
+        let req_h = if cfg.height > 0 { cfg.height } else { 256 }
+
+        // Resolve parent metadata for Popup surfaces.
+        var parent_native_id: u32 = 0u32
+        var parent_x: i32 = 0
+        var parent_y: i32 = 0
+        match cfg.role {
+            .Popup => {
+                if !csurf.surface_id_is_valid(cfg.popup.parent) {
+                    fail perr.PlatformError.InvalidArgument
+                }
+                match csurf.SurfaceTable.get(in p.surfaces, cfg.popup.parent) {
+                    .Some(prow) => {
+                        parent_native_id = prow.native_id
+                        parent_x = prow.x
+                        parent_y = prow.y
+                    }
+                    .None => fail perr.PlatformError.ResourceNotFound,
+                }
+            }
+            _ => {}
+        }
+
+        // Pre-insert the surface entry so the backend receives the final generational SurfaceId immediately.
+        let sid = csurf.surface_table_insert(
+            inout p.surfaces,
+            cfg.role,
+            0,
+            0,
+            req_w,
+            req_h,
+            120u32,
+            true,
+            false,
+            cfg.fullscreen,
+            cfg.transparent,
+            cfg.resizable,
+            false,
+            true,
+            0usize,
+            0u32,
+        )
+
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                let slot = phead.HeadlessBackend.create_surface(
+                    inout hb,
+                    in p.gpu,
+                    cfg.role,
+                    u32.trunc(req_w),
+                    u32.trunc(req_h),
+                ) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                    let _ = csurf.SurfaceTable.remove(inout p.surfaces, sid)
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                csurf.surface_table_set_backend(inout p.surfaces, sid, slot, 0u32, 0, 0, req_w, req_h, 120u32, true)
+                Vec.push(inout p.live_surfaces, sid)
+                sid
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                let (slot, wl_sid, _path, cx, cy, cw, ch, cscale, configured) = pwl.WaylandPresenter.create_surface(
+                    inout wp,
+                    in p.gpu,
+                    sid,
+                    in cfg,
+                    parent_native_id,
+                ) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    let _ = csurf.SurfaceTable.remove(inout p.surfaces, sid)
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                csurf.surface_table_set_backend(inout p.surfaces, sid, slot, wl_sid, cx, cy, cw, ch, cscale, configured)
+                Vec.push(inout p.live_surfaces, sid)
+                sid
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                let (slot, wid, _path, cx, cy, cw, ch, cscale) = px11.X11Presenter.create_surface(
+                    inout xp,
+                    in p.gpu,
+                    sid,
+                    in cfg,
+                    parent_native_id,
+                    parent_x,
+                    parent_y,
+                ) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    let _ = csurf.SurfaceTable.remove(inout p.surfaces, sid)
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                csurf.surface_table_set_backend(inout p.surfaces, sid, slot, wid, cx, cy, cw, ch, cscale, true)
+                Vec.push(inout p.live_surfaces, sid)
+                sid
+            }
+            .None => {
+                let _ = csurf.SurfaceTable.remove(inout p.surfaces, sid)
+                fail perr.PlatformError.InvalidState
+            }
+        }
+    }
+
+    // Destroys a live surface and its swapchain without disturbing the shared GpuDevice or sibling surfaces.
+    pub fn destroy_surface(inout p: Platform, id: csurf.SurfaceId) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let slot = row.backend_slot
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                phead.HeadlessBackend.destroy_surface(inout hb, in p.gpu, slot)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.destroy_surface(inout wp, in p.gpu, slot)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.destroy_surface(inout xp, in p.gpu, slot)
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            .None => {}
+        }
+        let _ = csurf.SurfaceTable.remove(inout p.surfaces, id)
+        for i in 0usize..Vec.len(p.live_surfaces) {
+            if p.live_surfaces[i] == id {
+                let _ = Vec.swap_remove(inout p.live_surfaces, i)
+                break
+            }
+        }
+        if id == p.primary_surface {
+            p.primary_surface = csurf.surface_id_null()
+            p.window.id = csurf.surface_id_null()
+        }
+    }
+
     pub fn should_quit(in p: Platform) -> bool {
         p.should_quit or p.window.close_requested
     }
@@ -531,13 +922,26 @@ impl Platform {
         }
     }
 
+    // ---- Surface properties & desktop protocol controls ----
+
     pub fn set_title(inout p: Platform, title: Str) needs Alloc fails perr.PlatformError {
-        p.window.title = String.from_str(title)
+        let prim = p.primary_surface
+        Platform.set_surface_title(inout p, prim, title)?
+    }
+
+    pub fn set_surface_title(inout p: Platform, id: csurf.SurfaceId, title: Str) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        if id == p.primary_surface {
+            p.window.title = String.from_str(title)
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
             .Wayland(wp_in) => {
                 var wp = move wp_in
-                pwl.WaylandPresenter.set_title(inout wp, title) catch |e| {
+                pwl.WaylandPresenter.set_title(inout wp, row.backend_slot, title) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
                     fail e
                 }
@@ -545,7 +949,7 @@ impl Platform {
             }
             .X11(xp_in) => {
                 var xp = move xp_in
-                px11.X11Presenter.set_title(inout xp, title) catch |e| {
+                px11.X11Presenter.set_title(inout xp, row.backend_slot, title) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
                     fail e
                 }
@@ -558,12 +962,24 @@ impl Platform {
     }
 
     pub fn set_fullscreen(inout p: Platform, fullscreen: bool) needs Alloc fails perr.PlatformError {
-        p.window.fullscreen = fullscreen
+        let prim = p.primary_surface
+        Platform.set_surface_fullscreen(inout p, prim, fullscreen)?
+    }
+
+    pub fn set_surface_fullscreen(inout p: Platform, id: csurf.SurfaceId, fullscreen: bool) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        csurf.surface_table_set_fullscreen(inout p.surfaces, id, fullscreen)
+        if id == p.primary_surface {
+            p.window.fullscreen = fullscreen
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
             .Wayland(wp_in) => {
                 var wp = move wp_in
-                pwl.WaylandPresenter.set_fullscreen(inout wp, fullscreen) catch |e| {
+                pwl.WaylandPresenter.set_fullscreen(inout wp, row.backend_slot, fullscreen) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
                     fail e
                 }
@@ -571,7 +987,7 @@ impl Platform {
             }
             .X11(xp_in) => {
                 var xp = move xp_in
-                px11.X11Presenter.set_fullscreen(inout xp, fullscreen) catch |e| {
+                px11.X11Presenter.set_fullscreen(inout xp, row.backend_slot, fullscreen) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
                     fail e
                 }
@@ -583,13 +999,621 @@ impl Platform {
         }
     }
 
+    pub fn set_surface_opaque_region(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+        rects: view [csurf.SurfaceRect],
+    ) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_opaque_region(inout wp, row.backend_slot, rects) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+        let _ = Platform.mark_surface_dirty(inout p, id)
+    }
+
+    // Sets the surface input region. An empty slice creates an empty click-through region;
+    // call clear_surface_input_region to reset to an infinite input region (NULL).
+    pub fn set_surface_input_region(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+        rects: view [csurf.SurfaceRect],
+    ) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_input_region(inout wp, row.backend_slot, rects) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+        let _ = Platform.mark_surface_dirty(inout p, id)
+    }
+
+    // Resets the surface input region to NULL (accepting pointer/touch input across the whole surface).
+    pub fn clear_surface_input_region(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+    ) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.clear_input_region(inout wp, row.backend_slot) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+        let _ = Platform.mark_surface_dirty(inout p, id)
+    }
+
+    pub fn reposition_popup(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+        in popup: csurf.PopupConfig,
+        width: i32,
+        height: i32,
+        token: u32,
+    ) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let is_popup = match row.role {
+            .Popup => true,
+            _ => false,
+        }
+        if !is_popup {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let (parent_x, parent_y) = match csurf.SurfaceTable.get(in p.surfaces, popup.parent) {
+            .Some(pr) => (pr.x, pr.y),
+            .None => (0, 0),
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                let new_w = if width > 0 { width } else { row.width }
+                let new_h = if height > 0 { height } else { row.height }
+                phead.HeadlessBackend.resize_surface(
+                    inout hb,
+                    in p.gpu,
+                    row.backend_slot,
+                    u32.trunc(new_w),
+                    u32.trunc(new_h),
+                ) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                csurf.surface_table_set_size(inout p.surfaces, id, new_w, new_h)
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.reposition_popup(inout wp, row.backend_slot, in popup, width, height, token) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.reposition_popup(inout xp, row.backend_slot, parent_x, parent_y, in popup, width, height) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            .None => fail perr.PlatformError.InvalidState,
+        }
+        let _ = Platform.mark_surface_dirty(inout p, id)
+    }
+
+    pub fn set_layer_geometry(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+        in layer: csurf.LayerConfig,
+        width: i32,
+        height: i32,
+    ) needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
+        let is_layer = match row.role {
+            .Layer => true,
+            _ => false,
+        }
+        if !is_layer {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                let new_w = if width > 0 { width } else { row.width }
+                let new_h = if height > 0 { height } else { row.height }
+                phead.HeadlessBackend.resize_surface(
+                    inout hb,
+                    in p.gpu,
+                    row.backend_slot,
+                    u32.trunc(new_w),
+                    u32.trunc(new_h),
+                ) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                csurf.surface_table_set_size(inout p.surfaces, id, new_w, new_h)
+            }
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_layer_geometry(inout wp, row.backend_slot, in layer, width, height) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.set_layer_geometry(inout xp, row.backend_slot, in layer, width, height) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            .None => fail perr.PlatformError.InvalidState,
+        }
+        let _ = Platform.mark_surface_dirty(inout p, id)
+    }
+
+    pub fn unlock_session(inout p: Platform) needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.unlock_session(inout wp) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp_in))
+                fail perr.PlatformError.UnsupportedRole
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    pub fn set_cursor_shape(inout p: Platform, shape: csurf.CursorShape) needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.set_cursor_shape(inout wp, shape) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.set_cursor_shape(inout xp, shape) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    pub fn monitors(inout p: Platform) -> Vec[csurf.MonitorInfo] needs Alloc {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp) => {
+                let out = pwl.WaylandPresenter.monitors(in wp)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                move out
+            }
+            .X11(xp) => {
+                let out = px11.X11Presenter.monitors(in xp)
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                move out
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+                var out = Vec.[csurf.MonitorInfo].with_capacity(1usize)
+                Vec.push(inout out, csurf.MonitorInfo.{
+                    name: String.from_str("headless-0"),
+                    x: 0,
+                    y: 0,
+                    width: p.window.width,
+                    height: p.window.height,
+                    physical_width_mm: 0,
+                    physical_height_mm: 0,
+                    refresh_mhz: 60000,
+                    scale_120: p.window.scale_120,
+                    primary: true,
+                })
+                move out
+            }
+        }
+    }
+
+    pub fn set_clipboard_utf8(inout p: Platform, text: Str) needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.set_clipboard_utf8(inout xp, text) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    pub fn request_clipboard_utf8(inout p: Platform) needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.request_clipboard_utf8(inout xp) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    // ---- External FD Poller registration & 0%-CPU idle wait_events ----
+
+    pub fn register_fd(
+        inout p: Platform,
+        fd: i32,
+        token: u64,
+        interest: poller.Interest,
+    ) needs Alloc fails perr.PlatformError {
+        if (fd < 0) or (token == INTERNAL_DISPLAY_FD_TOKEN) or (fd == p.display_fd) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let taken = core.replace(inout p.poller, Option.[poller.Poller].None)
+        match move taken {
+            .Some(pol_in) => {
+                var pol = move pol_in
+                poller.Poller.register(inout pol, fd, token, interest) catch |code| {
+                    let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+                    if (code == errno.EINVAL) or (code == errno.EBADF) or (code == errno.EEXIST) {
+                        fail perr.PlatformError.InvalidArgument
+                    }
+                    fail perr.PlatformError.WindowFailed
+                }
+                let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+            }
+            .None => fail perr.PlatformError.Unsupported,
+        }
+    }
+
+    pub fn modify_fd(
+        inout p: Platform,
+        fd: i32,
+        token: u64,
+        interest: poller.Interest,
+    ) fails perr.PlatformError {
+        if (fd < 0) or (token == INTERNAL_DISPLAY_FD_TOKEN) or (fd == p.display_fd) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let taken = core.replace(inout p.poller, Option.[poller.Poller].None)
+        match move taken {
+            .Some(pol_in) => {
+                var pol = move pol_in
+                poller.Poller.modify(inout pol, fd, token, interest) catch |code| {
+                    let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+                    if code == errno.ENOENT {
+                        fail perr.PlatformError.ResourceNotFound
+                    }
+                    fail perr.PlatformError.InvalidArgument
+                }
+                let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+            }
+            .None => fail perr.PlatformError.Unsupported,
+        }
+    }
+
+    pub fn deregister_fd(inout p: Platform, fd: i32) fails perr.PlatformError {
+        if (fd < 0) or (fd == p.display_fd) {
+            fail perr.PlatformError.InvalidArgument
+        }
+        let taken = core.replace(inout p.poller, Option.[poller.Poller].None)
+        match move taken {
+            .Some(pol_in) => {
+                var pol = move pol_in
+                poller.Poller.deregister(inout pol, fd) catch |code| {
+                    let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+                    if code == errno.ENOENT {
+                        fail perr.PlatformError.ResourceNotFound
+                    }
+                    fail perr.PlatformError.InvalidArgument
+                }
+                let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+            }
+            .None => fail perr.PlatformError.Unsupported,
+        }
+    }
+
+    fn has_buffered_display_input(inout p: Platform) -> bool {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp) => {
+                let res = pwl.WaylandPresenter.has_buffered_input(in wp)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                res
+            }
+            .X11(xp) => {
+                let res = px11.X11Presenter.has_buffered_input(in xp)
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                res
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+                false
+            }
+        }
+    }
+
+    fn flush_display(inout p: Platform) needs Alloc fails perr.PlatformError {
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                pwl.WaylandPresenter.flush(inout wp) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                px11.X11Presenter.flush(inout xp) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    fail e
+                }
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+    }
+
+    fn dispatch_display_events(
+        inout p: Platform,
+        timeout_ms: i32,
+        nonblocking_only: bool,
+    ) -> bool needs Alloc fails perr.PlatformError {
+        var dispatched = false
+        let prim_id = p.primary_surface
+        let taken = core.replace(inout p.presenter, ActivePresenter.None)
+        match move taken {
+            .Wayland(wp_in) => {
+                var wp = move wp_in
+                var surfs = core.replace(inout p.surfaces, csurf.SurfaceTable.new(0usize))
+                var events = core.replace(inout p.events, it.EventQueue.empty_placeholder())
+                var inp = p.input
+                dispatched = pwl.WaylandPresenter.poll_events(
+                    inout wp,
+                    inout surfs,
+                    inout p.window,
+                    prim_id,
+                    inout events,
+                    inout inp,
+                    timeout_ms,
+                    nonblocking_only,
+                ) catch |e| {
+                    let _ = core.replace(inout p.surfaces, move surfs)
+                    let _ = core.replace(inout p.events, move events)
+                    p.input = inp
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+                    match e {
+                        .SurfaceLost => {
+                            p.should_quit = true
+                            it.EventQueue.push(inout p.events, it.Event.Quit)
+                            return true
+                        }
+                        other => fail other,
+                    }
+                }
+                let _ = core.replace(inout p.surfaces, move surfs)
+                let _ = core.replace(inout p.events, move events)
+                p.input = inp
+                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
+            }
+            .X11(xp_in) => {
+                var xp = move xp_in
+                var surfs = core.replace(inout p.surfaces, csurf.SurfaceTable.new(0usize))
+                var events = core.replace(inout p.events, it.EventQueue.empty_placeholder())
+                var inp = p.input
+                dispatched = px11.X11Presenter.poll_events(
+                    inout xp,
+                    inout surfs,
+                    inout p.window,
+                    prim_id,
+                    inout events,
+                    inout inp,
+                    timeout_ms,
+                    nonblocking_only,
+                ) catch |e| {
+                    let _ = core.replace(inout p.surfaces, move surfs)
+                    let _ = core.replace(inout p.events, move events)
+                    p.input = inp
+                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+                    match e {
+                        .SurfaceLost => {
+                            p.should_quit = true
+                            it.EventQueue.push(inout p.events, it.Event.Quit)
+                            return true
+                        }
+                        other => fail other,
+                    }
+                }
+                let _ = core.replace(inout p.surfaces, move surfs)
+                let _ = core.replace(inout p.events, move events)
+                p.input = inp
+                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
+            }
+            other => {
+                let _ = core.replace(inout p.presenter, move other)
+            }
+        }
+        if p.window.close_requested {
+            p.should_quit = true
+        }
+        dispatched
+    }
+
+    // Event-driven 0%-CPU idle wait using std/sys/poller.
+    // Sleeps until display socket activity, any registered external FD becomes ready,
+    // or `timeout_ms` elapses (-1 waits indefinitely, 0 polls without blocking).
+    // Returns true if any display or external-FD event was queued/dispatched, false on timeout.
+    pub fn wait_events(inout p: Platform, timeout_ms: i32) -> bool needs Alloc fails perr.PlatformError {
+        istate.InputState.begin_frame(inout p.input)
+
+        // Never sleep if events are already queued or unread bytes sit in the display read buffer.
+        if (!it.EventQueue.is_empty(in p.events)) or Platform.has_buffered_display_input(inout p) {
+            let _ = Platform.dispatch_display_events(inout p, 0, true)?
+            return true
+        }
+
+        Platform.flush_display(inout p)?
+
+        let taken_pol = core.replace(inout p.poller, Option.[poller.Poller].None)
+        match move taken_pol {
+            .None => {
+                return Platform.dispatch_display_events(inout p, timeout_ms, false)?
+            }
+            .Some(pol_in) => {
+                var pol = move pol_in
+                var scratch = core.replace(inout p.poll_scratch, Vec.[poller.PollEvent].new())
+                var wait_err: i32 = 0
+                let ready_n = poller.Poller.wait(inout pol, inout scratch, timeout_ms) catch |code| {
+                    wait_err = code
+                    0usize
+                }
+                let _ = core.replace(inout p.poller, Option.[poller.Poller].Some(move pol))
+
+                if (wait_err != 0) and (wait_err != errno.EINTR) {
+                    let _ = core.replace(inout p.poll_scratch, move scratch)
+                    fail perr.PlatformError.WindowFailed
+                }
+
+                var display_ready = false
+                var external_ready = false
+                for i in 0usize..ready_n {
+                    let pe = scratch[i]
+                    if pe.token == INTERNAL_DISPLAY_FD_TOKEN {
+                        display_ready = true
+                    } else {
+                        external_ready = true
+                        let fdev = it.ExternalFdEvent.{
+                            token: pe.token,
+                            fd: pe.fd,
+                            readable: pe.readable,
+                            writable: pe.writable,
+                            hup: pe.hup,
+                            error: pe.error,
+                        }
+                        it.EventQueue.push(inout p.events, it.Event.ExternalFdReady(fdev))
+                    }
+                }
+                let _ = core.replace(inout p.poll_scratch, move scratch)
+
+                var display_dispatched = false
+                if display_ready {
+                    display_dispatched = Platform.dispatch_display_events(inout p, 0, true)?
+                }
+                display_dispatched or external_ready or (!it.EventQueue.is_empty(in p.events))
+            }
+        }
+    }
+
     // Injects a synthetic event into the queue and updates InputState (useful for testing/replays).
     pub fn push_event(inout p: Platform, ev: it.Event) {
         it.EventQueue.push(inout p.events, ev)
         istate.InputState.apply_event(inout p.input, in ev)
         match ev {
-            .Quit | .WindowCloseRequested => {
+            .Quit => {
                 p.should_quit = true
+            }
+            .WindowCloseRequested(sid) => {
+                if csurf.surface_id_is_valid(sid) {
+                    csurf.surface_table_set_close_requested(inout p.surfaces, sid, true)
+                }
+                if (!csurf.surface_id_is_valid(sid)) or (sid == p.primary_surface) {
+                    p.window.close_requested = true
+                    p.should_quit = true
+                }
+            }
+            .WindowExposed(sid) => {
+                if csurf.surface_id_is_valid(sid) {
+                    let _ = Platform.mark_surface_dirty(inout p, sid)
+                }
+            }
+            .WindowResized(sid, w, h) => {
+                if csurf.surface_id_is_valid(sid) {
+                    csurf.surface_table_set_size(inout p.surfaces, sid, w, h)
+                    let _ = Platform.mark_surface_dirty(inout p, sid)
+                    if sid == p.primary_surface {
+                        p.window.width = w
+                        p.window.height = h
+                    }
+                }
             }
             _ => {}
         }
@@ -602,79 +1626,52 @@ impl Platform {
 
     pub fn poll_events_timeout(inout p: Platform, timeout_ms: i32) needs Alloc fails perr.PlatformError {
         istate.InputState.begin_frame(inout p.input)
-        let taken = core.replace(inout p.presenter, ActivePresenter.None)
-        match move taken {
-            .Wayland(wp_in) => {
-                var wp = move wp_in
-                var events = core.replace(inout p.events, it.EventQueue.empty_placeholder())
-                var inp = p.input
-                pwl.WaylandPresenter.poll_events(inout wp, inout p.window, inout events, inout inp, timeout_ms) catch |e| {
-                    let _ = core.replace(inout p.events, move events)
-                    p.input = inp
-                    let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
-                    match e {
-                        .SurfaceLost => {
-                            p.should_quit = true
-                            it.EventQueue.push(inout p.events, it.Event.Quit)
-                            return
-                        }
-                        other => fail other,
-                    }
-                }
-                let _ = core.replace(inout p.events, move events)
-                p.input = inp
-                let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
-            }
-            .X11(xp_in) => {
-                var xp = move xp_in
-                var events = core.replace(inout p.events, it.EventQueue.empty_placeholder())
-                var inp = p.input
-                px11.X11Presenter.poll_events(inout xp, inout p.window, inout events, inout inp, timeout_ms) catch |e| {
-                    let _ = core.replace(inout p.events, move events)
-                    p.input = inp
-                    let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
-                    match e {
-                        .SurfaceLost => {
-                            p.should_quit = true
-                            it.EventQueue.push(inout p.events, it.Event.Quit)
-                            return
-                        }
-                        other => fail other,
-                    }
-                }
-                let _ = core.replace(inout p.events, move events)
-                p.input = inp
-                let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
-            }
-            other => {
-                let _ = core.replace(inout p.presenter, move other)
-            }
-        }
-        if p.window.close_requested {
-            p.should_quit = true
-        }
+        let _ = Platform.dispatch_display_events(inout p, timeout_ms, false)?
     }
 
     pub fn next_event(inout p: Platform) -> Option[it.Event] {
         it.EventQueue.poll(inout p.events)
     }
 
-    // Resizes headless swapchain explicitly (Wayland and X11 resize automatically from display configure events).
+    // ---- Resizing & rendering ----
+
+    // Resizes the primary headless surface explicitly.
     pub fn resize_headless(inout p: Platform, width: u32, height: u32) needs Alloc fails perr.PlatformError {
+        let prim = p.primary_surface
+        Platform.resize_headless_surface(inout p, prim, width, height)?
+    }
+
+    // Resizes a specific headless surface explicitly.
+    pub fn resize_headless_surface(
+        inout p: Platform,
+        id: csurf.SurfaceId,
+        width: u32,
+        height: u32,
+    ) needs Alloc fails perr.PlatformError {
         if (width == 0u32) or (height == 0u32) or (width > 0x7FFF_FFFFu32) or (height > 0x7FFF_FFFFu32) {
             fail perr.PlatformError.InvalidArgument
         }
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
-            .Headless(hp_in) => {
-                var hp = move hp_in
-                phead.HeadlessPresenter.resize(inout hp, in p.gpu, width, height) catch |e| {
-                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                phead.HeadlessBackend.resize_surface(inout hb, in p.gpu, row.backend_slot, width, height) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                     fail e
                 }
-                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
-                p.window.width = i32.trunc(width)
-                p.window.height = i32.trunc(height)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
+                let wi = i32.trunc(width)
+                let hi = i32.trunc(height)
+                csurf.surface_table_set_size(inout p.surfaces, id, wi, hi)
+                let _ = Platform.mark_surface_dirty(inout p, id)
+                if id == p.primary_surface {
+                    p.window.width = wi
+                    p.window.height = hi
+                }
             }
             other => {
                 let _ = core.replace(inout p.presenter, move other)
@@ -683,22 +1680,32 @@ impl Platform {
         }
     }
 
-    // Acquires the next swapchain frame and begins recording its linear GpuCommandBuffer.
+    // Acquires the next swapchain frame for the primary surface.
     pub fn begin_frame(inout p: Platform) -> FrameAcquire needs Alloc fails perr.PlatformError {
+        let prim = p.primary_surface
+        Platform.begin_frame_for(inout p, prim)?
+    }
+
+    // Acquires the next swapchain frame for any live surface sharing Platform's GpuDevice.
+    pub fn begin_frame_for(inout p: Platform, id: csurf.SurfaceId) -> FrameAcquire needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
-            .Headless(hp_in) => {
-                var hp = move hp_in
-                let (target, cmd) = phead.HeadlessPresenter.acquire(inout hp, in p.gpu) catch |e| {
-                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                let (target, cmd) = phead.HeadlessBackend.acquire(inout hb, in p.gpu, row.backend_slot, id) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                     fail e
                 }
-                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                 FrameAcquire.Ready(FrameContext.{ target: target, cmd: move cmd })
             }
             .Wayland(wp_in) => {
                 var wp = move wp_in
-                let acq = pwl.WaylandPresenter.acquire(inout wp, in p.gpu, in p.window) catch |e| {
+                let acq = pwl.WaylandPresenter.acquire(inout wp, in p.gpu, row.backend_slot, id, row.width, row.height) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
                     fail e
                 }
@@ -710,7 +1717,7 @@ impl Platform {
             }
             .X11(xp_in) => {
                 var xp = move xp_in
-                let acq = px11.X11Presenter.acquire(inout xp, in p.gpu, in p.window) catch |e| {
+                let acq = px11.X11Presenter.acquire(inout xp, in p.gpu, row.backend_slot, id, row.width, row.height) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
                     fail e
                 }
@@ -724,22 +1731,30 @@ impl Platform {
         }
     }
 
-    // Submits and presents a FrameContext, advancing FrameTimer.
+    // Submits and presents a FrameContext to its owning surface, clearing its dirty flag and advancing FrameTimer.
     pub fn submit_frame(inout p: Platform, move frame: FrameContext) needs Alloc fails perr.PlatformError {
         let FrameContext { target, cmd } = move frame
+        let sid = target.surface_id
+        let row = match csurf.SurfaceTable.get(in p.surfaces, sid) {
+            .Some(r) => r,
+            .None => {
+                gpass.GpuCommandBuffer.discard(move cmd)
+                fail perr.PlatformError.ResourceNotFound
+            }
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
-            .Headless(hp_in) => {
-                var hp = move hp_in
-                phead.HeadlessPresenter.submit(inout hp, in p.gpu, target, move cmd) catch |e| {
-                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                phead.HeadlessBackend.submit(inout hb, in p.gpu, row.backend_slot, target, move cmd) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                     fail e
                 }
-                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
             }
             .Wayland(wp_in) => {
                 var wp = move wp_in
-                pwl.WaylandPresenter.submit_and_present(inout wp, in p.gpu, target, move cmd) catch |e| {
+                pwl.WaylandPresenter.submit_and_present(inout wp, in p.gpu, row.backend_slot, target, move cmd) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
                     fail e
                 }
@@ -747,7 +1762,7 @@ impl Platform {
             }
             .X11(xp_in) => {
                 var xp = move xp_in
-                px11.X11Presenter.submit_and_present(inout xp, in p.gpu, target, move cmd) catch |e| {
+                px11.X11Presenter.submit_and_present(inout xp, in p.gpu, row.backend_slot, target, move cmd) catch |e| {
                     let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
                     fail e
                 }
@@ -758,26 +1773,33 @@ impl Platform {
                 fail perr.PlatformError.InvalidState
             }
         }
+        let _ = Platform.clear_surface_dirty(inout p, sid)
         let _ = ctime.FrameTimer.tick(inout p.timer)
     }
 
     // Releases an acquired SwapchainFrame slot after its linear GpuCommandBuffer was discarded on an error path.
     pub fn cancel_aborted_target(inout p: Platform, target: pwin.SwapchainFrame) {
+        let slot = match csurf.SurfaceTable.get(in p.surfaces, target.surface_id) {
+            .Some(r) => r.backend_slot,
+            .None => {
+                return
+            }
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
-            .Headless(hp_in) => {
-                var hp = move hp_in
-                phead.HeadlessPresenter.cancel_aborted_target(inout hp, target)
-                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                phead.HeadlessBackend.cancel_aborted_target(inout hb, slot, target)
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
             }
             .Wayland(wp_in) => {
                 var wp = move wp_in
-                pwl.WaylandPresenter.cancel_aborted_target(inout wp, target)
+                pwl.WaylandPresenter.cancel_aborted_target(inout wp, slot, target)
                 let _ = core.replace(inout p.presenter, ActivePresenter.Wayland(move wp))
             }
             .X11(xp_in) => {
                 var xp = move xp_in
-                px11.X11Presenter.cancel_aborted_target(inout xp, target)
+                px11.X11Presenter.cancel_aborted_target(inout xp, slot, target)
                 let _ = core.replace(inout p.presenter, ActivePresenter.X11(move xp))
             }
             .None => {}
@@ -791,17 +1813,27 @@ impl Platform {
         Platform.cancel_aborted_target(inout p, target)
     }
 
-    // Reads back the last rendered headless frame as tightly packed RGBA8 pixels.
+    // Reads back the primary headless surface's last rendered frame as tightly packed RGBA8 pixels.
     pub fn readback_rgba(inout p: Platform) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        let prim = p.primary_surface
+        Platform.readback_surface_rgba(inout p, prim)?
+    }
+
+    // Reads back any headless surface's last rendered frame as tightly packed RGBA8 pixels.
+    pub fn readback_surface_rgba(inout p: Platform, id: csurf.SurfaceId) -> Vec[u8] needs Alloc fails perr.PlatformError {
+        let row = match csurf.SurfaceTable.get(in p.surfaces, id) {
+            .Some(r) => r,
+            .None => fail perr.PlatformError.ResourceNotFound,
+        }
         let taken = core.replace(inout p.presenter, ActivePresenter.None)
         match move taken {
-            .Headless(hp_in) => {
-                var hp = move hp_in
-                let pixels = phead.HeadlessPresenter.readback_rgba(inout hp, in p.gpu) catch |e| {
-                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+            .Headless(hb_in) => {
+                var hb = move hb_in
+                let pixels = phead.HeadlessBackend.readback_rgba(inout hb, in p.gpu, row.backend_slot) catch |e| {
+                    let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                     fail e
                 }
-                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hp))
+                let _ = core.replace(inout p.presenter, ActivePresenter.Headless(move hb))
                 move pixels
             }
             other => {
@@ -902,6 +1934,14 @@ impl Platform {
 
     pub fn destroy(inout p: Platform) needs Alloc {
         let _ = gdev.GpuDevice.wait_idle(in p.gpu) catch |_| {}
+        let pol_taken = core.replace(inout p.poller, Option.[poller.Poller].None)
+        match move pol_taken {
+            .Some(pol_in) => {
+                var pol = move pol_in
+                let _ = poller.Poller.close(inout pol)
+            }
+            .None => {}
+        }
         let audio_taken = core.replace(inout p.audio, Option.[aeng.AudioEngine].None)
         match move audio_taken {
             .Some(ae_in) => {
@@ -912,12 +1952,14 @@ impl Platform {
         }
         let pres_taken = core.replace(inout p.presenter, ActivePresenter.None)
         destroy_active_presenter(move pres_taken, in p.gpu)
+        csurf.SurfaceTable.clear(inout p.surfaces)
+        Vec.clear(inout p.live_surfaces)
+        p.primary_surface = csurf.surface_id_null()
         gdev.GpuDevice.destroy(inout p.gpu)
     }
 }
 
 test "resolve_backend_order handles explicit overrides and STRIA_VIDEO_DRIVER precedence" {
-    // 1. Explicit requested backend ignores STRIA_VIDEO_DRIVER completely.
     let ex_wl = resolve_backend_order(pwin.PlatformBackendKind.Wayland, Option.[Str].Some("x11")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(ex_wl) == 1usize) and backend_eq(ex_wl[0], pwin.PlatformBackendKind.Wayland))
 
@@ -927,7 +1969,6 @@ test "resolve_backend_order handles explicit overrides and STRIA_VIDEO_DRIVER pr
     let ex_hl = resolve_backend_order(pwin.PlatformBackendKind.Headless, Option.[Str].Some("bogus")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(ex_hl) == 1usize) and backend_eq(ex_hl[0], pwin.PlatformBackendKind.Headless))
 
-    // 2. Auto with unset, empty, whitespace, or "auto" -> [Wayland, X11, Headless].
     let d_none = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].None) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(d_none) == 3usize) and
         backend_eq(d_none[0], pwin.PlatformBackendKind.Wayland) and
@@ -940,7 +1981,6 @@ test "resolve_backend_order handles explicit overrides and STRIA_VIDEO_DRIVER pr
     let d_auto = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].Some("  AuTo \t")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(d_auto) == 3usize) and backend_eq(d_auto[0], pwin.PlatformBackendKind.Wayland))
 
-    // 3. Single explicit driver token tries ONLY that backend (SDL3 strictness).
     let only_x11 = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].Some("X11")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(only_x11) == 1usize) and backend_eq(only_x11[0], pwin.PlatformBackendKind.X11))
 
@@ -950,14 +1990,12 @@ test "resolve_backend_order handles explicit overrides and STRIA_VIDEO_DRIVER pr
     let only_off = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].Some("OFFSCREEN")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(only_off) == 1usize) and backend_eq(only_off[0], pwin.PlatformBackendKind.Headless))
 
-    // 4. Comma-separated list preserves order and deduplicates aliases.
     let list = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].Some(" x11 , wayland , dummy , headless ")) catch |_| Vec.[pwin.PlatformBackendKind].new()
     assert((Vec.len(list) == 3usize) and
         backend_eq(list[0], pwin.PlatformBackendKind.X11) and
         backend_eq(list[1], pwin.PlatformBackendKind.Wayland) and
         backend_eq(list[2], pwin.PlatformBackendKind.Headless))
 
-    // 5. Invalid tokens and empty comma segments fail with InvalidArgument.
     var bad_tok = false
     let _ = resolve_backend_order(pwin.PlatformBackendKind.Auto, Option.[Str].Some("wayland,bogus")) catch |e| {
         match e {
@@ -999,7 +2037,7 @@ test "request_quit is idempotent and does not loop when called inside next_event
     defer Platform.destroy(inout plat)
 
     // Case 1: WindowCloseRequested sets should_quit; calling request_quit while draining terminates cleanly.
-    Platform.push_event(inout plat, it.Event.WindowCloseRequested)
+    Platform.push_event(inout plat, it.Event.WindowCloseRequested(Platform.primary_surface(in plat)))
     var seen_close: u32 = 0u32
     var iters: u32 = 0u32
     loop {
@@ -1009,7 +2047,7 @@ test "request_quit is idempotent and does not loop when called inside next_event
             .Some(ev) => {
                 iters = iters + 1u32
                 match ev {
-                    .Quit | .WindowCloseRequested => {
+                    .Quit | .WindowCloseRequested(_) => {
                         seen_close = seen_close + 1u32
                         Platform.request_quit(inout plat)
                     }
@@ -1034,7 +2072,7 @@ test "request_quit is idempotent and does not loop when called inside next_event
             .Some(ev) => {
                 iters2 = iters2 + 1u32
                 match ev {
-                    .Quit | .WindowCloseRequested => {
+                    .Quit | .WindowCloseRequested(_) => {
                         seen_quit = seen_quit + 1u32
                         Platform.request_quit(inout plat)
                     }

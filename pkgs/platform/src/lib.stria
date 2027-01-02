@@ -10,6 +10,7 @@ module stria_platform
 import app/platform as app_mod
 import audio/engine as audio_mod
 import core/error as err_mod
+import core/surface as surface_mod
 import core/time as time_mod
 import gpu/device as gpu_dev_mod
 import gpu/pass as gpu_pass_mod
@@ -22,13 +23,30 @@ import platform/window as window_mod
 import platform/x11 as x11_mod
 import std/encoding/bin as bin
 import std/mem as mem
+import std/net/unix as unix
+import std/sys/poller as poller
 import vulkan/raw/enums as raw_en
 
 pub const VERSION_MAJOR: u32 = 0u32
 pub const VERSION_MINOR: u32 = 1u32
 
-// Core types
+// Core & multi-surface types
 pub type PlatformError = err_mod.PlatformError
+pub type SurfaceTable = surface_mod.SurfaceTable
+pub type SurfaceInfo = surface_mod.SurfaceInfo
+pub type SurfaceId = surface_mod.SurfaceId
+pub type WindowId = surface_mod.WindowId
+pub type SurfaceRole = surface_mod.SurfaceRole
+pub type SurfaceRect = surface_mod.SurfaceRect
+pub type LayerLevel = surface_mod.LayerLevel
+pub type KeyboardInteractivity = surface_mod.KeyboardInteractivity
+pub type PopupGravity = surface_mod.PopupGravity
+pub type PopupConfig = surface_mod.PopupConfig
+pub type LayerConfig = surface_mod.LayerConfig
+pub type LockConfig = surface_mod.LockConfig
+pub type CursorShape = surface_mod.CursorShape
+pub type MonitorInfo = surface_mod.MonitorInfo
+pub type PollInterest = poller.Interest
 pub type MonotonicClock = time_mod.MonotonicClock
 pub type FrameStats = time_mod.FrameStats
 pub type FrameTimer = time_mod.FrameTimer
@@ -47,6 +65,7 @@ pub type MouseButtonData = input_types_mod.MouseButtonData
 pub type MouseWheelData = input_types_mod.MouseWheelData
 pub type GamepadButtonData = input_types_mod.GamepadButtonData
 pub type GamepadAxisData = input_types_mod.GamepadAxisData
+pub type ExternalFdEvent = input_types_mod.ExternalFdEvent
 pub type Event = input_types_mod.Event
 pub type OverflowPolicy = input_types_mod.OverflowPolicy
 pub type EventQueue = input_types_mod.EventQueue
@@ -111,9 +130,11 @@ pub type AudioEngine = audio_mod.AudioEngine
 pub type PlatformBackendKind = window_mod.PlatformBackendKind
 pub type PresentPath = window_mod.PresentPath
 pub type WindowConfig = window_mod.WindowConfig
+pub type SurfaceConfig = window_mod.SurfaceConfig
 pub type Window = window_mod.Window
 pub type SwapchainFrame = window_mod.SwapchainFrame
 pub type HeadlessPresenter = headless_mod.HeadlessPresenter
+pub type HeadlessBackend = headless_mod.HeadlessBackend
 pub type WaylandPresenter = wayland_mod.WaylandPresenter
 pub type WaylandFrameAcquire = wayland_mod.WaylandFrameAcquire
 pub type X11Presenter = x11_mod.X11Presenter
@@ -192,6 +213,7 @@ test "stria_platform version and zero-leak input and timing lifecycle" {
         for i in 0u32..40u32 {
             InputState.begin_frame(inout inp)
             let kd = Event.KeyDown(KeyEventData.{
+                surface: surface_mod.surface_id_null(),
                 key: KeyCode.from_raw(input_types_mod.KEY_SPACE),
                 keysym: 32u32,
                 mods: KeyMods.empty(),
@@ -483,7 +505,7 @@ test "stria_platform callback run_loop drives events update render and quit" {
     }
     defer Platform.destroy(inout plat)
 
-    Platform.push_event(inout plat, Event.WindowExposed)
+    Platform.push_event(inout plat, Event.WindowExposed(Platform.primary_surface(in plat)))
     var st = LoopTestState.{
         events_seen: 0u32,
         updates: 0u32,
@@ -705,7 +727,7 @@ test "stria_platform discard cancel_frame multi-pass load resize guard and quit 
     assert(readback_invalid)
 
     // 5. WindowCloseRequested + Quit drain terminates finitely with should_quit == true.
-    Platform.push_event(inout plat, Event.WindowCloseRequested)
+    Platform.push_event(inout plat, Event.WindowCloseRequested(Platform.primary_surface(in plat)))
     Platform.push_event(inout plat, Event.Quit)
     var drained: u32 = 0u32
     var saw_close = false
@@ -715,7 +737,7 @@ test "stria_platform discard cancel_frame multi-pass load resize guard and quit 
             .Some(ev) => {
                 drained = drained + 1u32
                 match ev {
-                    .WindowCloseRequested | .Quit => { saw_close = true }
+                    .WindowCloseRequested(_) | .Quit => { saw_close = true }
                     _ => {}
                 }
             }
@@ -992,4 +1014,276 @@ test "stria_platform cancel_aborted_target releases slot cleanly across cycles" 
     }
     assert(Vec.len(fb) == (32usize * 32usize * 4usize))
     assert(channel_near(fb[1usize], 204u8, 6u8))
+}
+
+test "stria_platform multi-surface shared gpu roles event routing poller wakeup and dirty flags" {
+    let cfg = PlatformConfig.headless("stria_platform_multisurface_test", 64, 64)
+    var plat = Platform.create_headless(in cfg) catch |e| {
+        match e {
+            .InitFailed | .Unsupported | .ResourceNotFound => {
+                io.println("SKIP: Vulkan GPU unavailable on host")
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+    }
+    defer Platform.destroy(inout plat)
+
+    let primary = Platform.primary_surface(in plat)
+    assert(surface_mod.surface_id_is_valid(primary))
+    assert(Platform.surface_count(in plat) == 1usize)
+    assert(Platform.is_surface_dirty(in plat, primary))
+    assert(Platform.has_dirty_surfaces(in plat))
+
+    // 1. Create Popup, Layer (top bar), and Lock surfaces sharing ONE GpuDevice.
+    let pop_cfg = SurfaceConfig.popup(primary, SurfaceRect.new(10, 12, 80, 24), 48, 32)
+    let popup_id = Platform.create_surface(inout plat, in pop_cfg) catch |_| {
+        assert(false)
+        return
+    }
+    let layer_cfg = SurfaceConfig.layer("TopBar", 96, 24, LayerConfig.top_bar("panel", 24))
+    let layer_id = Platform.create_surface(inout plat, in layer_cfg) catch |_| {
+        assert(false)
+        return
+    }
+    let lock_cfg = SurfaceConfig.lock(0, 32, 32)
+    let lock_id = Platform.create_surface(inout plat, in lock_cfg) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Platform.surface_count(in plat) == 4usize)
+    assert((primary != popup_id) and (popup_id != layer_id) and (layer_id != lock_id))
+
+    // 2. Render distinct clear colors to 3 different surfaces using the SINGLE shared GpuDevice
+    //    and verify independent RGBA8 readbacks + automatic dirty-flag clearing on submit.
+    let acq_p = Platform.begin_frame_for(inout plat, primary) catch |_| FrameAcquire.Skip
+    match move acq_p {
+        .Skip => { assert(false) }
+        .Ready(f) => {
+            assert((FrameContext.surface_id(in f) == primary) and (FrameContext.width(in f) == 64u32))
+            let (t, rp) = FrameContext.begin_render_pass(move f, ClearColor.rgba(0.9f32, 0.1f32, 0.1f32, 1.0f32)) catch |_| {
+                assert(false)
+                return
+            }
+            let cmd = RenderPass.end(move rp) catch |_| {
+                assert(false)
+                return
+            }
+            Platform.submit_frame(inout plat, FrameContext.from_parts(t, move cmd)) catch |_| { assert(false) }
+        }
+    }
+    assert(!Platform.is_surface_dirty(in plat, primary))
+
+    let acq_pop = Platform.begin_frame_for(inout plat, popup_id) catch |_| FrameAcquire.Skip
+    match move acq_pop {
+        .Skip => { assert(false) }
+        .Ready(f) => {
+            assert((FrameContext.surface_id(in f) == popup_id) and (FrameContext.width(in f) == 48u32) and (FrameContext.height(in f) == 32u32))
+            let (t, rp) = FrameContext.begin_render_pass(move f, ClearColor.rgba(0.1f32, 0.9f32, 0.2f32, 0.5f32)) catch |_| {
+                assert(false)
+                return
+            }
+            let cmd = RenderPass.end(move rp) catch |_| {
+                assert(false)
+                return
+            }
+            Platform.submit_frame(inout plat, FrameContext.from_parts(t, move cmd)) catch |_| { assert(false) }
+        }
+    }
+    assert(!Platform.is_surface_dirty(in plat, popup_id))
+
+    let acq_lay = Platform.begin_frame_for(inout plat, layer_id) catch |_| FrameAcquire.Skip
+    match move acq_lay {
+        .Skip => { assert(false) }
+        .Ready(f) => {
+            assert((FrameContext.surface_id(in f) == layer_id) and (FrameContext.width(in f) == 96u32) and (FrameContext.height(in f) == 24u32))
+            let (t, rp) = FrameContext.begin_render_pass(move f, ClearColor.rgba(0.1f32, 0.2f32, 0.95f32, 1.0f32)) catch |_| {
+                assert(false)
+                return
+            }
+            let cmd = RenderPass.end(move rp) catch |_| {
+                assert(false)
+                return
+            }
+            Platform.submit_frame(inout plat, FrameContext.from_parts(t, move cmd)) catch |_| { assert(false) }
+        }
+    }
+    assert(!Platform.is_surface_dirty(in plat, layer_id))
+
+    // Verify independent pixel readbacks from all three surfaces.
+    let px_p = Platform.readback_surface_rgba(inout plat, primary) catch |_| Vec.[u8].new()
+    let px_pop = Platform.readback_surface_rgba(inout plat, popup_id) catch |_| Vec.[u8].new()
+    let px_lay = Platform.readback_surface_rgba(inout plat, layer_id) catch |_| Vec.[u8].new()
+    assert(Vec.len(px_p) == (64usize * 64usize * 4usize))
+    assert(Vec.len(px_pop) == (48usize * 32usize * 4usize))
+    assert(Vec.len(px_lay) == (96usize * 24usize * 4usize))
+    assert(channel_near(px_p[0], 230u8, 6u8) and channel_near(px_p[1], 26u8, 6u8))
+    assert(channel_near(px_pop[1], 230u8, 6u8) and channel_near(px_pop[3], 128u8, 6u8))
+    assert(channel_near(px_lay[2], 242u8, 6u8))
+
+    // Only lock_id remains dirty; clear it and verify has_dirty_surfaces() == false.
+    let dirty_list = Platform.dirty_surfaces(in plat)
+    assert((Vec.len(dirty_list) == 1usize) and (dirty_list[0] == lock_id))
+    assert(Platform.clear_surface_dirty(inout plat, lock_id))
+    assert(!Platform.has_dirty_surfaces(in plat))
+
+    // 3. Test supports_role capability matrix and PlatformError.UnsupportedRole enforcement.
+    let x11_like_mask = surface_mod.ROLE_MASK_TOPLEVEL | surface_mod.ROLE_MASK_POPUP | surface_mod.ROLE_MASK_LAYER
+    Platform.set_headless_supported_roles(inout plat, x11_like_mask) catch |_| { assert(false) }
+    assert(Platform.supports_role(in plat, SurfaceRole.Toplevel))
+    assert(Platform.supports_role(in plat, SurfaceRole.Popup))
+    assert(Platform.supports_role(in plat, SurfaceRole.Layer))
+    assert(!Platform.supports_role(in plat, SurfaceRole.Lock))
+
+    var got_unsupported_role = false
+    let _ = Platform.create_surface(inout plat, in lock_cfg) catch |e| {
+        match e {
+            .UnsupportedRole => { got_unsupported_role = true }
+            _ => {}
+        }
+        surface_mod.surface_id_null()
+    }
+    assert(got_unsupported_role)
+
+    // 3b. Test headless reposition_popup and set_layer_geometry role validation, zero-dimension
+    // preservation, actual render target resize, and input-region dirtying.
+    let mut_pop_cfg = PopupConfig.default(primary, SurfaceRect.new(10, 10, 20, 20))
+    var wrong_role_pop = false
+    Platform.reposition_popup(inout plat, layer_id, in mut_pop_cfg, 48, 24, 1u32) catch |e| {
+        match e {
+            .InvalidArgument => { wrong_role_pop = true }
+            _ => {}
+        }
+    }
+    assert(wrong_role_pop)
+    // Preserves existing height (32) when height == 0, resizes width 48 -> 40 on HeadlessBackend!
+    Platform.reposition_popup(inout plat, popup_id, in mut_pop_cfg, 40, 0, 2u32) catch |_| { assert(false) }
+    match Platform.surface_info(in plat, popup_id) {
+        .Some(info) => assert((info.width == 40) and (info.height == 32)),
+        .None => assert(false),
+    }
+    match Platform.begin_frame_for(inout plat, popup_id) catch |_| FrameAcquire.Skip {
+        .Ready(f) => {
+            assert((FrameContext.width(in f) == 40u32) and (FrameContext.height(in f) == 32u32))
+            Platform.cancel_frame(inout plat, move f)
+        }
+        .Skip => assert(false),
+    }
+
+    let mut_lay_cfg = LayerConfig.top_bar("top-bar", 28)
+    var wrong_role_lay = false
+    Platform.set_layer_geometry(inout plat, popup_id, in mut_lay_cfg, 64, 28) catch |e| {
+        match e {
+            .InvalidArgument => { wrong_role_lay = true }
+            _ => {}
+        }
+    }
+    assert(wrong_role_lay)
+    // Preserves existing width (96) when width == 0, resizes height 24 -> 28 on HeadlessBackend!
+    Platform.set_layer_geometry(inout plat, layer_id, in mut_lay_cfg, 0, 28) catch |_| { assert(false) }
+    match Platform.surface_info(in plat, layer_id) {
+        .Some(info) => assert((info.width == 96) and (info.height == 28)),
+        .None => assert(false),
+    }
+    match Platform.begin_frame_for(inout plat, layer_id) catch |_| FrameAcquire.Skip {
+        .Ready(f) => {
+            assert((FrameContext.width(in f) == 96u32) and (FrameContext.height(in f) == 28u32))
+            Platform.cancel_frame(inout plat, move f)
+        }
+        .Skip => assert(false),
+    }
+
+    // Verify SurfaceConfig.layer preserves zero width/height and empty input region marks dirty.
+    let zero_lay_cfg = SurfaceConfig.layer("stretch", 0, 32, LayerConfig.top_bar("stretch", 32))
+    assert((zero_lay_cfg.width == 0) and (zero_lay_cfg.height == 32))
+    assert(Platform.clear_surface_dirty(inout plat, layer_id))
+    let no_rects = Vec.[SurfaceRect].new()
+    Platform.set_surface_input_region(inout plat, layer_id, Vec.as_slice(no_rects)) catch |_| { assert(false) }
+    assert(Platform.is_surface_dirty(in plat, layer_id))
+    assert(Platform.clear_surface_dirty(inout plat, layer_id))
+    Platform.clear_surface_input_region(inout plat, layer_id) catch |_| { assert(false) }
+    assert(Platform.is_surface_dirty(in plat, layer_id))
+
+    // 4. Test surface-scoped Event routing (secondary close must NOT set should_quit!).
+    Platform.push_event(inout plat, Event.WindowCloseRequested(popup_id))
+    assert(!Platform.should_quit(in plat))
+    Platform.push_event(inout plat, Event.MouseMoved(MouseMoveData.{
+        surface: layer_id,
+        x: 42.0f32,
+        y: 12.0f32,
+        dx: 2.0f32,
+        dy: 0.0f32,
+        timestamp_ms: 10u32,
+    }))
+    assert(InputState.hovered_surface(in plat.input) == layer_id)
+    match Platform.next_event(inout plat) {
+        .Some(ev) => assert(Event.surface_id(in ev) == popup_id),
+        .None => assert(false),
+    }
+    match Platform.next_event(inout plat) {
+        .Some(ev) => assert(Event.surface_id(in ev) == layer_id),
+        .None => assert(false),
+    }
+
+    // 5. Test generational SurfaceId stale-handle rejection after destroy_surface.
+    Platform.destroy_surface(inout plat, popup_id) catch |_| { assert(false) }
+    assert(!Platform.is_surface_alive(in plat, popup_id))
+    assert(Platform.surface_count(in plat) == 3usize)
+    var stale_rej = false
+    let acq_stale = Platform.begin_frame_for(inout plat, popup_id) catch |e| {
+        match e {
+            .ResourceNotFound => { stale_rej = true }
+            _ => {}
+        }
+        FrameAcquire.Skip
+    }
+    match move acq_stale {
+        .Skip => {}
+        .Ready(f) => Platform.cancel_frame(inout plat, move f),
+    }
+    assert(stale_rej)
+
+    // 6. Test idle-sleeping std/sys/poller external FD registration, timeout sleep, and instant wakeup!
+    let (s_read, s_write) = unix.UnixStream.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var rd = move s_read
+    var wr = move s_write
+    defer {
+        let _ = unix.UnixStream.close(inout rd)
+        let _ = unix.UnixStream.close(inout wr)
+    }
+    let ext_fd = unix.UnixStream.raw_fd(in rd)
+    let ext_token: u64 = 0xCAFE_1234u64
+    Platform.register_fd(inout plat, ext_fd, ext_token, poller.READABLE) catch |_| { assert(false) }
+
+    // Timeout with no activity returns false cleanly.
+    let woke_timeout = Platform.wait_events(inout plat, 5) catch |_| true
+    assert(!woke_timeout)
+
+    // Writing 1 byte wakes wait_events immediately and delivers ExternalFdReady with exact token & fd!
+    let ping: [u8; 1] = [0x5Au8]
+    unix.UnixStream.write_all(in wr, Slice.as_view(ping)) catch |_| { assert(false) }
+    let woke_fd = Platform.wait_events(inout plat, 1000) catch |_| false
+    assert(woke_fd)
+    match Platform.next_event(inout plat) {
+        .Some(.ExternalFdReady(fdev)) => {
+            assert((fdev.token == ext_token) and (fdev.fd == ext_fd) and fdev.readable)
+        }
+        _ => assert(false),
+    }
+
+    // Drain byte and deregister FD cleanly.
+    var rbuf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var rmut = Slice.as_mut(inout rbuf)
+    let _ = unix.UnixStream.read(in rd, inout rmut) catch |_| 0usize
+    Platform.deregister_fd(inout plat, ext_fd) catch |_| { assert(false) }
+
+    // Monitor enumeration returns at least 1 headless monitor.
+    let mons = Platform.monitors(inout plat)
+    assert((Vec.len(mons) == 1usize) and mons[0].primary and (mons[0].width == 64))
 }

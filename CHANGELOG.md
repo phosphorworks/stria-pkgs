@@ -11,7 +11,10 @@ All notable changes to `stria-pkgs` appear in this file.
 
 - `pkgs/xml`: Pure-Stria XML 1.0 (Fifth Edition) and XML Namespaces 1.0 lexer, entity decoder, streaming parser, arena DOM, query helpers, and writer.
 - `pkgs/wayland`: Pure-Stria Wayland 1.26 wire protocol codec, `AF_UNIX` and `SCM_RIGHTS` transport, object table, and client facade.
-- `pkgs/wayland`: Generated bindings for 25 Wayland 1.26.0 and wayland-protocols 1.50 XML specifications.
+- `pkgs/wayland`: Generated bindings for 27 Wayland 1.26.0, wayland-protocols 1.50, and `wlr-layer-shell-unstable-v1` XML specifications.
+- `pkgs/wayland`: Multi-surface `Client` roles (`Toplevel`, `Popup`, `Layer`, `Lock`), `wl_region` opaque and input regions, cursor shape support, and display FD poller helpers.
+- `pkgs/wayland`: Protocol scanner enum entry `_SINCE` constants and `--extra-protocols-dir` support.
+- `pkgs/x11`: Multi-window lifecycle and XID event routing, `override_redirect` popups and tooltips, 32-bit ARGB visuals, EWMH dock struts, and display FD poller helpers.
 - `pkgs/wayland`: Pure-Stria Wayland protocol scanner (`pkgs/wayland/tools/scanner`) built on `pkgs/xml`, with SHA-256 verification and `--check` drift detection.
 - `pkgs/wayland`: Sealed `MemFd` `wl_shm` multi-buffered pool, `zwp_linux_dmabuf_v1` v6 helpers, and `wp_linux_drm_syncobj_v1` helpers.
 - `pkgs/wayland`: Pure-Stria XKB v1 keymap parser and Linux `evdev` gamepad manager with `inotify` hotplug and rumble.
@@ -31,6 +34,8 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/unity`: Pure-Stria SerializedFile v9 to v22+ TypeTree reader and `Texture2D` (via `pkgs/bcn`), `AudioClip`, `TextAsset`, `Sprite`, and `AssetBundle` extractors.
 - `pkgs/platform`: Pure-Stria SDL3-style window, `EventQueue`, zero-allocation `InputState`, `FrameTimer`, `FixedStep`, and `AudioEngine` platform shell.
 - `pkgs/platform`: `SDL_GPU`-style `GpuDevice` with `linear` copy, render, and compute passes, DMA-BUF/`wl_shm`/headless presenters, and `examples/hello_platform`.
+- `pkgs/platform`: Multi-surface `SurfaceTable` sharing one `GpuDevice` across `Toplevel`, `Popup`, `Layer`, and `Lock` roles with `supports_role` capability checks.
+- `pkgs/platform`: Event-driven `std/sys/poller` `wait_events` loop with external FD registration, surface-scoped events, dirty-surface tracking, and SIMD RGBA-to-BGRA swizzle.
 - `pkgs/2d`: Pure-Stria NaN-safe 2D math, 48-byte `Vertex2D`, `Camera2D`, TexturePacker JSON atlases, AngelCode BMFont parsers, and skyline `DynamicAtlas`.
 - `pkgs/2d`: Zero-GC SoA `Batch2D` with transform and scissor stacks, frustum culling, stable sorting, and Analytic, SDF, MSDF, BMFont, and fallback text.
 - `pkgs/2d`: Multi-frame Vulkan `Renderer2D` with five blend modes including `Multiply`, offscreen targets, screen grab, custom materials, and `examples/hello_2d`.

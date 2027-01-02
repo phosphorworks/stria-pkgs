@@ -17,6 +17,8 @@ import input/xkb/state as xkb_st
 import net/connection as conn_mod
 import net/transport as tr
 import protocol/core as wl_core
+import protocol/ext/session_lock as ext_lock
+import protocol/wlr/layer_shell as wlr_layer
 import protocol/wp/color_management as wl_color
 import protocol/wp/content_type as wl_ct
 import protocol/wp/cursor_shape as wl_cursor
@@ -36,6 +38,7 @@ import protocol/zwp/primary_selection as wl_psel
 import protocol/zwp/relative_pointer as wl_relptr
 import std/core as core
 import std/encoding/bin as bin
+import std/os/errno as errno
 import std/os/posix as posix
 import surface/dmabuf as dmabuf
 import wire/types as wt
@@ -66,6 +69,9 @@ pub struct BoundGlobals {
     pointer_constraints_id: u32,
     idle_inhibit_mgr_id: u32,
     xdg_activation_id: u32,
+    layer_shell_id: u32,
+    layer_shell_ver: u32,
+    session_lock_mgr_id: u32,
 }
 
 impl BoundGlobals {
@@ -95,6 +101,9 @@ impl BoundGlobals {
             pointer_constraints_id: 0u32,
             idle_inhibit_mgr_id: 0u32,
             xdg_activation_id: 0u32,
+            layer_shell_id: 0u32,
+            layer_shell_ver: 0u32,
+            session_lock_mgr_id: 0u32,
         }
     }
 }
@@ -157,6 +166,12 @@ pub struct Client {
     pending_offers: Vec[u32],
     pointer_surface_id: u32,
     keyboard_surface_id: u32,
+    last_input_serial: u32,
+    last_pointer_enter_serial: u32,
+    session_lock_id: u32,
+    session_locked: bool,
+    session_lock_finished: bool,
+    next_window_seq: u64,
     pointer_frame: PointerFrameState,
     keymap: xkb_st.XkbKeymap,
     xkb_state: xkb_st.XkbState,
@@ -348,6 +363,12 @@ impl Client {
             pending_offers: Vec.[u32].new(),
             pointer_surface_id: 0u32,
             keyboard_surface_id: 0u32,
+            last_input_serial: 0u32,
+            last_pointer_enter_serial: 0u32,
+            session_lock_id: 0u32,
+            session_locked: false,
+            session_lock_finished: false,
+            next_window_seq: 1u64,
             pointer_frame: PointerFrameState.empty(),
             keymap: xkb_st.XkbKeymap.empty(),
             xkb_state: xkb_st.XkbState.new(),
@@ -494,6 +515,13 @@ impl Client {
 
         let (act_id, _) = try_bind(inout cli.conn, xdg_act.XDG_ACTIVATION_V1_INTERFACE, wt.IFACE_XDG_ACTIVATION_V1, xdg_act.XDG_ACTIVATION_V1_VERSION)
         cli.globals.xdg_activation_id = act_id
+
+        let (ls_id, ls_ver) = try_bind(inout cli.conn, wlr_layer.ZWLR_LAYER_SHELL_V1_INTERFACE, wt.IFACE_ZWLR_LAYER_SHELL_V1, wlr_layer.ZWLR_LAYER_SHELL_V1_VERSION)
+        cli.globals.layer_shell_id = ls_id
+        cli.globals.layer_shell_ver = ls_ver
+
+        let (sl_id, _) = try_bind(inout cli.conn, ext_lock.EXT_SESSION_LOCK_MANAGER_V1_INTERFACE, wt.IFACE_EXT_SESSION_LOCK_MANAGER_V1, ext_lock.EXT_SESSION_LOCK_MANAGER_V1_VERSION)
+        cli.globals.session_lock_mgr_id = sl_id
 
         // Bind every advertised wl_output.
         let nglobals = Vec.len(cli.conn.globals)
@@ -664,9 +692,643 @@ impl Client {
             fail e
         }
 
+        Client.insert_window(inout cli, w)
+    }
+
+    fn insert_window(inout cli: Client, w: win_mod.Window) -> usize needs Alloc {
+        var win = w
+        win.create_seq = cli.next_window_seq
+        cli.next_window_seq = cli.next_window_seq + 1u64
+        for i in 0usize..Vec.len(cli.windows) {
+            if cli.windows[i].surface_id == 0u32 {
+                cli.windows[i] = win
+                return i
+            }
+        }
         let idx = Vec.len(cli.windows)
-        Vec.push(inout cli.windows, w)
+        Vec.push(inout cli.windows, win)
         idx
+    }
+
+    fn clamp_layer_keyboard_interactivity(layer_shell_ver: u32, mode: u32) -> u32 {
+        if (mode == wlr_layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) and
+            (layer_shell_ver < wlr_layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE)
+        {
+            wlr_layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+        } else {
+            mode
+        }
+    }
+
+    fn validate_layer_size_anchors(width: u32, height: u32, anchor: u32) -> bool {
+        let horiz = wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+        let vert = wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | wlr_layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+        if (width == 0u32) and ((anchor & horiz) != horiz) {
+            return false
+        }
+        if (height == 0u32) and ((anchor & vert) != vert) {
+            return false
+        }
+        true
+    }
+
+    pub fn raw_fd(in cli: Client) -> i32 {
+        conn_mod.Connection.raw_fd(in cli.conn)
+    }
+
+    pub fn has_buffered_input(in cli: Client) -> bool {
+        conn_mod.Connection.has_buffered_input(in cli.conn)
+    }
+
+    pub fn has_layer_shell(in cli: Client) -> bool {
+        cli.globals.layer_shell_id != 0u32
+    }
+
+    pub fn has_session_lock(in cli: Client) -> bool {
+        cli.globals.session_lock_mgr_id != 0u32
+    }
+
+    pub fn has_cursor_shape(in cli: Client) -> bool {
+        cli.cursor_shape_device_id != 0u32
+    }
+
+    pub fn is_session_locked(in cli: Client) -> bool {
+        cli.session_locked
+    }
+
+    pub fn is_session_lock_finished(in cli: Client) -> bool {
+        cli.session_lock_finished
+    }
+
+    pub fn last_input_serial(in cli: Client) -> u32 {
+        cli.last_input_serial
+    }
+
+    pub fn last_pointer_enter_serial(in cli: Client) -> u32 {
+        cli.last_pointer_enter_serial
+    }
+
+    pub fn find_window_by_surface(in cli: Client, surface_id: u32) -> Option[usize] {
+        if surface_id == 0u32 {
+            return .None
+        }
+        for i in 0usize..Vec.len(cli.windows) {
+            if cli.windows[i].surface_id == surface_id {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    fn build_xdg_positioner(
+        inout conn: conn_mod.Connection,
+        wm_base_id: u32,
+        wm_base_ver: u32,
+        in pos: win_mod.PopupPositioner,
+    ) -> u32 needs Alloc fails conn_mod.ConnError {
+        let pos_id = xdg_shell.xdg_wm_base_create_positioner(inout conn, wm_base_id)?
+        let w = if pos.width > 0 { pos.width } else { 1 }
+        let h = if pos.height > 0 { pos.height } else { 1 }
+        let aw = if pos.anchor_width > 0 { pos.anchor_width } else { 1 }
+        let ah = if pos.anchor_height > 0 { pos.anchor_height } else { 1 }
+        xdg_shell.xdg_positioner_set_size(inout conn, pos_id, w, h) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+            fail e
+        }
+        xdg_shell.xdg_positioner_set_anchor_rect(inout conn, pos_id, pos.anchor_x, pos.anchor_y, aw, ah) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+            fail e
+        }
+        xdg_shell.xdg_positioner_set_anchor(inout conn, pos_id, pos.anchor) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+            fail e
+        }
+        xdg_shell.xdg_positioner_set_gravity(inout conn, pos_id, pos.gravity) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+            fail e
+        }
+        xdg_shell.xdg_positioner_set_constraint_adjustment(inout conn, pos_id, pos.constraint_adjustment) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+            fail e
+        }
+        if (pos.offset_x != 0) or (pos.offset_y != 0) {
+            xdg_shell.xdg_positioner_set_offset(inout conn, pos_id, pos.offset_x, pos.offset_y) catch |e| {
+                let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+                fail e
+            }
+        }
+        if pos.reactive and (wm_base_ver >= xdg_shell.XDG_POSITIONER_REQ_SET_REACTIVE_SINCE) {
+            xdg_shell.xdg_positioner_set_reactive(inout conn, pos_id) catch |e| {
+                let _ = xdg_shell.xdg_positioner_destroy(inout conn, pos_id) catch |_| {}
+                fail e
+            }
+        }
+        pos_id
+    }
+
+    // Creates an xdg_popup parented either to an xdg_surface (toplevel/popup) or a zwlr_layer_surface_v1.
+    pub fn create_popup(
+        inout cli: Client,
+        in opts: win_mod.PopupOptions,
+    ) -> usize needs Alloc fails conn_mod.ConnError {
+        let g = cli.globals
+        if (g.compositor_id == 0u32) or (g.xdg_wm_base_id == 0u32) {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        var parent_xdg_surface: u32 = 0u32
+        var parent_layer_surface: u32 = 0u32
+        var parent_is_popup = false
+        var parent_has_grab = false
+        match Client.find_window_by_surface(in cli, opts.parent_surface_id) {
+            .Some(pidx) => {
+                parent_xdg_surface = cli.windows[pidx].xdg_surface_id
+                parent_layer_surface = cli.windows[pidx].layer_surface_id
+                parent_is_popup = match cli.windows[pidx].role {
+                    .Popup => true,
+                    _ => false,
+                }
+                parent_has_grab = cli.windows[pidx].has_grab
+            }
+            .None => fail conn_mod.ConnError.InvalidWindow,
+        }
+        if (parent_xdg_surface == 0u32) and (parent_layer_surface == 0u32) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        var grab_serial: u32 = 0u32
+        if opts.grab {
+            if parent_is_popup and !parent_has_grab {
+                fail conn_mod.ConnError.InvalidWindow
+            }
+            if g.seat_id == 0u32 {
+                fail conn_mod.ConnError.GlobalNotFound
+            }
+            grab_serial = if opts.grab_serial != 0u32 { opts.grab_serial } else { cli.last_input_serial }
+            if grab_serial == 0u32 {
+                fail conn_mod.ConnError.InvalidWindow
+            }
+        }
+
+        var w = win_mod.Window.empty()
+        w.role = win_mod.SurfaceRole.Popup
+        w.parent_surface_id = opts.parent_surface_id
+        w.width = if opts.positioner.width > 0 { opts.positioner.width } else { 1 }
+        w.height = if opts.positioner.height > 0 { opts.positioner.height } else { 1 }
+        w.surface_id = wl_core.wl_compositor_create_surface(inout cli.conn, g.compositor_id)?
+        w.xdg_surface_id = xdg_shell.xdg_wm_base_get_xdg_surface(inout cli.conn, g.xdg_wm_base_id, w.surface_id) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+
+        let pos_id = Client.build_xdg_positioner(inout cli.conn, g.xdg_wm_base_id, g.xdg_wm_base_ver, in opts.positioner) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        // When parented to a layer surface, xdg_surface.get_popup passes parent=0 and
+        // zwlr_layer_surface_v1.get_popup assigns the layer parent before initial commit.
+        let xdg_parent = if parent_xdg_surface != 0u32 { parent_xdg_surface } else { 0u32 }
+        let popup_id = xdg_shell.xdg_surface_get_popup(inout cli.conn, w.xdg_surface_id, xdg_parent, pos_id) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout cli.conn, pos_id) catch |_| {}
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        w.xdg_popup_id = popup_id
+        let _ = xdg_shell.xdg_positioner_destroy(inout cli.conn, pos_id) catch |_| {}
+
+        if (parent_xdg_surface == 0u32) and (parent_layer_surface != 0u32) {
+            wlr_layer.zwlr_layer_surface_v1_get_popup(inout cli.conn, parent_layer_surface, popup_id) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        if opts.grab {
+            xdg_shell.xdg_popup_grab(inout cli.conn, popup_id, g.seat_id, grab_serial) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+            w.has_grab = true
+        }
+        if opts.fractional_scale and (g.fractional_scale_mgr_id != 0u32) {
+            w.fractional_scale_id = wl_fscale.wp_fractional_scale_manager_v1_get_fractional_scale(
+                inout cli.conn,
+                g.fractional_scale_mgr_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        if opts.viewport and (g.viewporter_id != 0u32) {
+            w.viewport_id = wl_vp.wp_viewporter_get_viewport(
+                inout cli.conn,
+                g.viewporter_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        wl_core.wl_surface_commit(inout cli.conn, w.surface_id) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        conn_mod.Connection.flush(inout cli.conn) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+
+        Client.insert_window(inout cli, w)
+    }
+
+    // Repositions an existing xdg_popup (requires xdg_wm_base v3+).
+    pub fn reposition_popup(
+        inout cli: Client,
+        win_idx: usize,
+        in pos: win_mod.PopupPositioner,
+        token: u32,
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let popup_id = cli.windows[win_idx].xdg_popup_id
+        if popup_id == 0u32 {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let g = cli.globals
+        let pos_id = Client.build_xdg_positioner(inout cli.conn, g.xdg_wm_base_id, g.xdg_wm_base_ver, in pos)?
+        xdg_shell.xdg_popup_reposition(inout cli.conn, popup_id, pos_id, token) catch |e| {
+            let _ = xdg_shell.xdg_positioner_destroy(inout cli.conn, pos_id) catch |_| {}
+            fail e
+        }
+        let _ = xdg_shell.xdg_positioner_destroy(inout cli.conn, pos_id) catch |_| {}
+    }
+
+    // Creates a wlr-layer-shell surface (panel, dock, overlay, background) and performs the initial empty commit.
+    pub fn create_layer_surface(
+        inout cli: Client,
+        in opts: win_mod.LayerOptions,
+    ) -> usize needs Alloc fails conn_mod.ConnError {
+        let g = cli.globals
+        if (g.compositor_id == 0u32) or (g.layer_shell_id == 0u32) {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        if !Client.validate_layer_size_anchors(opts.width, opts.height, opts.anchor) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        var w = win_mod.Window.empty()
+        w.role = win_mod.SurfaceRole.Layer
+        w.output_id = opts.output_id
+        w.width = i32.trunc(opts.width)
+        w.height = i32.trunc(opts.height)
+        w.surface_id = wl_core.wl_compositor_create_surface(inout cli.conn, g.compositor_id)?
+        w.layer_surface_id = wlr_layer.zwlr_layer_shell_v1_get_layer_surface(
+            inout cli.conn,
+            g.layer_shell_id,
+            w.surface_id,
+            opts.output_id,
+            opts.layer,
+            String.as_str(opts.namespace),
+        ) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+
+        wlr_layer.zwlr_layer_surface_v1_set_size(inout cli.conn, w.layer_surface_id, opts.width, opts.height) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        wlr_layer.zwlr_layer_surface_v1_set_anchor(inout cli.conn, w.layer_surface_id, opts.anchor) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        wlr_layer.zwlr_layer_surface_v1_set_exclusive_zone(inout cli.conn, w.layer_surface_id, opts.exclusive_zone) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        wlr_layer.zwlr_layer_surface_v1_set_margin(
+            inout cli.conn,
+            w.layer_surface_id,
+            opts.margin_top,
+            opts.margin_right,
+            opts.margin_bottom,
+            opts.margin_left,
+        ) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        let kbd_mode = Client.clamp_layer_keyboard_interactivity(g.layer_shell_ver, opts.keyboard_interactivity)
+        wlr_layer.zwlr_layer_surface_v1_set_keyboard_interactivity(inout cli.conn, w.layer_surface_id, kbd_mode) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        if (opts.exclusive_edge != 0u32) and (g.layer_shell_ver >= wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_SET_EXCLUSIVE_EDGE_SINCE) {
+            wlr_layer.zwlr_layer_surface_v1_set_exclusive_edge(inout cli.conn, w.layer_surface_id, opts.exclusive_edge) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        if opts.fractional_scale and (g.fractional_scale_mgr_id != 0u32) {
+            w.fractional_scale_id = wl_fscale.wp_fractional_scale_manager_v1_get_fractional_scale(
+                inout cli.conn,
+                g.fractional_scale_mgr_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        if opts.viewport and (g.viewporter_id != 0u32) {
+            w.viewport_id = wl_vp.wp_viewporter_get_viewport(
+                inout cli.conn,
+                g.viewporter_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+
+        // Initial empty commit triggers compositor's first zwlr_layer_surface_v1.configure.
+        wl_core.wl_surface_commit(inout cli.conn, w.surface_id) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        conn_mod.Connection.flush(inout cli.conn) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+
+        Client.insert_window(inout cli, w)
+    }
+
+    // Atomically updates layer-surface geometry, margins, keyboard interactivity, optional layer
+    // (when layer_shell v2+), and optional exclusive edge (when v5+) under one wl_surface.commit.
+    pub fn configure_layer_surface(
+        inout cli: Client,
+        win_idx: usize,
+        width: u32,
+        height: u32,
+        anchor: u32,
+        exclusive_zone: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+        keyboard_interactivity: u32,
+        layer_opt: Option[u32],
+        exclusive_edge: u32,
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let lsid = cli.windows[win_idx].layer_surface_id
+        let sid = cli.windows[win_idx].surface_id
+        if (lsid == 0u32) or (sid == 0u32) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        if !Client.validate_layer_size_anchors(width, height, anchor) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let ver = cli.globals.layer_shell_ver
+        wlr_layer.zwlr_layer_surface_v1_set_size(inout cli.conn, lsid, width, height)?
+        wlr_layer.zwlr_layer_surface_v1_set_anchor(inout cli.conn, lsid, anchor)?
+        wlr_layer.zwlr_layer_surface_v1_set_exclusive_zone(inout cli.conn, lsid, exclusive_zone)?
+        wlr_layer.zwlr_layer_surface_v1_set_margin(inout cli.conn, lsid, top, right, bottom, left)?
+        let kbd_mode = Client.clamp_layer_keyboard_interactivity(ver, keyboard_interactivity)
+        wlr_layer.zwlr_layer_surface_v1_set_keyboard_interactivity(inout cli.conn, lsid, kbd_mode)?
+        match layer_opt {
+            .Some(layer_val) => {
+                if ver >= wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_SET_LAYER_SINCE {
+                    wlr_layer.zwlr_layer_surface_v1_set_layer(inout cli.conn, lsid, layer_val)?
+                }
+            }
+            .None => {}
+        }
+        if (exclusive_edge != 0u32) and (ver >= wlr_layer.ZWLR_LAYER_SURFACE_V1_REQ_SET_EXCLUSIVE_EDGE_SINCE) {
+            wlr_layer.zwlr_layer_surface_v1_set_exclusive_edge(inout cli.conn, lsid, exclusive_edge)?
+        }
+        wl_core.wl_surface_commit(inout cli.conn, sid)?
+    }
+
+    pub fn set_layer_geometry(
+        inout cli: Client,
+        win_idx: usize,
+        width: u32,
+        height: u32,
+        anchor: u32,
+        exclusive_zone: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let lsid = cli.windows[win_idx].layer_surface_id
+        let sid = cli.windows[win_idx].surface_id
+        if (lsid == 0u32) or (sid == 0u32) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        if !Client.validate_layer_size_anchors(width, height, anchor) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        wlr_layer.zwlr_layer_surface_v1_set_size(inout cli.conn, lsid, width, height)?
+        wlr_layer.zwlr_layer_surface_v1_set_anchor(inout cli.conn, lsid, anchor)?
+        wlr_layer.zwlr_layer_surface_v1_set_exclusive_zone(inout cli.conn, lsid, exclusive_zone)?
+        wlr_layer.zwlr_layer_surface_v1_set_margin(inout cli.conn, lsid, top, right, bottom, left)?
+        wl_core.wl_surface_commit(inout cli.conn, sid)?
+    }
+
+    pub fn set_layer_keyboard_interactivity(
+        inout cli: Client,
+        win_idx: usize,
+        mode: u32,
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let lsid = cli.windows[win_idx].layer_surface_id
+        let sid = cli.windows[win_idx].surface_id
+        if (lsid == 0u32) or (sid == 0u32) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let kbd_mode = Client.clamp_layer_keyboard_interactivity(cli.globals.layer_shell_ver, mode)
+        wlr_layer.zwlr_layer_surface_v1_set_keyboard_interactivity(inout cli.conn, lsid, kbd_mode)?
+        wl_core.wl_surface_commit(inout cli.conn, sid)?
+    }
+
+    // Locks the Wayland session via ext_session_lock_manager_v1 (idempotent if already active).
+    // If a prior lock object received `finished`, retires it properly before acquiring a fresh lock.
+    pub fn lock_session(inout cli: Client) -> u32 needs Alloc fails conn_mod.ConnError {
+        if cli.session_lock_id != 0u32 {
+            if !cli.session_lock_finished {
+                return cli.session_lock_id
+            }
+            let old_lid = cli.session_lock_id
+            if cli.session_locked {
+                let _ = ext_lock.ext_session_lock_v1_unlock_and_destroy(inout cli.conn, old_lid) catch |_| {}
+            } else {
+                let _ = ext_lock.ext_session_lock_v1_destroy(inout cli.conn, old_lid) catch |_| {}
+            }
+            cli.session_lock_id = 0u32
+            cli.session_locked = false
+            cli.session_lock_finished = false
+        }
+        let mgr = cli.globals.session_lock_mgr_id
+        if mgr == 0u32 {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        let lock_id = ext_lock.ext_session_lock_manager_v1_lock(inout cli.conn, mgr)?
+        cli.session_lock_id = lock_id
+        cli.session_locked = false
+        cli.session_lock_finished = false
+        Client.flush(inout cli)?
+        lock_id
+    }
+
+    // Creates an ext_session_lock_surface_v1 bound to output_id (or the first output when 0).
+    // Validates the target output and rejects duplicate lock surfaces before locking the session.
+    // Per ext-session-lock-v1, no initial empty commit is sent before the first configure event.
+    pub fn create_lock_surface(
+        inout cli: Client,
+        in opts: win_mod.LockSurfaceOptions,
+    ) -> usize needs Alloc fails conn_mod.ConnError {
+        let g = cli.globals
+        if (g.compositor_id == 0u32) or (g.session_lock_mgr_id == 0u32) {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        let target_output = if opts.output_id != 0u32 {
+            opts.output_id
+        } else if Vec.len(cli.outputs) > 0usize {
+            cli.outputs[0].object_id
+        } else {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        if target_output == 0u32 {
+            fail conn_mod.ConnError.GlobalNotFound
+        }
+        // Reject duplicate live lock surface on the same wl_output before calling lock_session.
+        for i in 0usize..Vec.len(cli.windows) {
+            if (cli.windows[i].surface_id != 0u32) and
+                (cli.windows[i].lock_surface_id != 0u32) and
+                (cli.windows[i].output_id == target_output)
+            {
+                fail conn_mod.ConnError.InvalidWindow
+            }
+        }
+        let lock_id = Client.lock_session(inout cli)?
+
+        var w = win_mod.Window.empty()
+        w.role = win_mod.SurfaceRole.Lock
+        w.output_id = target_output
+        w.surface_id = wl_core.wl_compositor_create_surface(inout cli.conn, g.compositor_id)?
+        w.lock_surface_id = ext_lock.ext_session_lock_v1_get_lock_surface(
+            inout cli.conn,
+            lock_id,
+            w.surface_id,
+            target_output,
+        ) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+        if opts.fractional_scale and (g.fractional_scale_mgr_id != 0u32) {
+            w.fractional_scale_id = wl_fscale.wp_fractional_scale_manager_v1_get_fractional_scale(
+                inout cli.conn,
+                g.fractional_scale_mgr_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        if opts.viewport and (g.viewporter_id != 0u32) {
+            w.viewport_id = wl_vp.wp_viewporter_get_viewport(
+                inout cli.conn,
+                g.viewporter_id,
+                w.surface_id,
+            ) catch |e| {
+                win_mod.Window.destroy(inout w, inout cli.conn)
+                fail e
+            }
+        }
+        Client.flush(inout cli) catch |e| {
+            win_mod.Window.destroy(inout w, inout cli.conn)
+            fail e
+        }
+
+        Client.insert_window(inout cli, w)
+    }
+
+    // Unlocks and destroys the active session lock.
+    // Per ext-session-lock-v1, sends unlock_and_destroy whenever `locked` was received
+    // (even if `finished` arrived later), and destroy only when `locked` was never received.
+    pub fn unlock_session(inout cli: Client) needs Alloc fails conn_mod.ConnError {
+        let lid = cli.session_lock_id
+        if lid == 0u32 {
+            return
+        }
+        if cli.session_locked {
+            ext_lock.ext_session_lock_v1_unlock_and_destroy(inout cli.conn, lid)?
+        } else {
+            ext_lock.ext_session_lock_v1_destroy(inout cli.conn, lid)?
+        }
+        cli.session_lock_id = 0u32
+        cli.session_locked = false
+        cli.session_lock_finished = false
+        Client.flush(inout cli)?
+    }
+
+    pub fn commit_surface(inout cli: Client, win_idx: usize) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let sid = cli.windows[win_idx].surface_id
+        if sid == 0u32 {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        wl_core.wl_surface_commit(inout cli.conn, sid)?
+    }
+
+    pub fn set_opaque_region(
+        inout cli: Client,
+        win_idx: usize,
+        rects: view [win_mod.RectI32],
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let w = cli.windows[win_idx]
+        let comp = cli.globals.compositor_id
+        win_mod.Window.set_opaque_region(in w, inout cli.conn, comp, rects)?
+    }
+
+    pub fn clear_opaque_region(inout cli: Client, win_idx: usize) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let w = cli.windows[win_idx]
+        win_mod.Window.clear_opaque_region(in w, inout cli.conn)?
+    }
+
+    pub fn set_input_region(
+        inout cli: Client,
+        win_idx: usize,
+        rects: view [win_mod.RectI32],
+    ) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let w = cli.windows[win_idx]
+        let comp = cli.globals.compositor_id
+        win_mod.Window.set_input_region(in w, inout cli.conn, comp, rects)?
+    }
+
+    pub fn clear_input_region(inout cli: Client, win_idx: usize) needs Alloc fails conn_mod.ConnError {
+        if win_idx >= Vec.len(cli.windows) {
+            fail conn_mod.ConnError.InvalidWindow
+        }
+        let w = cli.windows[win_idx]
+        win_mod.Window.clear_input_region(in w, inout cli.conn)?
     }
 
     pub fn destroy_window(inout cli: Client, win_idx: usize) needs Alloc fails conn_mod.ConnError {
@@ -674,8 +1336,18 @@ impl Client {
             fail conn_mod.ConnError.InvalidWindow
         }
         var win = cli.windows[win_idx]
+        let old_sid = win.surface_id
         win_mod.Window.destroy(inout win, inout cli.conn)
         cli.windows[win_idx] = win
+        if old_sid != 0u32 {
+            if cli.pointer_surface_id == old_sid {
+                cli.pointer_surface_id = 0u32
+                cli.pointer_frame = PointerFrameState.empty()
+            }
+            if cli.keyboard_surface_id == old_sid {
+                cli.keyboard_surface_id = 0u32
+            }
+        }
     }
 
     pub fn set_cursor_shape(inout cli: Client, enter_serial: u32, shape: u32) needs Alloc fails conn_mod.ConnError {
@@ -695,7 +1367,10 @@ impl Client {
             fail conn_mod.ConnError.InvalidWindow
         }
         var win = cli.windows[win_idx]
-        let cb = win_mod.Window.request_frame_callback(inout win, inout cli.conn)?
+        let cb = win_mod.Window.request_frame_callback(inout win, inout cli.conn) catch |e| {
+            cli.windows[win_idx] = win
+            fail e
+        }
         cli.windows[win_idx] = win
         cb
     }
@@ -705,7 +1380,10 @@ impl Client {
             fail conn_mod.ConnError.InvalidWindow
         }
         var win = cli.windows[win_idx]
-        win_mod.Window.ack_pending_configure(inout win, inout cli.conn)?
+        win_mod.Window.ack_pending_configure(inout win, inout cli.conn) catch |e| {
+            cli.windows[win_idx] = win
+            fail e
+        }
         cli.windows[win_idx] = win
     }
 
@@ -720,12 +1398,18 @@ impl Client {
             fail conn_mod.ConnError.InvalidWindow
         }
         var win = cli.windows[win_idx]
-        win_mod.Window.attach_damage_commit(inout win, inout cli.conn, buffer_id, buf_width, buf_height)?
+        win_mod.Window.attach_damage_commit(inout win, inout cli.conn, buffer_id, buf_width, buf_height) catch |e| {
+            cli.windows[win_idx] = win
+            fail e
+        }
         cli.windows[win_idx] = win
     }
 
-    pub fn flush(inout cli: Client) fails conn_mod.ConnError {
-        conn_mod.Connection.flush(inout cli.conn)?
+    pub fn flush(inout cli: Client) needs Alloc fails conn_mod.ConnError {
+        conn_mod.Connection.flush(inout cli.conn) catch |flush_err| {
+            conn_mod.Connection.try_read_protocol_error(inout cli.conn)?
+            fail flush_err
+        }
     }
 
     pub fn roundtrip(inout cli: Client) -> u32 needs Alloc fails conn_mod.ConnError {
@@ -771,17 +1455,72 @@ impl Client {
         }
     }
 
+    // Non-blocking read and dispatch helper intended for external std/sys/poller event loops.
+    pub fn read_and_dispatch(
+        inout cli: Client,
+        inout out: Vec[ev.WaylandEvent],
+    ) needs Alloc fails conn_mod.ConnError {
+        let _ = conn_mod.Connection.flush_nonblocking(inout cli.conn) catch |flush_err| {
+            conn_mod.Connection.try_read_protocol_error(inout cli.conn)?
+            fail flush_err
+        }
+        var total_read: usize = 0usize
+        loop {
+            var stop_after_eof = false
+            let n = conn_mod.Connection.read_nonblocking(inout cli.conn) catch |e| {
+                // When the compositor sends wl_display.error and closes immediately, decode
+                // buffered bytes first so ConnError.Protocol surfaces before PeerClosed.
+                if (total_read > 0usize) or conn_mod.Connection.has_buffered_input(in cli.conn) {
+                    match e {
+                        .Transport(.PeerClosed) => {
+                            stop_after_eof = true
+                        }
+                        .Transport(.IoError(code)) => {
+                            if code == errno.ECONNRESET {
+                                stop_after_eof = true
+                            } else {
+                                fail conn_mod.ConnError.Transport(tr.TransportError.IoError(code))
+                            }
+                        }
+                        other => fail other,
+                    }
+                } else {
+                    fail e
+                }
+                0usize
+            }
+            if stop_after_eof or (n == 0usize) {
+                break
+            }
+            total_read = total_read + n
+        }
+        Client.dispatch_pending(inout cli, inout out)?
+        if conn_mod.Connection.has_pending_output(in cli.conn) {
+            let _ = conn_mod.Connection.flush_nonblocking(inout cli.conn) catch |flush_err| {
+                conn_mod.Connection.try_read_protocol_error(inout cli.conn)?
+                fail flush_err
+            }
+        }
+    }
+
     pub fn poll_events(
         inout cli: Client,
         timeout_ms: i32,
         inout out: Vec[ev.WaylandEvent],
     ) needs Alloc fails conn_mod.ConnError {
-        conn_mod.Connection.flush(inout cli.conn) catch |flush_err| {
-            conn_mod.Connection.try_read_protocol_error(inout cli.conn)?
-            fail flush_err
+        Client.flush(inout cli)?
+        // Dispatch already-buffered input before polling the socket so PeerClosed
+        // cannot mask a buffered wl_display.error or queued events.
+        if !conn_mod.Connection.has_buffered_input(in cli.conn) {
+            let _ = conn_mod.Connection.poll_and_read(inout cli.conn, timeout_ms)?
         }
-        let _ = conn_mod.Connection.poll_and_read(inout cli.conn, timeout_ms)?
         Client.dispatch_pending(inout cli, inout out)?
+        if conn_mod.Connection.has_pending_output(in cli.conn) {
+            let _ = conn_mod.Connection.flush_nonblocking(inout cli.conn) catch |flush_err| {
+                conn_mod.Connection.try_read_protocol_error(inout cli.conn)?
+                fail flush_err
+            }
+        }
     }
 
     fn flush_pointer_frame(inout cli: Client, inout out: Vec[ev.WaylandEvent]) needs Alloc {
@@ -1024,11 +1763,19 @@ impl Client {
                 }
                 .Enter(e) => {
                     cli.keyboard_surface_id = e.surface
+                    Vec.push(inout out, ev.WaylandEvent.KeyboardEnter(e.surface, e.serial))
                 }
-                .Leave(_) => {
-                    cli.keyboard_surface_id = 0u32
+                .Leave(l) => {
+                    let prev_surf = if l.surface != 0u32 { l.surface } else { cli.keyboard_surface_id }
+                    if (l.surface == 0u32) or (cli.keyboard_surface_id == l.surface) {
+                        cli.keyboard_surface_id = 0u32
+                    }
+                    Vec.push(inout out, ev.WaylandEvent.KeyboardLeave(prev_surf, l.serial))
                 }
                 .Key(k) => {
+                    if k.state == wl_core.WL_KEYBOARD_KEY_STATE_PRESSED {
+                        cli.last_input_serial = k.serial
+                    }
                     let sym = xkb_st.XkbKeymap.lookup_keysym(in cli.keymap, in cli.xkb_state, k.key)
                     let text = xkb_st.XkbKeymap.lookup_utf8(in cli.keymap, in cli.xkb_state, k.key)
                     let is_rep = k.state == wl_core.WL_KEYBOARD_KEY_STATE_REPEATED
@@ -1060,6 +1807,7 @@ impl Client {
             match wl_core.wl_pointer_decode_event(inout cli.conn, in msg)? {
                 .Enter(e) => {
                     cli.pointer_surface_id = e.surface
+                    cli.last_pointer_enter_serial = e.serial
                     Vec.push(inout out, ev.WaylandEvent.PointerEnter(
                         e.surface,
                         wt.Fixed.to_f64(in e.surface_x),
@@ -1068,9 +1816,12 @@ impl Client {
                     ))
                 }
                 .Leave(l) => {
-                    cli.pointer_surface_id = 0u32
-                    cli.pointer_frame = PointerFrameState.empty()
-                    Vec.push(inout out, ev.WaylandEvent.PointerLeave(l.surface, l.serial))
+                    let prev_surf = if l.surface != 0u32 { l.surface } else { cli.pointer_surface_id }
+                    Client.flush_pointer_frame(inout cli, inout out)
+                    if (l.surface == 0u32) or (cli.pointer_surface_id == l.surface) {
+                        cli.pointer_surface_id = 0u32
+                    }
+                    Vec.push(inout out, ev.WaylandEvent.PointerLeave(prev_surf, l.serial))
                 }
                 .Motion(m) => {
                     Vec.push(inout out, ev.WaylandEvent.PointerMotion(ev.PointerMotionEvent.{
@@ -1081,6 +1832,9 @@ impl Client {
                     }))
                 }
                 .Button(b) => {
+                    if b.state == wl_core.WL_POINTER_BUTTON_STATE_PRESSED {
+                        cli.last_input_serial = b.serial
+                    }
                     Vec.push(inout out, ev.WaylandEvent.PointerButton(ev.PointerButtonEvent.{
                         surface_id: cli.pointer_surface_id,
                         button: b.button,
@@ -1163,6 +1917,7 @@ impl Client {
         if obj.interface_tag == wt.IFACE_WL_TOUCH {
             match wl_core.wl_touch_decode_event(inout cli.conn, in msg)? {
                 .Down(d) => {
+                    cli.last_input_serial = d.serial
                     Vec.push(inout out, ev.WaylandEvent.TouchDown(d.surface, d.id, wt.Fixed.to_f64(in d.x), wt.Fixed.to_f64(in d.y), d.serial, d.time))
                 }
                 .Up(u) => {
@@ -1215,6 +1970,127 @@ impl Client {
             return
         }
 
+        if obj.interface_tag == wt.IFACE_XDG_POPUP {
+            var found_idx: usize = Vec.len(cli.windows)
+            for i in 0usize..Vec.len(cli.windows) {
+                if cli.windows[i].xdg_popup_id == msg.object_id {
+                    found_idx = i
+                    break
+                }
+            }
+            match xdg_shell.xdg_popup_decode_event(inout cli.conn, in msg)? {
+                .Configure(c) => {
+                    if found_idx < Vec.len(cli.windows) {
+                        cli.windows[found_idx].pending_x = c.x
+                        cli.windows[found_idx].pending_y = c.y
+                        cli.windows[found_idx].pending_width = c.width
+                        cli.windows[found_idx].pending_height = c.height
+                    }
+                }
+                .PopupDone => {
+                    if found_idx < Vec.len(cli.windows) {
+                        cli.windows[found_idx].closed = true
+                        Vec.push(inout out, ev.WaylandEvent.PopupDone(cli.windows[found_idx].surface_id))
+                    }
+                }
+                .Repositioned(rp) => {
+                    if found_idx < Vec.len(cli.windows) {
+                        cli.windows[found_idx].reposition_token = rp.token
+                        Vec.push(inout out, ev.WaylandEvent.PopupRepositioned(cli.windows[found_idx].surface_id, rp.token))
+                    }
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_ZWLR_LAYER_SURFACE_V1 {
+            var found_idx: usize = Vec.len(cli.windows)
+            for i in 0usize..Vec.len(cli.windows) {
+                if cli.windows[i].layer_surface_id == msg.object_id {
+                    found_idx = i
+                    break
+                }
+            }
+            match wlr_layer.zwlr_layer_surface_v1_decode_event(inout cli.conn, in msg)? {
+                .Configure(c) => {
+                    if found_idx < Vec.len(cli.windows) {
+                        if c.width > 0u32 {
+                            cli.windows[found_idx].width = i32.trunc(c.width)
+                        }
+                        if c.height > 0u32 {
+                            cli.windows[found_idx].height = i32.trunc(c.height)
+                        }
+                        cli.windows[found_idx].pending_configure_serial = c.serial
+                        cli.windows[found_idx].has_pending_configure = true
+                        cli.windows[found_idx].configured = true
+                        Vec.push(inout out, ev.WaylandEvent.LayerConfigure(ev.LayerConfigureEvent.{
+                            surface_id: cli.windows[found_idx].surface_id,
+                            width: c.width,
+                            height: c.height,
+                            serial: c.serial,
+                        }))
+                    }
+                }
+                .Closed => {
+                    if found_idx < Vec.len(cli.windows) {
+                        cli.windows[found_idx].closed = true
+                        Vec.push(inout out, ev.WaylandEvent.LayerClosed(cli.windows[found_idx].surface_id))
+                    }
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_EXT_SESSION_LOCK_V1 {
+            match ext_lock.ext_session_lock_v1_decode_event(inout cli.conn, in msg)? {
+                .Locked => {
+                    if msg.object_id == cli.session_lock_id {
+                        cli.session_locked = true
+                    }
+                    Vec.push(inout out, ev.WaylandEvent.SessionLocked)
+                }
+                .Finished => {
+                    if msg.object_id == cli.session_lock_id {
+                        cli.session_lock_finished = true
+                    }
+                    Vec.push(inout out, ev.WaylandEvent.SessionLockFinished)
+                }
+            }
+            return
+        }
+
+        if obj.interface_tag == wt.IFACE_EXT_SESSION_LOCK_SURFACE_V1 {
+            var found_idx: usize = Vec.len(cli.windows)
+            for i in 0usize..Vec.len(cli.windows) {
+                if cli.windows[i].lock_surface_id == msg.object_id {
+                    found_idx = i
+                    break
+                }
+            }
+            match ext_lock.ext_session_lock_surface_v1_decode_event(inout cli.conn, in msg)? {
+                .Configure(c) => {
+                    if found_idx < Vec.len(cli.windows) {
+                        if c.width > 0u32 {
+                            cli.windows[found_idx].width = i32.trunc(c.width)
+                        }
+                        if c.height > 0u32 {
+                            cli.windows[found_idx].height = i32.trunc(c.height)
+                        }
+                        cli.windows[found_idx].pending_configure_serial = c.serial
+                        cli.windows[found_idx].has_pending_configure = true
+                        cli.windows[found_idx].configured = true
+                        Vec.push(inout out, ev.WaylandEvent.LockConfigure(ev.LockConfigureEvent.{
+                            surface_id: cli.windows[found_idx].surface_id,
+                            width: c.width,
+                            height: c.height,
+                            serial: c.serial,
+                        }))
+                    }
+                }
+            }
+            return
+        }
+
         if obj.interface_tag == wt.IFACE_XDG_SURFACE {
             match xdg_shell.xdg_surface_decode_event(inout cli.conn, in msg)? {
                 .Configure(c) => {
@@ -1228,19 +2104,35 @@ impl Client {
                             }
                             cli.windows[i].pending_width = 0
                             cli.windows[i].pending_height = 0
-                            cli.windows[i].states = cli.windows[i].pending_states
                             cli.windows[i].pending_configure_serial = c.serial
                             cli.windows[i].has_pending_configure = true
                             cli.windows[i].configured = true
-                            Vec.push(inout out, ev.WaylandEvent.WindowConfigure(ev.ConfigureEvent.{
-                                surface_id: cli.windows[i].surface_id,
-                                width: cli.windows[i].width,
-                                height: cli.windows[i].height,
-                                states: cli.windows[i].states,
-                                bounds_width: cli.windows[i].bounds_width,
-                                bounds_height: cli.windows[i].bounds_height,
-                                serial: c.serial,
-                            }))
+                            match cli.windows[i].role {
+                                .Popup => {
+                                    cli.windows[i].x = cli.windows[i].pending_x
+                                    cli.windows[i].y = cli.windows[i].pending_y
+                                    Vec.push(inout out, ev.WaylandEvent.PopupConfigure(ev.PopupConfigureEvent.{
+                                        surface_id: cli.windows[i].surface_id,
+                                        x: cli.windows[i].x,
+                                        y: cli.windows[i].y,
+                                        width: cli.windows[i].width,
+                                        height: cli.windows[i].height,
+                                        serial: c.serial,
+                                    }))
+                                }
+                                _ => {
+                                    cli.windows[i].states = cli.windows[i].pending_states
+                                    Vec.push(inout out, ev.WaylandEvent.WindowConfigure(ev.ConfigureEvent.{
+                                        surface_id: cli.windows[i].surface_id,
+                                        width: cli.windows[i].width,
+                                        height: cli.windows[i].height,
+                                        states: cli.windows[i].states,
+                                        bounds_width: cli.windows[i].bounds_width,
+                                        bounds_height: cli.windows[i].bounds_height,
+                                        serial: c.serial,
+                                    }))
+                                }
+                            }
                             return
                         }
                     }
@@ -1412,12 +2304,58 @@ impl Client {
     }
 
     pub fn close(inout cli: Client) needs Alloc {
-        for i in 0usize..Vec.len(cli.windows) {
-            var w = cli.windows[i]
+        // Per ext-session-lock-v1, unlock_and_destroy / destroy the session lock BEFORE
+        // destroying lock surfaces, and roundtrip after unlock_and_destroy so the compositor
+        // processes unlock cleanly before socket teardown.
+        if cli.session_lock_id != 0u32 {
+            let lid = cli.session_lock_id
+            let was_locked = cli.session_locked
+            if was_locked {
+                let _ = ext_lock.ext_session_lock_v1_unlock_and_destroy(inout cli.conn, lid) catch |_| {}
+            } else {
+                let _ = ext_lock.ext_session_lock_v1_destroy(inout cli.conn, lid) catch |_| {}
+            }
+            cli.session_lock_id = 0u32
+            cli.session_locked = false
+            cli.session_lock_finished = false
+            if was_locked {
+                let _ = conn_mod.Connection.roundtrip(inout cli.conn) catch |_| 0u32
+            }
+        }
+
+        // Destroy live windows in descending create_seq order so dead-slot reuse never
+        // tears down a parent before a nested child popup (xdg_wm_base.not_the_topmost_popup).
+        loop {
+            var best_idx: usize = Vec.len(cli.windows)
+            var best_seq: u64 = 0u64
+            for i in 0usize..Vec.len(cli.windows) {
+                if (cli.windows[i].surface_id != 0u32) and
+                    ((best_idx == Vec.len(cli.windows)) or (cli.windows[i].create_seq > best_seq))
+                {
+                    best_idx = i
+                    best_seq = cli.windows[i].create_seq
+                }
+            }
+            if best_idx == Vec.len(cli.windows) {
+                break
+            }
+            var w = cli.windows[best_idx]
             win_mod.Window.destroy(inout w, inout cli.conn)
-            cli.windows[i] = w
+            cli.windows[best_idx] = w
         }
         Vec.clear(inout cli.windows)
+        cli.pointer_surface_id = 0u32
+        cli.keyboard_surface_id = 0u32
+        if cli.globals.session_lock_mgr_id != 0u32 {
+            let mgr_id = cli.globals.session_lock_mgr_id
+            let _ = ext_lock.ext_session_lock_manager_v1_destroy(inout cli.conn, mgr_id) catch |_| {}
+            cli.globals.session_lock_mgr_id = 0u32
+        }
+        if (cli.globals.layer_shell_id != 0u32) and (cli.globals.layer_shell_ver >= wlr_layer.ZWLR_LAYER_SHELL_V1_REQ_DESTROY_SINCE) {
+            let ls_id = cli.globals.layer_shell_id
+            let _ = wlr_layer.zwlr_layer_shell_v1_destroy(inout cli.conn, ls_id) catch |_| {}
+            cli.globals.layer_shell_id = 0u32
+        }
 
         let sel_id = cli.active_selection_offer_id
         if sel_id != 0u32 {

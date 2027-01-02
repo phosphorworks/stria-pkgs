@@ -1,0 +1,893 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Complete RFC 9649 WebP Lossless (VP8L) bitstream decoder:
+// prefix/canonical Huffman codes, meta-prefix images, LZ77 2D backward references,
+// color cache, and all 4 inverse transforms (Predictor 0..13, ColorTransform,
+// SubtractGreen, ColorIndexing).
+
+module webp/vp8l
+
+import core/bits as cbits
+import core/error as cerr
+import core/media as media
+
+pub const VP8L_SIGNATURE: u8 = 0x2Fu8
+const FAST_BITS: u32 = 10u32
+const FAST_MASK: u32 = 1023u32
+const MAX_CODE_LEN: u32 = 15u32
+
+const CODE_LEN_ORDER: [usize; 19] = [
+    17usize, 18usize, 0usize, 1usize, 2usize, 3usize, 4usize, 5usize,
+    16usize, 6usize, 7usize, 8usize, 9usize, 10usize, 11usize, 12usize,
+    13usize, 14usize, 15usize,
+]
+
+// RFC 9649 Section 4.2.2 2D distance map (dx, dy) for plane codes 1..=120.
+const DIST_MAP_DX: [i32; 120] = [
+    0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2, 0, 3, 1, -1,
+    3, -3, 2, -2, 3, -3, 0, 4, 1, -1, 4, -4, 3, -3, 2, -2,
+    4, -4, 0, 1, -1, 5, 4, -4, 5, -5, 2, -2, 3, -3, 5, -5,
+    0, 1, -1, 4, -4, 6, 5, -5, 2, -2, 6, -6, 3, -3, 5, -5,
+    6, -6, 0, 1, -1, 4, -4, 2, -2, 6, -6, 7, 3, -3, 7, -7,
+    5, -5, 6, -6, 7, -7, 4, -4, 0, 1, -1, 7, -7, 2, -2, 5,
+    -5, 6, -6, 3, -3, 7, -7, 4, -4, 5, -5, 7, -7, 6, -6, 7,
+    -7, 6, -6, 7, -7, 7, -7, 7,
+]
+
+const DIST_MAP_DY: [i32; 120] = [
+    1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2, 3, 0, 3, 3,
+    1, 1, 3, 3, 2, 2, 4, 0, 4, 4, 1, 1, 3, 3, 4, 4,
+    2, 2, 5, 5, 5, 0, 3, 3, 1, 1, 5, 5, 4, 4, 2, 2,
+    6, 6, 6, 4, 4, 0, 3, 3, 6, 6, 1, 1, 5, 5, 4, 4,
+    2, 2, 7, 7, 7, 5, 5, 7, 7, 3, 3, 0, 6, 6, 1, 1,
+    5, 5, 4, 4, 2, 2, 6, 6, 8, 8, 8, 3, 3, 8, 8, 6,
+    6, 5, 5, 7, 7, 4, 4, 7, 7, 7, 7, 5, 5, 6, 6, 6,
+    6, 7, 7, 7, 7, 8, 8, 9,
+]
+
+@flat
+struct SlowEntry {
+    rev_code: u16,
+    len: u8,
+    sym: u16,
+}
+
+struct PrefixCode {
+    is_single: bool,
+    single_sym: u16,
+    fast: Vec[u32], // 1024 entries: (len << 16) | sym; 0 means slow path
+    slow: Vec[SlowEntry],
+}
+
+impl PrefixCode {
+    fn single(sym: u16) -> PrefixCode needs Alloc {
+        PrefixCode.{
+            is_single: true,
+            single_sym: sym,
+            fast: Vec.[u32].new(),
+            slow: Vec.[SlowEntry].new(),
+        }
+    }
+
+    fn build_from_lengths(lens: view [u8]) -> PrefixCode needs Alloc fails cerr.CodecError {
+        let n = Slice.len(lens)
+        var counts: [u32; 16] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        var max_len: u32 = 0u32
+        var non_zero: usize = 0usize
+        var last_sym: usize = 0usize
+        for i in 0usize..n {
+            let l = u32.from(lens[i])
+            if l > MAX_CODE_LEN {
+                fail cerr.CodecError.InvalidData
+            }
+            if l > 0u32 {
+                counts[usize.from(l)] = counts[usize.from(l)] + 1u32
+                if l > max_len {
+                    max_len = l
+                }
+                non_zero = non_zero + 1usize
+                last_sym = i
+            }
+        }
+        if non_zero == 0usize {
+            fail cerr.CodecError.InvalidData
+        }
+        if non_zero == 1usize {
+            if max_len > 1u32 {
+                // Single symbol with code length > 1 is invalid in canonical prefix trees.
+                fail cerr.CodecError.InvalidData
+            }
+            return PrefixCode.single(u16.trunc(last_sym))
+        }
+
+        // Compute canonical starting codes per bit length and verify Kraft sum.
+        var next_code: [u32; 16] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        var code: u32 = 0u32
+        for bits in 1u32..(max_len + 1u32) {
+            code = (code + counts[usize.from(bits - 1u32)]) << 1u32
+            next_code[usize.from(bits)] = code
+        }
+        let expected_end = 1u32 << max_len
+        if (code + counts[usize.from(max_len)]) != expected_end {
+            fail cerr.CodecError.InvalidData
+        }
+
+        var fast = Vec.[u32].new()
+        Vec.resize(inout fast, 1024usize, 0u32)
+        var slow = Vec.[SlowEntry].new()
+        var fast_s = Vec.as_mut_slice(inout fast)
+
+        for sym in 0usize..n {
+            let l = u32.from(lens[sym])
+            if l == 0u32 {
+                continue
+            }
+            let c = next_code[usize.from(l)]
+            next_code[usize.from(l)] = c + 1u32
+            let rev = bit_reverse(c, l)
+            if l <= FAST_BITS {
+                let packed = (l << 16u32) | u32.trunc(sym)
+                let step = 1usize << usize.from(l)
+                var idx = usize.from(rev)
+                loop {
+                    if idx >= 1024usize {
+                        break
+                    }
+                    fast_s[idx] = packed
+                    idx = idx +% step
+                }
+            } else {
+                Vec.push(inout slow, SlowEntry.{
+                    rev_code: u16.trunc(rev),
+                    len: u8.trunc(l),
+                    sym: u16.trunc(sym),
+                })
+            }
+        }
+
+        PrefixCode.{
+            is_single: false,
+            single_sym: 0u16,
+            fast: move fast,
+            slow: move slow,
+        }
+    }
+
+    fn decode(in self: PrefixCode, inout br: cbits.BitReaderLsb) -> u16 fails cerr.CodecError {
+        if self.is_single {
+            return self.single_sym
+        }
+        let peek = cbits.BitReaderLsb.peek_bits_padded(inout br, MAX_CODE_LEN)
+        let fast_s = Vec.as_slice(self.fast)
+        let entry = fast_s[usize.from(peek & FAST_MASK)]
+        if entry != 0u32 {
+            let len = entry >> 16u32
+            if cbits.BitReaderLsb.bits_remaining(in br) < usize.from(len) {
+                fail cerr.CodecError.UnexpectedEof
+            }
+            cbits.BitReaderLsb.consume_bits(inout br, len)
+            return u16.trunc(entry & 0xFFFFu32)
+        }
+        let slow_s = Vec.as_slice(self.slow)
+        let sn = Slice.len(slow_s)
+        for i in 0usize..sn {
+            let se = slow_s[i]
+            let l = u32.from(se.len)
+            let mask = (1u32 << l) -% 1u32
+            if (peek & mask) == u32.from(se.rev_code) {
+                if cbits.BitReaderLsb.bits_remaining(in br) < usize.from(l) {
+                    fail cerr.CodecError.UnexpectedEof
+                }
+                cbits.BitReaderLsb.consume_bits(inout br, l)
+                return se.sym
+            }
+        }
+        fail cerr.CodecError.InvalidData
+    }
+}
+
+fn bit_reverse(val: u32, bits: u32) -> u32 {
+    var v = val
+    var r: u32 = 0u32
+    for _ in 0u32..bits {
+        r = (r << 1u32) | (v & 1u32)
+        v = v >> 1u32
+    }
+    r
+}
+
+fn read_prefix_code(inout br: cbits.BitReaderLsb, alphabet_size: usize) -> PrefixCode needs Alloc fails cerr.CodecError {
+    let is_simple = cbits.BitReaderLsb.read_bits(inout br, 1u32)?
+    if is_simple != 0u32 {
+        let num_syms = cbits.BitReaderLsb.read_bits(inout br, 1u32)? + 1u32
+        let is_first_8bits = cbits.BitReaderLsb.read_bits(inout br, 1u32)?
+        let s0 = usize.from(cbits.BitReaderLsb.read_bits(inout br, if is_first_8bits != 0u32 { 8u32 } else { 1u32 })?)
+        if s0 >= alphabet_size {
+            fail cerr.CodecError.InvalidData
+        }
+        if num_syms == 1u32 {
+            return PrefixCode.single(u16.trunc(s0))
+        }
+        let s1 = usize.from(cbits.BitReaderLsb.read_bits(inout br, 8u32)?)
+        if (s1 >= alphabet_size) or (s1 == s0) {
+            fail cerr.CodecError.InvalidData
+        }
+        var lens = Vec.[u8].new()
+        Vec.resize(inout lens, alphabet_size, 0u8)
+        lens[s0] = 1u8
+        lens[s1] = 1u8
+        // Note: in simple 2-symbol code, s0 gets code 0 and s1 gets code 1 regardless of symbol order!
+        var fast = Vec.[u32].new()
+        Vec.resize(inout fast, 1024usize, 0u32)
+        var fast_s = Vec.as_mut_slice(inout fast)
+        let e0 = (1u32 << 16u32) | u32.trunc(s0)
+        let e1 = (1u32 << 16u32) | u32.trunc(s1)
+        var idx: usize = 0usize
+        loop {
+            if idx >= 1024usize {
+                break
+            }
+            fast_s[idx] = e0
+            fast_s[idx +% 1usize] = e1
+            idx = idx +% 2usize
+        }
+        return PrefixCode.{
+            is_single: false,
+            single_sym: 0u16,
+            fast: move fast,
+            slow: Vec.[SlowEntry].new(),
+        }
+    }
+
+    // Normal prefix code.
+    let num_clc = usize.from(cbits.BitReaderLsb.read_bits(inout br, 4u32)? + 4u32)
+    if num_clc > 19usize {
+        fail cerr.CodecError.InvalidData
+    }
+    var clc_lens: [u8; 19] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0usize..num_clc {
+        clc_lens[CODE_LEN_ORDER[i]] = u8.trunc(cbits.BitReaderLsb.read_bits(inout br, 3u32)?)
+    }
+    let clc_tree = PrefixCode.build_from_lengths(Slice.as_view(clc_lens))?
+
+    var max_symbol = alphabet_size
+    if cbits.BitReaderLsb.read_bits(inout br, 1u32)? != 0u32 {
+        let len_nbits = 2u32 + (2u32 * cbits.BitReaderLsb.read_bits(inout br, 3u32)?)
+        max_symbol = 2usize + usize.from(cbits.BitReaderLsb.read_bits(inout br, len_nbits)?)
+        if max_symbol > alphabet_size {
+            fail cerr.CodecError.InvalidData
+        }
+    }
+
+    var code_lens = Vec.[u8].new()
+    Vec.resize(inout code_lens, alphabet_size, 0u8)
+    var cl_s = Vec.as_mut_slice(inout code_lens)
+    var prev_nonzero: u8 = 8u8
+    var sym: usize = 0usize
+    var rem = max_symbol
+    loop {
+        if (sym >= alphabet_size) or (rem == 0usize) {
+            break
+        }
+        rem = rem - 1usize
+        let code_sym = u32.from(PrefixCode.decode(in clc_tree, inout br)?)
+        if code_sym < 16u32 {
+            cl_s[sym] = u8.trunc(code_sym)
+            if code_sym != 0u32 {
+                prev_nonzero = u8.trunc(code_sym)
+            }
+            sym = sym + 1usize
+        } else {
+            var repeat: usize = 0usize
+            var fill_val: u8 = 0u8
+            if code_sym == 16u32 {
+                repeat = 3usize + usize.from(cbits.BitReaderLsb.read_bits(inout br, 2u32)?)
+                fill_val = prev_nonzero
+            } else if code_sym == 17u32 {
+                repeat = 3usize + usize.from(cbits.BitReaderLsb.read_bits(inout br, 3u32)?)
+            } else {
+                repeat = 11usize + usize.from(cbits.BitReaderLsb.read_bits(inout br, 7u32)?)
+            }
+            if (sym + repeat) > alphabet_size {
+                fail cerr.CodecError.InvalidData
+            }
+            for _ in 0usize..repeat {
+                cl_s[sym] = fill_val
+                sym = sym + 1usize
+            }
+        }
+    }
+    PrefixCode.build_from_lengths(Vec.as_slice(code_lens))?
+}
+
+struct PrefixGroup {
+    green: PrefixCode,
+    red: PrefixCode,
+    blue: PrefixCode,
+    alpha: PrefixCode,
+    dist: PrefixCode,
+}
+
+fn read_prefix_group(inout br: cbits.BitReaderLsb, cache_size: usize) -> PrefixGroup needs Alloc fails cerr.CodecError {
+    let green = read_prefix_code(inout br, 256usize + 24usize + cache_size)?
+    let red = read_prefix_code(inout br, 256usize)?
+    let blue = read_prefix_code(inout br, 256usize)?
+    let alpha = read_prefix_code(inout br, 256usize)?
+    let dist = read_prefix_code(inout br, 40usize)?
+    PrefixGroup.{
+        green: move green,
+        red: move red,
+        blue: move blue,
+        alpha: move alpha,
+        dist: move dist,
+    }
+}
+
+fn decode_lz77_prefix(code: u32, inout br: cbits.BitReaderLsb) -> usize fails cerr.CodecError {
+    if code < 4u32 {
+        return usize.from(code + 1u32)
+    }
+    let extra_bits = (code - 2u32) >> 1u32
+    let offset = (2u32 + (code & 1u32)) << extra_bits
+    let extra = cbits.BitReaderLsb.read_bits(inout br, extra_bits)?
+    usize.from(offset + extra + 1u32)
+}
+
+fn subsample_size(size: u32, bits: u32) -> u32 {
+    let mask = (1u32 << bits) - 1u32
+    (size + mask) >> bits
+}
+
+// Decodes a VP8L image (top-level or sub-image) into ARGB u32 pixels.
+fn decode_vp8l_image_data(
+    inout br: cbits.BitReaderLsb,
+    width: u32,
+    height: u32,
+    is_top_level: bool,
+    in limits: cerr.DecodeLimits,
+) -> Vec[u32] needs Alloc fails cerr.CodecError {
+    let _ = cerr.DecodeLimits.validate_image(in limits, width, height, 4usize)?
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let total_pixels = w * h
+
+    // Color cache.
+    var cache_bits: u32 = 0u32
+    var cache_size: usize = 0usize
+    if cbits.BitReaderLsb.read_bits(inout br, 1u32)? != 0u32 {
+        cache_bits = cbits.BitReaderLsb.read_bits(inout br, 4u32)?
+        if (cache_bits < 1u32) or (cache_bits > 11u32) {
+            fail cerr.CodecError.InvalidData
+        }
+        cache_size = 1usize << usize.from(cache_bits)
+    }
+
+    // Meta-prefix image (top-level only).
+    var huff_bits: u32 = 0u32
+    var meta_w: usize = 1usize
+    var meta_img = Vec.[u32].new()
+    var num_groups: usize = 1usize
+    if is_top_level {
+        if cbits.BitReaderLsb.read_bits(inout br, 1u32)? != 0u32 {
+            huff_bits = cbits.BitReaderLsb.read_bits(inout br, 3u32)? + 2u32
+            let mw = subsample_size(width, huff_bits)
+            let mh = subsample_size(height, huff_bits)
+            meta_w = usize.from(mw)
+            meta_img = decode_vp8l_image_data(inout br, mw, mh, false, in limits)?
+            let ms = Vec.as_slice(meta_img)
+            var max_g: u32 = 0u32
+            for i in 0usize..Slice.len(ms) {
+                let gid = (ms[i] >> 8u32) & 0xFFFFu32
+                if gid > max_g {
+                    max_g = gid
+                }
+            }
+            num_groups = usize.from(max_g) + 1usize
+            if num_groups > 65536usize {
+                fail cerr.CodecError.LimitExceeded
+            }
+        }
+    }
+
+    var groups = Vec.[PrefixGroup].with_capacity(num_groups)
+    for _ in 0usize..num_groups {
+        Vec.push(inout groups, read_prefix_group(inout br, cache_size)?)
+    }
+
+    var color_cache = Vec.[u32].new()
+    if cache_size > 0usize {
+        Vec.resize(inout color_cache, cache_size, 0u32)
+    }
+
+    var out = Vec.[u32].new()
+    Vec.resize(inout out, total_pixels, 0u32)
+    var dst = Vec.as_mut_slice(inout out)
+    let meta_s = Vec.as_slice(meta_img)
+    let has_meta = Slice.len(meta_s) > 0usize
+    let cache_shift = 32u32 -% cache_bits
+
+    var pos: usize = 0usize
+    loop {
+        if pos >= total_pixels {
+            break
+        }
+        var gid: usize = 0usize
+        if has_meta {
+            let py = pos / w
+            let px = pos -% (py * w)
+            let m_idx = ((py >> usize.from(huff_bits)) * meta_w) +% (px >> usize.from(huff_bits))
+            gid = usize.from((meta_s[m_idx] >> 8u32) & 0xFFFFu32)
+        }
+        let g_sym = usize.from(PrefixCode.decode(in groups[gid].green, inout br)?)
+        if g_sym < 256usize {
+            // Literal ARGB pixel.
+            let r_sym = u32.from(PrefixCode.decode(in groups[gid].red, inout br)?)
+            let b_sym = u32.from(PrefixCode.decode(in groups[gid].blue, inout br)?)
+            let a_sym = u32.from(PrefixCode.decode(in groups[gid].alpha, inout br)?)
+            let argb = (a_sym << 24u32) | (r_sym << 16u32) | (u32.trunc(g_sym) << 8u32) | b_sym
+            dst[pos] = argb
+            if cache_size > 0usize {
+                let cidx = usize.from((0x1E35_A7BDu32 *% argb) >> cache_shift)
+                color_cache[cidx] = argb
+            }
+            pos = pos +% 1usize
+        } else if g_sym < 280usize {
+            // LZ77 backward reference.
+            let len_code = u32.trunc(g_sym - 256usize)
+            let copy_len = decode_lz77_prefix(len_code, inout br)?
+            let dist_sym = u32.from(PrefixCode.decode(in groups[gid].dist, inout br)?)
+            let dist_code = decode_lz77_prefix(dist_sym, inout br)?
+            var dist: usize = 1usize
+            if dist_code > 120usize {
+                dist = dist_code - 120usize
+            } else {
+                let dx = DIST_MAP_DX[dist_code - 1usize]
+                let dy = DIST_MAP_DY[dist_code - 1usize]
+                let d_signed = dx + (dy * i32.trunc(w))
+                dist = if d_signed < 1 { 1usize } else { usize.trunc(d_signed) }
+            }
+            if (dist == 0usize) or (dist > pos) or (copy_len > (total_pixels - pos)) {
+                fail cerr.CodecError.InvalidData
+            }
+            for _ in 0usize..copy_len {
+                let argb = dst[pos -% dist]
+                dst[pos] = argb
+                if cache_size > 0usize {
+                    let cidx = usize.from((0x1E35_A7BDu32 *% argb) >> cache_shift)
+                    color_cache[cidx] = argb
+                }
+                pos = pos +% 1usize
+            }
+        } else {
+            // Color cache lookup.
+            let cidx = g_sym - 280usize
+            if cidx >= cache_size {
+                fail cerr.CodecError.InvalidData
+            }
+            let argb = color_cache[cidx]
+            dst[pos] = argb
+            pos = pos +% 1usize
+        }
+    }
+    move out
+}
+
+// --- VP8L Inverse Transforms ---
+
+fn add_pixels_mod256(a: u32, b: u32) -> u32 {
+    let rb = ((a & 0x00FF_00FFu32) +% (b & 0x00FF_00FFu32)) & 0x00FF_00FFu32
+    let ag = (((a >> 8u32) & 0x00FF_00FFu32) +% ((b >> 8u32) & 0x00FF_00FFu32)) & 0x00FF_00FFu32
+    rb | (ag << 8u32)
+}
+
+fn avg2_pixel(a: u32, b: u32) -> u32 {
+    (((a ^ b) & 0xFEFE_FEFEu32) >> 1u32) +% (a & b)
+}
+
+fn clamp_byte(v: i32) -> u32 {
+    if v < 0 {
+        return 0u32
+    }
+    if v > 255 {
+        return 255u32
+    }
+    u32.trunc(v)
+}
+
+fn pred_select(left: u32, top: u32, top_left: u32) -> u32 {
+    var pa: i32 = 0
+    var pb: i32 = 0
+    for shift in 0u32..4u32 {
+        let s = shift << 3u32
+        let l = i32.trunc((left >> s) & 0xFFu32)
+        let t = i32.trunc((top >> s) & 0xFFu32)
+        let tl = i32.trunc((top_left >> s) & 0xFFu32)
+        let p = (l + t) - tl
+        let dl = if p > l { p - l } else { l - p }
+        let dt = if p > t { p - t } else { t - p }
+        pa = pa + dl
+        pb = pb + dt
+    }
+    if pa <= pb { left } else { top }
+}
+
+fn pred_clamp_add_sub_full(left: u32, top: u32, top_left: u32) -> u32 {
+    let b = clamp_byte((i32.trunc(left & 0xFFu32) + i32.trunc(top & 0xFFu32)) - i32.trunc(top_left & 0xFFu32))
+    let g = clamp_byte((i32.trunc((left >> 8u32) & 0xFFu32) + i32.trunc((top >> 8u32) & 0xFFu32)) - i32.trunc((top_left >> 8u32) & 0xFFu32))
+    let r = clamp_byte((i32.trunc((left >> 16u32) & 0xFFu32) + i32.trunc((top >> 16u32) & 0xFFu32)) - i32.trunc((top_left >> 16u32) & 0xFFu32))
+    let a = clamp_byte((i32.trunc((left >> 24u32) & 0xFFu32) + i32.trunc((top >> 24u32) & 0xFFu32)) - i32.trunc((top_left >> 24u32) & 0xFFu32))
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+fn pred_clamp_add_sub_half(a_px: u32, b_px: u32) -> u32 {
+    let ab = i32.trunc(a_px & 0xFFu32)
+    let bb = i32.trunc(b_px & 0xFFu32)
+    let ag = i32.trunc((a_px >> 8u32) & 0xFFu32)
+    let bg = i32.trunc((b_px >> 8u32) & 0xFFu32)
+    let ar = i32.trunc((a_px >> 16u32) & 0xFFu32)
+    let br = i32.trunc((b_px >> 16u32) & 0xFFu32)
+    let aa = i32.trunc((a_px >> 24u32) & 0xFFu32)
+    let ba = i32.trunc((b_px >> 24u32) & 0xFFu32)
+    let ob = clamp_byte(ab + ((ab - bb) / 2))
+    let og = clamp_byte(ag + ((ag - bg) / 2))
+    let or_ = clamp_byte(ar + ((ar - br) / 2))
+    let oa = clamp_byte(aa + ((aa - ba) / 2))
+    (oa << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
+}
+
+fn apply_inv_subtract_green(inout pixels: Vec[u32]) {
+    var s = Vec.as_mut_slice(inout pixels)
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if (i +% 4usize) > n {
+            break
+        }
+        for k in 0usize..4usize {
+            let p = s[i +% k]
+            let g = (p >> 8u32) & 0xFFu32
+            let r = ((p >> 16u32) +% g) & 0xFFu32
+            let b = (p +% g) & 0xFFu32
+            s[i +% k] = (p & 0xFF00_FF00u32) | (r << 16u32) | b
+        }
+        i = i +% 4usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let p = s[i]
+        let g = (p >> 8u32) & 0xFFu32
+        let r = ((p >> 16u32) +% g) & 0xFFu32
+        let b = (p +% g) & 0xFFu32
+        s[i] = (p & 0xFF00_FF00u32) | (r << 16u32) | b
+        i = i +% 1usize
+    }
+}
+
+fn s8_from_u8(v: u8) -> i32 {
+    if v >= 128u8 {
+        i32.from(v) - 256
+    } else {
+        i32.from(v)
+    }
+}
+
+fn color_transform_delta(t: i32, c: u8) -> i32 {
+    (t * s8_from_u8(c)) >> 5
+}
+
+fn apply_inv_color_transform(inout pixels: Vec[u32], width: u32, height: u32, bits: u32, in ct_data: Vec[u32]) {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let ct_w = usize.from(subsample_size(width, bits))
+    let bshift = usize.from(bits)
+    let ct = Vec.as_slice(ct_data)
+    var dst = Vec.as_mut_slice(inout pixels)
+
+    for y in 0usize..h {
+        let ct_row = (y >> bshift) * ct_w
+        let row_off = y * w
+        for x in 0usize..w {
+            let m = ct[ct_row +% (x >> bshift)]
+            let g2r = s8_from_u8(u8.trunc(m & 0xFFu32))
+            let g2b = s8_from_u8(u8.trunc((m >> 8u32) & 0xFFu32))
+            let r2b = s8_from_u8(u8.trunc((m >> 16u32) & 0xFFu32))
+
+            let p = dst[row_off +% x]
+            let a = p & 0xFF00_0000u32
+            let r = u8.trunc((p >> 16u32) & 0xFFu32)
+            let g = u8.trunc((p >> 8u32) & 0xFFu32)
+            let b = u8.trunc(p & 0xFFu32)
+
+            let new_r = u8.trunc((i32.from(r) + color_transform_delta(g2r, g)) & 0xFF)
+            let new_b = u8.trunc((i32.from(b) + color_transform_delta(g2b, g) + color_transform_delta(r2b, new_r)) & 0xFF)
+            dst[row_off +% x] = a | (u32.from(new_r) << 16u32) | (u32.from(g) << 8u32) | u32.from(new_b)
+        }
+    }
+}
+
+fn apply_inv_predictor(inout pixels: Vec[u32], width: u32, height: u32, bits: u32, in pred_data: Vec[u32]) fails cerr.CodecError {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    let pw = usize.from(subsample_size(width, bits))
+    let bshift = usize.from(bits)
+    let pmode = Vec.as_slice(pred_data)
+    var dst = Vec.as_mut_slice(inout pixels)
+
+    // (0, 0) predicted by opaque black.
+    dst[0] = add_pixels_mod256(dst[0], 0xFF00_0000u32)
+    // First row (y == 0, x > 0) predicted by Left.
+    for x in 1usize..w {
+        dst[x] = add_pixels_mod256(dst[x], dst[x -% 1usize])
+    }
+    for y in 1usize..h {
+        let row = y * w
+        let prev_row = row -% w
+        // First column (x == 0, y > 0) predicted by Top.
+        dst[row] = add_pixels_mod256(dst[row], dst[prev_row])
+        let pm_row = (y >> bshift) * pw
+        for x in 1usize..w {
+            let idx = row +% x
+            let mode = (pmode[pm_row +% (x >> bshift)] >> 8u32) & 0xFFu32
+            let left = dst[idx -% 1usize]
+            let top = dst[prev_row +% x]
+            let tl = dst[prev_row +% x -% 1usize]
+            let tr = dst[(prev_row +% x) +% 1usize]
+            let pred: u32 = if mode == 0u32 {
+                0xFF00_0000u32
+            } else if mode == 1u32 {
+                left
+            } else if mode == 2u32 {
+                top
+            } else if mode == 3u32 {
+                tr
+            } else if mode == 4u32 {
+                tl
+            } else if mode == 5u32 {
+                avg2_pixel(avg2_pixel(left, tr), top)
+            } else if mode == 6u32 {
+                avg2_pixel(left, tl)
+            } else if mode == 7u32 {
+                avg2_pixel(left, top)
+            } else if mode == 8u32 {
+                avg2_pixel(tl, top)
+            } else if mode == 9u32 {
+                avg2_pixel(top, tr)
+            } else if mode == 10u32 {
+                avg2_pixel(avg2_pixel(left, tl), avg2_pixel(top, tr))
+            } else if mode == 11u32 {
+                pred_select(left, top, tl)
+            } else if mode == 12u32 {
+                pred_clamp_add_sub_full(left, top, tl)
+            } else if mode == 13u32 {
+                pred_clamp_add_sub_half(avg2_pixel(left, top), tl)
+            } else {
+                fail cerr.CodecError.InvalidData
+            }
+            dst[idx] = add_pixels_mod256(dst[idx], pred)
+        }
+    }
+}
+
+fn apply_inv_color_indexing(
+    in packed: Vec[u32],
+    orig_w: u32,
+    height: u32,
+    pack_bits: u32,
+    in palette: Vec[u32],
+) -> Vec[u32] needs Alloc {
+    let ow = usize.from(orig_w)
+    let h = usize.from(height)
+    let pw = usize.from(subsample_size(orig_w, pack_bits))
+    let pal = Vec.as_slice(palette)
+    let pal_len = Slice.len(pal)
+    let src = Vec.as_slice(packed)
+    var out = Vec.[u32].new()
+    Vec.resize(inout out, ow * h, 0u32)
+    var dst = Vec.as_mut_slice(inout out)
+
+    if pack_bits == 0u32 {
+        for i in 0usize..(ow * h) {
+            let idx = usize.from((src[i] >> 8u32) & 0xFFu32)
+            dst[i] = if idx < pal_len { pal[idx] } else { 0u32 }
+        }
+        return move out
+    }
+
+    let bits_per_px = 8u32 >> pack_bits
+    let px_mask = (1u32 << bits_per_px) - 1u32
+    let x_mask = (1usize << usize.from(pack_bits)) - 1usize
+    let x_shift = usize.from(pack_bits)
+
+    for y in 0usize..h {
+        let srow = y * pw
+        let drow = y * ow
+        for x in 0usize..ow {
+            let packed_g = (src[srow +% (x >> x_shift)] >> 8u32) & 0xFFu32
+            let shift = u32.trunc(x & x_mask) * bits_per_px
+            let idx = usize.from((packed_g >> shift) & px_mask)
+            dst[drow +% x] = if idx < pal_len { pal[idx] } else { 0u32 }
+        }
+    }
+    move out
+}
+
+struct Vp8lTransform {
+    kind: u32, // 0=Predictor, 1=Color, 2=SubtractGreen, 3=ColorIndexing
+    bits: u32,
+    orig_w: u32,
+    data: Vec[u32],
+}
+
+// Converts ARGB u32 pixel buffer to interleaved RGBA8 ImageRgba8 using SIMD u8x16 stores.
+fn argb_to_rgba8_simd(in argb: Vec[u32], width: u32, height: u32) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let n = Vec.len(argb)
+    var out = Vec.[u8].new()
+    Vec.resize(inout out, n * 4usize, 0u8)
+    let src = Vec.as_slice(argb)
+    var dst = Vec.as_mut_slice(inout out)
+    var i: usize = 0usize
+    loop {
+        if (i +% 4usize) > n {
+            break
+        }
+        let a0 = src[i]
+        let a1 = src[i +% 1usize]
+        let a2 = src[i +% 2usize]
+        let a3 = src[i +% 3usize]
+        // ARGB (0xAARRGGBB) -> little-endian RGBA bytes [R, G, B, A] = (A<<24)|(B<<16)|(G<<8)|R.
+        let r0 = (a0 & 0xFF00_FF00u32) | ((a0 >> 16u32) & 0xFFu32) | ((a0 & 0xFFu32) << 16u32)
+        let r1 = (a1 & 0xFF00_FF00u32) | ((a1 >> 16u32) & 0xFFu32) | ((a1 & 0xFFu32) << 16u32)
+        let r2 = (a2 & 0xFF00_FF00u32) | ((a2 >> 16u32) & 0xFFu32) | ((a2 & 0xFFu32) << 16u32)
+        let r3 = (a3 & 0xFF00_FF00u32) | ((a3 >> 16u32) & 0xFFu32) | ((a3 & 0xFFu32) << 16u32)
+        u8x16.store(inout dst, i << 2usize, bitcast.[u8x16](u32x4.new(r0, r1, r2, r3)))
+        i = i +% 4usize
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let p = src[i]
+        let o = i << 2usize
+        dst[o] = u8.trunc((p >> 16u32) & 0xFFu32)
+        dst[o +% 1usize] = u8.trunc((p >> 8u32) & 0xFFu32)
+        dst[o +% 2usize] = u8.trunc(p & 0xFFu32)
+        dst[o +% 3usize] = u8.trunc((p >> 24u32) & 0xFFu32)
+        i = i +% 1usize
+    }
+    media.ImageRgba8.from_pixels(width, height, move out)?
+}
+
+// Probes a VP8L chunk header returning (width, height, has_alpha).
+pub fn probe_vp8l_header(data: view [u8], in limits: cerr.DecodeLimits) -> (u32, u32, bool) fails cerr.CodecError {
+    if Slice.len(data) < 5usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    if data[0] != VP8L_SIGNATURE {
+        fail cerr.CodecError.InvalidSignature
+    }
+    var br = cbits.BitReaderLsb.new(Slice.sub(data, 1usize, Slice.len(data)))
+    let w = cbits.BitReaderLsb.read_bits(inout br, 14u32)? + 1u32
+    let h = cbits.BitReaderLsb.read_bits(inout br, 14u32)? + 1u32
+    let has_alpha = cbits.BitReaderLsb.read_bits(inout br, 1u32)? != 0u32
+    let version = cbits.BitReaderLsb.read_bits(inout br, 3u32)?
+    if version != 0u32 {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    let _ = cerr.DecodeLimits.validate_image(in limits, w, h, 4usize)?
+    (w, h, has_alpha)
+}
+
+// Decodes a VP8L bitstream (without the 5-byte VP8L header) given explicit width & height.
+// Used both by full VP8L decoding and by VP8X ALPH chunk decompression.
+pub fn decode_vp8l_raw_argb(
+    data: view [u8],
+    width: u32,
+    height: u32,
+    in limits: cerr.DecodeLimits,
+) -> Vec[u32] needs Alloc fails cerr.CodecError {
+    let _ = cerr.DecodeLimits.validate_image(in limits, width, height, 4usize)?
+    var br = cbits.BitReaderLsb.new(data)
+    var cur_w = width
+    var transforms = Vec.[Vp8lTransform].new()
+    var seen: [bool; 4] = [false, false, false, false]
+
+    loop {
+        let has_t = cbits.BitReaderLsb.read_bits(inout br, 1u32)?
+        if has_t == 0u32 {
+            break
+        }
+        let tkind = cbits.BitReaderLsb.read_bits(inout br, 2u32)?
+        if seen[usize.from(tkind)] {
+            fail cerr.CodecError.InvalidData
+        }
+        seen[usize.from(tkind)] = true
+
+        if (tkind == 0u32) or (tkind == 1u32) {
+            let bits = cbits.BitReaderLsb.read_bits(inout br, 3u32)? + 2u32
+            let tw = subsample_size(cur_w, bits)
+            let th = subsample_size(height, bits)
+            let tdata = decode_vp8l_image_data(inout br, tw, th, false, in limits)?
+            Vec.push(inout transforms, Vp8lTransform.{
+                kind: tkind,
+                bits: bits,
+                orig_w: cur_w,
+                data: move tdata,
+            })
+        } else if tkind == 2u32 {
+            Vec.push(inout transforms, Vp8lTransform.{
+                kind: 2u32,
+                bits: 0u32,
+                orig_w: cur_w,
+                data: Vec.[u32].new(),
+            })
+        } else {
+            let pal_size = cbits.BitReaderLsb.read_bits(inout br, 8u32)? + 1u32
+            var pal = decode_vp8l_image_data(inout br, pal_size, 1u32, false, in limits)?
+            for i in 1usize..usize.from(pal_size) {
+                pal[i] = add_pixels_mod256(pal[i], pal[i - 1usize])
+            }
+            let pack_bits: u32 = if pal_size <= 2u32 {
+                3u32
+            } else if pal_size <= 4u32 {
+                2u32
+            } else if pal_size <= 16u32 {
+                1u32
+            } else {
+                0u32
+            }
+            let orig_w = cur_w
+            cur_w = subsample_size(cur_w, pack_bits)
+            Vec.push(inout transforms, Vp8lTransform.{
+                kind: 3u32,
+                bits: pack_bits,
+                orig_w: orig_w,
+                data: move pal,
+            })
+        }
+    }
+
+    var pixels = decode_vp8l_image_data(inout br, cur_w, height, true, in limits)?
+
+    // Apply inverse transforms in reverse order.
+    var ti = Vec.len(transforms)
+    loop {
+        if ti == 0usize {
+            break
+        }
+        ti = ti - 1usize
+        let k = transforms[ti].kind
+        if k == 0u32 {
+            apply_inv_predictor(inout pixels, cur_w, height, transforms[ti].bits, in transforms[ti].data)?
+        } else if k == 1u32 {
+            apply_inv_color_transform(inout pixels, cur_w, height, transforms[ti].bits, in transforms[ti].data)
+        } else if k == 2u32 {
+            apply_inv_subtract_green(inout pixels)
+        } else {
+            let unpacked = apply_inv_color_indexing(
+                in pixels,
+                transforms[ti].orig_w,
+                height,
+                transforms[ti].bits,
+                in transforms[ti].data,
+            )
+            cur_w = transforms[ti].orig_w
+            pixels = move unpacked
+        }
+    }
+    move pixels
+}
+
+// Decodes a complete VP8L chunk payload into an ImageRgba8.
+pub fn decode_vp8l_chunk(
+    data: view [u8],
+    in limits: cerr.DecodeLimits,
+) -> (media.ImageRgba8, bool) needs Alloc fails cerr.CodecError {
+    let (w, h, has_alpha) = probe_vp8l_header(data, in limits)?
+    let payload = Slice.sub(data, 5usize, Slice.len(data))
+    let argb = decode_vp8l_raw_argb(payload, w, h, in limits)?
+    let img = argb_to_rgba8_simd(in argb, w, h)?
+    (move img, has_alpha)
+}

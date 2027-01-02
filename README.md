@@ -14,7 +14,8 @@ Every package builds as a member of the root Stria virtual workspace.
 | `stria_xml` | `pkgs/xml/` | Active | Provides a pure-Stria XML 1.0 and Namespaces 1.0 streaming parser, arena DOM, query API, and writer. |
 | `stria_wayland` | `pkgs/wayland/` | Active | Provides a pure-Stria Wayland 1.26 client, protocol bindings, an XKB keymap parser, and Linux `evdev` gamepad support. |
 | `stria_x11` | `pkgs/x11/` | Active | Provides a pure-Stria zero-FFI X11R7.7 client with MIT-SHM, DRI3/Present, RandR, XInput2, XKB, ICCCM/EWMH, and selection/XDND support. |
-| `stria_codecs` | `pkgs/codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, and FSB5 codecs. |
+| `stria_codecs` | `pkgs/codecs/` | Active | Provides pure-Stria PNG Third Edition (with APNG), JPEG, WebP, m77 planar, WAV/RF64, Ogg RFC 3533, Vorbis I, FSB5, and MP3 codecs. |
+| `stria_svg` | `pkgs/svg/` | Active | Provides a pure-Stria SVG parser, analytic anti-aliased RGBA8 rasterizer, and GPU-ready quadratic Bezier vector extractor over `stria_xml`. |
 | `stria_vulkan` | `pkgs/vulkan/` | Active | Provides a pure-Stria Vulkan 1.2/1.3 dynamic loader, `vk.xml` bindings, GPU pipelines, Wayland/X11 WSI, DMA-BUF helpers, and headless rendering. |
 | `stria_audio` | `pkgs/audio/` | Active | Provides a lock-free `@no_drop_alloc` real-time PCM mixer, spatial DSP, dynamic PipeWire and Linux ALSA backends, and offline rendering. |
 | `stria_font` | `pkgs/font/` | Active | Provides pure-Stria OpenType parsing, GSUB/GPOS shaping, BiDi, line breaking, color emoji, variable fonts, font discovery, LCD/SDF/MSDF rasterizers, and rich text layout. |
@@ -76,6 +77,7 @@ x11 = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-com
 vulkan = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/vulkan" }
 audio = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/audio" }
 codecs = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/codecs" }
+svg = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/svg" }
 font = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/font" }
 bcn = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/bcn" }
 lzma = { git = "https://github.com/phosphorworks/stria-pkgs", rev = "<40-char-commit-sha>", subdir = "pkgs/lzma" }

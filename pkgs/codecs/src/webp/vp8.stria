@@ -1,0 +1,1552 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Complete RFC 6386 VP8 lossy keyframe decoder: boolean entropy coder,
+// 16x16/4x4/8x8 intra prediction, SIMD 4x4 WHT & 4x4 IDCT, dequantization,
+// simple & normal loop filters, and SIMD YUV420 -> RGBA8 conversion.
+
+module webp/vp8
+
+import core/error as cerr
+import core/media as media
+import std/encoding/bin as bin
+import webp/vp8_tables as vtab
+
+// Intra prediction mode constants (RFC 6386).
+pub const MODE_DC_PRED: u8 = 0u8
+pub const MODE_V_PRED: u8 = 1u8
+pub const MODE_H_PRED: u8 = 2u8
+pub const MODE_TM_PRED: u8 = 3u8
+pub const MODE_B_PRED: u8 = 4u8
+
+pub const B_DC_PRED: u8 = 0u8
+pub const B_TM_PRED: u8 = 1u8
+pub const B_VE_PRED: u8 = 2u8
+pub const B_HE_PRED: u8 = 3u8
+pub const B_LD_PRED: u8 = 4u8
+pub const B_RD_PRED: u8 = 5u8
+pub const B_VR_PRED: u8 = 6u8
+pub const B_VL_PRED: u8 = 7u8
+pub const B_HD_PRED: u8 = 8u8
+pub const B_HU_PRED: u8 = 9u8
+
+// RFC 6386 Section 14.4 exact 4x4 IDCT multipliers.
+const COSPI8SQRT2MINUS1: i32 = 20091
+const SINPI8SQRT2: i32 = 35468
+
+// RFC 6386 Section 7.3 Boolean entropy decoder state (flat value type; stream slice passed per read).
+@flat
+pub struct BoolDecoder {
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: i32,
+}
+
+impl BoolDecoder {
+    pub fn empty() -> BoolDecoder {
+        BoolDecoder.{ pos: 0usize, range: 255u32, value: 0u32, bit_count: 0 }
+    }
+
+    pub fn new(data: view [u8]) -> BoolDecoder {
+        let n = Slice.len(data)
+        let b0: u32 = if n > 0usize { u32.from(data[0]) } else { 0u32 }
+        let b1: u32 = if n > 1usize { u32.from(data[1]) } else { 0u32 }
+        let pos: usize = if n >= 2usize { 2usize } else { n }
+        BoolDecoder.{
+            pos: pos,
+            range: 255u32,
+            value: (b0 << 8u32) | b1,
+            bit_count: 0,
+        }
+    }
+
+    pub fn read_bool(inout self: BoolDecoder, data: view [u8], prob: u8) -> u32 {
+        let split = 1u32 +% (((self.range -% 1u32) *% u32.from(prob)) >> 8u32)
+        let split_sh = split << 8u32
+        var bit: u32 = 0u32
+        if self.value >= split_sh {
+            bit = 1u32
+            self.range = self.range -% split
+            self.value = self.value -% split_sh
+        } else {
+            self.range = split
+        }
+        let n = Slice.len(data)
+        loop {
+            if self.range >= 128u32 {
+                break
+            }
+            self.range = self.range << 1u32
+            self.value = self.value << 1u32
+            self.bit_count = self.bit_count + 1
+            if self.bit_count == 8 {
+                self.bit_count = 0
+                if self.pos < n {
+                    self.value = self.value | u32.from(data[self.pos])
+                    self.pos = self.pos +% 1usize
+                }
+            }
+        }
+        bit
+    }
+
+    pub fn read_flag(inout self: BoolDecoder, data: view [u8]) -> bool {
+        BoolDecoder.read_bool(inout self, data, 128u8) != 0u32
+    }
+
+    pub fn read_lit(inout self: BoolDecoder, data: view [u8], bits: u32) -> u32 {
+        var v: u32 = 0u32
+        for _ in 0u32..bits {
+            v = (v << 1u32) | BoolDecoder.read_bool(inout self, data, 128u8)
+        }
+        v
+    }
+
+    pub fn read_signed(inout self: BoolDecoder, data: view [u8], bits: u32) -> i32 {
+        let v = i32.trunc(BoolDecoder.read_lit(inout self, data, bits))
+        if BoolDecoder.read_flag(inout self, data) {
+            0 - v
+        } else {
+            v
+        }
+    }
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+fn clamp_u8(v: i32) -> u8 {
+    if v <= 0 {
+        return 0u8
+    }
+    if v >= 255 {
+        return 255u8
+    }
+    u8.trunc(v)
+}
+
+fn abs_i32(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+// SIMD 4x4 Inverse Walsh-Hadamard Transform (RFC 6386 Section 14.3) using i32x4.
+pub fn inv_wht_4x4_simd(in src: [i32; 16], inout dst: [i32; 16]) {
+    // Pass 1: 4 columns simultaneously in i32x4.
+    let r0 = i32x4.new(src[0], src[1], src[2], src[3])
+    let r1 = i32x4.new(src[4], src[5], src[6], src[7])
+    let r2 = i32x4.new(src[8], src[9], src[10], src[11])
+    let r3 = i32x4.new(src[12], src[13], src[14], src[15])
+
+    let a0 = r0 +% r3
+    let a1 = r1 +% r2
+    let a2 = r1 -% r2
+    let a3 = r0 -% r3
+
+    let t0 = a0 +% a1
+    let t1 = a2 +% a3
+    let t2 = a0 -% a1
+    let t3 = a3 -% a2
+
+    // Transpose into 4 rows in i32x4 for Pass 2.
+    let c0 = i32x4.new(t0.x, t1.x, t2.x, t3.x)
+    let c1 = i32x4.new(t0.y, t1.y, t2.y, t3.y)
+    let c2 = i32x4.new(t0.z, t1.z, t2.z, t3.z)
+    let c3 = i32x4.new(t0.w, t1.w, t2.w, t3.w)
+
+    let b0 = c0 +% c3
+    let b1 = c1 +% c2
+    let b2 = c1 -% c2
+    let b3 = c0 -% c3
+
+    let bias = i32x4.splat(3)
+    let o0 = (b0 +% b1) +% bias
+    let o1 = (b2 +% b3) +% bias
+    let o2 = (b0 -% b1) +% bias
+    let o3 = (b3 -% b2) +% bias
+
+    // Transpose back and arithmetic shift right by 3.
+    dst[0] = o0.x >> 3
+    dst[1] = o1.x >> 3
+    dst[2] = o2.x >> 3
+    dst[3] = o3.x >> 3
+    dst[4] = o0.y >> 3
+    dst[5] = o1.y >> 3
+    dst[6] = o2.y >> 3
+    dst[7] = o3.y >> 3
+    dst[8] = o0.z >> 3
+    dst[9] = o1.z >> 3
+    dst[10] = o2.z >> 3
+    dst[11] = o3.z >> 3
+    dst[12] = o0.w >> 3
+    dst[13] = o1.w >> 3
+    dst[14] = o2.w >> 3
+    dst[15] = o3.w >> 3
+}
+
+fn mul_c1_x4(v: i32x4) -> i32x4 {
+    let m = v *% i32x4.splat(COSPI8SQRT2MINUS1)
+    i32x4.new(v.x + (m.x >> 16), v.y + (m.y >> 16), v.z + (m.z >> 16), v.w + (m.w >> 16))
+}
+
+fn mul_c2_x4(v: i32x4) -> i32x4 {
+    let m = v *% i32x4.splat(SINPI8SQRT2)
+    i32x4.new(m.x >> 16, m.y >> 16, m.z >> 16, m.w >> 16)
+}
+
+// SIMD 4x4 Inverse DCT (RFC 6386 Section 14.4) using i32x4, adding residual into plane block.
+pub fn inv_dct_4x4_add_simd(
+    in coeffs: [i32; 16],
+    inout plane: view mut [u8],
+    base_off: usize,
+    stride: usize,
+) {
+    // Pass 1: 4 columns simultaneously in i32x4.
+    let c0 = i32x4.new(coeffs[0], coeffs[1], coeffs[2], coeffs[3])
+    let c1 = i32x4.new(coeffs[4], coeffs[5], coeffs[6], coeffs[7])
+    let c2 = i32x4.new(coeffs[8], coeffs[9], coeffs[10], coeffs[11])
+    let c3 = i32x4.new(coeffs[12], coeffs[13], coeffs[14], coeffs[15])
+
+    let a1 = c0 +% c2
+    let b1 = c0 -% c2
+    let t1 = mul_c2_x4(c1) -% mul_c1_x4(c3)
+    let t2 = mul_c1_x4(c1) +% mul_c2_x4(c3)
+
+    let r0 = a1 +% t2
+    let r1 = b1 +% t1
+    let r2 = b1 -% t1
+    let r3 = a1 -% t2
+
+    // Pass 2: transpose into 4 rows in i32x4.
+    let x0 = i32x4.new(r0.x, r1.x, r2.x, r3.x)
+    let x1 = i32x4.new(r0.y, r1.y, r2.y, r3.y)
+    let x2 = i32x4.new(r0.z, r1.z, r2.z, r3.z)
+    let x3 = i32x4.new(r0.w, r1.w, r2.w, r3.w)
+
+    let a2 = x0 +% x2
+    let b2 = x0 -% x2
+    let u1 = mul_c2_x4(x1) -% mul_c1_x4(x3)
+    let u2 = mul_c1_x4(x1) +% mul_c2_x4(x3)
+
+    let bias = i32x4.splat(4)
+    let o0 = (a2 +% u2) +% bias
+    let o1 = (b2 +% u1) +% bias
+    let o2 = (b2 -% u1) +% bias
+    let o3 = (a2 -% u2) +% bias
+
+    // Add residuals (shifted >> 3) to predicted 4x4 block and clamp 0..=255.
+    let row0 = base_off
+    let row1 = row0 +% stride
+    let row2 = row1 +% stride
+    let row3 = row2 +% stride
+
+    plane[row0] = clamp_u8(i32.from(plane[row0]) + (o0.x >> 3))
+    plane[row0 +% 1usize] = clamp_u8(i32.from(plane[row0 +% 1usize]) + (o1.x >> 3))
+    plane[row0 +% 2usize] = clamp_u8(i32.from(plane[row0 +% 2usize]) + (o2.x >> 3))
+    plane[row0 +% 3usize] = clamp_u8(i32.from(plane[row0 +% 3usize]) + (o3.x >> 3))
+
+    plane[row1] = clamp_u8(i32.from(plane[row1]) + (o0.y >> 3))
+    plane[row1 +% 1usize] = clamp_u8(i32.from(plane[row1 +% 1usize]) + (o1.y >> 3))
+    plane[row1 +% 2usize] = clamp_u8(i32.from(plane[row1 +% 2usize]) + (o2.y >> 3))
+    plane[row1 +% 3usize] = clamp_u8(i32.from(plane[row1 +% 3usize]) + (o3.y >> 3))
+
+    plane[row2] = clamp_u8(i32.from(plane[row2]) + (o0.z >> 3))
+    plane[row2 +% 1usize] = clamp_u8(i32.from(plane[row2 +% 1usize]) + (o1.z >> 3))
+    plane[row2 +% 2usize] = clamp_u8(i32.from(plane[row2 +% 2usize]) + (o2.z >> 3))
+    plane[row2 +% 3usize] = clamp_u8(i32.from(plane[row2 +% 3usize]) + (o3.z >> 3))
+
+    plane[row3] = clamp_u8(i32.from(plane[row3]) + (o0.w >> 3))
+    plane[row3 +% 1usize] = clamp_u8(i32.from(plane[row3 +% 1usize]) + (o1.w >> 3))
+    plane[row3 +% 2usize] = clamp_u8(i32.from(plane[row3 +% 2usize]) + (o2.w >> 3))
+    plane[row3 +% 3usize] = clamp_u8(i32.from(plane[row3 +% 3usize]) + (o3.w >> 3))
+}
+
+// --- Intra Prediction (16x16 Luma, 8x8 Chroma, 4x4 Subblocks) ---
+
+fn predict_square(
+    mode: u8,
+    size: usize,
+    has_above: bool,
+    has_left: bool,
+    inout plane: view mut [u8],
+    x0: usize,
+    y0: usize,
+    stride: usize,
+) {
+    if mode == MODE_V_PRED {
+        for r in 0usize..size {
+            let dst_row = ((y0 +% r) * stride) +% x0
+            for c in 0usize..size {
+                let v: u8 = if has_above { plane[((y0 -% 1usize) * stride) +% x0 +% c] } else { 127u8 }
+                plane[dst_row +% c] = v
+            }
+        }
+        return
+    }
+    if mode == MODE_H_PRED {
+        for r in 0usize..size {
+            let dst_row = ((y0 +% r) * stride) +% x0
+            let lv: u8 = if has_left { plane[dst_row -% 1usize] } else { 129u8 }
+            for c in 0usize..size {
+                plane[dst_row +% c] = lv
+            }
+        }
+        return
+    }
+    if mode == MODE_TM_PRED {
+        let tl: i32 = if has_above and has_left {
+            i32.from(plane[((y0 -% 1usize) * stride) +% x0 -% 1usize])
+        } else if has_above {
+            129
+        } else {
+            127
+        }
+        for r in 0usize..size {
+            let dst_row = ((y0 +% r) * stride) +% x0
+            let lv: i32 = if has_left { i32.from(plane[dst_row -% 1usize]) } else { 129 }
+            for c in 0usize..size {
+                let av: i32 = if has_above { i32.from(plane[((y0 -% 1usize) * stride) +% x0 +% c]) } else { 127 }
+                plane[dst_row +% c] = clamp_u8((lv + av) - tl)
+            }
+        }
+        return
+    }
+
+    // DC_PRED.
+    var sum: i32 = 0
+    var sh: i32 = if size == 16usize { 4 } else { 3 }
+    if has_above and has_left {
+        for c in 0usize..size {
+            sum = sum + i32.from(plane[((y0 -% 1usize) * stride) +% x0 +% c])
+        }
+        for r in 0usize..size {
+            sum = sum + i32.from(plane[((y0 +% r) * stride) +% x0 -% 1usize])
+        }
+        sh = sh + 1
+    } else if has_above {
+        for c in 0usize..size {
+            sum = sum + i32.from(plane[((y0 -% 1usize) * stride) +% x0 +% c])
+        }
+    } else if has_left {
+        for r in 0usize..size {
+            sum = sum + i32.from(plane[((y0 +% r) * stride) +% x0 -% 1usize])
+        }
+    } else {
+        sum = 128 << sh
+    }
+    let dc = u8.trunc((sum + (1 << (sh - 1))) >> sh)
+    for r in 0usize..size {
+        let dst_row = ((y0 +% r) * stride) +% x0
+        for c in 0usize..size {
+            plane[dst_row +% c] = dc
+        }
+    }
+}
+
+fn avg3_u8(a: u8, b: u8, c: u8) -> u8 {
+    u8.trunc((i32.from(a) + (2 * i32.from(b)) + i32.from(c) + 2) >> 2)
+}
+
+fn avg2_u8(a: u8, b: u8) -> u8 {
+    u8.trunc((i32.from(a) + i32.from(b) + 1) >> 1)
+}
+
+// Predicts one 4x4 subblock for all 10 RFC 6386 B_PRED modes.
+fn predict_4x4(
+    mode: u8,
+    inout plane: view mut [u8],
+    x0: usize,
+    y0: usize,
+    stride: usize,
+    total_w: usize,
+) {
+    // Gather boundary pixels: A[0..8] above (including 4 top-right), L[0..4] left, P top-left.
+    var a: [u8; 8] = [127u8, 127u8, 127u8, 127u8, 127u8, 127u8, 127u8, 127u8]
+    var l: [u8; 4] = [129u8, 129u8, 129u8, 129u8]
+    var p: u8 = 127u8
+
+    if y0 > 0usize {
+        let arow = (y0 -% 1usize) * stride
+        for i in 0usize..4usize {
+            a[i] = plane[arow +% x0 +% i]
+        }
+        // Top-right 4 pixels come from above-right (for subblocks on top row of MB or non-right edge).
+        let ar_x = x0 +% 4usize
+        if (ar_x +% 4usize) <= total_w {
+            // Note: in VP8, for subblocks not on the top row of an MB on the right edge of the MB,
+            // RFC 6386 replicates a[3] unless on the top row of the MB or not at the right edge of MB.
+            let is_mb_right = ((x0 & 15usize) == 12usize) and ((y0 & 15usize) != 0usize)
+            if is_mb_right {
+                // Replicate above row of the MB at (mb_y - 1, mb_x + 1) -> or replicate a[3] per spec:
+                // RFC 6386 Section 12.3: for right-edge subblocks of rows 1..3 inside an MB, use the MB's top-right border!
+                let mb_top_row = ((y0 & (0usize -% 16usize)) -% 1usize) * stride
+                for i in 0usize..4usize {
+                    a[4usize +% i] = plane[mb_top_row +% ar_x +% i]
+                }
+            } else {
+                for i in 0usize..4usize {
+                    a[4usize +% i] = plane[arow +% ar_x +% i]
+                }
+            }
+        } else {
+            for i in 0usize..4usize {
+                a[4usize +% i] = a[3]
+            }
+        }
+    }
+    if x0 > 0usize {
+        for i in 0usize..4usize {
+            l[i] = plane[((y0 +% i) * stride) +% x0 -% 1usize]
+        }
+    }
+    if (x0 > 0usize) and (y0 > 0usize) {
+        p = plane[((y0 -% 1usize) * stride) +% x0 -% 1usize]
+    } else if y0 > 0usize {
+        p = 129u8
+    } else {
+        p = 127u8
+    }
+
+    var pred: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if mode == B_DC_PRED {
+        let sum = i32.from(a[0]) + i32.from(a[1]) + i32.from(a[2]) + i32.from(a[3]) +
+        i32.from(l[0]) + i32.from(l[1]) + i32.from(l[2]) + i32.from(l[3])
+        let dc = u8.trunc((sum + 4) >> 3)
+        for i in 0usize..16usize {
+            pred[i] = dc
+        }
+    } else if mode == B_TM_PRED {
+        let pi = i32.from(p)
+        for r in 0usize..4usize {
+            let li = i32.from(l[r])
+            for c in 0usize..4usize {
+                pred[(r << 2usize) +% c] = clamp_u8((li + i32.from(a[c])) - pi)
+            }
+        }
+    } else if mode == B_VE_PRED {
+        let v0 = avg3_u8(p, a[0], a[1])
+        let v1 = avg3_u8(a[0], a[1], a[2])
+        let v2 = avg3_u8(a[1], a[2], a[3])
+        let v3 = avg3_u8(a[2], a[3], a[4])
+        for r in 0usize..4usize {
+            let o = r << 2usize
+            pred[o] = v0
+            pred[o +% 1usize] = v1
+            pred[o +% 2usize] = v2
+            pred[o +% 3usize] = v3
+        }
+    } else if mode == B_HE_PRED {
+        let h0 = avg3_u8(p, l[0], l[1])
+        let h1 = avg3_u8(l[0], l[1], l[2])
+        let h2 = avg3_u8(l[1], l[2], l[3])
+        let h3 = avg3_u8(l[2], l[3], l[3])
+        let hs: [u8; 4] = [h0, h1, h2, h3]
+        for r in 0usize..4usize {
+            let o = r << 2usize
+            for c in 0usize..4usize {
+                pred[o +% c] = hs[r]
+            }
+        }
+    } else if mode == B_LD_PRED {
+        pred[0] = avg3_u8(a[0], a[1], a[2])
+        let d1 = avg3_u8(a[1], a[2], a[3])
+        let d2 = avg3_u8(a[2], a[3], a[4])
+        let d3 = avg3_u8(a[3], a[4], a[5])
+        let d4 = avg3_u8(a[4], a[5], a[6])
+        let d5 = avg3_u8(a[5], a[6], a[7])
+        let d6 = avg3_u8(a[6], a[7], a[7])
+        pred[1] = d1
+        pred[4] = d1
+        pred[2] = d2
+        pred[5] = d2
+        pred[8] = d2
+        pred[3] = d3
+        pred[6] = d3
+        pred[9] = d3
+        pred[12] = d3
+        pred[7] = d4
+        pred[10] = d4
+        pred[13] = d4
+        pred[11] = d5
+        pred[14] = d5
+        pred[15] = d6
+    } else if mode == B_RD_PRED {
+        let d0 = avg3_u8(l[3], l[2], l[1])
+        let d1 = avg3_u8(l[2], l[1], l[0])
+        let d2 = avg3_u8(l[1], l[0], p)
+        let d3 = avg3_u8(l[0], p, a[0])
+        let d4 = avg3_u8(p, a[0], a[1])
+        let d5 = avg3_u8(a[0], a[1], a[2])
+        let d6 = avg3_u8(a[1], a[2], a[3])
+        pred[12] = d0
+        pred[8] = d1
+        pred[13] = d1
+        pred[4] = d2
+        pred[9] = d2
+        pred[14] = d2
+        pred[0] = d3
+        pred[5] = d3
+        pred[10] = d3
+        pred[15] = d3
+        pred[1] = d4
+        pred[6] = d4
+        pred[11] = d4
+        pred[2] = d5
+        pred[7] = d5
+        pred[3] = d6
+    } else if mode == B_VR_PRED {
+        let e0 = avg2_u8(p, a[0])
+        let e1 = avg2_u8(a[0], a[1])
+        let e2 = avg2_u8(a[1], a[2])
+        let e3 = avg2_u8(a[2], a[3])
+        let f0 = avg3_u8(l[0], p, a[0])
+        let f1 = avg3_u8(p, a[0], a[1])
+        let f2 = avg3_u8(a[0], a[1], a[2])
+        let f3 = avg3_u8(a[1], a[2], a[3])
+        pred[0] = e0
+        pred[9] = e0
+        pred[1] = e1
+        pred[10] = e1
+        pred[2] = e2
+        pred[11] = e2
+        pred[3] = e3
+        pred[4] = f0
+        pred[13] = f0
+        pred[5] = f1
+        pred[14] = f1
+        pred[6] = f2
+        pred[15] = f2
+        pred[7] = f3
+        pred[8] = avg3_u8(l[1], l[0], p)
+        pred[12] = avg3_u8(l[2], l[1], l[0])
+    } else if mode == B_VL_PRED {
+        pred[0] = avg2_u8(a[0], a[1])
+        let v1 = avg2_u8(a[1], a[2])
+        let v2 = avg2_u8(a[2], a[3])
+        let v3 = avg2_u8(a[3], a[4])
+        pred[1] = v1
+        pred[8] = v1
+        pred[2] = v2
+        pred[9] = v2
+        pred[3] = v3
+        pred[10] = v3
+        pred[11] = avg2_u8(a[4], a[5])
+        pred[4] = avg3_u8(a[0], a[1], a[2])
+        let w1 = avg3_u8(a[1], a[2], a[3])
+        let w2 = avg3_u8(a[2], a[3], a[4])
+        let w3 = avg3_u8(a[3], a[4], a[5])
+        pred[5] = w1
+        pred[12] = w1
+        pred[6] = w2
+        pred[13] = w2
+        pred[7] = w3
+        pred[14] = w3
+        pred[15] = avg3_u8(a[4], a[5], a[6])
+    } else if mode == B_HD_PRED {
+        let g0 = avg2_u8(l[0], p)
+        let g1 = avg3_u8(l[0], p, a[0])
+        let g2 = avg3_u8(p, a[0], a[1])
+        let g3 = avg3_u8(a[0], a[1], a[2])
+        let h0 = avg2_u8(l[1], l[0])
+        let h1 = avg3_u8(l[1], l[0], p)
+        let i0 = avg2_u8(l[2], l[1])
+        let i1 = avg3_u8(l[2], l[1], l[0])
+        let j0 = avg2_u8(l[3], l[2])
+        let j1 = avg3_u8(l[3], l[2], l[1])
+        pred[0] = g0
+        pred[6] = g0
+        pred[1] = g1
+        pred[7] = g1
+        pred[2] = g2
+        pred[3] = g3
+        pred[4] = h0
+        pred[10] = h0
+        pred[5] = h1
+        pred[11] = h1
+        pred[8] = i0
+        pred[14] = i0
+        pred[9] = i1
+        pred[15] = i1
+        pred[12] = j0
+        pred[13] = j1
+    } else {
+        // B_HU_PRED
+        pred[0] = avg2_u8(l[0], l[1])
+        pred[1] = avg3_u8(l[0], l[1], l[2])
+        let u0 = avg2_u8(l[1], l[2])
+        let u1 = avg3_u8(l[1], l[2], l[3])
+        let v0 = avg2_u8(l[2], l[3])
+        let v1 = avg3_u8(l[2], l[3], l[3])
+        pred[2] = u0
+        pred[4] = u0
+        pred[3] = u1
+        pred[5] = u1
+        pred[6] = v0
+        pred[8] = v0
+        pred[7] = v1
+        pred[9] = v1
+        pred[10] = l[3]
+        pred[11] = l[3]
+        pred[12] = l[3]
+        pred[13] = l[3]
+        pred[14] = l[3]
+        pred[15] = l[3]
+    }
+
+    for r in 0usize..4usize {
+        let row = ((y0 +% r) * stride) +% x0
+        let po = r << 2usize
+        plane[row] = pred[po]
+        plane[row +% 1usize] = pred[po +% 1usize]
+        plane[row +% 2usize] = pred[po +% 2usize]
+        plane[row +% 3usize] = pred[po +% 3usize]
+    }
+}
+
+// --- Residual Token Decoding (RFC 6386 Section 13) ---
+
+fn read_cat_extra(inout bd: BoolDecoder, data: view [u8], probs: view [u8], base: i32) -> i32 {
+    var v: i32 = 0
+    for i in 0usize..Slice.len(probs) {
+        v = (v << 1) | i32.trunc(BoolDecoder.read_bool(inout bd, data, probs[i]))
+    }
+    base + v
+}
+
+// Decodes one 4x4 residual coefficient block and returns 1 if any coefficient is non-zero, else 0.
+fn decode_residual_block(
+    inout bd: BoolDecoder,
+    data: view [u8],
+    in probs: [u8; 1056],
+    blk_type: usize,
+    start_idx: usize,
+    init_ctx: usize,
+    dc_q: i32,
+    ac_q: i32,
+    inout out_coeffs: [i32; 16],
+) -> u8 {
+    for i in 0usize..16usize {
+        out_coeffs[i] = 0
+    }
+    var ctx = init_ctx
+    var i = start_idx
+    var has_nz: u8 = 0u8
+    var skip_eob = false
+
+    loop {
+        if i >= 16usize {
+            break
+        }
+        let band = vtab.COEFF_BANDS[i]
+        let pbase = (((blk_type * 8usize) + band) * 3usize + ctx) * 11usize
+
+        if !skip_eob {
+            // Node 0: DCT_EOB (0) vs non-EOB (1).
+            if BoolDecoder.read_bool(inout bd, data, probs[pbase]) == 0u32 {
+                break
+            }
+        }
+        // Node 1: DCT_0 (0) vs non-zero (1).
+        if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 1usize]) == 0u32 {
+            ctx = 0usize
+            skip_eob = true
+            i = i +% 1usize
+            continue
+        }
+        skip_eob = false
+        has_nz = 1u8
+
+        var mag: i32 = 0
+        // Node 2: DCT_1 (0) vs >1 (1).
+        if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 2usize]) == 0u32 {
+            mag = 1
+            ctx = 1usize
+        } else {
+            ctx = 2usize
+            // Node 3: 2..4 (0) vs CAT1..6 (1).
+            if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 3usize]) == 0u32 {
+                // Node 4: 2 (0) vs 3..4 (1).
+                if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 4usize]) == 0u32 {
+                    mag = 2
+                } else {
+                    // Node 5: 3 (0) vs 4 (1).
+                    if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 5usize]) == 0u32 {
+                        mag = 3
+                    } else {
+                        mag = 4
+                    }
+                }
+            } else {
+                // Node 6: CAT1..2 (0) vs CAT3..6 (1).
+                if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 6usize]) == 0u32 {
+                    // Node 7: CAT1 (0) vs CAT2 (1).
+                    if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 7usize]) == 0u32 {
+                        mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT1_PROBS), 5)
+                    } else {
+                        mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT2_PROBS), 7)
+                    }
+                } else {
+                    // Node 8: CAT3..4 (0) vs CAT5..6 (1).
+                    if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 8usize]) == 0u32 {
+                        // Node 9: CAT3 (0) vs CAT4 (1).
+                        if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 9usize]) == 0u32 {
+                            mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT3_PROBS), 11)
+                        } else {
+                            mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT4_PROBS), 19)
+                        }
+                    } else {
+                        // Node 10: CAT5 (0) vs CAT6 (1).
+                        if BoolDecoder.read_bool(inout bd, data, probs[pbase +% 10usize]) == 0u32 {
+                            mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT5_PROBS), 35)
+                        } else {
+                            mag = read_cat_extra(inout bd, data, Slice.as_view(vtab.CAT6_PROBS), 67)
+                        }
+                    }
+                }
+            }
+        }
+
+        if BoolDecoder.read_flag(inout bd, data) {
+            mag = 0 - mag
+        }
+        let q: i32 = if i == 0usize { dc_q } else { ac_q }
+        out_coeffs[vtab.ZIGZAG_4X4[i]] = mag * q
+        i = i +% 1usize
+    }
+    has_nz
+}
+
+fn decode_ymode(inout bd: BoolDecoder, data: view [u8]) -> u8 {
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_YMODE_PROBS[0]) == 0u32 {
+        return MODE_B_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_YMODE_PROBS[1]) == 0u32 {
+        return MODE_DC_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_YMODE_PROBS[2]) == 0u32 {
+        return MODE_V_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_YMODE_PROBS[3]) == 0u32 {
+        return MODE_H_PRED
+    }
+    MODE_TM_PRED
+}
+
+fn decode_uv_mode(inout bd: BoolDecoder, data: view [u8]) -> u8 {
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_UV_MODE_PROBS[0]) == 0u32 {
+        return MODE_DC_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_UV_MODE_PROBS[1]) == 0u32 {
+        return MODE_V_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_UV_MODE_PROBS[2]) == 0u32 {
+        return MODE_H_PRED
+    }
+    MODE_TM_PRED
+}
+
+fn decode_bmode(inout bd: BoolDecoder, data: view [u8], above: u8, left: u8) -> u8 {
+    let base = ((usize.from(above) * 10usize) + usize.from(left)) * 9usize
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base]) == 0u32 {
+        return B_DC_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 1usize]) == 0u32 {
+        return B_TM_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 2usize]) == 0u32 {
+        return B_VE_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 3usize]) == 0u32 {
+        if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 4usize]) == 0u32 {
+            return B_HE_PRED
+        }
+        if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 5usize]) == 0u32 {
+            return B_RD_PRED
+        }
+        return B_VR_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 6usize]) == 0u32 {
+        return B_LD_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 7usize]) == 0u32 {
+        return B_VL_PRED
+    }
+    if BoolDecoder.read_bool(inout bd, data, vtab.KF_BMODE_PROBS[base +% 8usize]) == 0u32 {
+        return B_HD_PRED
+    }
+    B_HU_PRED
+}
+
+// --- Loop Filter (RFC 6386 Section 15) ---
+
+fn clamp_s8(v: i32) -> i32 {
+    clamp_i32(v, -128, 127)
+}
+
+fn common_adjust(
+    use_outer: bool,
+    inout plane: view mut [u8],
+    i_p1: usize,
+    i_p0: usize,
+    i_q0: usize,
+    i_q1: usize,
+) -> i32 {
+    let p1 = i32.from(plane[i_p1]) - 128
+    let p0 = i32.from(plane[i_p0]) - 128
+    let q0 = i32.from(plane[i_q0]) - 128
+    let q1 = i32.from(plane[i_q1]) - 128
+
+    var a = clamp_s8((if use_outer { clamp_s8(p1 - q1) } else { 0 }) + (3 * (q0 - p0)))
+    let a1 = clamp_s8(a + 4) >> 3
+    let a2 = clamp_s8(a + 3) >> 3
+    plane[i_p0] = clamp_u8((p0 + a2) + 128)
+    plane[i_q0] = clamp_u8((q0 - a1) + 128)
+    a
+}
+
+fn simple_filter_edge(
+    inout plane: view mut [u8],
+    base: usize,
+    step: usize,
+    count: usize,
+    stride: usize,
+    lim: i32,
+) {
+    for k in 0usize..count {
+        let p = base +% (k * stride)
+        let p1 = i32.from(plane[p -% (step * 2usize)])
+        let p0 = i32.from(plane[p -% step])
+        let q0 = i32.from(plane[p])
+        let q1 = i32.from(plane[p +% step])
+        if ((abs_i32(p0 - q0) * 2) + (abs_i32(p1 - q1) >> 1)) <= lim {
+            let _ = common_adjust(true, inout plane, p -% (step * 2usize), p -% step, p, p +% step)
+        }
+    }
+}
+
+fn normal_filter_edge(
+    inout plane: view mut [u8],
+    base: usize,
+    step: usize,
+    count: usize,
+    stride: usize,
+    blim: i32,
+    ilim: i32,
+    hev_t: i32,
+    is_mb_edge: bool,
+) {
+    for k in 0usize..count {
+        let p = base +% (k * stride)
+        let p3 = i32.from(plane[p -% (step * 4usize)])
+        let p2 = i32.from(plane[p -% (step * 3usize)])
+        let p1 = i32.from(plane[p -% (step * 2usize)])
+        let p0 = i32.from(plane[p -% step])
+        let q0 = i32.from(plane[p])
+        let q1 = i32.from(plane[p +% step])
+        let q2 = i32.from(plane[p +% (step * 2usize)])
+        let q3 = i32.from(plane[p +% (step * 3usize)])
+
+        let cond = ((abs_i32(p0 - q0) * 2) + (abs_i32(p1 - q1) >> 1)) <= blim
+        let inner = (abs_i32(p3 - p2) <= ilim) and (abs_i32(p2 - p1) <= ilim) and
+            (abs_i32(p1 - p0) <= ilim) and (abs_i32(q3 - q2) <= ilim) and
+            (abs_i32(q2 - q1) <= ilim) and (abs_i32(q1 - q0) <= ilim)
+        if !(cond and inner) {
+            continue
+        }
+        let hev = (abs_i32(p1 - p0) > hev_t) or (abs_i32(q1 - q0) > hev_t)
+        if hev {
+            let _ = common_adjust(true, inout plane, p -% (step * 2usize), p -% step, p, p +% step)
+        } else if is_mb_edge {
+            let w = clamp_s8(clamp_s8((p1 - 128) - (q1 - 128)) + (3 * ((q0 - 128) - (p0 - 128))))
+            var a = ((27 * w) + 63) >> 7
+            plane[p -% step] = clamp_u8(p0 + a)
+            plane[p] = clamp_u8(q0 - a)
+            a = ((18 * w) + 63) >> 7
+            plane[p -% (step * 2usize)] = clamp_u8(p1 + a)
+            plane[p +% step] = clamp_u8(q1 - a)
+            a = ((9 * w) + 63) >> 7
+            plane[p -% (step * 3usize)] = clamp_u8(p2 + a)
+            plane[p +% (step * 2usize)] = clamp_u8(q2 - a)
+        } else {
+            let a = common_adjust(false, inout plane, p -% (step * 2usize), p -% step, p, p +% step)
+            let a_half = (a + 1) >> 1
+            plane[p -% (step * 2usize)] = clamp_u8(p1 + a_half)
+            plane[p +% step] = clamp_u8(q1 - a_half)
+        }
+    }
+}
+
+// SIMD YUV420 (VP8 BT.601 studio range) -> RGBA8 conversion (4 pixels per f32x4 iteration).
+fn pack_rgba_u32(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32.from(r) | (u32.from(g) << 8u32) | (u32.from(b) << 16u32) | (u32.from(a) << 24u32)
+}
+
+fn yuv420_to_rgba8_simd(
+    y_plane: view [u8],
+    u_plane: view [u8],
+    v_plane: view [u8],
+    y_stride: usize,
+    uv_stride: usize,
+    width: u32,
+    height: u32,
+) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let w = usize.from(width)
+    let h = usize.from(height)
+    var rgba_vec = Vec.[u8].new()
+    Vec.resize(inout rgba_vec, w * h * 4usize, 255u8)
+    var dst = Vec.as_mut_slice(inout rgba_vec)
+
+    let c16 = f32x4.splat(16.0f32)
+    let c128 = f32x4.splat(128.0f32)
+    let c_y = f32x4.splat(1.1643835f32)
+    let c_vr = f32x4.splat(1.5960268f32)
+    let c_ug = f32x4.splat(-0.3917623f32)
+    let c_vg = f32x4.splat(-0.8129676f32)
+    let c_ub = f32x4.splat(2.0172321f32)
+    let c_half = f32x4.splat(0.5f32)
+    let c_zero = f32x4.splat(0.0f32)
+    let c_255 = f32x4.splat(255.0f32)
+
+    for y in 0usize..h {
+        let y_row = y * y_stride
+        let uv_row = (y >> 1usize) * uv_stride
+        let dst_row = (y * w) << 2usize
+        var x: usize = 0usize
+        loop {
+            if (x +% 4usize) > w {
+                break
+            }
+            let yv = (f32x4.new(
+                f32.from(y_plane[y_row +% x]),
+                f32.from(y_plane[y_row +% x +% 1usize]),
+                f32.from(y_plane[y_row +% x +% 2usize]),
+                f32.from(y_plane[y_row +% x +% 3usize]),
+                ) - c16) * c_y
+            let u0 = f32.from(u_plane[uv_row +% (x >> 1usize)])
+            let u1 = f32.from(u_plane[uv_row +% ((x +% 2usize) >> 1usize)])
+            let v0 = f32.from(v_plane[uv_row +% (x >> 1usize)])
+            let v1 = f32.from(v_plane[uv_row +% ((x +% 2usize) >> 1usize)])
+            let uv = f32x4.new(u0, u0, u1, u1) - c128
+            let vv = f32x4.new(v0, v0, v1, v1) - c128
+
+            let rv = vec.min(vec.max(vec.fma(vv, c_vr, yv) + c_half, c_zero), c_255)
+            let gv = vec.min(vec.max(vec.fma(vv, c_vg, vec.fma(uv, c_ug, yv)) + c_half, c_zero), c_255)
+            let bv = vec.min(vec.max(vec.fma(uv, c_ub, yv) + c_half, c_zero), c_255)
+
+            let p0 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.x)), u8.trunc(f32.to_i32_sat(gv.x)), u8.trunc(f32.to_i32_sat(bv.x)), 255u8)
+            let p1 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.y)), u8.trunc(f32.to_i32_sat(gv.y)), u8.trunc(f32.to_i32_sat(bv.y)), 255u8)
+            let p2 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.z)), u8.trunc(f32.to_i32_sat(gv.z)), u8.trunc(f32.to_i32_sat(bv.z)), 255u8)
+            let p3 = pack_rgba_u32(u8.trunc(f32.to_i32_sat(rv.w)), u8.trunc(f32.to_i32_sat(gv.w)), u8.trunc(f32.to_i32_sat(bv.w)), 255u8)
+            u8x16.store(inout dst, dst_row +% (x << 2usize), bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+            x = x +% 4usize
+        }
+        loop {
+            if x >= w {
+                break
+            }
+            let yf = (f32.from(y_plane[y_row +% x]) - 16.0f32) * 1.1643835f32
+            let uf = f32.from(u_plane[uv_row +% (x >> 1usize)]) - 128.0f32
+            let vf = f32.from(v_plane[uv_row +% (x >> 1usize)]) - 128.0f32
+            let r = clamp_u8(f32.to_i32_sat((yf + (1.5960268f32 * vf)) + 0.5f32))
+            let g = clamp_u8(f32.to_i32_sat(((yf - (0.3917623f32 * uf)) - (0.8129676f32 * vf)) + 0.5f32))
+            let b = clamp_u8(f32.to_i32_sat((yf + (2.0172321f32 * uf)) + 0.5f32))
+            let o = dst_row +% (x << 2usize)
+            dst[o] = r
+            dst[o +% 1usize] = g
+            dst[o +% 2usize] = b
+            dst[o +% 3usize] = 255u8
+            x = x +% 1usize
+        }
+    }
+    media.ImageRgba8.from_pixels(width, height, move rgba_vec)?
+}
+
+// Probes a VP8 chunk header returning (width, height).
+pub fn probe_vp8_header(data: view [u8], in limits: cerr.DecodeLimits) -> (u32, u32) fails cerr.CodecError {
+    if Slice.len(data) < 10usize {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    let tag = u32.from(data[0]) | (u32.from(data[1]) << 8u32) | (u32.from(data[2]) << 16u32)
+    let is_inter = (tag & 1u32) != 0u32
+    if is_inter {
+        fail cerr.CodecError.UnsupportedFormat
+    }
+    if (data[3] != 0x9Du8) or (data[4] != 0x01u8) or (data[5] != 0x2Au8) {
+        fail cerr.CodecError.InvalidSignature
+    }
+    let w = u32.from(bin.read_u16_le(data, 6usize) & 0x3FFFu16)
+    let h = u32.from(bin.read_u16_le(data, 8usize) & 0x3FFFu16)
+    let _ = cerr.DecodeLimits.validate_image(in limits, w, h, 4usize)?
+    (w, h)
+}
+
+@flat
+struct SegQuant {
+    y1_dc: i32,
+    y1_ac: i32,
+    y2_dc: i32,
+    y2_ac: i32,
+    uv_dc: i32,
+    uv_ac: i32,
+    lf_level: i32,
+}
+
+@flat
+struct MbMeta {
+    seg_id: u8,
+    y_mode: u8,
+    has_nz: bool,
+}
+
+// Decodes a complete VP8 lossy keyframe chunk into an opaque RGBA8 image.
+pub fn decode_vp8_chunk(
+    data: view [u8],
+    in limits: cerr.DecodeLimits,
+) -> media.ImageRgba8 needs Alloc fails cerr.CodecError {
+    let (width, height) = probe_vp8_header(data, in limits)?
+    let n = Slice.len(data)
+    let tag = u32.from(data[0]) | (u32.from(data[1]) << 8u32) | (u32.from(data[2]) << 16u32)
+    let first_part_size = usize.from(tag >> 5u32)
+    if (10usize + first_part_size) > n {
+        fail cerr.CodecError.UnexpectedEof
+    }
+
+    let p0_data = Slice.sub(data, 10usize, 10usize +% first_part_size)
+    var bd0 = BoolDecoder.new(p0_data)
+    let _color_space = BoolDecoder.read_flag(inout bd0, p0_data)
+    let _clamping = BoolDecoder.read_flag(inout bd0, p0_data)
+
+    // Segmentation header.
+    let seg_enabled = BoolDecoder.read_flag(inout bd0, p0_data)
+    var update_seg_map = false
+    var seg_abs_mode = false
+    var seg_q: [i32; 4] = [0, 0, 0, 0]
+    var seg_lf: [i32; 4] = [0, 0, 0, 0]
+    var seg_probs: [u8; 3] = [255u8, 255u8, 255u8]
+    if seg_enabled {
+        update_seg_map = BoolDecoder.read_flag(inout bd0, p0_data)
+        let update_seg_data = BoolDecoder.read_flag(inout bd0, p0_data)
+        if update_seg_data {
+            seg_abs_mode = BoolDecoder.read_flag(inout bd0, p0_data)
+            for i in 0usize..4usize {
+                if BoolDecoder.read_flag(inout bd0, p0_data) {
+                    seg_q[i] = BoolDecoder.read_signed(inout bd0, p0_data, 7u32)
+                }
+            }
+            for i in 0usize..4usize {
+                if BoolDecoder.read_flag(inout bd0, p0_data) {
+                    seg_lf[i] = BoolDecoder.read_signed(inout bd0, p0_data, 6u32)
+                }
+            }
+        }
+        if update_seg_map {
+            for i in 0usize..3usize {
+                if BoolDecoder.read_flag(inout bd0, p0_data) {
+                    seg_probs[i] = u8.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 8u32))
+                }
+            }
+        }
+    }
+
+    // Loop filter header.
+    let simple_lf = BoolDecoder.read_flag(inout bd0, p0_data)
+    let base_lf_level = i32.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 6u32))
+    let sharpness = i32.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 3u32))
+    let lf_delta_enabled = BoolDecoder.read_flag(inout bd0, p0_data)
+    var ref_lf_deltas: [i32; 4] = [0, 0, 0, 0]
+    var mode_lf_deltas: [i32; 4] = [0, 0, 0, 0]
+    if lf_delta_enabled {
+        if BoolDecoder.read_flag(inout bd0, p0_data) {
+            for i in 0usize..4usize {
+                if BoolDecoder.read_flag(inout bd0, p0_data) {
+                    ref_lf_deltas[i] = BoolDecoder.read_signed(inout bd0, p0_data, 6u32)
+                }
+            }
+            for i in 0usize..4usize {
+                if BoolDecoder.read_flag(inout bd0, p0_data) {
+                    mode_lf_deltas[i] = BoolDecoder.read_signed(inout bd0, p0_data, 6u32)
+                }
+            }
+        }
+    }
+
+    // Token partitions.
+    let log2_parts = BoolDecoder.read_lit(inout bd0, p0_data, 2u32)
+    let num_parts = 1usize << usize.from(log2_parts)
+    let part_table_start = 10usize +% first_part_size
+    let part_table_bytes = (num_parts - 1usize) * 3usize
+    if (part_table_start +% part_table_bytes) > n {
+        fail cerr.CodecError.UnexpectedEof
+    }
+    var part_starts: [usize; 8] = [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize]
+    var part_ends: [usize; 8] = [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize]
+    var cur_p = part_table_start +% part_table_bytes
+    for pi in 0usize..(num_parts - 1usize) {
+        let toff = part_table_start +% (pi * 3usize)
+        let psz = usize.from(data[toff]) | (usize.from(data[toff +% 1usize]) << 8usize) | (usize.from(data[toff +% 2usize]) << 16usize)
+        if (cur_p > n) or (psz > (n - cur_p)) {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        part_starts[pi] = cur_p
+        part_ends[pi] = cur_p +% psz
+        cur_p = cur_p +% psz
+    }
+    part_starts[num_parts - 1usize] = cur_p
+    part_ends[num_parts - 1usize] = n
+
+    // Quantizer indices.
+    let y_ac_qi = i32.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 7u32))
+    let y_dc_delta = if BoolDecoder.read_flag(inout bd0, p0_data) { BoolDecoder.read_signed(inout bd0, p0_data, 4u32) } else { 0 }
+    let y2_dc_delta = if BoolDecoder.read_flag(inout bd0, p0_data) { BoolDecoder.read_signed(inout bd0, p0_data, 4u32) } else { 0 }
+    let y2_ac_delta = if BoolDecoder.read_flag(inout bd0, p0_data) { BoolDecoder.read_signed(inout bd0, p0_data, 4u32) } else { 0 }
+    let uv_dc_delta = if BoolDecoder.read_flag(inout bd0, p0_data) { BoolDecoder.read_signed(inout bd0, p0_data, 4u32) } else { 0 }
+    let uv_ac_delta = if BoolDecoder.read_flag(inout bd0, p0_data) { BoolDecoder.read_signed(inout bd0, p0_data, 4u32) } else { 0 }
+
+    let sq0 = SegQuant.{ y1_dc: 4, y1_ac: 4, y2_dc: 8, y2_ac: 8, uv_dc: 4, uv_ac: 8, lf_level: 0 }
+    var seg_quants: [SegQuant; 4] = [sq0, sq0, sq0, sq0]
+    for s in 0usize..4usize {
+        let qi: i32 = if seg_enabled {
+            clamp_i32(if seg_abs_mode { seg_q[s] } else { y_ac_qi + seg_q[s] }, 0, 127)
+        } else {
+            y_ac_qi
+        }
+        let lf: i32 = if seg_enabled {
+            clamp_i32(if seg_abs_mode { seg_lf[s] } else { base_lf_level + seg_lf[s] }, 0, 63)
+        } else {
+            base_lf_level
+        }
+        let y2_ac_raw = (vtab.AC_QLOOKUP[usize.trunc(clamp_i32(qi + y2_ac_delta, 0, 127))] * 155) / 100
+        let uv_dc_raw = vtab.DC_QLOOKUP[usize.trunc(clamp_i32(qi + uv_dc_delta, 0, 127))]
+        let uv_ac_raw = vtab.AC_QLOOKUP[usize.trunc(clamp_i32(qi + uv_ac_delta, 0, 127))]
+        seg_quants[s] = SegQuant.{
+            y1_dc: vtab.DC_QLOOKUP[usize.trunc(clamp_i32(qi + y_dc_delta, 0, 127))],
+            y1_ac: vtab.AC_QLOOKUP[usize.trunc(qi)],
+            y2_dc: vtab.DC_QLOOKUP[usize.trunc(clamp_i32(qi + y2_dc_delta, 0, 127))] * 2,
+            y2_ac: if y2_ac_raw < 8 { 8 } else { y2_ac_raw },
+            uv_dc: if uv_dc_raw > 132 { 132 } else { uv_dc_raw },
+            uv_ac: if uv_ac_raw < 8 { 8 } else { uv_ac_raw },
+            lf_level: lf,
+        }
+    }
+
+    let _refresh_probs = BoolDecoder.read_flag(inout bd0, p0_data)
+
+    // Coefficient probability updates.
+    var coeff_probs: [u8; 1056] = vtab.DEFAULT_COEFF_PROBS
+    for idx in 0usize..1056usize {
+        if BoolDecoder.read_bool(inout bd0, p0_data, vtab.COEFF_UPDATE_PROBS[idx]) != 0u32 {
+            coeff_probs[idx] = u8.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 8u32))
+        }
+    }
+
+    let mb_no_skip_coeff = BoolDecoder.read_flag(inout bd0, p0_data)
+    var prob_skip_false: u8 = 0u8
+    if mb_no_skip_coeff {
+        prob_skip_false = u8.trunc(BoolDecoder.read_lit(inout bd0, p0_data, 8u32))
+    }
+
+    // Allocate Y, U, V planes aligned to macroblock grid.
+    let mb_cols = (usize.from(width) + 15usize) >> 4usize
+    let mb_rows = (usize.from(height) + 15usize) >> 4usize
+    let y_stride = mb_cols * 16usize
+    let y_height = mb_rows * 16usize
+    let uv_stride = mb_cols * 8usize
+    let uv_height = mb_rows * 8usize
+
+    let plane_bytes = (u64.from(y_stride) * u64.from(y_height)) + (2u64 * u64.from(uv_stride) * u64.from(uv_height))
+    let _ = cerr.DecodeLimits.validate_bytes(in limits, plane_bytes)?
+
+    var y_plane = Vec.[u8].new()
+    var u_plane = Vec.[u8].new()
+    var v_plane = Vec.[u8].new()
+    Vec.resize(inout y_plane, y_stride * y_height, 128u8)
+    Vec.resize(inout u_plane, uv_stride * uv_height, 128u8)
+    Vec.resize(inout v_plane, uv_stride * uv_height, 128u8)
+
+    var mb_meta = Vec.[MbMeta].new()
+    Vec.resize(inout mb_meta, mb_cols * mb_rows, MbMeta.{ seg_id: 0u8, y_mode: MODE_DC_PRED, has_nz: false })
+
+    // Non-zero context arrays and top B_PRED mode context.
+    var above_y_nz = Vec.[u8].new()
+    var above_u_nz = Vec.[u8].new()
+    var above_v_nz = Vec.[u8].new()
+    var above_y2_nz = Vec.[u8].new()
+    var above_bmode = Vec.[u8].new()
+    Vec.resize(inout above_y_nz, mb_cols * 4usize, 0u8)
+    Vec.resize(inout above_u_nz, mb_cols * 2usize, 0u8)
+    Vec.resize(inout above_v_nz, mb_cols * 2usize, 0u8)
+    Vec.resize(inout above_y2_nz, mb_cols, 0u8)
+    Vec.resize(inout above_bmode, mb_cols * 4usize, B_DC_PRED)
+
+    // Initialize flat token partition BoolDecoders.
+    let bd_init = BoolDecoder.empty()
+    var token_bds: [BoolDecoder; 8] = [bd_init, bd_init, bd_init, bd_init, bd_init, bd_init, bd_init, bd_init]
+    for pi in 0usize..num_parts {
+        token_bds[pi] = BoolDecoder.new(Slice.sub(data, part_starts[pi], part_ends[pi]))
+    }
+
+    var coeffs: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var y2_dc: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var bmodes: [u8; 16] = [B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED]
+
+    for mby in 0usize..mb_rows {
+        let p_idx = mby & (num_parts - 1usize)
+        let part_data = Slice.sub(data, part_starts[p_idx], part_ends[p_idx])
+        var left_y_nz: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        var left_u_nz: [u8; 2] = [0u8, 0u8]
+        var left_v_nz: [u8; 2] = [0u8, 0u8]
+        var left_y2_nz: u8 = 0u8
+        var left_bmode: [u8; 4] = [B_DC_PRED, B_DC_PRED, B_DC_PRED, B_DC_PRED]
+
+        for mbx in 0usize..mb_cols {
+            var seg_id: usize = 0usize
+            if seg_enabled and update_seg_map {
+                let s0 = BoolDecoder.read_bool(inout bd0, p0_data, seg_probs[0])
+                if s0 == 0u32 {
+                    seg_id = usize.from(BoolDecoder.read_bool(inout bd0, p0_data, seg_probs[1]))
+                } else {
+                    seg_id = 2usize + usize.from(BoolDecoder.read_bool(inout bd0, p0_data, seg_probs[2]))
+                }
+            }
+            let skip_coeff = if mb_no_skip_coeff {
+                BoolDecoder.read_bool(inout bd0, p0_data, prob_skip_false) != 0u32
+            } else {
+                false
+            }
+            let y_mode = decode_ymode(inout bd0, p0_data)
+            if y_mode == MODE_B_PRED {
+                for r in 0usize..4usize {
+                    var lb = left_bmode[r]
+                    for c in 0usize..4usize {
+                        let ab: u8 = if r == 0usize {
+                            above_bmode[(mbx * 4usize) +% c]
+                        } else {
+                            bmodes[((r -% 1usize) * 4usize) +% c]
+                        }
+                        let bm = decode_bmode(inout bd0, p0_data, ab, lb)
+                        bmodes[(r * 4usize) +% c] = bm
+                        lb = bm
+                    }
+                    left_bmode[r] = lb
+                }
+                for c in 0usize..4usize {
+                    above_bmode[(mbx * 4usize) +% c] = bmodes[12usize +% c]
+                }
+            } else {
+                let bfill: u8 = if y_mode == MODE_V_PRED {
+                    B_VE_PRED
+                } else if y_mode == MODE_H_PRED {
+                    B_HE_PRED
+                } else if y_mode == MODE_TM_PRED {
+                    B_TM_PRED
+                } else {
+                    B_DC_PRED
+                }
+                for k in 0usize..4usize {
+                    left_bmode[k] = bfill
+                    above_bmode[(mbx * 4usize) +% k] = bfill
+                }
+            }
+            let uv_mode = decode_uv_mode(inout bd0, p0_data)
+
+            let q = seg_quants[seg_id]
+            let yx0 = mbx * 16usize
+            let yy0 = mby * 16usize
+            let uvx0 = mbx * 8usize
+            let uvy0 = mby * 8usize
+            var mb_has_nz = false
+
+            if y_mode != MODE_B_PRED {
+                var ys = Vec.as_mut_slice(inout y_plane)
+                predict_square(y_mode, 16usize, mby > 0usize, mbx > 0usize, inout ys, yx0, yy0, y_stride)
+                if !skip_coeff {
+                    let y2_ctx = usize.from(above_y2_nz[mbx]) + usize.from(left_y2_nz)
+                    let y2_nz = decode_residual_block(
+                        inout token_bds[p_idx],
+                        part_data,
+                        in coeff_probs,
+                        1usize,
+                        0usize,
+                        y2_ctx,
+                        q.y2_dc,
+                        q.y2_ac,
+                        inout coeffs,
+                    )
+                    above_y2_nz[mbx] = y2_nz
+                    left_y2_nz = y2_nz
+                    if y2_nz != 0u8 {
+                        mb_has_nz = true
+                        inv_wht_4x4_simd(in coeffs, inout y2_dc)
+                    } else {
+                        for k in 0usize..16usize {
+                            y2_dc[k] = 0
+                        }
+                    }
+
+                    for r in 0usize..4usize {
+                        for c in 0usize..4usize {
+                            let a_idx = (mbx * 4usize) +% c
+                            let ctx = usize.from(above_y_nz[a_idx]) + usize.from(left_y_nz[r])
+                            let nz = decode_residual_block(
+                                inout token_bds[p_idx],
+                                part_data,
+                                in coeff_probs,
+                                0usize,
+                                1usize,
+                                ctx,
+                                q.y1_dc,
+                                q.y1_ac,
+                                inout coeffs,
+                            )
+                            above_y_nz[a_idx] = nz
+                            left_y_nz[r] = nz
+                            let dc_val = y2_dc[(r * 4usize) +% c]
+                            coeffs[0] = dc_val
+                            if (nz != 0u8) or (dc_val != 0) {
+                                mb_has_nz = true
+                                let boff = ((yy0 +% (r * 4usize)) * y_stride) +% yx0 +% (c * 4usize)
+                                inv_dct_4x4_add_simd(in coeffs, inout ys, boff, y_stride)
+                            }
+                        }
+                    }
+                } else {
+                    above_y2_nz[mbx] = 0u8
+                    left_y2_nz = 0u8
+                    for k in 0usize..4usize {
+                        above_y_nz[(mbx * 4usize) +% k] = 0u8
+                        left_y_nz[k] = 0u8
+                    }
+                }
+            } else {
+                // B_PRED: predict and reconstruct each 4x4 subblock in raster order.
+                var ys = Vec.as_mut_slice(inout y_plane)
+                for r in 0usize..4usize {
+                    for c in 0usize..4usize {
+                        let sx = yx0 +% (c * 4usize)
+                        let sy = yy0 +% (r * 4usize)
+                        predict_4x4(bmodes[(r * 4usize) +% c], inout ys, sx, sy, y_stride, y_stride)
+                        let a_idx = (mbx * 4usize) +% c
+                        if !skip_coeff {
+                            let ctx = usize.from(above_y_nz[a_idx]) + usize.from(left_y_nz[r])
+                            let nz = decode_residual_block(
+                                inout token_bds[p_idx],
+                                part_data,
+                                in coeff_probs,
+                                3usize,
+                                0usize,
+                                ctx,
+                                q.y1_dc,
+                                q.y1_ac,
+                                inout coeffs,
+                            )
+                            above_y_nz[a_idx] = nz
+                            left_y_nz[r] = nz
+                            if nz != 0u8 {
+                                mb_has_nz = true
+                                let boff = (sy * y_stride) +% sx
+                                inv_dct_4x4_add_simd(in coeffs, inout ys, boff, y_stride)
+                            }
+                        } else {
+                            above_y_nz[a_idx] = 0u8
+                            left_y_nz[r] = 0u8
+                        }
+                    }
+                }
+            }
+
+            // Chroma U and V 8x8 prediction and 4x4 residual decoding.
+            var us = Vec.as_mut_slice(inout u_plane)
+            var vs = Vec.as_mut_slice(inout v_plane)
+            predict_square(uv_mode, 8usize, mby > 0usize, mbx > 0usize, inout us, uvx0, uvy0, uv_stride)
+            predict_square(uv_mode, 8usize, mby > 0usize, mbx > 0usize, inout vs, uvx0, uvy0, uv_stride)
+            if !skip_coeff {
+                for r in 0usize..2usize {
+                    for c in 0usize..2usize {
+                        let a_idx = (mbx * 2usize) +% c
+                        let ctx = usize.from(above_u_nz[a_idx]) + usize.from(left_u_nz[r])
+                        let nz = decode_residual_block(
+                            inout token_bds[p_idx],
+                            part_data,
+                            in coeff_probs,
+                            2usize,
+                            0usize,
+                            ctx,
+                            q.uv_dc,
+                            q.uv_ac,
+                            inout coeffs,
+                        )
+                        above_u_nz[a_idx] = nz
+                        left_u_nz[r] = nz
+                        if nz != 0u8 {
+                            mb_has_nz = true
+                            let boff = ((uvy0 +% (r * 4usize)) * uv_stride) +% uvx0 +% (c * 4usize)
+                            inv_dct_4x4_add_simd(in coeffs, inout us, boff, uv_stride)
+                        }
+                    }
+                }
+                for r in 0usize..2usize {
+                    for c in 0usize..2usize {
+                        let a_idx = (mbx * 2usize) +% c
+                        let ctx = usize.from(above_v_nz[a_idx]) + usize.from(left_v_nz[r])
+                        let nz = decode_residual_block(
+                            inout token_bds[p_idx],
+                            part_data,
+                            in coeff_probs,
+                            2usize,
+                            0usize,
+                            ctx,
+                            q.uv_dc,
+                            q.uv_ac,
+                            inout coeffs,
+                        )
+                        above_v_nz[a_idx] = nz
+                        left_v_nz[r] = nz
+                        if nz != 0u8 {
+                            mb_has_nz = true
+                            let boff = ((uvy0 +% (r * 4usize)) * uv_stride) +% uvx0 +% (c * 4usize)
+                            inv_dct_4x4_add_simd(in coeffs, inout vs, boff, uv_stride)
+                        }
+                    }
+                }
+            } else {
+                for k in 0usize..2usize {
+                    above_u_nz[(mbx * 2usize) +% k] = 0u8
+                    left_u_nz[k] = 0u8
+                    above_v_nz[(mbx * 2usize) +% k] = 0u8
+                    left_v_nz[k] = 0u8
+                }
+            }
+
+            mb_meta[(mby * mb_cols) +% mbx] = MbMeta.{
+                seg_id: u8.trunc(seg_id),
+                y_mode: y_mode,
+                has_nz: mb_has_nz,
+            }
+        }
+    }
+
+    // Apply Simple or Normal Loop Filter (RFC 6386 Section 15).
+    if (base_lf_level > 0) or seg_enabled {
+        var ys = Vec.as_mut_slice(inout y_plane)
+        var us = Vec.as_mut_slice(inout u_plane)
+        var vs = Vec.as_mut_slice(inout v_plane)
+        for mby in 0usize..mb_rows {
+            for mbx in 0usize..mb_cols {
+                let meta = mb_meta[(mby * mb_cols) +% mbx]
+                var lvl = seg_quants[usize.from(meta.seg_id)].lf_level
+                if lf_delta_enabled {
+                    lvl = lvl + ref_lf_deltas[0]
+                    if meta.y_mode == MODE_B_PRED {
+                        lvl = lvl + mode_lf_deltas[0]
+                    }
+                }
+                lvl = clamp_i32(lvl, 0, 63)
+                if lvl == 0 {
+                    continue
+                }
+                var ilim = lvl
+                if sharpness > 0 {
+                    ilim = ilim >> (if sharpness > 4 { 2 } else { 1 })
+                    let max_ilim = 9 - sharpness
+                    if ilim > max_ilim {
+                        ilim = max_ilim
+                    }
+                }
+                if ilim < 1 {
+                    ilim = 1
+                }
+                let mb_blim = ((lvl + 2) * 2) + ilim
+                let sb_blim = (lvl * 2) + ilim
+                let hev_t: i32 = if lvl >= 40 { 2 } else if lvl >= 15 { 1 } else { 0 }
+                let do_sub = meta.has_nz or (meta.y_mode == MODE_B_PRED)
+
+                let yx0 = mbx * 16usize
+                let yy0 = mby * 16usize
+                let uvx0 = mbx * 8usize
+                let uvy0 = mby * 8usize
+
+                if simple_lf {
+                    if mbx > 0usize {
+                        simple_filter_edge(inout ys, (yy0 * y_stride) +% yx0, 1usize, 16usize, y_stride, mb_blim + 4)
+                    }
+                    if do_sub {
+                        for sb in 1usize..4usize {
+                            simple_filter_edge(inout ys, (yy0 * y_stride) +% yx0 +% (sb * 4usize), 1usize, 16usize, y_stride, sb_blim)
+                        }
+                    }
+                    if mby > 0usize {
+                        simple_filter_edge(inout ys, (yy0 * y_stride) +% yx0, y_stride, 16usize, 1usize, mb_blim + 4)
+                    }
+                    if do_sub {
+                        for sb in 1usize..4usize {
+                            simple_filter_edge(inout ys, ((yy0 +% (sb * 4usize)) * y_stride) +% yx0, y_stride, 16usize, 1usize, sb_blim)
+                        }
+                    }
+                } else {
+                    if mbx > 0usize {
+                        normal_filter_edge(inout ys, (yy0 * y_stride) +% yx0, 1usize, 16usize, y_stride, mb_blim, ilim, hev_t, true)
+                        normal_filter_edge(inout us, (uvy0 * uv_stride) +% uvx0, 1usize, 8usize, uv_stride, mb_blim, ilim, hev_t, true)
+                        normal_filter_edge(inout vs, (uvy0 * uv_stride) +% uvx0, 1usize, 8usize, uv_stride, mb_blim, ilim, hev_t, true)
+                    }
+                    if do_sub {
+                        for sb in 1usize..4usize {
+                            normal_filter_edge(inout ys, (yy0 * y_stride) +% yx0 +% (sb * 4usize), 1usize, 16usize, y_stride, sb_blim, ilim, hev_t, false)
+                        }
+                        normal_filter_edge(inout us, (uvy0 * uv_stride) +% uvx0 +% 4usize, 1usize, 8usize, uv_stride, sb_blim, ilim, hev_t, false)
+                        normal_filter_edge(inout vs, (uvy0 * uv_stride) +% uvx0 +% 4usize, 1usize, 8usize, uv_stride, sb_blim, ilim, hev_t, false)
+                    }
+                    if mby > 0usize {
+                        normal_filter_edge(inout ys, (yy0 * y_stride) +% yx0, y_stride, 16usize, 1usize, mb_blim, ilim, hev_t, true)
+                        normal_filter_edge(inout us, (uvy0 * uv_stride) +% uvx0, uv_stride, 8usize, 1usize, mb_blim, ilim, hev_t, true)
+                        normal_filter_edge(inout vs, (uvy0 * uv_stride) +% uvx0, uv_stride, 8usize, 1usize, mb_blim, ilim, hev_t, true)
+                    }
+                    if do_sub {
+                        for sb in 1usize..4usize {
+                            normal_filter_edge(inout ys, ((yy0 +% (sb * 4usize)) * y_stride) +% yx0, y_stride, 16usize, 1usize, sb_blim, ilim, hev_t, false)
+                        }
+                        normal_filter_edge(inout us, ((uvy0 +% 4usize) * uv_stride) +% uvx0, uv_stride, 8usize, 1usize, sb_blim, ilim, hev_t, false)
+                        normal_filter_edge(inout vs, ((uvy0 +% 4usize) * uv_stride) +% uvx0, uv_stride, 8usize, 1usize, sb_blim, ilim, hev_t, false)
+                    }
+                }
+            }
+        }
+    }
+
+    yuv420_to_rgba8_simd(
+        Vec.as_slice(y_plane),
+        Vec.as_slice(u_plane),
+        Vec.as_slice(v_plane),
+        y_stride,
+        uv_stride,
+        width,
+        height,
+    )?
+}
+
+test "vp8 simd wht and idct math accuracy" {
+    // 1. WHT on constant DC = 80 => all 16 outputs = (80 + 3) >> 3 = 10.
+    var wht_in: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    wht_in[0] = 80
+    var wht_out: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    inv_wht_4x4_simd(in wht_in, inout wht_out)
+    for i in 0usize..16usize {
+        assert(wht_out[i] == 10)
+    }
+
+    // 2. 4x4 IDCT on DC = 160 added onto 100 => 100 + ((160 + 4) >> 3) = 120.
+    var dct_in: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    dct_in[0] = 160
+    var blk: [u8; 16] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8]
+    var blk_s = Slice.as_mut(inout blk)
+    inv_dct_4x4_add_simd(in dct_in, inout blk_s, 0usize, 4usize)
+    for i in 0usize..16usize {
+        assert(blk[i] == 120u8)
+    }
+}

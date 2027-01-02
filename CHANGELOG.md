@@ -27,6 +27,9 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/audio`: Dynamic `libpipewire-0.3.so.0` and Linux ALSA `/dev/snd/pcm*` `ioctl` backends, unified fallback facade, and deterministic offline WAV renderer.
 - `pkgs/codecs`: Pure-Stria PNG Third Edition (with APNG and adaptive filtering), m77 planar pack codec, and WAV/WAVE_FORMAT_EXTENSIBLE/RF64 codecs.
 - `pkgs/codecs`: Pure-Stria Ogg RFC 3533 demuxer/muxer, Vorbis I decoder with O(N log N) FFT IMDCT, and FMOD FSB5 Vorbis packet rebuilder.
+- `pkgs/codecs`: Pure-Stria ITU-T T.81 Baseline and Progressive JPEG decoder with 10-bit Huffman lookup, EXIF orientation, SIMD 8x8 IDCT, and SIMD YCbCr conversion.
+- `pkgs/codecs`: Pure-Stria WebP decoder supporting VP8L lossless transforms, LZ77 color cache, VP8 lossy keyframes with SIMD transforms and loop filters, and VP8X with ALPH.
+- `pkgs/svg`: Pure-Stria SVG DOM, path, style, and transform parser over `pkgs/xml` with analytic anti-aliased RGBA8 rasterization and quadratic Bezier vector extraction.
 - `pkgs/font`: Pure-Stria OpenType 1.9 (`glyf` and CFF Type 2) and TTC parser with `cmap`, `kern`, and `GPOS` kerning.
 - `pkgs/font`: Analytic, SDF, and MSDF glyph rasterizers, skyline glyph atlas packer, and UTF-8 text layout with wrapping, alignment, and caret hit testing.
 - `pkgs/font`: System `FontCatalog` discovery, Fontconfig XML alias parsing, CSS best-match resolution, and ordered `FallbackChain` lookup.

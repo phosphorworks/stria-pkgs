@@ -1,0 +1,390 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// JPEG canonical Huffman tables (10-bit fast lookup) and byte-stuffed MSB bit reader.
+
+module jpeg/huffman
+
+import core/error as cerr
+
+pub const FAST_BITS: u32 = 10u32
+pub const FAST_SIZE: usize = 1024usize
+
+// Canonical JPEG Huffman table with 10-bit O(1) lookup table and 11..16-bit fallback.
+@flat
+pub struct HuffmanTable {
+    valid: bool,
+    fast_sym: [u8; 1024],
+    fast_len: [u8; 1024],
+    max_code: [i32; 17],
+    val_offset: [i32; 17],
+    symbols: [u8; 256],
+    num_symbols: usize,
+}
+
+impl HuffmanTable {
+    pub fn empty() -> HuffmanTable {
+        var tab = HuffmanTable.{ ..zeroed }
+        for i in 0usize..17usize {
+            tab.max_code[i] = -1
+        }
+        tab
+    }
+
+    // Builds a canonical JPEG Huffman table from DHT counts (1..=16) and symbol list.
+    pub fn build(counts: view [u8], syms: view [u8]) -> HuffmanTable fails cerr.CodecError {
+        if Slice.len(counts) != 16usize {
+            fail cerr.CodecError.InvalidHeader
+        }
+        var total: usize = 0usize
+        for i in 0usize..16usize {
+            total = total + usize.from(counts[i])
+        }
+        if (total > 256usize) or (Slice.len(syms) < total) {
+            fail cerr.CodecError.InvalidHeader
+        }
+
+        var tab = HuffmanTable.empty()
+        tab.num_symbols = total
+        for i in 0usize..total {
+            tab.symbols[i] = syms[i]
+        }
+
+        var code: u32 = 0u32
+        var si: usize = 0usize
+        for bits in 1u32..17u32 {
+            let cnt = usize.from(counts[usize.from(bits - 1u32)])
+            let b_idx = usize.from(bits)
+            if cnt == 0usize {
+                tab.max_code[b_idx] = -1
+                tab.val_offset[b_idx] = 0
+            } else {
+                let first_code = code
+                tab.val_offset[b_idx] = i32.trunc(si) - i32.trunc(first_code)
+                for _ in 0usize..cnt {
+                    if code >= (1u32 << bits) {
+                        fail cerr.CodecError.InvalidHeader
+                    }
+                    let sym = tab.symbols[si]
+                    if bits <= FAST_BITS {
+                        let shift = FAST_BITS - bits
+                        let base = usize.from(code << shift)
+                        let rep = 1usize << usize.from(shift)
+                        let len_b = u8.trunc(bits)
+                        for r in 0usize..rep {
+                            let idx = base +% r
+                            tab.fast_sym[idx] = sym
+                            tab.fast_len[idx] = len_b
+                        }
+                    }
+                    code = code + 1u32
+                    si = si + 1usize
+                }
+                tab.max_code[b_idx] = i32.trunc(code - 1u32)
+            }
+            code = code << 1u32
+        }
+        tab.valid = true
+        tab
+    }
+}
+
+// MSB-first JPEG entropy-coded stream reader with 0xFF 0x00 byte-unstuffing and marker sync.
+pub view struct JpegBitReader {
+    data: view [u8],
+    pos: usize,
+    bit_buf: u64,
+    bit_count: u32,
+    marker: u8,
+    marker_next_pos: usize,
+}
+
+impl JpegBitReader {
+    pub fn new(data: view [u8], start_pos: usize) -> JpegBitReader {
+        JpegBitReader.{
+            data: data,
+            pos: start_pos,
+            bit_buf: 0u64,
+            bit_count: 0u32,
+            marker: 0u8,
+            marker_next_pos: start_pos,
+        }
+    }
+
+    // Refills the 64-bit accumulator up to >= 56 bits while unescaping 0xFF 0x00.
+    // Stops immediately on any non-zero marker 0xFF <m> without consuming past it.
+    pub fn refill(inout self: JpegBitReader) {
+        if (self.bit_count >= 56u32) or (self.marker != 0u8) {
+            return
+        }
+        let n = Slice.len(self.data)
+        loop {
+            if (self.bit_count > 56u32) or (self.pos >= n) {
+                break
+            }
+            let b = self.data[self.pos]
+            if b != 0xFFu8 {
+                self.bit_buf = (self.bit_buf << 8u64) | u64.from(b)
+                self.bit_count = self.bit_count +% 8u32
+                self.pos = self.pos +% 1usize
+                continue
+            }
+            // Saw 0xFF: inspect next non-0xFF byte.
+            let ff_pos = self.pos
+            var p = self.pos +% 1usize
+            loop {
+                if p >= n {
+                    // Truncated 0xFF at end of stream; stop refilling.
+                    self.pos = n
+                    return
+                }
+                if self.data[p] != 0xFFu8 {
+                    break
+                }
+                p = p +% 1usize
+            }
+            let next_b = self.data[p]
+            if next_b == 0x00u8 {
+                // Byte-stuffed literal 0xFF.
+                self.bit_buf = (self.bit_buf << 8u64) | 0xFFu64
+                self.bit_count = self.bit_count +% 8u32
+                self.pos = p +% 1usize
+            } else {
+                // Real marker encountered: record it and stop refilling.
+                self.marker = next_b
+                self.pos = ff_pos
+                self.marker_next_pos = p +% 1usize
+                return
+            }
+        }
+    }
+
+    // Reads count bits (0..=16) MSB-first. Fails if fewer bits remain.
+    pub fn read_bits(inout self: JpegBitReader, count: u32) -> u32 fails cerr.CodecError {
+        if count == 0u32 {
+            return 0u32
+        }
+        if count > 16u32 {
+            fail cerr.CodecError.InvalidData
+        }
+        if self.bit_count < count {
+            JpegBitReader.refill(inout self)
+        }
+        if self.bit_count < count {
+            fail cerr.CodecError.UnexpectedEof
+        }
+        let shift = self.bit_count -% count
+        let mask = (1u64 << u64.from(count)) -% 1u64
+        let out = u32.trunc((self.bit_buf >> u64.from(shift)) & mask)
+        self.bit_count = shift
+        if shift == 0u32 {
+            self.bit_buf = 0u64
+        } else {
+            self.bit_buf = self.bit_buf & ((1u64 << u64.from(shift)) -% 1u64)
+        }
+        out
+    }
+
+    pub fn read_bit(inout self: JpegBitReader) -> u32 fails cerr.CodecError {
+        if self.bit_count == 0u32 {
+            JpegBitReader.refill(inout self)
+            if self.bit_count == 0u32 {
+                fail cerr.CodecError.UnexpectedEof
+            }
+        }
+        let shift = self.bit_count -% 1u32
+        let bit = u32.trunc((self.bit_buf >> u64.from(shift)) & 1u64)
+        self.bit_count = shift
+        if shift == 0u32 {
+            self.bit_buf = 0u64
+        } else {
+            self.bit_buf = self.bit_buf & ((1u64 << u64.from(shift)) -% 1u64)
+        }
+        bit
+    }
+
+    // Decodes one Huffman symbol using the 10-bit fast lookup table with 11..16-bit fallback.
+    pub fn decode_symbol(inout self: JpegBitReader, in tab: HuffmanTable) -> u8 fails cerr.CodecError {
+        if !tab.valid {
+            fail cerr.CodecError.InvalidHeader
+        }
+        if self.bit_count < 16u32 {
+            JpegBitReader.refill(inout self)
+        }
+        if self.bit_count == 0u32 {
+            fail cerr.CodecError.UnexpectedEof
+        }
+
+        // Fast 10-bit lookup path.
+        let peek10: usize = if self.bit_count >= FAST_BITS {
+            let sh = self.bit_count -% FAST_BITS
+            usize.from((self.bit_buf >> u64.from(sh)) & 0x3FFu64)
+        } else {
+            let sh = FAST_BITS -% self.bit_count
+            usize.from((self.bit_buf << u64.from(sh)) & 0x3FFu64)
+        }
+
+        let flen = u32.from(tab.fast_len[peek10])
+        if (flen > 0u32) and (flen <= self.bit_count) {
+            let shift = self.bit_count -% flen
+            self.bit_count = shift
+            if shift == 0u32 {
+                self.bit_buf = 0u64
+            } else {
+                self.bit_buf = self.bit_buf & ((1u64 << u64.from(shift)) -% 1u64)
+            }
+            return tab.fast_sym[peek10]
+        }
+
+        // Slow path for 11..=16-bit codes (or short tail when fast table didn't match).
+        if self.bit_count < FAST_BITS {
+            fail cerr.CodecError.InvalidData
+        }
+        var code = i32.trunc(JpegBitReader.read_bits(inout self, FAST_BITS)?)
+        for bits in (FAST_BITS + 1u32)..17u32 {
+            let bit = JpegBitReader.read_bit(inout self)?
+            code = (code << 1) | i32.trunc(bit)
+            let b_idx = usize.from(bits)
+            if code <= tab.max_code[b_idx] {
+                let s_idx = code + tab.val_offset[b_idx]
+                if (s_idx < 0) or (usize.trunc(s_idx) >= tab.num_symbols) {
+                    fail cerr.CodecError.InvalidData
+                }
+                return tab.symbols[usize.trunc(s_idx)]
+            }
+        }
+        fail cerr.CodecError.InvalidData
+    }
+
+    // Consumes a restart marker RST0..RST7 and resets the bit buffer for the next interval.
+    pub fn sync_restart(inout self: JpegBitReader, expected_rst: u8) fails cerr.CodecError {
+        let want = 0xD0u8 +% (expected_rst & 7u8)
+        self.bit_buf = 0u64
+        self.bit_count = 0u32
+        if self.marker != 0u8 {
+            if self.marker != want {
+                fail cerr.CodecError.InvalidData
+            }
+            self.pos = self.marker_next_pos
+            self.marker = 0u8
+            return
+        }
+        // Marker was not hit during refill; scan forward to the restart marker.
+        let n = Slice.len(self.data)
+        loop {
+            if self.pos >= n {
+                fail cerr.CodecError.UnexpectedEof
+            }
+            if self.data[self.pos] == 0xFFu8 {
+                var p = self.pos +% 1usize
+                loop {
+                    if p >= n {
+                        fail cerr.CodecError.UnexpectedEof
+                    }
+                    if self.data[p] != 0xFFu8 {
+                        break
+                    }
+                    p = p +% 1usize
+                }
+                let m = self.data[p]
+                if m == 0x00u8 {
+                    self.pos = p +% 1usize
+                    continue
+                }
+                if m != want {
+                    fail cerr.CodecError.InvalidData
+                }
+                self.pos = p +% 1usize
+                return
+            }
+            self.pos = self.pos +% 1usize
+        }
+    }
+
+    // Returns the byte position of the next marker after the entropy scan ends.
+    pub fn finish_scan_pos(in self: JpegBitReader) -> usize {
+        if self.marker != 0u8 {
+            return self.pos
+        }
+        let n = Slice.len(self.data)
+        var p = self.pos
+        loop {
+            if p >= n {
+                return n
+            }
+            if self.data[p] == 0xFFu8 {
+                let ff_pos = p
+                var q = p +% 1usize
+                loop {
+                    if q >= n {
+                        return n
+                    }
+                    if self.data[q] != 0xFFu8 {
+                        break
+                    }
+                    q = q +% 1usize
+                }
+                if self.data[q] != 0x00u8 {
+                    return ff_pos
+                }
+                p = q +% 1usize
+                continue
+            }
+            p = p +% 1usize
+        }
+    }
+}
+
+// ITU-T T.81 Figure F.12 sign extension for decoded magnitude bits.
+pub fn receive_extend(val: u32, nbits: u32) -> i32 {
+    if nbits == 0u32 {
+        return 0
+    }
+    let threshold = 1u32 << (nbits -% 1u32)
+    if val < threshold {
+        i32.trunc(val) - i32.trunc((1u32 << nbits) -% 1u32)
+    } else {
+        i32.trunc(val)
+    }
+}
+
+test "jpeg huffman fast and slow lookup and byte unstuffing" {
+    // Build a table with short codes (len 1, 2) and a 12-bit code.
+    var counts: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    counts[0] = 1u8  // len 1: code 0 -> sym 0x10
+    counts[1] = 1u8  // len 2: code 10 -> sym 0x20
+    counts[11] = 1u8 // len 12: code 110000000000 -> sym 0x33
+    let syms: [u8; 3] = [0x10u8, 0x20u8, 0x33u8]
+    let tab = HuffmanTable.build(Slice.as_view(counts), Slice.as_view(syms)) catch |_| {
+        assert(false)
+        return
+    }
+    // Encode: sym 0x10 (0), sym 0x20 (10), sym 0x33 (110000000000), literal 1 -> 16 bits = 0_10_110000000000_1
+    // Byte 0: 0101_1000 = 0x58, Byte 1: 0000_0001 = 0x01, followed by EOI 0xFF 0xD9
+    let stream: [u8; 4] = [0x58u8, 0x01u8, 0xFFu8, 0xD9u8]
+    var br = JpegBitReader.new(Slice.as_view(stream), 0usize)
+    let s0 = JpegBitReader.decode_symbol(inout br, in tab) catch |_| 0u8
+    let s1 = JpegBitReader.decode_symbol(inout br, in tab) catch |_| 0u8
+    let s2 = JpegBitReader.decode_symbol(inout br, in tab) catch |_| 0u8
+    let b = JpegBitReader.read_bit(inout br) catch |_| 0u32
+    assert((s0 == 0x10u8) and (s1 == 0x20u8) and (s2 == 0x33u8) and (b == 1u32))
+    assert(JpegBitReader.finish_scan_pos(in br) == 2usize)
+
+    // Test byte stuffing 0xFF 0x00 -> literal 0xFF followed by RST0 0xFF 0xD0.
+    let stuffed: [u8; 5] = [0xFFu8, 0x00u8, 0xFFu8, 0xD0u8, 0xAAu8]
+    var br2 = JpegBitReader.new(Slice.as_view(stuffed), 0usize)
+    let v = JpegBitReader.read_bits(inout br2, 8u32) catch |_| 0u32
+    assert(v == 0xFFu32)
+    JpegBitReader.sync_restart(inout br2, 0u8) catch |_| assert(false)
+    let v2 = JpegBitReader.read_bits(inout br2, 8u32) catch |_| 0u32
+    assert(v2 == 0xAAu32)
+
+    // Test receive_extend.
+    assert(receive_extend(0u32, 0u32) == 0)
+    assert(receive_extend(0u32, 1u32) == -1)
+    assert(receive_extend(1u32, 1u32) == 1)
+    assert(receive_extend(0u32, 3u32) == -7)
+    assert(receive_extend(3u32, 3u32) == -4)
+    assert(receive_extend(4u32, 3u32) == 4)
+    assert(receive_extend(7u32, 3u32) == 7)
+}

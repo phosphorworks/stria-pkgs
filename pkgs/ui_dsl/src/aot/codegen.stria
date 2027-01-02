@@ -1,0 +1,804 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Backend A: AOT Stria v0.4 source code generator from unified typed SoA SuiIr.
+// Emits zero-interpreter-overhead Stria v0.4 code with typed state structs,
+// topologically ordered reactive update functions, layout builder calls, and
+// Transition descriptors.
+
+module aot/codegen
+
+import core/capability as caps
+import core/types as types
+import ir/sui_ir as ir_mod
+import std/text/strconv as strconv
+
+const MAX_CODEGEN_STMT_DEPTH: u32 = 64u32
+
+pub struct CodegenOptions {
+    module_name: String,
+    component_name: String,
+}
+
+impl CodegenOptions {
+    pub fn new(module_name: Str, component_name: Str) -> CodegenOptions needs Alloc {
+        CodegenOptions.{
+            module_name: String.from_str(module_name),
+            component_name: String.from_str(component_name),
+        }
+    }
+}
+
+fn push_owned(inout out: String, move s: String) needs Alloc {
+    String.push_str(inout out, String.as_str(s))
+}
+
+fn push_indent(inout out: String, level: usize) needs Alloc {
+    for _ in 0usize..level {
+        String.push_str(inout out, "    ")
+    }
+}
+
+fn sanitize_comment(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = String.with_capacity(n)
+    for i in 0usize..n {
+        let b = s[i]
+        if (b == 0x0Au8) or (b == 0x0Du8) or (b == 0u8) {
+            String.push_str(inout out, " ")
+        } else {
+            var one: [u8; 1] = [b]
+            String.push_str(inout out, Slice.as_view(one))
+        }
+    }
+    out
+}
+
+fn sanitize_ident(s: Str, fallback: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = String.with_capacity(n + 4usize)
+    for i in 0usize..n {
+        let b = s[i]
+        let ok = ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z')) or ((b >= '0') and (b <= '9')) or (b == '_')
+        if ok {
+            var one: [u8; 1] = [b]
+            String.push_str(inout out, Slice.as_view(one))
+        } else {
+            String.push_str(inout out, "_")
+        }
+    }
+    if Slice.len(String.as_str(out)) == 0usize {
+        return String.from_str(fallback)
+    }
+    let first = String.as_str(out)[0usize]
+    if (first >= '0') and (first <= '9') {
+        return String.fmt("_{}", String.as_str(out))
+    }
+    let v = String.as_str(out)
+    if (v == "type") or (v == "in") or (v == "inout") or (v == "move") or (v == "fn") or (v == "let") or (v == "var") or (v == "cap") or (v == "match") or (v == "loop") or (v == "if") or (v == "else") or (v == "return") or (v == "struct") or (v == "enum") or (v == "pub") or (v == "const") or (v == "module") or (v == "import") or (v == "as") or (v == "impl") or (v == "for") or (v == "break") or (v == "continue") or (v == "true") or (v == "false") or (v == "and") or (v == "or") or (v == "fail") or (v == "fails") or (v == "catch") or (v == "needs") or (v == "with") {
+        return String.fmt("f_{}", v)
+    }
+    out
+}
+
+fn sanitize_module_path(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = String.with_capacity(n)
+    for i in 0usize..n {
+        let b = s[i]
+        let ok = ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z')) or ((b >= '0') and (b <= '9')) or (b == '_') or (b == '/')
+        if ok {
+            var one: [u8; 1] = [b]
+            String.push_str(inout out, Slice.as_view(one))
+        } else {
+            String.push_str(inout out, "_")
+        }
+    }
+    if Slice.len(String.as_str(out)) == 0usize {
+        return String.from_str("generated/ui")
+    }
+    out
+}
+
+fn push_escaped_str(inout out: String, s: Str) needs Alloc {
+    String.push_str(inout out, "\"")
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '"' {
+            String.push_str(inout out, "\\\"")
+        } else if b == '\\' {
+            String.push_str(inout out, "\\\\")
+        } else if b == 0x0Au8 {
+            String.push_str(inout out, "\\n")
+        } else if b == 0x0Du8 {
+            String.push_str(inout out, "\\r")
+        } else if b == 0x09u8 {
+            String.push_str(inout out, "\\t")
+        } else if b == 0u8 {
+            String.push_str(inout out, "\\0")
+        } else if (b < 0x20u8) or (b == 0x7Fu8) {
+            String.push_str(inout out, " ")
+        } else {
+            var one: [u8; 1] = [b]
+            String.push_str(inout out, Slice.as_view(one))
+        }
+    }
+    String.push_str(inout out, "\"")
+}
+
+fn prop_field_name(in ir: ir_mod.SuiIr, pid: u32) -> String needs Alloc {
+    let idx = usize.from(pid)
+    let nid = ir.props.node_idx[idx]
+    let pname = String.as_str(ir.props.name[idx])
+    let id_name = String.as_str(ir.nodes.id_name[usize.from(nid)])
+    let raw = if Slice.len(id_name) > 0usize {
+        String.fmt("{}_{}", id_name, pname)
+    } else {
+        String.fmt("n{}_{}", nid, pname)
+    }
+    sanitize_ident(String.as_str(raw), "prop")
+}
+
+fn emit_const_value(inout out: String, in val: types.RuntimeValue) needs Alloc {
+    match val.tag {
+        .Bool => String.push_str(inout out, if val.b_val { "true" } else { "false" }),
+        .I32 => push_owned(inout out, String.fmt("{}", i32.trunc(val.i_val))),
+        .I64 => push_owned(inout out, String.fmt("{}i64", val.i_val)),
+        .F32 => {
+            let fs = strconv.format_f32_general(f32.trunc(val.f_val))
+            String.push_str(inout out, String.as_str(fs))
+            String.push_str(inout out, "f32")
+        }
+        .F64 => {
+            let fs = strconv.format_f64_general(val.f_val)
+            String.push_str(inout out, String.as_str(fs))
+        }
+        .Str => {
+            String.push_str(inout out, "String.from_str(")
+            push_escaped_str(inout out, String.as_str(val.str_val))
+            String.push_str(inout out, ")")
+        }
+        .Color => {
+            let c = val.color_val
+            let rs = strconv.format_f32_general(c.r)
+            let gs = strconv.format_f32_general(c.g)
+            let bs = strconv.format_f32_general(c.b)
+            let a_s = strconv.format_f32_general(c.a)
+            String.push_str(inout out, "ColorRgba.rgba(")
+            String.push_str(inout out, String.as_str(rs))
+            String.push_str(inout out, "f32, ")
+            String.push_str(inout out, String.as_str(gs))
+            String.push_str(inout out, "f32, ")
+            String.push_str(inout out, String.as_str(bs))
+            String.push_str(inout out, "f32, ")
+            String.push_str(inout out, String.as_str(a_s))
+            String.push_str(inout out, "f32)")
+        }
+        .Length => {
+            let l = val.length_val
+            let vs = strconv.format_f32_general(l.value)
+            let un = match l.unit {
+                .Px => ".Px",
+                .Pt => ".Pt",
+                .Percent => ".Percent",
+                .Fr => ".Fr",
+                .Auto => ".Auto",
+                .Fill => ".Fill",
+            }
+            String.push_str(inout out, "LengthVal.{ value: ")
+            String.push_str(inout out, String.as_str(vs))
+            String.push_str(inout out, "f32, unit: ")
+            String.push_str(inout out, un)
+            String.push_str(inout out, " }")
+        }
+        .Insets => {
+            let ins = val.insets_val
+            String.push_str(inout out, "InsetsVal.{ top: ")
+            push_owned(inout out, strconv.format_f32_general(ins.top))
+            String.push_str(inout out, "f32, right: ")
+            push_owned(inout out, strconv.format_f32_general(ins.right))
+            String.push_str(inout out, "f32, bottom: ")
+            push_owned(inout out, strconv.format_f32_general(ins.bottom))
+            String.push_str(inout out, "f32, left: ")
+            push_owned(inout out, strconv.format_f32_general(ins.left))
+            String.push_str(inout out, "f32 }")
+        }
+        .Duration => {
+            let d = val.duration_val
+            String.push_str(inout out, "DurationVal.{ ms: ")
+            push_owned(inout out, strconv.format_f32_general(d.ms))
+            String.push_str(inout out, "f32 }")
+        }
+        .Enum => {
+            let eid = val.u_val
+            push_owned(inout out, String.fmt("{}u32", eid))
+        }
+        .Font => {
+            let f = val.font_val
+            String.push_str(inout out, "FontVal.{ size: ")
+            push_owned(inout out, strconv.format_f32_general(f.size))
+            String.push_str(inout out, "f32, weight: ")
+            push_owned(inout out, String.fmt("{}u16", f.weight))
+            String.push_str(inout out, ", tabular: ")
+            String.push_str(inout out, if f.tabular { "true" } else { "false" })
+            String.push_str(inout out, " }")
+        }
+        .Shadow => {
+            let sh = val.shadow_val
+            String.push_str(inout out, "ShadowVal.{ blur: ")
+            push_owned(inout out, strconv.format_f32_general(sh.blur))
+            String.push_str(inout out, "f32, dy: ")
+            push_owned(inout out, strconv.format_f32_general(sh.dy))
+            String.push_str(inout out, "f32, alpha: ")
+            push_owned(inout out, strconv.format_f32_general(sh.alpha))
+            String.push_str(inout out, "f32 }")
+        }
+        .SecretSink => {
+            push_owned(inout out, String.fmt("SecretSinkHandle.opaque({}u32)", val.u_val))
+        }
+        .ListModel => push_owned(inout out, String.fmt("{}u32", val.u_val)),
+        .ComponentRef => push_owned(inout out, String.fmt("{}u32", val.u_val)),
+        .Unit | .Unknown => String.push_str(inout out, "()"),
+    }
+}
+
+fn binop_stria_str(tag: u32) -> Str {
+    if tag == 0u32 { return "+" }
+    if tag == 1u32 { return "-" }
+    if tag == 2u32 { return "*" }
+    if tag == 3u32 { return "/" }
+    if tag == 4u32 { return "%" }
+    if tag == 5u32 { return "==" }
+    if tag == 6u32 { return "!=" }
+    if tag == 7u32 { return "<" }
+    if tag == 8u32 { return "<=" }
+    if tag == 9u32 { return ">" }
+    if tag == 10u32 { return ">=" }
+    if tag == 11u32 { return "and" }
+    if tag == 12u32 { return "or" }
+    if tag == 13u32 { return "|" }
+    "&"
+}
+
+fn builtin_stria_name(bid: u32) -> Str {
+    if bid == ir_mod.BUILTIN_ROUND { return "sui_rt.round_i64" }
+    if bid == ir_mod.BUILTIN_FLOOR { return "sui_rt.floor_i64" }
+    if bid == ir_mod.BUILTIN_CEIL { return "sui_rt.ceil_i64" }
+    if bid == ir_mod.BUILTIN_ABS { return "sui_rt.abs_f64" }
+    if bid == ir_mod.BUILTIN_MIN { return "sui_rt.min_f64" }
+    if bid == ir_mod.BUILTIN_MAX { return "sui_rt.max_f64" }
+    if bid == ir_mod.BUILTIN_CLAMP { return "sui_rt.clamp_f64" }
+    if bid == ir_mod.BUILTIN_INSETS { return "sui_rt.insets" }
+    if bid == ir_mod.BUILTIN_FONT { return "sui_rt.font" }
+    if bid == ir_mod.BUILTIN_SHADOW { return "sui_rt.shadow" }
+    if bid == ir_mod.BUILTIN_STR_LEN { return "sui_rt.str_len" }
+    "sui_rt.unknown"
+}
+
+fn emit_expr(inout out: String, in ir: ir_mod.SuiIr, expr_idx: u32, param_name: Str) needs Alloc {
+    let idx = usize.from(expr_idx)
+    let k = ir.exprs.kind[idx]
+    if k == ir_mod.IrExprKind.Const {
+        let cid = usize.from(ir.exprs.a[idx])
+        emit_const_value(inout out, in ir.consts[cid])
+        return
+    }
+    if k == ir_mod.IrExprKind.PropRef {
+        let pid = ir.exprs.a[idx]
+        let fname = prop_field_name(in ir, pid)
+        String.push_str(inout out, "state.")
+        String.push_str(inout out, String.as_str(fname))
+        return
+    }
+    if k == ir_mod.IrExprKind.HostPropRef {
+        let hid = usize.from(ir.exprs.a[idx])
+        String.push_str(inout out, "host.")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].service))
+        String.push_str(inout out, ".")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].member))
+        return
+    }
+    if k == ir_mod.IrExprKind.SecretSinkRef {
+        let hid = usize.from(ir.exprs.a[idx])
+        String.push_str(inout out, "host.")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].service))
+        String.push_str(inout out, ".")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].member))
+        return
+    }
+    if k == ir_mod.IrExprKind.ModelFieldRef {
+        let mid = usize.from(ir.exprs.a[idx])
+        String.push_str(inout out, "row.")
+        String.push_str(inout out, String.as_str(ir.model_refs[mid].field))
+        return
+    }
+    if k == ir_mod.IrExprKind.HoveredRef {
+        let nid = ir.exprs.a[idx]
+        push_owned(inout out, String.fmt("host.is_hovered({}u32)", nid))
+        return
+    }
+    if k == ir_mod.IrExprKind.ParamRef {
+        if Slice.len(param_name) > 0usize {
+            String.push_str(inout out, param_name)
+        } else {
+            String.push_str(inout out, "arg")
+        }
+        return
+    }
+    if k == ir_mod.IrExprKind.Unary {
+        let op = ir.exprs.d[idx]
+        String.push_str(inout out, if op == 1u32 { "!(" } else { "-(" })
+        emit_expr(inout out, in ir, ir.exprs.a[idx], param_name)
+        String.push_str(inout out, ")")
+        return
+    }
+    if k == ir_mod.IrExprKind.Binary {
+        String.push_str(inout out, "(")
+        emit_expr(inout out, in ir, ir.exprs.a[idx], param_name)
+        String.push_str(inout out, " ")
+        String.push_str(inout out, binop_stria_str(ir.exprs.d[idx]))
+        String.push_str(inout out, " ")
+        emit_expr(inout out, in ir, ir.exprs.b[idx], param_name)
+        String.push_str(inout out, ")")
+        return
+    }
+    if k == ir_mod.IrExprKind.Ternary {
+        String.push_str(inout out, "(if ")
+        emit_expr(inout out, in ir, ir.exprs.a[idx], param_name)
+        String.push_str(inout out, " { ")
+        emit_expr(inout out, in ir, ir.exprs.b[idx], param_name)
+        String.push_str(inout out, " } else { ")
+        emit_expr(inout out, in ir, ir.exprs.c[idx], param_name)
+        String.push_str(inout out, " })")
+        return
+    }
+    if k == ir_mod.IrExprKind.BuiltinCall {
+        let bid = ir.exprs.a[idx]
+        let astart = usize.from(ir.exprs.b[idx])
+        let acount = usize.from(ir.exprs.c[idx])
+        String.push_str(inout out, builtin_stria_name(bid))
+        String.push_str(inout out, "(")
+        for i in 0usize..acount {
+            if i > 0usize {
+                String.push_str(inout out, ", ")
+            }
+            emit_expr(inout out, in ir, ir.expr_args[astart + i], param_name)
+        }
+        String.push_str(inout out, ")")
+        return
+    }
+    if k == ir_mod.IrExprKind.HostPureCall {
+        let hid = usize.from(ir.exprs.a[idx])
+        let astart = usize.from(ir.exprs.b[idx])
+        let acount = usize.from(ir.exprs.c[idx])
+        String.push_str(inout out, "host.")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].service))
+        String.push_str(inout out, "_")
+        String.push_str(inout out, String.as_str(ir.host_refs[hid].member))
+        String.push_str(inout out, "(")
+        for i in 0usize..acount {
+            if i > 0usize {
+                String.push_str(inout out, ", ")
+            }
+            emit_expr(inout out, in ir, ir.expr_args[astart + i], param_name)
+        }
+        String.push_str(inout out, ")")
+        return
+    }
+    if k == ir_mod.IrExprKind.InterpConcat {
+        let pstart = usize.from(ir.exprs.a[idx])
+        let pcount = usize.from(ir.exprs.b[idx])
+        String.push_str(inout out, "String.fmt(\"")
+        for _ in 0usize..pcount {
+            String.push_str(inout out, "{}")
+        }
+        String.push_str(inout out, "\"")
+        for i in 0usize..pcount {
+            String.push_str(inout out, ", ")
+            emit_expr(inout out, in ir, ir.expr_args[pstart + i], param_name)
+        }
+        String.push_str(inout out, ")")
+        return
+    }
+    String.push_str(inout out, "()")
+}
+
+fn emit_stmt_block(
+    inout out: String,
+    in ir: ir_mod.SuiIr,
+    stmt_start: usize,
+    stmt_count: usize,
+    indent: usize,
+    param_name: Str,
+    depth: u32,
+) needs Alloc {
+    if depth >= MAX_CODEGEN_STMT_DEPTH {
+        push_indent(inout out, indent)
+        String.push_str(inout out, "// statement nesting limit reached\n")
+        return
+    }
+    for i in 0usize..stmt_count {
+        let sidx = stmt_start + i
+        let sk = ir.stmts.kind[sidx]
+        push_indent(inout out, indent)
+        if sk == ir_mod.IrStmtKind.AssignProp {
+            let pid = ir.stmts.target_prop[sidx]
+            if (pid != ir_mod.NO_IDX) and !ir.props.is_secret_sink[usize.from(pid)] {
+                let fname = prop_field_name(in ir, pid)
+                String.push_str(inout out, "state.")
+                String.push_str(inout out, String.as_str(fname))
+                String.push_str(inout out, " = ")
+                emit_expr(inout out, in ir, ir.stmts.expr_idx[sidx], param_name)
+                String.push_str(inout out, "\n")
+            }
+        } else if sk == ir_mod.IrStmtKind.CallHostAction {
+            let sname = sanitize_ident(String.as_str(ir.stmts.service_name[sidx]), "host_svc")
+            let aname = sanitize_ident(String.as_str(ir.stmts.action_name[sidx]), "action")
+            String.push_str(inout out, "host.")
+            String.push_str(inout out, String.as_str(sname))
+            String.push_str(inout out, "_")
+            String.push_str(inout out, String.as_str(aname))
+            String.push_str(inout out, "(")
+            let astart = usize.from(ir.stmts.arg_start[sidx])
+            let acount = usize.from(ir.stmts.arg_count[sidx])
+            for j in 0usize..acount {
+                if j > 0usize {
+                    String.push_str(inout out, ", ")
+                }
+                emit_expr(inout out, in ir, ir.expr_args[astart + j], param_name)
+            }
+            String.push_str(inout out, ")\n")
+        } else if sk == ir_mod.IrStmtKind.ScheduleAfter {
+            let ms = strconv.format_f32_general(ir.stmts.duration_ms[sidx])
+            String.push_str(inout out, "host.schedule_after(")
+            String.push_str(inout out, String.as_str(ms))
+            String.push_str(inout out, "f32, |inout state| {\n")
+            emit_stmt_block(
+                inout out,
+                in ir,
+                usize.from(ir.stmts.body_start[sidx]),
+                usize.from(ir.stmts.body_count[sidx]),
+                indent + 1usize,
+                param_name,
+                depth +% 1u32,
+            )
+            push_indent(inout out, indent)
+            String.push_str(inout out, "})\n")
+        }
+    }
+}
+
+// Emits clean, readable, zero-overhead Stria v0.4 source code from SuiIr.
+pub fn emit_stria_source(in ir: ir_mod.SuiIr, in opts: CodegenOptions) -> String needs Alloc {
+    var out = String.with_capacity(4096usize)
+    let mod_clean = sanitize_module_path(String.as_str(opts.module_name))
+    let comp_clean = sanitize_ident(String.as_str(opts.component_name), "Component")
+    let mod_name = String.as_str(mod_clean)
+    let comp = String.as_str(comp_clean)
+
+    // 1. SPDX header & module declaration.
+    // REUSE-IgnoreStart
+    String.push_str(inout out, "// SPDX-FileCopyrightText: 2026 Phosphor Works Team\n")
+    String.push_str(inout out, "// SPDX-License-Identifier: LGPL-2.1-or-later\n\n")
+    // REUSE-IgnoreEnd
+    String.push_str(inout out, "// Auto-generated AOT Stria v0.4 UI module from .sui IR (zero interpreter overhead).\n\n")
+    String.push_str(inout out, "module ")
+    String.push_str(inout out, mod_name)
+    String.push_str(inout out, "\n\n")
+
+    // 2. Capability manifest constant.
+    let cap_names = caps.CapabilitySet.names(in ir.capabilities)
+    let cn = Vec.len(cap_names)
+    push_owned(inout out, String.fmt("pub const REQUIRED_CAPABILITY_COUNT: usize = {}usize\n", cn))
+    if cn > 0usize {
+        push_owned(inout out, String.fmt("pub const REQUIRED_CAPABILITIES: [Str; {}] = [\n", cn))
+        for i in 0usize..cn {
+            String.push_str(inout out, "    ")
+            push_escaped_str(inout out, String.as_str(cap_names[i]))
+            String.push_str(inout out, ",\n")
+        }
+        String.push_str(inout out, "]\n\n")
+    }
+
+    // 3. Transition descriptors.
+    let n_trans = ir_mod.SuiIr.transition_count(in ir)
+    String.push_str(inout out, "@flat\npub struct TransitionSpec {\n")
+    String.push_str(inout out, "    node_idx: u32,\n")
+    String.push_str(inout out, "    prop_idx: u32,\n")
+    String.push_str(inout out, "    duration_ms: f32,\n")
+    String.push_str(inout out, "}\n\n")
+    if n_trans > 0usize {
+        push_owned(inout out, String.fmt("pub const TRANSITIONS: [TransitionSpec; {}] = [\n", n_trans))
+        for i in 0usize..n_trans {
+            let ms = strconv.format_f32_general(ir.transitions.duration_ms[i])
+            let curve_safe = sanitize_comment(String.as_str(ir.transitions.curve_name[i]))
+            let line = String.fmt(
+                "    TransitionSpec.{{ node_idx: {}u32, prop_idx: {}u32, duration_ms: {}f32 }}, // {}\n",
+                ir.transitions.node_idx[i],
+                ir.transitions.target_prop[i],
+                String.as_str(ms),
+                String.as_str(curve_safe),
+            )
+            String.push_str(inout out, String.as_str(line))
+        }
+        String.push_str(inout out, "]\n\n")
+    }
+
+    // 4. Typed component state struct (all declared properties + non-delegate reactive props).
+    String.push_str(inout out, "pub struct ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State {\n")
+    let np = ir_mod.SuiIr.prop_count(in ir)
+    var emitted_fields: usize = 0usize
+    for i in 0usize..np {
+        let nid = ir.props.node_idx[i]
+        let is_del = ir.nodes.repeater_owner[usize.from(nid)] != ir_mod.NO_IDX
+        if is_del {
+            continue
+        }
+        if ir.props.is_secret_sink[i] {
+            continue
+        }
+        let fname = prop_field_name(in ir, u32.trunc(i))
+        let stype = types.ValueType.stria_type_name(ir.props.val_type[i])
+        String.push_str(inout out, "    ")
+        String.push_str(inout out, String.as_str(fname))
+        String.push_str(inout out, ": ")
+        String.push_str(inout out, stype)
+        if ir.props.is_persistent[i] {
+            String.push_str(inout out, ", // persistent\n")
+        } else {
+            String.push_str(inout out, ",\n")
+        }
+        emitted_fields = emitted_fields + 1usize
+    }
+    if emitted_fields == 0usize {
+        String.push_str(inout out, "    _placeholder: u8,\n")
+    }
+    String.push_str(inout out, "}\n\n")
+
+    // 5. State initializer.
+    String.push_str(inout out, "pub fn init_")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "_state() -> ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State needs Alloc {\n    ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State.{\n")
+    if emitted_fields == 0usize {
+        String.push_str(inout out, "        _placeholder: 0u8,\n")
+    } else {
+        for i in 0usize..np {
+            let nid = ir.props.node_idx[i]
+            if (ir.nodes.repeater_owner[usize.from(nid)] != ir_mod.NO_IDX) or ir.props.is_secret_sink[i] {
+                continue
+            }
+            let fname = prop_field_name(in ir, u32.trunc(i))
+            let cid = usize.from(ir.props.const_idx[i])
+            String.push_str(inout out, "        ")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, ": ")
+            emit_const_value(inout out, in ir.consts[cid])
+            String.push_str(inout out, ",\n")
+        }
+    }
+    String.push_str(inout out, "    }\n}\n\n")
+
+    // 6. Topologically ordered reactive binding evaluation function (zero VM).
+    String.push_str(inout out, "pub fn eval_")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "_bindings(inout state: ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State, in host: HostEnv) -> u8 needs Alloc {\n")
+    String.push_str(inout out, "    var invalidation: u8 = 0u8\n")
+    // Collect deduplicated non-delegate, non-SecretSink properties targeted by any state override.
+    var overridden_pids = Vec.[u32].new()
+    let n_ov_all = Vec.len(ir.state_overrides.target_prop)
+    for oi in 0usize..n_ov_all {
+        let pid = ir.state_overrides.target_prop[oi]
+        let p_idx = usize.from(pid)
+        let p_nid = ir.props.node_idx[p_idx]
+        if (ir.nodes.repeater_owner[usize.from(p_nid)] != ir_mod.NO_IDX) or ir.props.is_secret_sink[p_idx] {
+            continue
+        }
+        var seen = false
+        for k in 0usize..Vec.len(overridden_pids) {
+            if overridden_pids[k] == pid {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            Vec.push(inout overridden_pids, pid)
+        }
+    }
+
+    let nt = Vec.len(ir.topo_bindings)
+    for ti in 0usize..nt {
+        let bidx = usize.from(ir.topo_bindings[ti])
+        if ir.bindings.is_delegate_expr[bidx] {
+            continue
+        }
+        let pid = ir.bindings.target_prop[bidx]
+        if ir.props.is_secret_sink[usize.from(pid)] {
+            continue
+        }
+        let fname = prop_field_name(in ir, pid)
+        var is_ov = false
+        for k in 0usize..Vec.len(overridden_pids) {
+            if overridden_pids[k] == pid {
+                is_ov = true
+                break
+            }
+        }
+        if is_ov {
+            String.push_str(inout out, "    var fin_")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " = ")
+            emit_expr(inout out, in ir, ir.bindings.expr_root[bidx], "")
+            String.push_str(inout out, "\n")
+        } else {
+            let inv_rank = types.InvalidationClass.rank(ir.props.invalidation[usize.from(pid)])
+            String.push_str(inout out, "    let next_")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " = ")
+            emit_expr(inout out, in ir, ir.bindings.expr_root[bidx], "")
+            String.push_str(inout out, "\n    if state.")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " != next_")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " {\n        state.")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " = move next_")
+            String.push_str(inout out, String.as_str(fname))
+            push_owned(inout out, String.fmt("\n        if {}u8 > invalidation {{ invalidation = {}u8 }}\n    }}\n", inv_rank, inv_rank))
+        }
+    }
+
+    // Initialize staged values once per deduplicated unbound state-override target.
+    for k in 0usize..Vec.len(overridden_pids) {
+        let pid = overridden_pids[k]
+        let p_idx = usize.from(pid)
+        if ir.props.binding_idx[p_idx] != ir_mod.NO_IDX {
+            continue
+        }
+        let fname = prop_field_name(in ir, pid)
+        String.push_str(inout out, "    var fin_")
+        String.push_str(inout out, String.as_str(fname))
+        String.push_str(inout out, " = ")
+        if !ir.props.is_declared[p_idx] {
+            let cid = usize.from(ir.props.const_idx[p_idx])
+            emit_const_value(inout out, in ir.consts[cid])
+        } else if ir.props.val_type[p_idx] == types.ValueType.Str {
+            String.push_str(inout out, "String.from_str(String.as_str(state.")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, "))")
+        } else {
+            String.push_str(inout out, "state.")
+            String.push_str(inout out, String.as_str(fname))
+        }
+        String.push_str(inout out, "\n")
+    }
+
+    // Apply declarative `state "name" when <cond>` overrides into staged locals in declaration order.
+    let n_states = ir_mod.SuiIr.state_count(in ir)
+    for si in 0usize..n_states {
+        let sname_safe = sanitize_comment(String.as_str(ir.states.name[si]))
+        String.push_str(inout out, "    // state \"")
+        String.push_str(inout out, String.as_str(sname_safe))
+        String.push_str(inout out, "\"\n    if ")
+        emit_expr(inout out, in ir, ir.states.cond_expr[si], "")
+        String.push_str(inout out, " {\n")
+        let ostart = usize.from(ir.states.override_start[si])
+        let ocount = usize.from(ir.states.override_count[si])
+        for j in 0usize..ocount {
+            let pid = ir.state_overrides.target_prop[ostart + j]
+            let p_idx = usize.from(pid)
+            let p_nid = ir.props.node_idx[p_idx]
+            if (ir.nodes.repeater_owner[usize.from(p_nid)] != ir_mod.NO_IDX) or ir.props.is_secret_sink[p_idx] {
+                continue
+            }
+            let fname = prop_field_name(in ir, pid)
+            String.push_str(inout out, "        fin_")
+            String.push_str(inout out, String.as_str(fname))
+            String.push_str(inout out, " = ")
+            emit_expr(inout out, in ir, ir.state_overrides.expr_root[ostart + j], "")
+            String.push_str(inout out, "\n")
+        }
+        String.push_str(inout out, "    }\n")
+    }
+
+    // Commit each state-overridden property once so idle frames produce zero invalidation churn.
+    for k in 0usize..Vec.len(overridden_pids) {
+        let pid = overridden_pids[k]
+        let p_idx = usize.from(pid)
+        let fname = prop_field_name(in ir, pid)
+        let inv_rank = types.InvalidationClass.rank(ir.props.invalidation[p_idx])
+        String.push_str(inout out, "    if state.")
+        String.push_str(inout out, String.as_str(fname))
+        String.push_str(inout out, " != fin_")
+        String.push_str(inout out, String.as_str(fname))
+        String.push_str(inout out, " {\n        state.")
+        String.push_str(inout out, String.as_str(fname))
+        String.push_str(inout out, " = move fin_")
+        String.push_str(inout out, String.as_str(fname))
+        push_owned(inout out, String.fmt("\n        if {}u8 > invalidation {{ invalidation = {}u8 }}\n    }}\n", inv_rank, inv_rank))
+    }
+    String.push_str(inout out, "    invalidation\n}\n\n")
+
+    // 7. Layout builder function walking the flat pre-order IrNodeRow table.
+    String.push_str(inout out, "pub fn build_")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "_layout(in state: ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State, in host: HostEnv, inout builder: LayoutBuilder) needs Alloc {\n")
+    let nn = ir_mod.SuiIr.node_count(in ir)
+    for i in 0usize..nn {
+        let tname = String.as_str(ir.nodes.type_name[i])
+        let id_str = String.as_str(ir.nodes.id_name[i])
+        let key_str = if Slice.len(id_str) > 0usize { id_str } else { tname }
+        String.push_str(inout out, "    builder.begin_node(")
+        push_owned(inout out, String.fmt("{}u32, ", i))
+        push_escaped_str(inout out, tname)
+        String.push_str(inout out, ", ")
+        push_escaped_str(inout out, key_str)
+        String.push_str(inout out, ")\n")
+        // Emit write-only SecretSink pass-through wiring directly on PasswordField nodes.
+        if ir.nodes.kind[i] == ir_mod.IrNodeKind.PasswordField {
+            match ir_mod.SuiIr.find_prop(in ir, u32.trunc(i), "secret_sink") {
+                .Some(spid) => {
+                    let sb = ir.props.binding_idx[usize.from(spid)]
+                    if sb != ir_mod.NO_IDX {
+                        String.push_str(inout out, "    builder.bind_secret_sink(")
+                        push_owned(inout out, String.fmt("{}u32, ", i))
+                        emit_expr(inout out, in ir, ir.bindings.expr_root[usize.from(sb)], "")
+                        String.push_str(inout out, ")\n")
+                    }
+                }
+                .None => {}
+            }
+        }
+        if (ir.nodes.kind[i] == ir_mod.IrNodeKind.ShaderEffect) and (Slice.len(String.as_str(ir.nodes.shader_path[i])) > 0usize) {
+            String.push_str(inout out, "    builder.bind_shader(")
+            push_owned(inout out, String.fmt("{}u32, ", i))
+            push_escaped_str(inout out, String.as_str(ir.nodes.shader_path[i]))
+            String.push_str(inout out, ")\n")
+        }
+    }
+    String.push_str(inout out, "}\n\n")
+
+    // 8. Event dispatcher for declared handlers.
+    let n_hand = ir_mod.SuiIr.handler_count(in ir)
+    String.push_str(inout out, "pub fn dispatch_")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "_event(inout state: ")
+    String.push_str(inout out, comp)
+    String.push_str(inout out, "State, handler_idx: u32, arg: f32, inout host: HostEnv) needs Alloc {\n")
+    for i in 0usize..n_hand {
+        let p_raw = String.as_str(ir.handlers.param_name[i])
+        var p_clean = if Slice.len(p_raw) > 0usize { sanitize_ident(p_raw, "ev_arg") } else { String.new() }
+        let p_chk = String.as_str(p_clean)
+        if (p_chk == "state") or (p_chk == "host") or (p_chk == "handler_idx") or (p_chk == "arg") {
+            p_clean = String.fmt("ev_{}", p_chk)
+        }
+        let p_str = String.as_str(p_clean)
+        push_owned(inout out, String.fmt("    if handler_idx == {}u32 {{\n", i))
+        if Slice.len(p_str) > 0usize {
+            push_owned(inout out, String.fmt("        let {} = arg\n", p_str))
+        }
+        emit_stmt_block(
+            inout out,
+            in ir,
+            usize.from(ir.handlers.stmt_start[i]),
+            usize.from(ir.handlers.stmt_count[i]),
+            2usize,
+            p_str,
+            0u32,
+        )
+        String.push_str(inout out, "        return\n    }\n")
+    }
+    String.push_str(inout out, "}\n")
+
+    out
+}

@@ -45,6 +45,9 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui`: Analytical springs, FLIP transitions, fade-exit ghosts, SIMD 4-wide hit-testing, focus scopes, chorded shortcuts, undo stack, reactive themes, and accessibility diffing.
 - `pkgs/ui_inspect`: Headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, 18-rule layout linter, `DrawList` frame audits, and zero-alloc checks.
 - `pkgs/dbus`: Pure-Stria zero-FFI D-Bus v0.43 wire codec, SIMD validators, `AF_UNIX` and `SCM_RIGHTS` transport, and SASL `EXTERNAL` auth. Also adds match rules, XML introspection via `pkgs/xml`, and a client/service `Connection`.
+- `pkgs/ui_dsl`: Pure-Stria `.sui` declarative UI frontend, SIMD lexer, static typechecker, capability and write-only `SecretSink` validator, and flat SoA `SuiIr`.
+- `pkgs/ui_dsl`: AOT Stria v0.4 source generator and fuel-metered 8-byte `@flat` bytecode `ExprVm` over a lazy push-pull Reactive DAG.
+- `pkgs/ui_dsl`: Atomic `std/sys/watch` `HotReloader`, `openat(O_NOFOLLOW)` `PathSafety` loader, and static SPIR-V fragment validator.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

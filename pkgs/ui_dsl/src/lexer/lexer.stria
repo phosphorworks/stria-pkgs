@@ -1,0 +1,689 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Zero-copy, SIMD-accelerated (.sui) lexer producing an SoA Table[TokenRow] stream.
+// Uses u8x16 SIMD scanning for whitespace skipping, line comments, and plain string interiors,
+// with full support for nested string interpolation ("...${expr}..."), units, and hex colors.
+
+module lexer/lexer
+
+import core/span as span
+import lexer/token as tok
+import std/text/utf8 as utf8
+
+const MAX_INTERP_DEPTH: usize = 16usize
+
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z')) or (b == '_')
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= '0') and (b <= '9')
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) or is_ascii_digit(b)
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) or ((b >= 'a') and (b <= 'f')) or ((b >= 'A') and (b <= 'F'))
+}
+
+fn classify_keyword(s: Str) -> tok.TokenKind {
+    let n = Slice.len(s)
+    if n < 2usize {
+        return tok.TokenKind.Ident
+    }
+    let b0 = s[0usize]
+    if b0 == 'a' {
+        if s == "as" { return tok.TokenKind.KwAs }
+        if s == "animate" { return tok.TokenKind.KwAnimate }
+        if s == "after" { return tok.TokenKind.KwAfter }
+    } else if b0 == 'c' {
+        if s == "capability" { return tok.TokenKind.KwCapability }
+        if s == "component" { return tok.TokenKind.KwComponent }
+    } else if b0 == 'f' {
+        if s == "false" { return tok.TokenKind.KwFalse }
+    } else if b0 == 'i' {
+        if s == "import" { return tok.TokenKind.KwImport }
+    } else if b0 == 'o' {
+        if s == "on" { return tok.TokenKind.KwOn }
+    } else if b0 == 'p' {
+        if s == "property" { return tok.TokenKind.KwProperty }
+        if s == "persistent" { return tok.TokenKind.KwPersistent }
+    } else if b0 == 'r' {
+        if s == "requires" { return tok.TokenKind.KwRequires }
+    } else if b0 == 's' {
+        if s == "signal" { return tok.TokenKind.KwSignal }
+        if s == "state" { return tok.TokenKind.KwState }
+    } else if b0 == 't' {
+        if s == "true" { return tok.TokenKind.KwTrue }
+    } else if b0 == 'T' {
+        if s == "Transition" { return tok.TokenKind.KwTransition }
+    } else if b0 == 'u' {
+        if s == "using" { return tok.TokenKind.KwUsing }
+        if s == "uniform" { return tok.TokenKind.KwUniform }
+    } else if b0 == 'w' {
+        if s == "when" { return tok.TokenKind.KwWhen }
+    }
+    tok.TokenKind.Ident
+}
+
+// SIMD whitespace scanner: skips spaces, tabs, CR, and LF 16 bytes at a time,
+// returning (new_pos, saw_newline).
+fn skip_ws_simd(src: Str, start: usize) -> (usize, bool) {
+    let n = Slice.len(src)
+    var p = start
+    var saw_nl = false
+
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let chunk = u8x16.load(src, p)
+        let m_sp = span.simd_eq_u8x16(chunk, 0x20u8)
+        let m_tab = span.simd_eq_u8x16(chunk, 0x09u8)
+        let m_nl = span.simd_eq_u8x16(chunk, 0x0Au8)
+        let m_cr = span.simd_eq_u8x16(chunk, 0x0Du8)
+        let ws = m_sp | m_tab | m_nl | m_cr
+        let non_ws_mask = (~vec.bitmask(ws)) & 0xFFFFu32
+        if non_ws_mask == 0u32 {
+            if vec.bitmask(m_nl) != 0u32 {
+                saw_nl = true
+            }
+            p = p + 16usize
+        } else {
+            let first_non_ws = u32.ctz(non_ws_mask)
+            let before_mask = if first_non_ws == 0u32 { 0u32 } else { (1u32 << first_non_ws) - 1u32 }
+            if (vec.bitmask(m_nl) & before_mask) != 0u32 {
+                saw_nl = true
+            }
+            p = p + usize.from(first_non_ws)
+            return (p, saw_nl)
+        }
+    }
+
+    loop {
+        if p >= n {
+            break
+        }
+        let b = src[p]
+        if b == 0x0Au8 {
+            saw_nl = true
+            p = p + 1usize
+        } else if (b == 0x20u8) or (b == 0x09u8) or (b == 0x0Du8) {
+            p = p + 1usize
+        } else {
+            break
+        }
+    }
+    (p, saw_nl)
+}
+
+// SIMD line comment scanner: jumps 16 bytes at a time until '\n' or EOF.
+fn skip_line_comment_simd(src: Str, start: usize) -> usize {
+    let n = Slice.len(src)
+    var p = start
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let chunk = u8x16.load(src, p)
+        let nl_mask = vec.bitmask(span.simd_eq_u8x16(chunk, 0x0Au8))
+        if nl_mask != 0u32 {
+            return p + usize.from(u32.ctz(nl_mask))
+        }
+        p = p + 16usize
+    }
+    loop {
+        if (p >= n) or (src[p] == 0x0Au8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// SIMD plain string interior scanner: stops on '"', '\\', '$', '\n', or '\r'.
+fn scan_string_plain_simd(src: Str, start: usize) -> usize {
+    let n = Slice.len(src)
+    var p = start
+    loop {
+        if (p + 16usize) > n {
+            break
+        }
+        let chunk = u8x16.load(src, p)
+        let m_qt = span.simd_eq_u8x16(chunk, '"')
+        let m_bs = span.simd_eq_u8x16(chunk, '\\')
+        let m_dl = span.simd_eq_u8x16(chunk, '$')
+        let m_nl = span.simd_eq_u8x16(chunk, 0x0Au8)
+        let m_cr = span.simd_eq_u8x16(chunk, 0x0Du8)
+        let stop_mask = vec.bitmask(m_qt | m_bs | m_dl | m_nl | m_cr)
+        if stop_mask != 0u32 {
+            return p + usize.from(u32.ctz(stop_mask))
+        }
+        p = p + 16usize
+    }
+    loop {
+        if p >= n {
+            break
+        }
+        let b = src[p]
+        if (b == '"') or (b == '\\') or (b == '$') or (b == 0x0Au8) or (b == 0x0Du8) {
+            break
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+fn push_tok(
+    inout tokens: tok.TokenTable,
+    kind: tok.TokenKind,
+    start: usize,
+    end: usize,
+    unit: tok.UnitTag,
+    flags: u8,
+) needs Alloc {
+    tok.TokenTable.push(inout tokens, kind, u32.trunc(start), u32.trunc(end), unit, flags)
+}
+
+// Scans the interior of a string starting at text_start (right after '"' or '}').
+// Emits StringLit, InterpStart, InterpMid, or InterpEnd.
+fn scan_string_segment(
+    src: Str,
+    tok_start: usize,
+    text_start: usize,
+    is_continuation: bool,
+    base_flags: u8,
+    inout tokens: tok.TokenTable,
+    inout diags: span.DiagList,
+    inout interp_depth: usize,
+    inout interp_braces: [u32; 16],
+) -> usize needs Alloc {
+    let n = Slice.len(src)
+    var p = text_start
+    var flags = base_flags
+
+    loop {
+        p = scan_string_plain_simd(src, p)
+        if p >= n {
+            span.DiagList.push_error_str(
+                inout diags,
+                src,
+                span.DiagnosticKind.LexError,
+                span.Span.new(tok_start, n),
+                "unterminated string literal",
+            )
+            push_tok(inout tokens, tok.TokenKind.Invalid, tok_start, n, tok.UnitTag.None, flags)
+            return n
+        }
+        let b = src[p]
+        if b == '"' {
+            let kind = if is_continuation { tok.TokenKind.InterpEnd } else { tok.TokenKind.StringLit }
+            push_tok(inout tokens, kind, text_start, p, tok.UnitTag.None, flags)
+            return p + 1usize
+        }
+        if b == '\\' {
+            flags = flags | tok.TOK_FLAG_HAS_ESCAPE
+            if (p + 1usize) >= n {
+                span.DiagList.push_error_str(
+                    inout diags,
+                    src,
+                    span.DiagnosticKind.LexError,
+                    span.Span.new(p, n),
+                    "unterminated escape sequence in string literal",
+                )
+                push_tok(inout tokens, tok.TokenKind.Invalid, tok_start, n, tok.UnitTag.None, flags)
+                return n
+            }
+            let esc = src[p + 1usize]
+            if (esc == 0x0Au8) or (esc == 0x0Du8) or (esc >= 0x80u8) {
+                span.DiagList.push_error_str(
+                    inout diags,
+                    src,
+                    span.DiagnosticKind.LexError,
+                    span.Span.new(p, p + 2usize),
+                    "invalid escape character in string literal",
+                )
+                push_tok(inout tokens, tok.TokenKind.Invalid, tok_start, p + 1usize, tok.UnitTag.None, flags)
+                return p + 1usize
+            }
+            p = p + 2usize
+        } else if b == '$' {
+            if ((p + 1usize) < n) and (src[p + 1usize] == '{') {
+                if interp_depth >= MAX_INTERP_DEPTH {
+                    span.DiagList.push_error_str(
+                        inout diags,
+                        src,
+                        span.DiagnosticKind.LexError,
+                        span.Span.new(p, p + 2usize),
+                        "string interpolation nesting exceeds maximum depth",
+                    )
+                    push_tok(inout tokens, tok.TokenKind.Invalid, tok_start, p + 2usize, tok.UnitTag.None, flags)
+                    return p + 2usize
+                }
+                let kind = if is_continuation { tok.TokenKind.InterpMid } else { tok.TokenKind.InterpStart }
+                push_tok(inout tokens, kind, text_start, p, tok.UnitTag.None, flags)
+                interp_braces[interp_depth] = 0u32
+                interp_depth = interp_depth + 1usize
+                return p + 2usize
+            }
+            p = p + 1usize
+        } else {
+            // Raw newline in string literal.
+            span.DiagList.push_error_str(
+                inout diags,
+                src,
+                span.DiagnosticKind.LexError,
+                span.Span.new(tok_start, p),
+                "unterminated string literal before newline",
+            )
+            push_tok(inout tokens, tok.TokenKind.Invalid, tok_start, p, tok.UnitTag.None, flags)
+            return p
+        }
+    }
+    p
+}
+
+// Lexes a complete .sui UTF-8 source buffer into an SoA TokenStream.
+pub fn lex(src: Str) -> tok.TokenStream needs Alloc {
+    let n = Slice.len(src)
+    let est_cap = (n / 4usize) + 16usize
+    var tokens = tok.TokenTable.with_capacity(est_cap)
+    var diags = span.DiagList.new()
+
+    if !utf8.is_valid_utf8(src) {
+        span.DiagList.push_error_str(
+            inout diags,
+            src,
+            span.DiagnosticKind.LexError,
+            span.Span.new(0usize, n),
+            "source buffer is not valid UTF-8",
+        )
+        push_tok(inout tokens, tok.TokenKind.Eof, n, n, tok.UnitTag.None, 0u8)
+        return tok.TokenStream.{
+            tokens: move tokens,
+            diags: move diags,
+        }
+    }
+
+    var interp_braces: [u32; 16] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    var interp_depth: usize = 0usize
+
+    var p: usize = 0usize
+    // Skip optional UTF-8 BOM.
+    if (n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+        p = 3usize
+    }
+
+    loop {
+        var saw_nl = false
+        // Skip whitespace and comments.
+        loop {
+            let (p2, nl2) = skip_ws_simd(src, p)
+            p = p2
+            if nl2 {
+                saw_nl = true
+            }
+            if (p + 1usize) < n {
+                if (src[p] == '/') and (src[p + 1usize] == '/') {
+                    p = skip_line_comment_simd(src, p + 2usize)
+                    continue
+                }
+                if (src[p] == '/') and (src[p + 1usize] == '*') {
+                    let c_start = p
+                    p = p + 2usize
+                    var closed = false
+                    loop {
+                        if (p + 1usize) >= n {
+                            break
+                        }
+                        if src[p] == 0x0Au8 {
+                            saw_nl = true
+                        }
+                        if (src[p] == '*') and (src[p + 1usize] == '/') {
+                            p = p + 2usize
+                            closed = true
+                            break
+                        }
+                        p = p + 1usize
+                    }
+                    if !closed {
+                        span.DiagList.push_error_str(
+                            inout diags,
+                            src,
+                            span.DiagnosticKind.LexError,
+                            span.Span.new(c_start, n),
+                            "unterminated block comment",
+                        )
+                        p = n
+                    }
+                    continue
+                }
+            }
+            break
+        }
+
+        let nl_flag: u8 = if saw_nl { tok.TOK_FLAG_NEWLINE_BEFORE } else { 0u8 }
+
+        if p >= n {
+            push_tok(inout tokens, tok.TokenKind.Eof, n, n, tok.UnitTag.None, nl_flag)
+            break
+        }
+
+        let start = p
+        let b = src[p]
+
+        // String literal (with optional ${...} interpolation).
+        if b == '"' {
+            p = scan_string_segment(
+                src,
+                start,
+                p + 1usize,
+                false,
+                nl_flag,
+                inout tokens,
+                inout diags,
+                inout interp_depth,
+                inout interp_braces,
+            )
+            continue
+        }
+
+        // Handle braces when inside string interpolation.
+        if b == '{' {
+            if interp_depth > 0usize {
+                interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] +% 1u32
+            }
+            push_tok(inout tokens, tok.TokenKind.LBrace, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+            continue
+        }
+        if b == '}' {
+            if (interp_depth > 0usize) and (interp_braces[interp_depth - 1usize] == 0u32) {
+                interp_depth = interp_depth - 1usize
+                p = scan_string_segment(
+                    src,
+                    start,
+                    p + 1usize,
+                    true,
+                    0u8,
+                    inout tokens,
+                    inout diags,
+                    inout interp_depth,
+                    inout interp_braces,
+                )
+                continue
+            }
+            if interp_depth > 0usize {
+                interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] - 1u32
+            }
+            push_tok(inout tokens, tok.TokenKind.RBrace, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+            continue
+        }
+
+        // Hex color literal: #rgb, #rgba, #rrggbb, #rrggbbaa.
+        if b == '#' {
+            p = p + 1usize
+            loop {
+                if (p >= n) or !is_hex_digit(src[p]) {
+                    break
+                }
+                p = p + 1usize
+            }
+            let hlen = p - (start + 1usize)
+            if (hlen == 3usize) or (hlen == 4usize) or (hlen == 6usize) or (hlen == 8usize) {
+                push_tok(inout tokens, tok.TokenKind.ColorLit, start, p, tok.UnitTag.None, nl_flag)
+            } else {
+                span.DiagList.push_error_str(
+                    inout diags,
+                    src,
+                    span.DiagnosticKind.LexError,
+                    span.Span.new(start, p),
+                    "invalid hex color literal (expected 3, 4, 6, or 8 hex digits)",
+                )
+                push_tok(inout tokens, tok.TokenKind.Invalid, start, p, tok.UnitTag.None, nl_flag)
+            }
+            continue
+        }
+
+        // Identifier or keyword.
+        if is_ascii_alpha(b) {
+            p = p + 1usize
+            loop {
+                if (p >= n) or !is_ascii_alnum(src[p]) {
+                    break
+                }
+                p = p + 1usize
+            }
+            let word = Slice.sub(src, start, p)
+            let kw = classify_keyword(word)
+            push_tok(inout tokens, kw, start, p, tok.UnitTag.None, nl_flag)
+            continue
+        }
+
+        // Integer, float, or unit-suffixed number (px, pt, ms, s, %, fr).
+        if is_ascii_digit(b) {
+            var is_float = false
+            p = p + 1usize
+            loop {
+                if (p >= n) or !(is_ascii_digit(src[p]) or (src[p] == '_')) {
+                    break
+                }
+                p = p + 1usize
+            }
+            if ((p + 1usize) < n) and (src[p] == '.') and is_ascii_digit(src[p + 1usize]) {
+                is_float = true
+                p = p + 1usize
+                loop {
+                    if (p >= n) or !(is_ascii_digit(src[p]) or (src[p] == '_')) {
+                        break
+                    }
+                    p = p + 1usize
+                }
+            }
+            let num_end = p
+            var unit = tok.UnitTag.None
+            if p < n {
+                if src[p] == '%' {
+                    unit = tok.UnitTag.Percent
+                    p = p + 1usize
+                } else if is_ascii_alpha(src[p]) {
+                    let u_start = p
+                    loop {
+                        if (p >= n) or !is_ascii_alnum(src[p]) {
+                            break
+                        }
+                        p = p + 1usize
+                    }
+                    let u_str = Slice.sub(src, u_start, p)
+                    if u_str == "px" {
+                        unit = tok.UnitTag.Px
+                    } else if u_str == "pt" {
+                        unit = tok.UnitTag.Pt
+                    } else if u_str == "ms" {
+                        unit = tok.UnitTag.Ms
+                    } else if u_str == "s" {
+                        unit = tok.UnitTag.Sec
+                    } else if u_str == "fr" {
+                        unit = tok.UnitTag.Fr
+                    } else {
+                        span.DiagList.push_error_str(
+                            inout diags,
+                            src,
+                            span.DiagnosticKind.LexError,
+                            span.Span.new(u_start, p),
+                            "unknown numeric unit suffix",
+                        )
+                        push_tok(inout tokens, tok.TokenKind.Invalid, start, p, tok.UnitTag.None, nl_flag)
+                        continue
+                    }
+                }
+            }
+            var nflags = nl_flag
+            if is_float {
+                nflags = nflags | tok.TOK_FLAG_FLOAT
+            }
+            if unit != tok.UnitTag.None {
+                push_tok(inout tokens, tok.TokenKind.UnitNumber, start, num_end, unit, nflags)
+            } else if is_float {
+                push_tok(inout tokens, tok.TokenKind.FloatLit, start, num_end, tok.UnitTag.None, nflags)
+            } else {
+                push_tok(inout tokens, tok.TokenKind.IntLit, start, num_end, tok.UnitTag.None, nflags)
+            }
+            continue
+        }
+
+        // Two-character and single-character operators & punctuation.
+        let has_next = (p + 1usize) < n
+        let next_b: u8 = if has_next { src[p + 1usize] } else { 0u8 }
+
+        if (b == '=') and (next_b == '>') {
+            push_tok(inout tokens, tok.TokenKind.Arrow, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '=') and (next_b == '=') {
+            push_tok(inout tokens, tok.TokenKind.EqEq, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '!') and (next_b == '=') {
+            push_tok(inout tokens, tok.TokenKind.BangEq, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '<') and (next_b == '=') {
+            push_tok(inout tokens, tok.TokenKind.LtEq, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '>') and (next_b == '=') {
+            push_tok(inout tokens, tok.TokenKind.GtEq, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '&') and (next_b == '&') {
+            push_tok(inout tokens, tok.TokenKind.AmpAmp, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if (b == '|') and (next_b == '|') {
+            push_tok(inout tokens, tok.TokenKind.PipePipe, start, start + 2usize, tok.UnitTag.None, nl_flag)
+            p = p + 2usize
+        } else if b == '(' {
+            push_tok(inout tokens, tok.TokenKind.LParen, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == ')' {
+            push_tok(inout tokens, tok.TokenKind.RParen, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '[' {
+            push_tok(inout tokens, tok.TokenKind.LBracket, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == ']' {
+            push_tok(inout tokens, tok.TokenKind.RBracket, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == ':' {
+            push_tok(inout tokens, tok.TokenKind.Colon, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == ';' {
+            push_tok(inout tokens, tok.TokenKind.Semicolon, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == ',' {
+            push_tok(inout tokens, tok.TokenKind.Comma, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '.' {
+            push_tok(inout tokens, tok.TokenKind.Dot, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '?' {
+            push_tok(inout tokens, tok.TokenKind.Question, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '+' {
+            push_tok(inout tokens, tok.TokenKind.Plus, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '-' {
+            push_tok(inout tokens, tok.TokenKind.Minus, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '*' {
+            push_tok(inout tokens, tok.TokenKind.Star, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '/' {
+            push_tok(inout tokens, tok.TokenKind.Slash, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '%' {
+            push_tok(inout tokens, tok.TokenKind.Percent, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '=' {
+            push_tok(inout tokens, tok.TokenKind.Eq, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '<' {
+            push_tok(inout tokens, tok.TokenKind.Lt, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '>' {
+            push_tok(inout tokens, tok.TokenKind.Gt, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '|' {
+            push_tok(inout tokens, tok.TokenKind.Pipe, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '&' {
+            push_tok(inout tokens, tok.TokenKind.Amp, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else if b == '!' {
+            push_tok(inout tokens, tok.TokenKind.Bang, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        } else {
+            span.DiagList.push_error_str(
+                inout diags,
+                src,
+                span.DiagnosticKind.LexError,
+                span.Span.new(start, start + 1usize),
+                "unexpected character in .sui source",
+            )
+            push_tok(inout tokens, tok.TokenKind.Invalid, start, start + 1usize, tok.UnitTag.None, nl_flag)
+            p = p + 1usize
+        }
+    }
+
+    tok.TokenStream.{
+        tokens: move tokens,
+        diags: move diags,
+    }
+}
+
+// Decodes a string literal or interpolation slice, processing escape sequences (\n, \t, \r, \\, \", \$).
+pub fn unescape_string(raw: Str, has_escape: bool) -> String needs Alloc {
+    if !has_escape {
+        return String.from_str(raw)
+    }
+    let n = Slice.len(raw)
+    var out = String.with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        if (raw[i] == '\\') and ((i + 1usize) < n) {
+            let esc = raw[i + 1usize]
+            if esc == 'n' {
+                String.push_str(inout out, "\n")
+            } else if esc == 't' {
+                String.push_str(inout out, "\t")
+            } else if esc == 'r' {
+                String.push_str(inout out, "\r")
+            } else if esc == '\\' {
+                String.push_str(inout out, "\\")
+            } else if esc == '"' {
+                String.push_str(inout out, "\"")
+            } else if esc == '$' {
+                String.push_str(inout out, "$")
+            } else {
+                var one: [u8; 1] = [esc]
+                String.push_str(inout out, Slice.as_view(one))
+            }
+            i = i + 2usize
+        } else {
+            let start = i
+            loop {
+                if (i >= n) or (raw[i] == '\\') {
+                    break
+                }
+                i = i + 1usize
+            }
+            String.push_str(inout out, Slice.sub(raw, start, i))
+        }
+    }
+    out
+}

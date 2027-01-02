@@ -1,0 +1,952 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// D-Bus Specification v0.43 Match Rule builder, parser, formatter, and message matcher.
+
+module client/match_rule
+
+import std/text/strconv as strconv
+import wire/decoder as dec
+import wire/encoder as enc
+import wire/message as msg_mod
+import wire/types as wt
+import wire/validate as val
+
+@flat
+pub enum MatchRuleError {
+    MalformedRule,
+    UnknownKey,
+    InvalidMessageType,
+    InvalidArgIndex,
+    InvalidBool,
+    UnterminatedQuote,
+}
+
+pub struct ArgMatch {
+    index: u8,
+    value: String,
+    is_path: bool,
+}
+
+pub struct MatchRule {
+    has_msg_type: bool,
+    msg_type: wt.MessageType,
+    has_sender: bool,
+    sender: String,
+    has_interface: bool,
+    interface_name: String,
+    has_member: bool,
+    member: String,
+    has_path: bool,
+    path: String,
+    has_path_namespace: bool,
+    path_namespace: String,
+    has_destination: bool,
+    destination: String,
+    has_arg0namespace: bool,
+    arg0namespace: String,
+    arg_matches: Vec[ArgMatch],
+    has_eavesdrop: bool,
+    eavesdrop: bool,
+}
+
+@flat
+struct SigBuf256 {
+    bytes: [u8; 256],
+}
+
+fn push_escaped_value_temp(inout out: TempVec[u8], v: Str) needs Scratch {
+    TempVec.push(inout out, '\'')
+    let n = Slice.len(v)
+    for i in 0usize..n {
+        let b = v[i]
+        if b == '\'' {
+            TempVec.extend_from_slice(inout out, "'\\''")
+        } else {
+            TempVec.push(inout out, b)
+        }
+    }
+    TempVec.push(inout out, '\'')
+}
+
+fn push_kv_temp(inout out: TempVec[u8], inout first: bool, key: Str, value: Str) needs Scratch {
+    if !first {
+        TempVec.push(inout out, ',')
+    }
+    first = false
+    TempVec.extend_from_slice(inout out, key)
+    TempVec.push(inout out, '=')
+    push_escaped_value_temp(inout out, value)
+}
+
+fn push_escaped_value(inout out: Vec[u8], v: Str) needs Alloc {
+    Vec.push(inout out, '\'')
+    let n = Slice.len(v)
+    for i in 0usize..n {
+        let b = v[i]
+        if b == '\'' {
+            Vec.extend_from_slice(inout out, "'\\''")
+        } else {
+            Vec.push(inout out, b)
+        }
+    }
+    Vec.push(inout out, '\'')
+}
+
+fn push_kv(inout out: Vec[u8], inout first: bool, key: Str, value: Str) needs Alloc {
+    if !first {
+        Vec.push(inout out, ',')
+    }
+    first = false
+    Vec.extend_from_slice(inout out, key)
+    Vec.push(inout out, '=')
+    push_escaped_value(inout out, value)
+}
+
+fn parse_msg_type_name(s: Str) -> wt.MessageType fails MatchRuleError {
+    if s == "signal" {
+        return wt.MessageType.Signal
+    }
+    if s == "method_call" {
+        return wt.MessageType.MethodCall
+    }
+    if s == "method_return" {
+        return wt.MessageType.MethodReturn
+    }
+    if s == "error" {
+        return wt.MessageType.Error
+    }
+    fail MatchRuleError.InvalidMessageType
+}
+
+fn match_path_namespace(ns: Str, target: Str) -> bool {
+    let nsn = Slice.len(ns)
+    let tn = Slice.len(target)
+    if nsn == 0usize {
+        return false
+    }
+    if ns == "/" {
+        return (tn >= 1usize) and (target[0usize] == '/')
+    }
+    if tn < nsn {
+        return false
+    }
+    if Slice.sub(target, 0usize, nsn) != ns {
+        return false
+    }
+    (tn == nsn) or (target[nsn] == '/')
+}
+
+fn match_arg_path(rule_val: Str, arg_val: Str) -> bool {
+    if rule_val == arg_val {
+        return true
+    }
+    let rn = Slice.len(rule_val)
+    let an = Slice.len(arg_val)
+    if (rn > 0usize) and (rule_val[rn - 1usize] == '/') and (an >= rn) {
+        if Slice.sub(arg_val, 0usize, rn) == rule_val {
+            return true
+        }
+    }
+    if (an > 0usize) and (arg_val[an - 1usize] == '/') and (rn >= an) {
+        if Slice.sub(rule_val, 0usize, an) == arg_val {
+            return true
+        }
+    }
+    false
+}
+
+fn match_arg0_namespace(ns: Str, arg0: Str) -> bool {
+    let nsn = Slice.len(ns)
+    let an = Slice.len(arg0)
+    if nsn == 0usize {
+        return false
+    }
+    if an < nsn {
+        return false
+    }
+    if Slice.sub(arg0, 0usize, nsn) != ns {
+        return false
+    }
+    (an == nsn) or (arg0[nsn] == '.')
+}
+
+// Validates an arg0namespace prefix per D-Bus v0.43 (non-empty <=255 bytes, dot-separated bus-name elements).
+fn is_valid_arg0_namespace(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > wt.MAX_NAME_LEN) {
+        return false
+    }
+    if (s[0usize] == '.') or (s[n - 1usize] == '.') {
+        return false
+    }
+    var elem_start = true
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '.' {
+            if elem_start {
+                return false
+            }
+            elem_start = true
+        } else {
+            let is_alpha = ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+            let is_digit = (b >= '0') and (b <= '9')
+            let is_extra = (b == '_') or (b == '-')
+            if elem_start {
+                if !(is_alpha or is_extra) {
+                    return false
+                }
+                elem_start = false
+            } else {
+                if !(is_alpha or is_digit or is_extra) {
+                    return false
+                }
+            }
+        }
+    }
+    !elem_start
+}
+
+// Extracts the N-th argument of msg as a String if its type is STRING or OBJECT_PATH (when allow_path is true).
+fn extract_nth_string_arg(
+    in msg: msg_mod.Message,
+    target_index: usize,
+    allow_path: bool,
+) -> Option[String] needs Alloc {
+    let raw_sig = String.as_str(msg.fields.signature)
+    let sig_len = Slice.len(raw_sig)
+    if (sig_len == 0usize) or (sig_len > wt.MAX_SIGNATURE_LEN) {
+        return .None
+    }
+    var sig_buf = SigBuf256.{ ..zeroed }
+    for i in 0usize..sig_len {
+        sig_buf.bytes[i] = raw_sig[i]
+    }
+    let sig = Slice.sub(Slice.as_view(sig_buf.bytes), 0usize, sig_len)
+    var d = dec.Decoder.new(Vec.as_slice(msg.body), msg.endian, Vec.len(msg.fds))
+    var pos: usize = 0usize
+    var arg_idx: usize = 0usize
+    loop {
+        if pos >= sig_len {
+            return .None
+        }
+        if arg_idx == target_index {
+            let code = sig[pos]
+            if code == wt.TYPE_STRING {
+                let s = dec.Decoder.get_string(inout d) catch |_| {
+                    return .None
+                }
+                return .Some(move s)
+            }
+            if allow_path and (code == wt.TYPE_OBJECT_PATH) {
+                let p = dec.Decoder.get_object_path_string(inout d) catch |_| {
+                    return .None
+                }
+                return .Some(move p)
+            }
+            return .None
+        }
+        pos = dec.Decoder.skip_value(inout d, sig, pos) catch |_| {
+            return .None
+        }
+        arg_idx = arg_idx + 1usize
+    }
+}
+
+fn starts_with(s: Str, prefix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(prefix)
+    (sn >= pn) and (Slice.sub(s, 0usize, pn) == prefix)
+}
+
+fn ends_with(s: Str, suffix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(suffix)
+    (sn >= pn) and (Slice.sub(s, sn - pn, sn) == suffix)
+}
+
+impl MatchRule {
+    pub fn empty() -> MatchRule needs Alloc {
+        MatchRule.{
+            has_msg_type: false,
+            msg_type: wt.MessageType.Signal,
+            has_sender: false,
+            sender: String.new(),
+            has_interface: false,
+            interface_name: String.new(),
+            has_member: false,
+            member: String.new(),
+            has_path: false,
+            path: String.new(),
+            has_path_namespace: false,
+            path_namespace: String.new(),
+            has_destination: false,
+            destination: String.new(),
+            has_arg0namespace: false,
+            arg0namespace: String.new(),
+            arg_matches: Vec.[ArgMatch].new(),
+            has_eavesdrop: false,
+            eavesdrop: false,
+        }
+    }
+
+    pub fn for_signal(iface: Option[Str], member: Option[Str], path: Option[Str]) -> MatchRule needs Alloc {
+        var r = MatchRule.empty()
+        r.has_msg_type = true
+        r.msg_type = wt.MessageType.Signal
+        match iface {
+            .Some(s) => {
+                r.has_interface = true
+                r.interface_name = String.from_str(s)
+            }
+            .None => {}
+        }
+        match member {
+            .Some(s) => {
+                r.has_member = true
+                r.member = String.from_str(s)
+            }
+            .None => {}
+        }
+        match path {
+            .Some(s) => {
+                r.has_path = true
+                r.path = String.from_str(s)
+            }
+            .None => {}
+        }
+        move r
+    }
+
+    pub fn set_path_namespace(inout r: MatchRule, ns: Str) needs Alloc {
+        r.has_path_namespace = true
+        r.path_namespace = String.from_str(ns)
+    }
+
+    pub fn set_sender(inout r: MatchRule, sender: Str) needs Alloc {
+        r.has_sender = true
+        r.sender = String.from_str(sender)
+    }
+
+    pub fn clone(in r: MatchRule) -> MatchRule needs Alloc {
+        var am = Vec.[ArgMatch].with_capacity(Vec.len(r.arg_matches))
+        for i in 0usize..Vec.len(r.arg_matches) {
+            Vec.push(
+                inout am,
+                ArgMatch.{
+                    index: r.arg_matches[i].index,
+                    value: String.from_str(String.as_str(r.arg_matches[i].value)),
+                    is_path: r.arg_matches[i].is_path,
+                },
+            )
+        }
+        MatchRule.{
+            has_msg_type: r.has_msg_type,
+            msg_type: r.msg_type,
+            has_sender: r.has_sender,
+            sender: String.from_str(String.as_str(r.sender)),
+            has_interface: r.has_interface,
+            interface_name: String.from_str(String.as_str(r.interface_name)),
+            has_member: r.has_member,
+            member: String.from_str(String.as_str(r.member)),
+            has_path: r.has_path,
+            path: String.from_str(String.as_str(r.path)),
+            has_path_namespace: r.has_path_namespace,
+            path_namespace: String.from_str(String.as_str(r.path_namespace)),
+            has_destination: r.has_destination,
+            destination: String.from_str(String.as_str(r.destination)),
+            has_arg0namespace: r.has_arg0namespace,
+            arg0namespace: String.from_str(String.as_str(r.arg0namespace)),
+            arg_matches: move am,
+            has_eavesdrop: r.has_eavesdrop,
+            eavesdrop: r.eavesdrop,
+        }
+    }
+
+    pub fn add_arg(inout r: MatchRule, index: u8, value: Str) needs Alloc fails MatchRuleError {
+        if index >= 64u8 {
+            fail MatchRuleError.InvalidArgIndex
+        }
+        Vec.push(
+            inout r.arg_matches,
+            ArgMatch.{
+                index: index,
+                value: String.from_str(value),
+                is_path: false,
+            },
+        )
+    }
+
+    pub fn add_arg_path(inout r: MatchRule, index: u8, value: Str) needs Alloc fails MatchRuleError {
+        if index >= 64u8 {
+            fail MatchRuleError.InvalidArgIndex
+        }
+        Vec.push(
+            inout r.arg_matches,
+            ArgMatch.{
+                index: index,
+                value: String.from_str(value),
+                is_path: true,
+            },
+        )
+    }
+
+    // Formats r into a caller-supplied Scratch TempVec (zero heap alloc).
+    pub fn format_into_scratch(in r: MatchRule, inout out: TempVec[u8]) needs Scratch {
+        var first = true
+        if r.has_msg_type {
+            push_kv_temp(inout out, inout first, "type", wt.MessageType.name(r.msg_type))
+        }
+        if r.has_sender {
+            push_kv_temp(inout out, inout first, "sender", String.as_str(r.sender))
+        }
+        if r.has_interface {
+            push_kv_temp(inout out, inout first, "interface", String.as_str(r.interface_name))
+        }
+        if r.has_member {
+            push_kv_temp(inout out, inout first, "member", String.as_str(r.member))
+        }
+        if r.has_path {
+            push_kv_temp(inout out, inout first, "path", String.as_str(r.path))
+        }
+        if r.has_path_namespace {
+            push_kv_temp(inout out, inout first, "path_namespace", String.as_str(r.path_namespace))
+        }
+        if r.has_destination {
+            push_kv_temp(inout out, inout first, "destination", String.as_str(r.destination))
+        }
+        if r.has_arg0namespace {
+            push_kv_temp(inout out, inout first, "arg0namespace", String.as_str(r.arg0namespace))
+        }
+        for i in 0usize..Vec.len(r.arg_matches) {
+            var key = TempVec.[u8].with_capacity(12usize)
+            TempVec.extend_from_slice(inout key, "arg")
+            let idx_val = r.arg_matches[i].index
+            if idx_val >= 10u8 {
+                TempVec.push(inout key, '0' + (idx_val / 10u8))
+                TempVec.push(inout key, '0' + (idx_val % 10u8))
+            } else {
+                TempVec.push(inout key, '0' + idx_val)
+            }
+            if r.arg_matches[i].is_path {
+                TempVec.extend_from_slice(inout key, "path")
+            }
+            push_kv_temp(inout out, inout first, TempVec.as_slice(key), String.as_str(r.arg_matches[i].value))
+        }
+        if r.has_eavesdrop {
+            push_kv_temp(inout out, inout first, "eavesdrop", if r.eavesdrop { "true" } else { "false" })
+        }
+    }
+
+    // Formats r into a canonical D-Bus AddMatch/RemoveMatch rule string.
+    pub fn format(in r: MatchRule) -> String needs Alloc {
+        var out = Vec.[u8].new()
+        var first = true
+        if r.has_msg_type {
+            push_kv(inout out, inout first, "type", wt.MessageType.name(r.msg_type))
+        }
+        if r.has_sender {
+            push_kv(inout out, inout first, "sender", String.as_str(r.sender))
+        }
+        if r.has_interface {
+            push_kv(inout out, inout first, "interface", String.as_str(r.interface_name))
+        }
+        if r.has_member {
+            push_kv(inout out, inout first, "member", String.as_str(r.member))
+        }
+        if r.has_path {
+            push_kv(inout out, inout first, "path", String.as_str(r.path))
+        }
+        if r.has_path_namespace {
+            push_kv(inout out, inout first, "path_namespace", String.as_str(r.path_namespace))
+        }
+        if r.has_destination {
+            push_kv(inout out, inout first, "destination", String.as_str(r.destination))
+        }
+        if r.has_arg0namespace {
+            push_kv(inout out, inout first, "arg0namespace", String.as_str(r.arg0namespace))
+        }
+        for i in 0usize..Vec.len(r.arg_matches) {
+            var key = String.from_str("arg")
+            let idx_s = strconv.format_u64_radix(u64.from(r.arg_matches[i].index), 10u32)
+            String.push_str(inout key, String.as_str(idx_s))
+            if r.arg_matches[i].is_path {
+                String.push_str(inout key, "path")
+            }
+            push_kv(inout out, inout first, String.as_str(key), String.as_str(r.arg_matches[i].value))
+        }
+        if r.has_eavesdrop {
+            push_kv(inout out, inout first, "eavesdrop", if r.eavesdrop { "true" } else { "false" })
+        }
+        String.from_str(Vec.as_slice(out))
+    }
+
+    // Parses a D-Bus match rule string with single-quote and backslash escaping per spec.
+    pub fn parse(rule: Str) -> MatchRule needs Alloc fails MatchRuleError {
+        var r = MatchRule.empty()
+        let n = Slice.len(rule)
+        var pos: usize = 0usize
+        var trailing_comma = false
+        loop {
+            if pos >= n {
+                break
+            }
+            trailing_comma = false
+            let key_start = pos
+            loop {
+                if (pos >= n) or (rule[pos] == '=') or (rule[pos] == ',') {
+                    break
+                }
+                pos = pos + 1usize
+            }
+            if (pos >= n) or (rule[pos] != '=') or (pos == key_start) {
+                fail MatchRuleError.MalformedRule
+            }
+            let key = Slice.sub(rule, key_start, pos)
+            pos = pos + 1usize
+
+            var val_bytes = Vec.[u8].new()
+            var in_quotes = false
+            loop {
+                if pos >= n {
+                    break
+                }
+                let b = rule[pos]
+                if in_quotes {
+                    if b == '\'' {
+                        in_quotes = false
+                        pos = pos + 1usize
+                    } else {
+                        Vec.push(inout val_bytes, b)
+                        pos = pos + 1usize
+                    }
+                } else {
+                    if b == ',' {
+                        pos = pos + 1usize
+                        trailing_comma = true
+                        break
+                    } else if b == '\'' {
+                        in_quotes = true
+                        pos = pos + 1usize
+                    } else if b == '\\' {
+                        if (pos + 1usize) < n {
+                            if rule[pos + 1usize] == '\'' {
+                                Vec.push(inout val_bytes, '\'')
+                                pos = pos + 2usize
+                            } else {
+                                Vec.push(inout val_bytes, '\\')
+                                pos = pos + 1usize
+                            }
+                        } else {
+                            Vec.push(inout val_bytes, '\\')
+                            pos = pos + 1usize
+                        }
+                    } else {
+                        Vec.push(inout val_bytes, b)
+                        pos = pos + 1usize
+                    }
+                }
+            }
+            if in_quotes {
+                fail MatchRuleError.UnterminatedQuote
+            }
+            var val_buf = String.from_str(Vec.as_slice(val_bytes))
+
+            let vs = String.as_str(val_buf)
+            if key == "type" {
+                if r.has_msg_type {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_msg_type = true
+                r.msg_type = parse_msg_type_name(vs)?
+            } else if key == "sender" {
+                if r.has_sender or (!val.is_valid_bus_name(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_sender = true
+                r.sender = move val_buf
+            } else if key == "interface" {
+                if r.has_interface or (!val.is_valid_interface_name(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_interface = true
+                r.interface_name = move val_buf
+            } else if key == "member" {
+                if r.has_member or (!val.is_valid_member_name(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_member = true
+                r.member = move val_buf
+            } else if key == "path" {
+                if r.has_path or r.has_path_namespace or (!val.is_valid_object_path(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_path = true
+                r.path = move val_buf
+            } else if key == "path_namespace" {
+                if r.has_path_namespace or r.has_path or (!val.is_valid_object_path(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_path_namespace = true
+                r.path_namespace = move val_buf
+            } else if key == "destination" {
+                if r.has_destination or (!val.is_valid_bus_name(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_destination = true
+                r.destination = move val_buf
+            } else if key == "arg0namespace" {
+                if r.has_arg0namespace or (!is_valid_arg0_namespace(vs)) {
+                    fail MatchRuleError.MalformedRule
+                }
+                r.has_arg0namespace = true
+                r.arg0namespace = move val_buf
+            } else if key == "eavesdrop" {
+                if r.has_eavesdrop {
+                    fail MatchRuleError.MalformedRule
+                }
+                if vs == "true" {
+                    r.has_eavesdrop = true
+                    r.eavesdrop = true
+                } else if vs == "false" {
+                    r.has_eavesdrop = true
+                    r.eavesdrop = false
+                } else {
+                    fail MatchRuleError.InvalidBool
+                }
+            } else if starts_with(key, "arg") {
+                let is_path = ends_with(key, "path")
+                let num_end = if is_path { Slice.len(key) - 4usize } else { Slice.len(key) }
+                if num_end <= 3usize {
+                    fail MatchRuleError.InvalidArgIndex
+                }
+                let num_str = Slice.sub(key, 3usize, num_end)
+                let idx_u32 = strconv.parse_u32_radix(num_str, 10u32) catch |_| {
+                    fail MatchRuleError.InvalidArgIndex
+                }
+                if idx_u32 >= 64u32 {
+                    fail MatchRuleError.InvalidArgIndex
+                }
+                let idx_u8 = u8.trunc(idx_u32)
+                for k in 0usize..Vec.len(r.arg_matches) {
+                    if (r.arg_matches[k].index == idx_u8) and (r.arg_matches[k].is_path == is_path) {
+                        fail MatchRuleError.MalformedRule
+                    }
+                }
+                Vec.push(
+                    inout r.arg_matches,
+                    ArgMatch.{
+                        index: idx_u8,
+                        value: move val_buf,
+                        is_path: is_path,
+                    },
+                )
+            } else {
+                fail MatchRuleError.UnknownKey
+            }
+        }
+        if trailing_comma {
+            fail MatchRuleError.MalformedRule
+        }
+        move r
+    }
+
+    // Returns true iff msg satisfies every constraint in r.
+    pub fn matches(in r: MatchRule, in msg: msg_mod.Message) -> bool needs Alloc {
+        if r.has_msg_type {
+            if wt.MessageType.to_byte(r.msg_type) != wt.MessageType.to_byte(msg.msg_type) {
+                return false
+            }
+        }
+        if r.has_sender {
+            match msg_mod.Message.sender_str(in msg) {
+                .Some(actual) => {
+                    if actual != String.as_str(r.sender) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_interface {
+            match msg_mod.Message.interface_str(in msg) {
+                .Some(actual) => {
+                    if actual != String.as_str(r.interface_name) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_member {
+            match msg_mod.Message.member_str(in msg) {
+                .Some(actual) => {
+                    if actual != String.as_str(r.member) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_path {
+            match msg_mod.Message.path_str(in msg) {
+                .Some(actual) => {
+                    if actual != String.as_str(r.path) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_path_namespace {
+            match msg_mod.Message.path_str(in msg) {
+                .Some(actual) => {
+                    if !match_path_namespace(String.as_str(r.path_namespace), actual) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_destination {
+            match msg_mod.Message.destination_str(in msg) {
+                .Some(actual) => {
+                    if actual != String.as_str(r.destination) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        if r.has_arg0namespace {
+            match extract_nth_string_arg(in msg, 0usize, false) {
+                .Some(a0) => {
+                    if !match_arg0_namespace(String.as_str(r.arg0namespace), String.as_str(a0)) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        for i in 0usize..Vec.len(r.arg_matches) {
+            let idx = usize.from(r.arg_matches[i].index)
+            let is_path = r.arg_matches[i].is_path
+            match extract_nth_string_arg(in msg, idx, is_path) {
+                .Some(actual) => {
+                    let expected = String.as_str(r.arg_matches[i].value)
+                    if is_path {
+                        if !match_arg_path(expected, String.as_str(actual)) {
+                            return false
+                        }
+                    } else {
+                        if String.as_str(actual) != expected {
+                            return false
+                        }
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}
+
+test "match rule format parse escaping and message matching" {
+    var rule = MatchRule.for_signal(
+        .Some("org.freedesktop.DBus.Properties"),
+        .Some("PropertiesChanged"),
+        .None,
+    )
+    MatchRule.set_path_namespace(inout rule, "/org/mpris/MediaPlayer2")
+    MatchRule.add_arg(inout rule, 0u8, "org.mpris.MediaPlayer2.Player") catch |_| {
+        assert(false)
+    }
+    MatchRule.add_arg(inout rule, 1u8, "it's,quoted") catch |_| {
+        assert(false)
+    }
+
+    let formatted = MatchRule.format(in rule)
+    let parsed = MatchRule.parse(String.as_str(formatted)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(parsed.arg_matches) == 2usize)
+    assert(String.as_str(parsed.arg_matches[1usize].value) == "it's,quoted")
+    assert(parsed.has_path_namespace and (String.as_str(parsed.path_namespace) == "/org/mpris/MediaPlayer2"))
+
+    var sig = msg_mod.Message.signal(
+        "/org/mpris/MediaPlayer2/TrackList",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+    )
+    sig.serial = 1u32
+    var e = enc.Encoder.new()
+    enc.Encoder.put_str(inout e, "org.mpris.MediaPlayer2.Player") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout sig, "s", move e)
+
+    var r2 = MatchRule.for_signal(
+        .Some("org.freedesktop.DBus.Properties"),
+        .Some("PropertiesChanged"),
+        .None,
+    )
+    MatchRule.set_path_namespace(inout r2, "/org/mpris/MediaPlayer2")
+    MatchRule.add_arg(inout r2, 0u8, "org.mpris.MediaPlayer2.Player") catch |_| {
+        assert(false)
+    }
+    assert(MatchRule.matches(in r2, in sig))
+
+    var sig2 = msg_mod.Message.signal(
+        "/org/mpris/MediaPlayer2Extra",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+    )
+    sig2.serial = 2u32
+    assert(!MatchRule.matches(in r2, in sig2))
+
+    // Empty namespaces never match.
+    assert(!match_path_namespace("", "/org/example"))
+    assert(!match_arg0_namespace("", "org.example"))
+    assert(match_arg0_namespace("org.example", "org.example"))
+    assert(match_arg0_namespace("org.example", "org.example.Sub"))
+    assert(!match_arg0_namespace("org.example", "org.example2"))
+
+    // Negative parse tests: duplicate keys, path + path_namespace, trailing comma,
+    // unterminated quote, unknown key, invalid bool, invalid type, invalid arg index, invalid path/name.
+    var bad_dup = false
+    let _ = MatchRule.parse("type='signal',type='signal'") catch |e| {
+        match e {
+            .MalformedRule => {
+                bad_dup = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_dup)
+
+    var bad_both_paths = false
+    let _ = MatchRule.parse("path='/a',path_namespace='/a'") catch |e| {
+        match e {
+            .MalformedRule => {
+                bad_both_paths = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_both_paths)
+
+    var bad_trailing = false
+    let _ = MatchRule.parse("type='signal',") catch |e| {
+        match e {
+            .MalformedRule => {
+                bad_trailing = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_trailing)
+
+    var bad_quote = false
+    let _ = MatchRule.parse("type='signal") catch |e| {
+        match e {
+            .UnterminatedQuote => {
+                bad_quote = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_quote)
+
+    var bad_key = false
+    let _ = MatchRule.parse("bogus='x'") catch |e| {
+        match e {
+            .UnknownKey => {
+                bad_key = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_key)
+
+    var bad_bool = false
+    let _ = MatchRule.parse("eavesdrop='maybe'") catch |e| {
+        match e {
+            .InvalidBool => {
+                bad_bool = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_bool)
+
+    var bad_type = false
+    let _ = MatchRule.parse("type='unknown'") catch |e| {
+        match e {
+            .InvalidMessageType => {
+                bad_type = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_type)
+
+    var bad_arg = false
+    let _ = MatchRule.parse("arg64='x'") catch |e| {
+        match e {
+            .InvalidArgIndex => {
+                bad_arg = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_arg)
+
+    var bad_path = false
+    let _ = MatchRule.parse("path='not/a/valid/path'") catch |e| {
+        match e {
+            .MalformedRule => {
+                bad_path = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_path)
+
+    var bad_arg_dup = false
+    let _ = MatchRule.parse("arg0='a',arg0='b'") catch |e| {
+        match e {
+            .MalformedRule => {
+                bad_arg_dup = true
+            }
+            _ => {}
+        }
+        MatchRule.empty()
+    }
+    assert(bad_arg_dup)
+}

@@ -1,0 +1,2664 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// End-to-end integration, mock-bus, SCM_RIGHTS FD passing, Poller wakeup,
+// big/little endian wire edge cases, and TestingAllocator zero-leak tests for stria_dbus.
+
+module tests/integration
+
+import client/connection as conn
+import client/introspect as intro
+import client/match_rule as mr
+import net/address as addr
+import net/sasl as sasl
+import net/transport as tr
+import std/mem as mem
+import std/net/unix as unix
+import std/os/errno as errno
+@target(os = .Linux)
+import std/os/linux as linux
+import std/os/posix as posix
+import std/sys/mmap as mmap
+import std/sys/poller as poller
+import wire/decoder as dec
+import wire/encoder as enc
+import wire/message as msg_mod
+import wire/types as wt
+import wire/validate as val
+import wire/value as val_mod
+
+test "integration sasl authenticate_client and authenticate_server full protocol flows" {
+    let guid = "abcdef0123456789abcdef0123456789"
+    let no_fds: [i32; 1] = [0]
+    let no_fd_view = Slice.sub(Slice.as_view(no_fds), 0usize, 0usize)
+
+    // 1. Client flow with AGREE_UNIX_FD and GUID verification.
+    let (c0, s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var c1 = move c0
+    var s1 = move s0
+    defer tr.Transport.close(inout c1)
+    defer tr.Transport.close(inout s1)
+
+    tr.Transport.enqueue_raw(inout s1, "OK abcdef0123456789abcdef0123456789\r\nAGREE_UNIX_FD\r\n", no_fd_view) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout s1) catch |_| {
+        assert(false)
+    }
+    let res1 = sasl.authenticate_client_with_uid(inout c1, 1000u32, true, .Some(guid), 1000) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(res1.server_guid) == guid)
+    assert(res1.unix_fd_enabled)
+
+    // Verify server received exact NUL + AUTH EXTERNAL 31303030 + NEGOTIATE_UNIX_FD + BEGIN.
+    assert((tr.Transport.read_byte_timeout(inout s1, 1000) catch |_| 99u8) == 0u8)
+    let l1 = tr.Transport.read_crlf_line_timeout(inout s1, 1000) catch |_| String.new()
+    let l2 = tr.Transport.read_crlf_line_timeout(inout s1, 1000) catch |_| String.new()
+    let l3 = tr.Transport.read_crlf_line_timeout(inout s1, 1000) catch |_| String.new()
+    assert(String.as_str(l1) == "AUTH EXTERNAL 31303030")
+    assert(String.as_str(l2) == "NEGOTIATE_UNIX_FD")
+    assert(String.as_str(l3) == "BEGIN")
+
+    // 2. Client flow when server rejects UNIX_FD with ERROR (continues with unix_fd_enabled = false).
+    let (c2a, s2a) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var c2 = move c2a
+    var s2 = move s2a
+    defer tr.Transport.close(inout c2)
+    defer tr.Transport.close(inout s2)
+
+    tr.Transport.enqueue_raw(inout s2, "DATA\r\nOK abcdef0123456789abcdef0123456789\r\nERROR no fds\r\n", no_fd_view) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout s2) catch |_| {
+        assert(false)
+    }
+    let res2 = sasl.authenticate_client_with_uid(inout c2, 500u32, true, .None, 1000) catch |_| {
+        assert(false)
+        return
+    }
+    assert(!res2.unix_fd_enabled)
+    assert(String.as_str(res2.server_guid) == guid)
+
+    // 3. Server flow authenticating client with EXTERNAL + NEGOTIATE_UNIX_FD + BEGIN.
+    let (c3a, s3a) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var c3 = move c3a
+    var s3 = move s3a
+    defer tr.Transport.close(inout c3)
+    defer tr.Transport.close(inout s3)
+
+    tr.Transport.enqueue_raw(inout c3, "\0AUTH EXTERNAL 31303030\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n", no_fd_view) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout c3) catch |_| {
+        assert(false)
+    }
+    let sres = sasl.authenticate_server(inout s3, guid, true, 1000) catch |_| {
+        assert(false)
+        return
+    }
+    assert(String.as_str(sres.client_identity) == "1000")
+    assert(sres.unix_fd_enabled)
+    let ok_l = tr.Transport.read_crlf_line_timeout(inout c3, 1000) catch |_| String.new()
+    let fd_l = tr.Transport.read_crlf_line_timeout(inout c3, 1000) catch |_| String.new()
+    assert(String.as_str(ok_l) == "OK abcdef0123456789abcdef0123456789")
+    assert(String.as_str(fd_l) == "AGREE_UNIX_FD")
+}
+
+test "integration wire alignment edge cases empty arrays variants and unknown header fields" {
+    // 1. Test unknown header field (> 9) is safely skipped per D-Bus Specification v0.43.
+    var e = enc.Encoder.with_endian(wt.Endian.Big)
+    enc.Encoder.put_byte(inout e, wt.ENDIAN_BIG_BYTE)
+    enc.Encoder.put_byte(inout e, wt.MessageType.to_byte(wt.MessageType.MethodReturn))
+    enc.Encoder.put_byte(inout e, wt.FLAG_NONE)
+    enc.Encoder.put_byte(inout e, wt.PROTOCOL_VERSION)
+    enc.Encoder.put_u32(inout e, 4u32) // body_len = 4 (one u32)
+    enc.Encoder.put_u32(inout e, 55u32) // serial = 55
+
+    let fmark = enc.Encoder.begin_array(inout e, 8usize)
+    // ReplySerial (code 5) = 12u32
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_byte(inout e, 5u8)
+    enc.Encoder.begin_variant(inout e, "u") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout e, 12u32)
+    enc.Encoder.end_struct(inout e)
+
+    // Unknown header field code 99 carrying a complex struct (is)
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_byte(inout e, 99u8)
+    enc.Encoder.begin_variant(inout e, "(is)") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_i32(inout e, -7)
+    enc.Encoder.put_str(inout e, "future-ext") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.end_struct(inout e)
+    enc.Encoder.end_struct(inout e)
+
+    // Signature (code 8) = "u"
+    enc.Encoder.begin_struct(inout e)
+    enc.Encoder.put_byte(inout e, 8u8)
+    enc.Encoder.begin_variant(inout e, "g") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_signature(inout e, "u") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.end_struct(inout e)
+    enc.Encoder.end_array(inout e, fmark) catch |_| {
+        assert(false)
+    }
+
+    enc.Encoder.pad_to(inout e, 8usize)
+    enc.Encoder.put_u32(inout e, 0x1234_5678u32)
+
+    let decoded = msg_mod.Message.decode(enc.Encoder.as_bytes(in e), Vec.[i32].new()) catch |_| {
+        assert(false)
+        return
+    }
+    assert(decoded.serial == 55u32)
+    assert(decoded.fields.has_reply_serial and (decoded.fields.reply_serial == 12u32))
+    var bd = msg_mod.Message.body_decoder(in decoded)
+    assert((dec.Decoder.get_u32(inout bd) catch |_| 0u32) == 0x1234_5678u32)
+    dec.Decoder.assert_consumed(in bd) catch |_| {
+        assert(false)
+    }
+
+    // 2. Variants inside arrays (av) and structs containing variants & empty 8-aligned arrays in BE & LE.
+    for mode in 0usize..2usize {
+        let endian = if mode == 0usize { wt.Endian.Little } else { wt.Endian.Big }
+        var t = val_mod.ValueTree.new()
+        let v0 = val_mod.ValueTree.add_variant(inout t, val_mod.ValueTree.add_byte(inout t, 1u8))
+        let v1 = val_mod.ValueTree.add_variant(inout t, val_mod.ValueTree.add_i64(inout t, -999999999999i64))
+        let v2 = val_mod.ValueTree.add_variant(inout t, val_mod.ValueTree.add_empty_array(inout t, "(td)"))
+        let v3 = val_mod.ValueTree.add_variant(inout t, val_mod.ValueTree.add_f64(inout t, 2.718281828459045))
+        let av_ids: [u32; 4] = [v0, v1, v2, v3]
+        let av_node = val_mod.ValueTree.add_array(inout t, "v", Slice.as_view(av_ids))
+
+        let f0 = val_mod.ValueTree.add_byte(inout t, 9u8)
+        let f2 = val_mod.ValueTree.add_empty_array(inout t, "x")
+        let st_ids: [u32; 3] = [f0, av_node, f2]
+        let root_id = val_mod.ValueTree.add_struct(inout t, Slice.as_view(st_ids))
+        val_mod.ValueTree.push_root(inout t, root_id)
+
+        var msg = msg_mod.Message.signal("/org/example/Align", "org.example.Test", "Edge")
+        msg.endian = endian
+        msg.serial = 1u32
+        msg_mod.Message.set_body_tree(inout msg, in t) catch |_| {
+            assert(false)
+        }
+        assert(msg_mod.Message.signature_str(in msg) == "(yavax)")
+
+        let wire = msg_mod.Message.encode(in msg) catch |_| Vec.[u8].new()
+        let rx = msg_mod.Message.decode(Vec.as_slice(wire), Vec.[i32].new()) catch |_| {
+            assert(false)
+            return
+        }
+        let decoded_tree = msg_mod.Message.decode_body_tree(in rx) catch |_| val_mod.ValueTree.new()
+        assert(val_mod.ValueTree.root_count(in decoded_tree) == 1usize)
+        assert(val_mod.ValueTree.eq(in t, in decoded_tree))
+    }
+}
+
+test "integration full client server connection with standard interfaces SCM_RIGHTS signals and out-of-order async replies" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, ":1.10", "0123456789abcdef0123456789abcdef", true)
+    var server = conn.Connection.from_transport_raw(move s_tr, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+
+    conn.Connection.set_machine_id(inout server, "11223344556677889900aabbccddeeff")
+    conn.Connection.set_auto_reply_unknown(inout server, true)
+
+    // Register root ObjectManager + child exported object with properties on server.
+    var root_node = intro.NodeInfo.new("/org/example")
+    let _ = conn.Connection.register_object(inout server, "/org/example", move root_node, true) catch |_| {
+        assert(false)
+        return
+    }
+
+    var child_node = intro.NodeInfo.new("/org/example/Item1")
+    var iface = intro.InterfaceInfo.new("org.example.Item")
+    Vec.push(inout iface.properties, intro.PropertyInfo.new("Title", "s", intro.PropertyAccess.ReadWrite))
+    Vec.push(inout iface.properties, intro.PropertyInfo.new("Locked", "b", intro.PropertyAccess.Read))
+    var fd_method = intro.MethodInfo.new("EchoFd")
+    Vec.push(inout fd_method.args, intro.ArgInfo.arg_in("in_fd", "h"))
+    Vec.push(inout fd_method.args, intro.ArgInfo.arg_out("out_fd", "h"))
+    Vec.push(inout iface.methods, move fd_method)
+    Vec.push(inout child_node.interfaces, move iface)
+    let _ = conn.Connection.register_object(inout server, "/org/example/Item1", move child_node, false) catch |_| {
+        assert(false)
+        return
+    }
+    conn.Connection.set_exported_property(
+        inout server,
+        "/org/example/Item1",
+        "org.example.Item",
+        "Title",
+        val_mod.SingleValue.str("Initial"),
+        intro.PropertyAccess.ReadWrite,
+        false,
+    ) catch |_| {
+        assert(false)
+    }
+    conn.Connection.set_exported_property(
+        inout server,
+        "/org/example/Item1",
+        "org.example.Item",
+        "Locked",
+        val_mod.SingleValue.bool_val(true),
+        intro.PropertyAccess.Read,
+        false,
+    ) catch |_| {
+        assert(false)
+    }
+
+    // Subscribe to PropertiesChanged on client.
+    let prop_rule = mr.MatchRule.for_signal(
+        .Some(wt.IFACE_PROPERTIES),
+        .Some("PropertiesChanged"),
+        .Some("/org/example/Item1"),
+    )
+    let sub_id = conn.Connection.add_match(inout client, move prop_rule, 777u64, false) catch |_| {
+        assert(false)
+        return
+    }
+    assert(conn.Connection.match_count(in client) == 1usize)
+
+    // Enqueue 8 async calls from client:
+    // 1) Peer.Ping
+    // 2) Peer.GetMachineId
+    // 3) Introspectable.Introspect
+    // 4) Properties.Get (Title)
+    // 5) Properties.Set (Title -> "Updated")
+    // 6) Properties.Set (Locked -> false) -> must fail PropertyReadOnly!
+    // 7) Properties.GetAll
+    // 8) ObjectManager.GetManagedObjects
+    let id_ping = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PEER), "Ping",
+        "", Vec.[u8].new(), Vec.[i32].new(), 1u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let id_mid = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PEER), "GetMachineId",
+        "", Vec.[u8].new(), Vec.[i32].new(), 2u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let id_intro = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_INTROSPECTABLE), "Introspect",
+        "", Vec.[u8].new(), Vec.[i32].new(), 3u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var eg = enc.Encoder.new()
+    enc.Encoder.put_str(inout eg, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout eg, "Title") catch |_| {
+        assert(false)
+    }
+    let (gb, gf) = enc.Encoder.into_parts(move eg)
+    let id_get = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PROPERTIES), "Get",
+        "ss", move gb, move gf, 4u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var es = enc.Encoder.new()
+    enc.Encoder.put_str(inout es, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout es, "Title") catch |_| {
+        assert(false)
+    }
+    let v_upd = val_mod.SingleValue.str("Updated")
+    val_mod.encode_single_as_variant(inout es, in v_upd) catch |_| {
+        assert(false)
+    }
+    let (sb, sf) = enc.Encoder.into_parts(move es)
+    let id_set = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PROPERTIES), "Set",
+        "ssv", move sb, move sf, 5u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var er = enc.Encoder.new()
+    enc.Encoder.put_str(inout er, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout er, "Locked") catch |_| {
+        assert(false)
+    }
+    let v_ro = val_mod.SingleValue.bool_val(false)
+    val_mod.encode_single_as_variant(inout er, in v_ro) catch |_| {
+        assert(false)
+    }
+    let (rb, rf) = enc.Encoder.into_parts(move er)
+    let id_ro = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PROPERTIES), "Set",
+        "ssv", move rb, move rf, 6u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var ea = enc.Encoder.new()
+    enc.Encoder.put_str(inout ea, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    let (ab, af) = enc.Encoder.into_parts(move ea)
+    let id_all = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some(wt.IFACE_PROPERTIES), "GetAll",
+        "s", move ab, move af, 7u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    let id_om = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example", .Some(wt.IFACE_OBJECT_MANAGER), "GetManagedObjects",
+        "", Vec.[u8].new(), Vec.[i32].new(), 8u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    // Also test SCM_RIGHTS FD passing on custom method EchoFd!
+    let client_mfd = mmap.MemFd.create("dbus_client_in", 8usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(client_mfd.fd)
+    }
+    var efd = enc.Encoder.new()
+    enc.Encoder.put_unix_fd(inout efd, client_mfd.fd) catch |_| {
+        assert(false)
+    }
+    let (fdb, fdf) = enc.Encoder.into_parts(move efd)
+    let id_fd = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Item1", .Some("org.example.Item"), "EchoFd",
+        "h", move fdb, move fdf, 9u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    assert(conn.Connection.pending_call_count(in client) == 9usize)
+    conn.Connection.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    // Server reads all 9 calls and dispatches standard + custom EchoFd handler.
+    let srv_got = conn.Connection.poll_and_read(inout server, 1000) catch |_| 0usize
+    assert(srv_got > 0usize)
+    let srv_dispatched = conn.Connection.dispatch_with_handler(inout server, |inout sc, in call| {
+        match msg_mod.Message.member_str(in call) {
+            .Some(m) => {
+                if m == "EchoFd" {
+                    assert(Vec.len(call.fds) == 1usize)
+                    var d = msg_mod.Message.body_decoder(in call)
+                    let idx = dec.Decoder.get_unix_fd_index(inout d) catch |_| 99u32
+                    assert(idx == 0u32)
+                    let rx_fd = call.fds[0usize]
+                    assert(rx_fd >= 0)
+                    // Echo a dup of the received FD back to client!
+                    var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+                    var re = enc.Encoder.new()
+                    enc.Encoder.put_unix_fd(inout re, rx_fd) catch |we| {
+                        fail conn.DbusError.Wire(we)
+                    }
+                    msg_mod.Message.set_body_from_encoder(inout ret, "h", move re)
+                    let _ = conn.Connection.send_message(inout sc, inout ret)?
+                    return true
+                }
+            }
+            .None => {}
+        }
+        false
+    }) catch |_| 0usize
+    assert(srv_dispatched == 9usize)
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    // Client reads all replies + PropertiesChanged signal.
+    let cli_got = conn.Connection.poll_and_read(inout client, 1000) catch |_| 0usize
+    assert(cli_got > 0usize)
+    let cli_dispatched = conn.Connection.dispatch(inout client) catch |_| 0usize
+    assert(cli_dispatched == 10usize) // 9 replies + 1 PropertiesChanged signal
+
+    // Verify replies (take in reverse / out-of-order to verify generational PendingCallId handles!).
+    // 9. EchoFd reply with SCM_RIGHTS FD.
+    match conn.Connection.take_reply(inout client, id_fd) {
+        .Some(res0) => {
+            var res = move res0
+            defer conn.ReplyResult.close_fds(inout res)
+            assert(!res.is_error)
+            assert(Vec.len(res.message.fds) == 1usize)
+            let owned = msg_mod.Message.take_fd(inout res.message, 0usize) catch |_| {
+                assert(false)
+                return
+            }
+            assert((wt.OwnedFd.raw(in owned) >= 0) and (wt.OwnedFd.raw(in owned) != client_mfd.fd))
+            wt.OwnedFd.close(move owned)
+        }
+        .None => assert(false),
+    }
+
+    // 8. ObjectManager.GetManagedObjects.
+    match conn.Connection.take_reply(inout client, id_om) {
+        .Some(res) => {
+            assert(!res.is_error)
+            assert(msg_mod.Message.signature_str(in res.message) == "a{oa{sa{sv}}}")
+            let tree = msg_mod.Message.decode_body_tree(in res.message) catch |_| val_mod.ValueTree.new()
+            assert(val_mod.ValueTree.root_count(in tree) == 1usize)
+            assert(val_mod.ValueTree.dict_len(in tree, val_mod.ValueTree.root_at(in tree, 0usize)) == 1usize)
+        }
+        .None => assert(false),
+    }
+
+    // 7. Properties.GetAll (Title is now "Updated").
+    match conn.Connection.take_reply(inout client, id_all) {
+        .Some(res) => {
+            assert(!res.is_error)
+            let tree = msg_mod.Message.decode_body_tree(in res.message) catch |_| val_mod.ValueTree.new()
+            let dict_id = val_mod.ValueTree.root_at(in tree, 0usize)
+            assert(val_mod.ValueTree.dict_len(in tree, dict_id) == 2usize)
+            match val_mod.ValueTree.dict_lookup_str(in tree, dict_id, "Title") {
+                .Some(vid) => {
+                    let inner = val_mod.ValueTree.variant_inner(in tree, vid)
+                    assert(val_mod.ValueTree.as_str(in tree, inner) == "Updated")
+                }
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // 6. Read-only Set rejected with org.freedesktop.DBus.Error.PropertyReadOnly.
+    match conn.Connection.take_reply(inout client, id_ro) {
+        .Some(res) => {
+            assert(res.is_error)
+            assert(String.as_str(res.error_name) == "org.freedesktop.DBus.Error.PropertyReadOnly")
+        }
+        .None => assert(false),
+    }
+
+    // 5. ReadWrite Set succeeded.
+    match conn.Connection.take_reply(inout client, id_set) {
+        .Some(res) => {
+            assert(!res.is_error)
+        }
+        .None => assert(false),
+    }
+
+    // 4. Get returned "Initial".
+    match conn.Connection.take_reply(inout client, id_get) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            let v = val_mod.decode_variant_unwrapped(inout d) catch |_| val_mod.SingleValue.str("")
+            assert(val_mod.SingleValue.as_str(in v) == "Initial")
+        }
+        .None => assert(false),
+    }
+
+    // 3. Introspect XML parsed with pkgs/xml.
+    match conn.Connection.take_reply(inout client, id_intro) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            let xml_str = dec.Decoder.get_string(inout d) catch |_| String.new()
+            let parsed = intro.parse_introspect_xml(String.as_str(xml_str)) catch |_| {
+                assert(false)
+                return
+            }
+            assert(Vec.len(parsed.interfaces) == 4usize)
+        }
+        .None => assert(false),
+    }
+
+    // 2. Peer.GetMachineId.
+    match conn.Connection.take_reply(inout client, id_mid) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert((dec.Decoder.get_str(inout d) catch |_| "") == "11223344556677889900aabbccddeeff")
+        }
+        .None => assert(false),
+    }
+
+    // 1. Peer.Ping.
+    match conn.Connection.take_reply(inout client, id_ping) {
+        .Some(res) => {
+            assert(!res.is_error)
+        }
+        .None => assert(false),
+    }
+
+    // Verify stale PendingCallId returns None.
+    assert(conn.Connection.pending_call_count(in client) == 0usize)
+    assert(match conn.Connection.take_reply(inout client, id_ping) {
+        .None => true,
+        .Some(_) => false,
+    })
+
+    // Verify PropertiesChanged signal routed to our MatchSubId!
+    match conn.Connection.pop_signal(inout client) {
+        .Some(ms) => {
+            assert(ms.sub_id == sub_id)
+            assert(ms.user_tag == 777u64)
+            assert(msg_mod.Message.signature_str(in ms.message) == "sa{sv}as")
+            var d = msg_mod.Message.body_decoder(in ms.message)
+            assert((dec.Decoder.get_str(inout d) catch |_| "") == "org.example.Item")
+        }
+        .None => assert(false),
+    }
+
+    assert(conn.Connection.remove_match(inout client, sub_id, false) catch |_| false)
+    assert(conn.Connection.match_count(in client) == 0usize)
+}
+
+test "integration poller non-blocking wakeup with zero busy spin" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, ":1.20", "0123456789abcdef0123456789abcdef", true)
+    var server = conn.Connection.from_transport_raw(move s_tr, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+
+    var p = poller.Poller.new() catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = poller.Poller.close(inout p)
+    }
+
+    let cfd = conn.Connection.raw_fd(in client)
+    poller.Poller.register(inout p, cfd, 42u64, conn.Connection.poll_interest(in client)) catch |_| {
+        assert(false)
+    }
+
+    // Idle wait with 0ms timeout returns 0 events immediately.
+    var events = Vec.[poller.PollEvent].new()
+    let n_idle = poller.Poller.wait(inout p, inout events, 0) catch |_| 99usize
+    assert(n_idle == 0usize)
+
+    // Server sends a signal; Poller wakes immediately on client FD!
+    var sig = msg_mod.Message.signal("/org/example/Wake", "org.example.Events", "Pinged")
+    let _ = conn.Connection.send_message(inout server, inout sig) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let n_ready = poller.Poller.wait(inout p, inout events, 1000) catch |_| 0usize
+    assert(n_ready == 1usize)
+    assert(events[0usize].token == 42u64)
+    assert(events[0usize].readable)
+
+    let bytes_read = conn.Connection.process_io(inout client, events[0usize].readable, events[0usize].writable) catch |_| 0usize
+    assert(bytes_read > 0usize)
+    let dispatched = conn.Connection.dispatch(inout client) catch |_| 0usize
+    assert(dispatched == 1usize)
+    match conn.Connection.pop_signal(inout client) {
+        .Some(ms) => {
+            assert(match msg_mod.Message.member_str(in ms.message) {
+                .Some(m) => m == "Pinged",
+                .None => false,
+            })
+        }
+        .None => assert(false),
+    }
+
+    poller.Poller.deregister(inout p, cfd) catch |_| {
+        assert(false)
+    }
+}
+
+test "integration call_blocking times out cleanly when peer does not reply" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, ":1.30", "0123456789abcdef0123456789abcdef", true)
+    var server = conn.Connection.from_transport_raw(move s_tr, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+
+    var timed_out = false
+    let _ = conn.Connection.call_blocking(
+        inout client,
+        .Some(":1.1"),
+        "/org/example/Slow",
+        .Some("org.example.Slow"),
+        "Hang",
+        "",
+        Vec.[u8].new(),
+        Vec.[i32].new(),
+        25,
+    ) catch |e| {
+        match e {
+            .Timeout => {
+                timed_out = true
+            }
+            _ => {}
+        }
+        msg_mod.Message.signal("/", "a.b", "c")
+    }
+    assert(timed_out)
+    assert(conn.Connection.pending_call_count(in client) == 0usize)
+}
+
+test "integration zero heap leaks under TestingAllocator across wire values rules introspect and connection" {
+    var ta = mem.TestingAllocator.with_capacity(2_097_152usize, 4096usize)
+    with Alloc = ta {
+        // 1. Address parsing & escaping.
+        let addrs = addr.parse_address_list(
+            "unix:path=/run/user/1000/my%20bus,guid=0123456789abcdef0123456789abcdef;unix:abstract=/tmp/dbus-z",
+            .Some("/run/user/1000"),
+        ) catch |_| Vec.[addr.BusAddress].new()
+        assert(Vec.len(addrs) == 2usize)
+
+        // 2. Complex ValueTree + Message encode/decode in both LE and BE.
+        var decoded = msg_mod.Message.empty_sentinel()
+        for emode in 0usize..2usize {
+            var vt = val_mod.ValueTree.new()
+            let k1 = val_mod.ValueTree.add_str(inout vt, "k1")
+            let v1 = val_mod.ValueTree.add_variant(inout vt, val_mod.ValueTree.add_u64(inout vt, 12345u64))
+            let k2 = val_mod.ValueTree.add_str(inout vt, "k2")
+            let v2 = val_mod.ValueTree.add_variant(inout vt, val_mod.ValueTree.add_str(inout vt, "value"))
+            let kvs: [u32; 4] = [k1, v1, k2, v2]
+            let dict_id = val_mod.ValueTree.add_dict(inout vt, "s", "v", Slice.as_view(kvs))
+            val_mod.ValueTree.push_root(inout vt, dict_id)
+
+            var m = msg_mod.Message.method_call(.Some("org.example.Dest"), "/org/example/Obj", .Some("org.example.Iface"), "DoWork")
+            m.endian = if emode == 0usize { wt.Endian.Little } else { wt.Endian.Big }
+            m.serial = 42u32
+            msg_mod.Message.set_body_tree(inout m, in vt) catch |_| {
+                assert(false)
+            }
+            let wire = msg_mod.Message.encode(in m) catch |_| Vec.[u8].new()
+            decoded = msg_mod.Message.decode(Vec.as_slice(wire), Vec.[i32].new()) catch |_| {
+                assert(false)
+                return
+            }
+            let dtree = msg_mod.Message.decode_body_tree(in decoded) catch |_| val_mod.ValueTree.new()
+            assert(val_mod.ValueTree.root_count(in dtree) == 1usize)
+            assert(val_mod.ValueTree.eq(in vt, in dtree))
+        }
+
+        // 3. MatchRule format, parse, and match.
+        var rule = mr.MatchRule.for_signal(.Some("org.example.Iface"), .Some("Changed"), .None)
+        mr.MatchRule.set_path_namespace(inout rule, "/org/example")
+        let rstr = mr.MatchRule.format(in rule)
+        let rparsed = mr.MatchRule.parse(String.as_str(rstr)) catch |_| mr.MatchRule.empty()
+        let _ = mr.MatchRule.matches(in rparsed, in decoded)
+
+        // 4. Introspect XML build + parse via pkgs/xml.
+        var node = intro.NodeInfo.new("/org/example/Obj")
+        Vec.push(inout node.interfaces, intro.standard_peer_interface())
+        Vec.push(inout node.interfaces, intro.standard_properties_interface())
+        let xml_doc = intro.build_introspect_xml(in node, true) catch |_| String.new()
+        let node2 = intro.parse_introspect_xml(String.as_str(xml_doc)) catch |_| intro.NodeInfo.new("")
+        assert(Vec.len(node2.interfaces) == 2usize)
+
+        // 5. Full client-server Connection roundtrip over socketpair.
+        let (ct, st) = tr.Transport.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var cli = conn.Connection.from_transport_raw(move ct, ":1.5", "0123456789abcdef0123456789abcdef", true)
+        var srv = conn.Connection.from_transport_raw(move st, ":1.1", "0123456789abcdef0123456789abcdef", true)
+        defer conn.Connection.close(inout cli)
+        defer conn.Connection.close(inout srv)
+
+        let cid = conn.Connection.call_async(
+            inout cli, .Some(":1.1"), "/org/example", .Some(wt.IFACE_PEER), "Ping",
+            "", Vec.[u8].new(), Vec.[i32].new(), 1u64,
+        ) catch |_| {
+            assert(false)
+            return
+        }
+        conn.Connection.flush(inout cli) catch |_| {
+            assert(false)
+        }
+        let _ = conn.Connection.poll_and_read(inout srv, 1000) catch |_| 0usize
+        let _ = conn.Connection.dispatch(inout srv) catch |_| 0usize
+        conn.Connection.flush(inout srv) catch |_| {
+            assert(false)
+        }
+        let _ = conn.Connection.poll_and_read(inout cli, 1000) catch |_| 0usize
+        let _ = conn.Connection.dispatch(inout cli) catch |_| 0usize
+        assert(match conn.Connection.take_reply(inout cli, cid) {
+            .Some(res) => !res.is_error,
+            .None => false,
+        })
+    }
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+}
+
+@flat
+struct FdReadBuf {
+    bytes: [u8; 64],
+}
+
+fn write_memfd_payload(fd: i32, data: view [u8]) -> bool {
+    match target.os {
+        .Linux => {
+            let nw = linux.pwrite(fd, data, 0i64)
+            nw == i64.trunc(Slice.len(data))
+        }
+        _ => true,
+    }
+}
+
+fn read_memfd_payload(fd: i32, expected: Str) -> bool {
+    match target.os {
+        .Linux => {
+            var buf = FdReadBuf.{ ..zeroed }
+            var m = Slice.as_mut(inout buf.bytes)
+            let nr = linux.pread(fd, inout m, 0i64)
+            let want = Slice.len(expected)
+            if nr < i64.trunc(want) {
+                return false
+            }
+            Slice.sub(Slice.as_view(buf.bytes), 0usize, want) == expected
+        }
+        _ => true,
+    }
+}
+
+test "integration SCM_RIGHTS FD passing transfers real MemFd payload bytes bidirectionally" {
+    if target.os != .Linux {
+        return
+    }
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, ":1.50", "0123456789abcdef0123456789abcdef", true)
+    var server = conn.Connection.from_transport_raw(move s_tr, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+
+    let req_mfd = mmap.MemFd.create("dbus_req_payload", 32usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(req_mfd.fd)
+    }
+    assert(write_memfd_payload(req_mfd.fd, "payload-from-client"))
+
+    var e = enc.Encoder.new()
+    enc.Encoder.put_str(inout e, "read-check") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_unix_fd(inout e, req_mfd.fd) catch |_| {
+        assert(false)
+    }
+    let (b, f) = enc.Encoder.into_parts(move e)
+    let cid = conn.Connection.call_async(
+        inout client, .Some(":1.1"), "/org/example/Portal", .Some("org.example.Portal"), "Transfer",
+        "sh", move b, move f, 100u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    conn.Connection.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    let _ = conn.Connection.poll_and_read(inout server, 1000) catch |_| 0usize
+    var server_verified = false
+    let _ = conn.Connection.dispatch_with_handler(inout server, |inout sc, in call| {
+        var d = msg_mod.Message.body_decoder(in call)
+        let tag = dec.Decoder.get_str(inout d) catch |_| ""
+        assert(tag == "read-check")
+        let fd_idx = dec.Decoder.get_unix_fd_index(inout d) catch |_| 99u32
+        assert(fd_idx == 0u32)
+        let rx_fd = call.fds[0usize]
+        assert(read_memfd_payload(rx_fd, "payload-from-client"))
+        server_verified = true
+
+        // Server creates a fresh MemFd with reply data and returns it via SCM_RIGHTS.
+        let rep_mfd = mmap.MemFd.create("dbus_rep_payload", 32usize) catch |_| {
+            assert(false)
+            return false
+        }
+        defer {
+            let _ = posix.close_fd(rep_mfd.fd)
+        }
+        assert(write_memfd_payload(rep_mfd.fd, "reply-from-server"))
+
+        var ret = msg_mod.Message.method_return(call.serial, msg_mod.Message.sender_str(in call))
+        var re = enc.Encoder.new()
+        enc.Encoder.put_unix_fd(inout re, rep_mfd.fd) catch |we| {
+            fail conn.DbusError.Wire(we)
+        }
+        msg_mod.Message.set_body_from_encoder(inout ret, "h", move re)
+        let _ = conn.Connection.send_message(inout sc, inout ret)?
+        true
+    }) catch |_| 0usize
+    assert(server_verified)
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+
+    let _ = conn.Connection.poll_and_read(inout client, 1000) catch |_| 0usize
+    let _ = conn.Connection.dispatch(inout client) catch |_| 0usize
+    match conn.Connection.take_reply(inout client, cid) {
+        .Some(res0) => {
+            var res = move res0
+            defer conn.ReplyResult.close_fds(inout res)
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            let ridx = dec.Decoder.get_unix_fd_index(inout d) catch |_| 99u32
+            assert(ridx == 0u32)
+            let owned = msg_mod.Message.take_fd(inout res.message, 0usize) catch |_| {
+                assert(false)
+                return
+            }
+            assert(read_memfd_payload(wt.OwnedFd.raw(in owned), "reply-from-server"))
+            wt.OwnedFd.close(move owned)
+        }
+        .None => assert(false),
+    }
+}
+
+test "integration mock dbus daemon Hello RequestName ReleaseName NameHasOwner GetNameOwner ListNames AddMatch RemoveMatch" {
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, "", "0123456789abcdef0123456789abcdef", true)
+    var daemon = conn.Connection.from_transport_raw(move s_tr, wt.BUS_NAME_DBUS, "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout daemon)
+
+    // Queue all bus-daemon calls asynchronously and serve them from the mock daemon.
+    let id_hello = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "Hello",
+        "", Vec.[u8].new(), Vec.[i32].new(), 1u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    var e_req = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_req, "org.example.MyApp") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout e_req, wt.REQUEST_NAME_DO_NOT_QUEUE)
+    let (req_b, req_f) = enc.Encoder.into_parts(move e_req)
+    let id_req = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "RequestName",
+        "su", move req_b, move req_f, 2u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var e_has = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_has, "org.example.MyApp") catch |_| {
+        assert(false)
+    }
+    let (has_b, has_f) = enc.Encoder.into_parts(move e_has)
+    let id_has = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "NameHasOwner",
+        "s", move has_b, move has_f, 3u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var e_own = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_own, "org.example.MyApp") catch |_| {
+        assert(false)
+    }
+    let (own_b, own_f) = enc.Encoder.into_parts(move e_own)
+    let id_own = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "GetNameOwner",
+        "s", move own_b, move own_f, 4u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    let id_list = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "ListNames",
+        "", Vec.[u8].new(), Vec.[i32].new(), 5u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    var e_rel = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_rel, "org.example.MyApp") catch |_| {
+        assert(false)
+    }
+    let (rel_b, rel_f) = enc.Encoder.into_parts(move e_rel)
+    let id_rel = conn.Connection.call_async(
+        inout client, .Some(wt.BUS_NAME_DBUS), wt.OBJECT_PATH_DBUS, .Some(wt.IFACE_DBUS), "ReleaseName",
+        "s", move rel_b, move rel_f, 6u64,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+
+    conn.Connection.flush(inout client) catch |_| {
+        assert(false)
+    }
+
+    let _ = conn.Connection.poll_and_read(inout daemon, 1000) catch |_| 0usize
+    var owned_name = String.new()
+    let served = conn.Connection.dispatch_with_handler(inout daemon, |inout dc, in call| {
+        let member = String.as_str(call.fields.member)
+        var ret = msg_mod.Message.method_return(call.serial, .Some(":1.99"))
+        if member == "Hello" {
+            var re = enc.Encoder.new()
+            enc.Encoder.put_str(inout re, ":1.99") catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            msg_mod.Message.set_body_from_encoder(inout ret, "s", move re)
+        } else if member == "RequestName" {
+            var d = msg_mod.Message.body_decoder(in call)
+            owned_name = dec.Decoder.get_string(inout d) catch |_| String.new()
+            var re = enc.Encoder.new()
+            enc.Encoder.put_u32(inout re, wt.REQUEST_NAME_REPLY_PRIMARY_OWNER)
+            msg_mod.Message.set_body_from_encoder(inout ret, "u", move re)
+        } else if member == "NameHasOwner" {
+            var d = msg_mod.Message.body_decoder(in call)
+            let q = dec.Decoder.get_str(inout d) catch |_| ""
+            var re = enc.Encoder.new()
+            enc.Encoder.put_bool(inout re, q == String.as_str(owned_name))
+            msg_mod.Message.set_body_from_encoder(inout ret, "b", move re)
+        } else if member == "GetNameOwner" {
+            var re = enc.Encoder.new()
+            enc.Encoder.put_str(inout re, ":1.99") catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            msg_mod.Message.set_body_from_encoder(inout ret, "s", move re)
+        } else if member == "ListNames" {
+            var re = enc.Encoder.new()
+            let m = enc.Encoder.begin_array(inout re, 4usize)
+            enc.Encoder.put_str(inout re, wt.BUS_NAME_DBUS) catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            enc.Encoder.put_str(inout re, ":1.99") catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            enc.Encoder.put_str(inout re, String.as_str(owned_name)) catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            enc.Encoder.end_array(inout re, m) catch |we| {
+                fail conn.DbusError.Wire(we)
+            }
+            msg_mod.Message.set_body_from_encoder(inout ret, "as", move re)
+        } else if member == "ReleaseName" {
+            owned_name = String.new()
+            var re = enc.Encoder.new()
+            enc.Encoder.put_u32(inout re, wt.RELEASE_NAME_REPLY_RELEASED)
+            msg_mod.Message.set_body_from_encoder(inout ret, "u", move re)
+        } else {
+            return false
+        }
+        let _ = conn.Connection.send_message(inout dc, inout ret)?
+        true
+    }) catch |_| 0usize
+    assert(served == 6usize)
+    conn.Connection.flush(inout daemon) catch |_| {
+        assert(false)
+    }
+
+    let _ = conn.Connection.poll_and_read(inout client, 1000) catch |_| 0usize
+    let _ = conn.Connection.dispatch(inout client) catch |_| 0usize
+
+    match conn.Connection.take_reply(inout client, id_hello) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert((dec.Decoder.get_str(inout d) catch |_| "") == ":1.99")
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_req) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert((dec.Decoder.get_u32(inout d) catch |_| 0u32) == wt.REQUEST_NAME_REPLY_PRIMARY_OWNER)
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_has) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert(dec.Decoder.get_bool(inout d) catch |_| false)
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_own) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert((dec.Decoder.get_str(inout d) catch |_| "") == ":1.99")
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_list) {
+        .Some(res) => {
+            assert(!res.is_error)
+            let tree = msg_mod.Message.decode_body_tree(in res.message) catch |_| val_mod.ValueTree.new()
+            assert(val_mod.ValueTree.root_count(in tree) == 1usize)
+            assert(val_mod.ValueTree.child_count(in tree, val_mod.ValueTree.root_at(in tree, 0usize)) == 3usize)
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_rel) {
+        .Some(res) => {
+            assert(!res.is_error)
+            var d = msg_mod.Message.body_decoder(in res.message)
+            assert((dec.Decoder.get_u32(inout d) catch |_| 0u32) == wt.RELEASE_NAME_REPLY_RELEASED)
+        }
+        .None => assert(false),
+    }
+}
+
+test "integration Scratch BumpArena formatting uses zero steady-state heap allocations under TestingAllocator" {
+    var rule = mr.MatchRule.for_signal(.Some("org.freedesktop.Notifications"), .Some("ActionInvoked"), .Some("/org/freedesktop/Notifications"))
+    mr.MatchRule.add_arg(inout rule, 0u8, "notify's,key") catch |_| {
+        assert(false)
+    }
+    let expected = mr.MatchRule.format(in rule)
+
+    var ta1 = mem.TestingAllocator.with_capacity(65536usize, 256usize)
+    var ok1 = false
+    with Alloc = ta1 {
+        var arena = BumpArena.new(4096usize)
+        with Scratch = inout arena {
+            var tmp_rule = TempVec.[u8].with_capacity(128usize)
+            mr.MatchRule.format_into_scratch(in rule, inout tmp_rule)
+            var tmp_hex = TempVec.[u8].with_capacity(16usize)
+            sasl.hex_encode_into_scratch("1000", inout tmp_hex)
+            ok1 = (TempVec.as_slice(tmp_rule) == String.as_str(expected)) and (TempVec.as_slice(tmp_hex) == "31303030")
+        }
+    }
+    let allocs_1 = mem.TestingAllocator.stats(in ta1).alloc_count
+    assert(ok1)
+    assert(!mem.TestingAllocator.has_leaks(in ta1))
+
+    var ta20 = mem.TestingAllocator.with_capacity(65536usize, 256usize)
+    var ok20 = true
+    with Alloc = ta20 {
+        var arena = BumpArena.new(4096usize)
+        for _ in 0usize..20usize {
+            BumpArena.reset(inout arena)
+            with Scratch = inout arena {
+                var tmp_rule = TempVec.[u8].with_capacity(128usize)
+                mr.MatchRule.format_into_scratch(in rule, inout tmp_rule)
+                var tmp_hex = TempVec.[u8].with_capacity(16usize)
+                sasl.hex_encode_into_scratch("1000", inout tmp_hex)
+                if (TempVec.as_slice(tmp_rule) != String.as_str(expected)) or (TempVec.as_slice(tmp_hex) != "31303030") {
+                    ok20 = false
+                }
+            }
+        }
+    }
+    let allocs_20 = mem.TestingAllocator.stats(in ta20).alloc_count
+    assert(ok20)
+    assert(allocs_20 == allocs_1)
+    assert(!mem.TestingAllocator.has_leaks(in ta20))
+}
+
+test "integration negative wire protocol validation rejects malformed headers and frames" {
+    // 1. Invalid endian byte ('X').
+    let bad_endian: [u8; 16] = ['X', 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var got_endian = false
+    let _ = dec.decode_fixed_header(Slice.as_view(bad_endian)) catch |e| {
+        match e {
+            .InvalidEndian(b) => {
+                got_endian = b == 'X'
+            }
+            _ => {}
+        }
+        wt.FixedHeader.{
+            endian: wt.Endian.Little,
+            msg_type: wt.MessageType.MethodCall,
+            flags: 0u8,
+            protocol_version: 1u8,
+            body_len: 0u32,
+            serial: 1u32,
+            fields_len: 0u32,
+        }
+    }
+    assert(got_endian)
+
+    // 2. Unsupported protocol version (2).
+    let bad_ver: [u8; 16] = ['l', 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var got_ver = false
+    let _ = dec.decode_fixed_header(Slice.as_view(bad_ver)) catch |e| {
+        match e {
+            .UnsupportedVersion(v) => {
+                got_ver = v == 2u8
+            }
+            _ => {}
+        }
+        wt.FixedHeader.{
+            endian: wt.Endian.Little,
+            msg_type: wt.MessageType.MethodCall,
+            flags: 0u8,
+            protocol_version: 1u8,
+            body_len: 0u32,
+            serial: 1u32,
+            fields_len: 0u32,
+        }
+    }
+    assert(got_ver)
+
+    // 3. Zero serial number.
+    let bad_ser: [u8; 16] = ['l', 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var got_ser = false
+    let _ = dec.decode_fixed_header(Slice.as_view(bad_ser)) catch |e| {
+        match e {
+            .ZeroSerial => {
+                got_ser = true
+            }
+            _ => {}
+        }
+        wt.FixedHeader.{
+            endian: wt.Endian.Little,
+            msg_type: wt.MessageType.MethodCall,
+            flags: 0u8,
+            protocol_version: 1u8,
+            body_len: 0u32,
+            serial: 1u32,
+            fields_len: 0u32,
+        }
+    }
+    assert(got_ser)
+
+    // 4. Duplicate header field (two PATH fields) rejected.
+    var dup_e = enc.Encoder.new()
+    enc.Encoder.put_byte(inout dup_e, wt.ENDIAN_LITTLE_BYTE)
+    enc.Encoder.put_byte(inout dup_e, wt.MessageType.to_byte(wt.MessageType.MethodCall))
+    enc.Encoder.put_byte(inout dup_e, 0u8)
+    enc.Encoder.put_byte(inout dup_e, 1u8)
+    enc.Encoder.put_u32(inout dup_e, 0u32)
+    enc.Encoder.put_u32(inout dup_e, 1u32)
+    let fmark = enc.Encoder.begin_array(inout dup_e, 8usize)
+    for _ in 0usize..2usize {
+        enc.Encoder.begin_struct(inout dup_e)
+        enc.Encoder.put_byte(inout dup_e, 1u8)
+        enc.Encoder.begin_variant(inout dup_e, "o") catch |_| {
+            assert(false)
+        }
+        enc.Encoder.put_object_path(inout dup_e, "/a") catch |_| {
+            assert(false)
+        }
+        enc.Encoder.end_struct(inout dup_e)
+    }
+    enc.Encoder.end_array(inout dup_e, fmark) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.pad_to(inout dup_e, 8usize)
+
+    var got_dup = false
+    let _ = msg_mod.Message.decode(enc.Encoder.as_bytes(in dup_e), Vec.[i32].new()) catch |e| {
+        match e {
+            .DuplicateHeaderField(c) => {
+                got_dup = c == 1u8
+            }
+            _ => {}
+        }
+        msg_mod.Message.signal("/", "a.b", "c")
+    }
+    assert(got_dup)
+
+    // 5. Missing required header field (METHOD_CALL without MEMBER).
+    var m_missing = msg_mod.Message.method_call(.None, "/org/example", .None, "")
+    m_missing.serial = 1u32
+    var got_missing = false
+    let _ = msg_mod.Message.encode(in m_missing) catch |e| {
+        match e {
+            .MissingRequiredHeader(c) => {
+                got_missing = c == 3u8
+            }
+            _ => {}
+        }
+        Vec.[u8].new()
+    }
+    assert(got_missing)
+}
+
+test "integration all Connection blocking APIs, credentials ProcessFD, and mock daemon" {
+    let guid = "11223344556677889900aabbccddeeff"
+    let empty_fds: [i32; 1] = [0]
+    let no_fds = Slice.sub(Slice.as_view(empty_fds), 0usize, 0usize)
+
+    // 1. from_transport_client (SASL EXTERNAL + NEGOTIATE_UNIX_FD + automatic Hello).
+    let (fc_c0, fc_s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var fc_srv_tr = move fc_s0
+    defer tr.Transport.close(inout fc_srv_tr)
+    tr.Transport.enqueue_raw(inout fc_srv_tr, "OK 11223344556677889900aabbccddeeff\r\nAGREE_UNIX_FD\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    var hello_ret0 = msg_mod.Message.method_return(1u32, .None)
+    hello_ret0.serial = 1u32
+    var eh0 = enc.Encoder.new()
+    enc.Encoder.put_str(inout eh0, ":1.77") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout hello_ret0, "s", move eh0)
+    tr.Transport.enqueue_message(inout fc_srv_tr, in hello_ret0) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout fc_srv_tr) catch |_| {
+        assert(false)
+    }
+
+    var fc_cli = conn.Connection.from_transport_client(move fc_c0, true, .Some(guid), true) catch |_| {
+        assert(false)
+        return
+    }
+    defer conn.Connection.close(inout fc_cli)
+    assert(conn.Connection.unique_name(in fc_cli) == ":1.77")
+    assert(conn.Connection.server_guid(in fc_cli) == guid)
+    assert(conn.Connection.unix_fd_enabled(in fc_cli))
+
+    // 2. from_transport_server (SASL EXTERNAL responder).
+    let (fs_c0, fs_s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var fs_cli_tr = move fs_c0
+    defer tr.Transport.close(inout fs_cli_tr)
+    tr.Transport.enqueue_raw(inout fs_cli_tr, "\0AUTH EXTERNAL 31303030\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n", no_fds) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout fs_cli_tr) catch |_| {
+        assert(false)
+    }
+    var fs_srv = conn.Connection.from_transport_server(move fs_s0, guid, true, 1000) catch |_| {
+        assert(false)
+        return
+    }
+    defer conn.Connection.close(inout fs_srv)
+    assert(conn.Connection.unix_fd_enabled(in fs_srv))
+    assert(conn.Connection.server_guid(in fs_srv) == guid)
+
+    // 3. connect_address error paths (EmptyAddress and ConnectFailed on missing socket).
+    var bad_empty_addr = false
+    let _ = conn.Connection.connect_address("") catch |e| {
+        match e {
+            .Address(_) => {
+                bad_empty_addr = true
+            }
+            _ => {}
+        }
+        let (da, db) = tr.Transport.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var dclose = move db
+        tr.Transport.close(inout dclose)
+        var ctmp = conn.Connection.from_transport_raw(move da, "", "", false)
+        conn.Connection.close(inout ctmp)
+        move ctmp
+    }
+    assert(bad_empty_addr)
+
+    var bad_conn_addr = false
+    let _ = conn.Connection.connect_address("unix:path=/tmp/stria_dbus_nonexistent_socket_999999.sock") catch |e| {
+        match e {
+            .Transport(_) => {
+                bad_conn_addr = true
+            }
+            _ => {}
+        }
+        let (da, db) = tr.Transport.pair() catch |_| {
+            assert(false)
+            return
+        }
+        var dclose = move db
+        tr.Transport.close(inout dclose)
+        var ctmp = conn.Connection.from_transport_raw(move da, "", "", false)
+        conn.Connection.close(inout ctmp)
+        move ctmp
+    }
+    assert(bad_conn_addr)
+
+    // 4. Single-threaded client/server pair exercising ALL remaining blocking Connection APIs.
+    let (c_tr, s_tr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c_tr, ":1.77", guid, true)
+    var server = conn.Connection.from_transport_raw(move s_tr, "org.freedesktop.DBus", guid, true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+    conn.Connection.set_machine_id(inout server, "feedfacecafebeef0123456789abcdef")
+
+    // Export ObjectManager root and one managed child object; reject duplicate path.
+    let _ = conn.Connection.register_object(inout server, "/org/example/Mgr", intro.NodeInfo.new("/org/example/Mgr"), true) catch |_| {
+        assert(false)
+        return
+    }
+    var item_node = intro.NodeInfo.new("/org/example/Mgr/Item1")
+    var item_iface = intro.InterfaceInfo.new("org.example.Item")
+    Vec.push(inout item_iface.properties, intro.PropertyInfo.new("Label", "s", intro.PropertyAccess.ReadWrite))
+    Vec.push(inout item_node.interfaces, move item_iface)
+    let item_id = conn.Connection.register_object(inout server, "/org/example/Mgr/Item1", move item_node, false) catch |_| {
+        assert(false)
+        return
+    }
+    conn.Connection.set_exported_property(
+        inout server,
+        "/org/example/Mgr/Item1",
+        "org.example.Item",
+        "Label",
+        val_mod.SingleValue.str("Alpha"),
+        intro.PropertyAccess.ReadWrite,
+        false,
+    ) catch |_| {
+        assert(false)
+    }
+
+    var dup_ok = false
+    let _ = conn.Connection.register_object(inout server, "/org/example/Mgr/Item1", intro.NodeInfo.new("/org/example/Mgr/Item1"), false) catch |e| {
+        match e {
+            .DuplicateObject => {
+                dup_ok = true
+            }
+            _ => {}
+        }
+        conn.ObjectId.null()
+    }
+    assert(dup_ok)
+
+    // 4a. Hello (serial 1).
+    var r1 = msg_mod.Message.method_return(1u32, .None)
+    var er1 = enc.Encoder.new()
+    enc.Encoder.put_str(inout er1, ":1.77") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout r1, "s", move er1)
+    let _ = conn.Connection.send_message(inout server, inout r1) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let hname = conn.Connection.hello(inout client) catch |_| String.new()
+    assert(String.as_str(hname) == ":1.77")
+
+    // 4b. RequestName (serial 2).
+    var r2 = msg_mod.Message.method_return(2u32, .None)
+    var er2 = enc.Encoder.new()
+    enc.Encoder.put_u32(inout er2, wt.REQUEST_NAME_REPLY_PRIMARY_OWNER)
+    msg_mod.Message.set_body_from_encoder(inout r2, "u", move er2)
+    let _ = conn.Connection.send_message(inout server, inout r2) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let rn = conn.Connection.request_name(inout client, "org.example.Service", wt.REQUEST_NAME_DO_NOT_QUEUE) catch |_| 0u32
+    assert(rn == wt.REQUEST_NAME_REPLY_PRIMARY_OWNER)
+
+    // 4c. NameHasOwner (serial 3).
+    var r3 = msg_mod.Message.method_return(3u32, .None)
+    var er3 = enc.Encoder.new()
+    enc.Encoder.put_bool(inout er3, true)
+    msg_mod.Message.set_body_from_encoder(inout r3, "b", move er3)
+    let _ = conn.Connection.send_message(inout server, inout r3) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    assert(conn.Connection.name_has_owner(inout client, "org.example.Service") catch |_| false)
+
+    // 4d. GetNameOwner (serial 4).
+    var r4 = msg_mod.Message.method_return(4u32, .None)
+    var er4 = enc.Encoder.new()
+    enc.Encoder.put_str(inout er4, ":1.77") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout r4, "s", move er4)
+    let _ = conn.Connection.send_message(inout server, inout r4) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let owner = conn.Connection.get_name_owner(inout client, "org.example.Service") catch |_| String.new()
+    assert(String.as_str(owner) == ":1.77")
+
+    // 4e. ListNames (serial 5).
+    var r5 = msg_mod.Message.method_return(5u32, .None)
+    var er5 = enc.Encoder.new()
+    let am5 = enc.Encoder.begin_array(inout er5, 4usize)
+    enc.Encoder.put_str(inout er5, "org.freedesktop.DBus") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout er5, ":1.77") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.end_array(inout er5, am5) catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout r5, "as", move er5)
+    let _ = conn.Connection.send_message(inout server, inout r5) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let names = conn.Connection.list_names(inout client) catch |_| Vec.[String].new()
+    assert(Vec.len(names) == 2usize)
+
+    // 4f. ReleaseName (serial 6).
+    var r6 = msg_mod.Message.method_return(6u32, .None)
+    var er6 = enc.Encoder.new()
+    enc.Encoder.put_u32(inout er6, wt.RELEASE_NAME_REPLY_RELEASED)
+    msg_mod.Message.set_body_from_encoder(inout r6, "u", move er6)
+    let _ = conn.Connection.send_message(inout server, inout r6) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let rel = conn.Connection.release_name(inout client, "org.example.Service") catch |_| 0u32
+    assert(rel == wt.RELEASE_NAME_REPLY_RELEASED)
+
+    // 4g. GetConnectionCredentials with D-Bus v0.42+ ProcessFD (UNIX_FD via SCM_RIGHTS) (serial 7).
+    let pfd_mem = mmap.MemFd.create("dbus_cred_processfd", 8usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(pfd_mem.fd)
+    }
+    var r7 = msg_mod.Message.method_return(7u32, .None)
+    var er7 = enc.Encoder.new()
+    let cm7 = enc.Encoder.begin_array(inout er7, 8usize)
+    enc.Encoder.begin_dict_entry(inout er7)
+    enc.Encoder.put_str(inout er7, "UnixUserID") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_variant(inout er7, "u") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout er7, 1000u32)
+    enc.Encoder.end_dict_entry(inout er7)
+
+    enc.Encoder.begin_dict_entry(inout er7)
+    enc.Encoder.put_str(inout er7, "ProcessID") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_variant(inout er7, "u") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout er7, 4242u32)
+    enc.Encoder.end_dict_entry(inout er7)
+
+    enc.Encoder.begin_dict_entry(inout er7)
+    enc.Encoder.put_str(inout er7, "ProcessFD") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_variant(inout er7, "h") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_unix_fd(inout er7, pfd_mem.fd) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.end_dict_entry(inout er7)
+    enc.Encoder.end_array(inout er7, cm7) catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout r7, "a{sv}", move er7)
+    let _ = conn.Connection.send_message(inout server, inout r7) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    var creds = conn.Connection.get_connection_credentials(inout client, ":1.77", 1000) catch |_| {
+        assert(false)
+        return
+    }
+    defer conn.ConnectionCredentials.close_fds(inout creds)
+    assert(match conn.ConnectionCredentials.unix_user_id(in creds) {
+        .Some(u) => u == 1000u32,
+        .None => false,
+    })
+    assert(match conn.ConnectionCredentials.process_id(in creds) {
+        .Some(p) => p == 4242u32,
+        .None => false,
+    })
+    match conn.ConnectionCredentials.take_process_fd(inout creds) catch |_| .None {
+        .Some(owned_pfd) => {
+            assert((wt.OwnedFd.raw(in owned_pfd) >= 0) and (wt.OwnedFd.raw(in owned_pfd) != pfd_mem.fd))
+            wt.OwnedFd.close(move owned_pfd)
+        }
+        .None => assert(false),
+    }
+
+    // Drain the 7 bus calls on server and verify all 7 arrived cleanly.
+    let _ = conn.Connection.poll_and_read(inout server, 1000) catch |_| 0usize
+    assert((conn.Connection.dispatch(inout server) catch |_| 0usize) == 7usize)
+    for _ in 0usize..7usize {
+        match conn.Connection.pop_incoming_call(inout server) {
+            .Some(c0) => {
+                var cm = move c0
+                msg_mod.Message.close_fds(inout cm)
+            }
+            .None => assert(false),
+        }
+    }
+
+    // 4h. add_match rollback on bus error (serial 8), add_match success (serial 9), remove_match (serial 10).
+    var er8 = msg_mod.Message.error_reply(8u32, "org.freedesktop.DBus.Error.MatchRuleInvalid", .None, "bad") catch |_| {
+        assert(false)
+        return
+    }
+    let _ = conn.Connection.send_message(inout server, inout er8) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let bad_rule = mr.MatchRule.for_signal(.None, .Some("RejectMe"), .None)
+    var rolled_back = false
+    let _ = conn.Connection.add_match(inout client, move bad_rule, 1u64, true) catch |e| {
+        match e {
+            .RemoteError(_, _) => {
+                rolled_back = true
+            }
+            _ => {}
+        }
+        conn.MatchSubId.null()
+    }
+    assert(rolled_back)
+    assert(conn.Connection.match_count(in client) == 0usize)
+
+    var r9 = msg_mod.Message.method_return(9u32, .None)
+    let _ = conn.Connection.send_message(inout server, inout r9) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let tmp_rule = mr.MatchRule.for_signal(.Some("org.example.Tmp"), .None, .None)
+    let tmp_sub = conn.Connection.add_match(inout client, move tmp_rule, 44u64, true) catch |_| {
+        assert(false)
+        conn.MatchSubId.null()
+    }
+    assert(conn.Connection.match_count(in client) == 1usize)
+
+    var r10 = msg_mod.Message.method_return(10u32, .None)
+    let _ = conn.Connection.send_message(inout server, inout r10) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    assert(conn.Connection.remove_match(inout client, tmp_sub, true) catch |_| false)
+    assert(conn.Connection.match_count(in client) == 0usize)
+
+    var r11 = msg_mod.Message.method_return(11u32, .None)
+    let _ = conn.Connection.send_message(inout server, inout r11) catch |_| 0u32
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let om_rule = mr.MatchRule.for_signal(.Some(wt.IFACE_OBJECT_MANAGER), .None, .Some("/org/example/Mgr"))
+    let sub_id = conn.Connection.add_match(inout client, move om_rule, 55u64, true) catch |_| {
+        assert(false)
+        conn.MatchSubId.null()
+    }
+    assert(conn.Connection.match_count(in client) == 1usize)
+
+    // 4i. Exercise Peer, Introspectable, Properties, ObjectManager blocking helpers against real server replies.
+    // Feed identical calls to server via a helper loop: enqueue each real reply using server's real handlers.
+    let (h_c0, h_s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var helper_cli = conn.Connection.from_transport_raw(move h_c0, ":1.77", guid, true)
+    var helper_srv = conn.Connection.from_transport_raw(move h_s0, ":1.88", guid, true)
+    defer conn.Connection.close(inout helper_cli)
+    defer conn.Connection.close(inout helper_srv)
+    conn.Connection.set_machine_id(inout helper_srv, "feedfacecafebeef0123456789abcdef")
+    let _ = conn.Connection.register_object(inout helper_srv, "/org/example/Mgr", intro.NodeInfo.new("/org/example/Mgr"), true) catch |_| {
+        assert(false)
+        return
+    }
+    var h_item = intro.NodeInfo.new("/org/example/Mgr/Item1")
+    var h_iface = intro.InterfaceInfo.new("org.example.Item")
+    Vec.push(inout h_iface.properties, intro.PropertyInfo.new("Label", "s", intro.PropertyAccess.ReadWrite))
+    Vec.push(inout h_item.interfaces, move h_iface)
+    let _ = conn.Connection.register_object(inout helper_srv, "/org/example/Mgr/Item1", move h_item, false) catch |_| {
+        assert(false)
+        return
+    }
+    conn.Connection.set_exported_property(
+        inout helper_srv, "/org/example/Mgr/Item1", "org.example.Item", "Label",
+        val_mod.SingleValue.str("Alpha"), intro.PropertyAccess.ReadWrite, false,
+    ) catch |_| {
+        assert(false)
+    }
+
+    // Generate real server replies for serials 12..18 (Ping, GetMachineId, Introspect, Get, Set, GetAll, GetManagedObjects).
+    var p12 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr/Item1", .Some(wt.IFACE_PEER), "Ping")
+    p12.serial = 12u32
+    var p13 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr/Item1", .Some(wt.IFACE_PEER), "GetMachineId")
+    p13.serial = 13u32
+    var p14 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr", .Some(wt.IFACE_INTROSPECTABLE), "Introspect")
+    p14.serial = 14u32
+
+    var p15 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr/Item1", .Some(wt.IFACE_PROPERTIES), "Get")
+    p15.serial = 15u32
+    var ep15 = enc.Encoder.new()
+    enc.Encoder.put_str(inout ep15, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout ep15, "Label") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout p15, "ss", move ep15)
+
+    var p16 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr/Item1", .Some(wt.IFACE_PROPERTIES), "Set")
+    p16.serial = 16u32
+    var ep16 = enc.Encoder.new()
+    enc.Encoder.put_str(inout ep16, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout ep16, "Label") catch |_| {
+        assert(false)
+    }
+    val_mod.encode_single_as_variant(inout ep16, in val_mod.SingleValue.str("Beta")) catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout p16, "ssv", move ep16)
+
+    var p17 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr/Item1", .Some(wt.IFACE_PROPERTIES), "GetAll")
+    p17.serial = 17u32
+    var ep17 = enc.Encoder.new()
+    enc.Encoder.put_str(inout ep17, "org.example.Item") catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout p17, "s", move ep17)
+
+    var p18 = msg_mod.Message.method_call(.Some("org.example.Service"), "/org/example/Mgr", .Some(wt.IFACE_OBJECT_MANAGER), "GetManagedObjects")
+    p18.serial = 18u32
+
+    let _ = conn.Connection.send_message(inout helper_cli, inout p12) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p13) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p14) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p15) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p16) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p17) catch |_| 0u32
+    let _ = conn.Connection.send_message(inout helper_cli, inout p18) catch |_| 0u32
+    conn.Connection.flush(inout helper_cli) catch |_| {
+        assert(false)
+    }
+    let _ = conn.Connection.poll_and_read(inout helper_srv, 1000) catch |_| 0usize
+    assert((conn.Connection.dispatch(inout helper_srv) catch |_| 0usize) == 7usize)
+    conn.Connection.flush(inout helper_srv) catch |_| {
+        assert(false)
+    }
+    // Read all real server-encoded replies from helper_cli.sock, then forward each one right before its blocking call.
+    let _ = tr.Transport.poll_and_read(inout helper_cli.sock, 1000) catch |_| 0usize
+
+    // Serial 12: Peer.Ping
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    conn.Connection.ping(inout client, "org.example.Service", "/org/example/Mgr/Item1") catch |_| {
+        assert(false)
+    }
+
+    // Serial 13: Peer.GetMachineId
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    let mid = conn.Connection.get_machine_id(inout client, "org.example.Service", "/org/example/Mgr/Item1") catch |_| String.new()
+    assert(String.as_str(mid) == "feedfacecafebeef0123456789abcdef")
+
+    // Serial 14: Introspectable.Introspect
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    let info = conn.Connection.introspect(inout client, "org.example.Service", "/org/example/Mgr") catch |_| intro.NodeInfo.new("")
+    assert(Vec.len(info.child_nodes) == 1usize)
+    assert(String.as_str(info.child_nodes[0usize]) == "Item1")
+
+    // Serial 15: Properties.Get
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    let p0 = conn.Connection.get_property(inout client, "org.example.Service", "/org/example/Mgr/Item1", "org.example.Item", "Label") catch |_| val_mod.SingleValue.str("")
+    assert(val_mod.SingleValue.as_str(in p0) == "Alpha")
+
+    // Serial 16: Properties.Set (followed by PropertiesChanged signal from helper_srv)
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+        }
+        .None => assert(false),
+    }
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(sig0) => {
+            var sig = move sig0
+            defer msg_mod.Message.close_fds(inout sig)
+            let _ = conn.Connection.send_message(inout server, inout sig) catch |_| 0u32
+        }
+        .None => assert(false),
+    }
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let new_label = val_mod.SingleValue.str("Beta")
+    conn.Connection.set_property(inout client, "org.example.Service", "/org/example/Mgr/Item1", "org.example.Item", "Label", in new_label) catch |_| {
+        assert(false)
+    }
+
+    // Serial 17: Properties.GetAll
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    let all_props = conn.Connection.get_all_properties(inout client, "org.example.Service", "/org/example/Mgr/Item1", "org.example.Item") catch |_| Vec.[val_mod.PropertyEntry].new()
+    assert(Vec.len(all_props) == 1usize)
+    assert(val_mod.SingleValue.as_str(in all_props[0usize].value) == "Beta")
+
+    // Serial 18: ObjectManager.GetManagedObjects
+    match tr.Transport.pop_message(inout helper_cli.sock) catch |_| .None {
+        .Some(rep0) => {
+            var rep = move rep0
+            defer msg_mod.Message.close_fds(inout rep)
+            let _ = conn.Connection.send_message(inout server, inout rep) catch |_| 0u32
+            conn.Connection.flush(inout server) catch |_| {
+                assert(false)
+            }
+        }
+        .None => assert(false),
+    }
+    let managed = conn.Connection.get_managed_objects(inout client, "org.example.Service", "/org/example/Mgr") catch |_| Vec.[conn.ManagedObject].new()
+    assert(Vec.len(managed) == 1usize)
+    assert(String.as_str(managed[0usize].path) == "/org/example/Mgr/Item1")
+
+    // Verify get_exported_property on helper_srv after real Set + unregister_object on server.
+    match conn.Connection.get_exported_property(in helper_srv, "/org/example/Mgr/Item1", "org.example.Item", "Label") {
+        .Some(v) => assert(val_mod.SingleValue.as_str(in v) == "Beta"),
+        .None => assert(false),
+    }
+    assert(conn.Connection.unregister_object(inout server, item_id))
+    assert(!conn.Connection.unregister_object(inout server, item_id))
+
+    // 4j. emit_interfaces_added + emit_interfaces_removed + cancel_call.
+    let cancelled_id = conn.Connection.call_async(
+        inout client,
+        .Some("org.example.Service"),
+        "/org/example/Mgr",
+        .Some("org.example.Custom"),
+        "Unused",
+        "",
+        Vec.[u8].new(),
+        Vec.[i32].new(),
+        99u64,
+    ) catch |_| conn.PendingCallId.null()
+    assert(conn.Connection.cancel_call(inout client, cancelled_id))
+    assert(!conn.Connection.cancel_call(inout client, cancelled_id))
+
+    var props = Vec.[val_mod.PropertyEntry].with_capacity(1usize)
+    Vec.push(
+        inout props,
+        val_mod.PropertyEntry.{
+            name: String.from_str("Label"),
+            value: val_mod.SingleValue.str("Beta"),
+        },
+    )
+    var ifaces = Vec.[conn.InterfaceProperties].with_capacity(1usize)
+    Vec.push(
+        inout ifaces,
+        conn.InterfaceProperties.{
+            name: String.from_str("org.example.Item"),
+            properties: move props,
+        },
+    )
+    conn.Connection.emit_interfaces_added(inout server, "/org/example/Mgr", "/org/example/Mgr/Item1", Vec.as_slice(ifaces)) catch |_| {
+        assert(false)
+    }
+    let rem_ifaces: [Str; 1] = ["org.example.Item"]
+    conn.Connection.emit_interfaces_removed(inout server, "/org/example/Mgr", "/org/example/Mgr/Item1", Slice.as_view(rem_ifaces)) catch |_| {
+        assert(false)
+    }
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let _ = conn.Connection.poll_and_read(inout client, 1000) catch |_| 0usize
+    let _ = conn.Connection.dispatch(inout client) catch |_| 0usize
+
+    var saw_added = false
+    var saw_removed = false
+    loop {
+        match conn.Connection.pop_signal(inout client) {
+            .Some(ms0) => {
+                var ms = move ms0
+                defer msg_mod.Message.close_fds(inout ms.message)
+                if ms.user_tag == 55u64 {
+                    match msg_mod.Message.member_str(in ms.message) {
+                        .Some(mname) => {
+                            if mname == "InterfacesAdded" {
+                                saw_added = true
+                            }
+                            if mname == "InterfacesRemoved" {
+                                saw_removed = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    assert(saw_added and saw_removed)
+    assert(conn.Connection.remove_match(inout client, sub_id, false) catch |_| false)
+    assert(conn.Connection.match_count(in client) == 0usize)
+}
+
+@target(os = .Linux)
+test "integration connect_address live AF_UNIX listener with server thread" {
+    let pid = posix.getpid()
+    let sock_path = String.fmt("/tmp/stria_dbus_live_{}.sock", pid)
+    let sp = String.as_str(sock_path)
+    let _ = linux.unlinkat(linux.AT_FDCWD, sp, 0)
+    var listener = unix.UnixListener.bind(sp) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = unix.UnixListener.close(inout listener)
+        let _ = linux.unlinkat(linux.AT_FDCWD, sp, 0)
+    }
+
+    let guid = "11223344556677889900aabbccddeeff"
+    let srv_guid = String.from_str(guid)
+    let listen_fd = listener.fd
+
+    let server_handle = Thread.spawn(own || -> bool needs Alloc {
+        let l = unix.UnixListener.{ fd: listen_fd }
+        let accepted = unix.UnixListener.accept(in l) catch |_| {
+            return false
+        }
+        let srv_tr = tr.Transport.from_raw_fd(unix.UnixStream.raw_fd(in accepted)) catch |_| {
+            return false
+        }
+        var srv = conn.Connection.from_transport_server(move srv_tr, String.as_str(srv_guid), true, 5000) catch |_| {
+            return false
+        }
+        defer conn.Connection.close(inout srv)
+        loop {
+            let _ = conn.Connection.poll_and_read(inout srv, 50) catch |_| {
+                break
+            }
+            let _ = conn.Connection.dispatch(inout srv) catch |_| {
+                return false
+            }
+            match conn.Connection.pop_incoming_call(inout srv) {
+                .Some(c0) => {
+                    var call = move c0
+                    defer msg_mod.Message.close_fds(inout call)
+                    var ret = msg_mod.Message.method_return(call.serial, .None)
+                    var e = enc.Encoder.new()
+                    enc.Encoder.put_str(inout e, ":1.77") catch |_| {
+                        return false
+                    }
+                    msg_mod.Message.set_body_from_encoder(inout ret, "s", move e)
+                    let _ = conn.Connection.send_message(inout srv, inout ret) catch |_| {
+                        return false
+                    }
+                    let _ = conn.Connection.flush(inout srv) catch |_| {
+                        return false
+                    }
+                    return true
+                }
+                .None => {}
+            }
+        }
+        false
+    })
+
+    var addr_str = String.from_str("unix:path=")
+    String.push_str(inout addr_str, sp)
+    String.push_str(inout addr_str, ",guid=")
+    String.push_str(inout addr_str, guid)
+
+    var client = conn.Connection.connect_address(String.as_str(addr_str)) catch |_| {
+        assert(false)
+        let _ = JoinHandle.join(move server_handle)
+        return
+    }
+    defer conn.Connection.close(inout client)
+    assert(conn.Connection.unique_name(in client) == ":1.77")
+    assert(conn.Connection.server_guid(in client) == guid)
+    assert(conn.Connection.unix_fd_enabled(in client))
+    assert(JoinHandle.join(move server_handle))
+}
+
+test "integration FD leak safety, SCM_RIGHTS boundaries, unsolicited FDs, and SASL FD rejection" {
+    // 1. Message.decode closes owned FDs on ANY decode error.
+    let mfd = mmap.MemFd.create("dbus_decode_err_fd", 8usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(mfd.fd)
+    }
+    let duped = wt.dup_fd_cloexec(mfd.fd)
+    assert(duped >= 0)
+    var err_fds = Vec.[i32].with_capacity(1usize)
+    Vec.push(inout err_fds, duped)
+    let bad_frame: [u8; 4] = [0xFFu8, 0u8, 0u8, 0u8]
+    var dec_failed = false
+    let _ = msg_mod.Message.decode(Slice.as_view(bad_frame), move err_fds) catch |_| {
+        dec_failed = true
+        msg_mod.Message.empty_sentinel()
+    }
+    assert(dec_failed)
+    match target.os {
+        .Linux => {
+            assert(linux.fcntl_getfd(duped) == -errno.EBADF)
+        }
+        _ => {}
+    }
+
+    // 2. Outgoing SCM_RIGHTS boundary isolation: 0-FD msg1 + 1-FD msg2 queued before flush
+    // must deliver 0 FDs on msg1 and 1 FD on msg2 (never attached to msg1).
+    let (c0, s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var tx = move c0
+    var rx = move s0
+    defer tr.Transport.close(inout tx)
+    defer tr.Transport.close(inout rx)
+
+    var m1 = msg_mod.Message.signal("/org/example/One", "org.example.Iface", "NoFd")
+    m1.serial = 1u32
+
+    var m2 = msg_mod.Message.signal("/org/example/Two", "org.example.Iface", "WithFd")
+    m2.serial = 2u32
+    var e2 = enc.Encoder.new()
+    enc.Encoder.put_unix_fd(inout e2, mfd.fd) catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout m2, "h", move e2)
+
+    tr.Transport.enqueue_message(inout tx, in m1) catch |_| {
+        assert(false)
+    }
+    tr.Transport.enqueue_message(inout tx, in m2) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout tx) catch |_| {
+        assert(false)
+    }
+
+    let _ = tr.Transport.poll_and_read(inout rx, 1000) catch |_| 0usize
+    match tr.Transport.pop_message(inout rx) catch |_| .None {
+        .Some(r10) => {
+            var r1 = move r10
+            defer msg_mod.Message.close_fds(inout r1)
+            assert((r1.serial == 1u32) and (Vec.len(r1.fds) == 0usize))
+        }
+        .None => assert(false),
+    }
+    match tr.Transport.pop_message(inout rx) catch |_| .None {
+        .Some(r20) => {
+            var r2 = move r20
+            defer msg_mod.Message.close_fds(inout r2)
+            assert((r2.serial == 2u32) and (Vec.len(r2.fds) == 1usize))
+        }
+        .None => assert(false),
+    }
+
+    // 3. enqueue_raw rejects TooManyFds BEFORE duping, and rejects closed transport.
+    var many_fds = Vec.[i32].with_capacity(29usize)
+    for _ in 0usize..29usize {
+        Vec.push(inout many_fds, mfd.fd)
+    }
+    let one_byte: [u8; 1] = ['x']
+    var got_too_many = false
+    tr.Transport.enqueue_raw(inout tx, Slice.as_view(one_byte), Vec.as_slice(many_fds)) catch |e| {
+        match e {
+            .TooManyFds => {
+                got_too_many = true
+            }
+            _ => {}
+        }
+    }
+    assert(got_too_many)
+    assert(tr.Transport.pending_out_fds(in tx) == 0usize)
+
+    // 4. Connection.send_message rejects FDs when unix_fd_enabled == false.
+    let (ca, sa) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var conn_no_fd = conn.Connection.from_transport_raw(move ca, ":1.1", "0123456789abcdef0123456789abcdef", false)
+    var peer_no_fd = move sa
+    defer conn.Connection.close(inout conn_no_fd)
+    defer tr.Transport.close(inout peer_no_fd)
+    var fd_rejected = false
+    let _ = conn.Connection.send_message(inout conn_no_fd, inout m2) catch |e| {
+        match e {
+            .UnixFdUnsupported => {
+                fd_rejected = true
+            }
+            _ => {}
+        }
+        0u32
+    }
+    assert(fd_rejected)
+
+    // 5. SCM_RIGHTS FD sent during SASL is rejected and immediately closed.
+    let (cs, ss) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var sasl_tx = move cs
+    var sasl_rx = move ss
+    defer tr.Transport.close(inout sasl_tx)
+    defer tr.Transport.close(inout sasl_rx)
+    let one_fd: [i32; 1] = [mfd.fd]
+    tr.Transport.enqueue_raw(inout sasl_tx, "\0AUTH EXTERNAL\r\n", Slice.as_view(one_fd)) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout sasl_tx) catch |_| {
+        assert(false)
+    }
+    var sasl_fd_rej = false
+    let _ = tr.Transport.read_byte_timeout(inout sasl_rx, 1000) catch |e| {
+        match e {
+            .MalformedControl => {
+                sasl_fd_rej = true
+            }
+            _ => {}
+        }
+        0u8
+    }
+    assert(sasl_fd_rej)
+    assert(tr.Transport.pending_in_fds(in sasl_rx) == 0usize)
+
+    // 6. Unsolicited FD attached to a 0-FD D-Bus message is rejected and closed without shifting onto next msg.
+    let (cu, su) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var unsol_tx = move cu
+    var unsol_rx = move su
+    defer tr.Transport.close(inout unsol_tx)
+    defer tr.Transport.close(inout unsol_rx)
+    let m1_bytes = msg_mod.Message.encode(in m1) catch |_| Vec.[u8].new()
+    tr.Transport.enqueue_raw(inout unsol_tx, Vec.as_slice(m1_bytes), Slice.as_view(one_fd)) catch |_| {
+        assert(false)
+    }
+    tr.Transport.flush(inout unsol_tx) catch |_| {
+        assert(false)
+    }
+    let _ = tr.Transport.poll_and_read(inout unsol_rx, 1000) catch |_| 0usize
+    var unsol_rej = false
+    let _ = tr.Transport.pop_message(inout unsol_rx) catch |e| {
+        match e {
+            .MalformedControl => {
+                unsol_rej = true
+            }
+            _ => {}
+        }
+        .None
+    }
+    assert(unsol_rej)
+    assert(tr.Transport.pending_in_fds(in unsol_rx) == 0usize)
+
+    // 7. route_incoming_message closes FDs when handle_standard_method_call fails on send_message.
+    let (cr, sr) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cli_r = conn.Connection.from_transport_raw(move cr, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    var srv_r = conn.Connection.from_transport_raw(move sr, ":1.2", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout cli_r)
+    defer conn.Connection.close(inout srv_r)
+    var ping_with_fd = msg_mod.Message.method_call(.Some(":1.2"), "/a", .Some(wt.IFACE_PEER), "Ping")
+    var e_pfd = enc.Encoder.new()
+    enc.Encoder.put_unix_fd(inout e_pfd, mfd.fd) catch |_| {
+        assert(false)
+    }
+    msg_mod.Message.set_body_from_encoder(inout ping_with_fd, "h", move e_pfd)
+    let _ = conn.Connection.send_message(inout cli_r, inout ping_with_fd) catch |_| 0u32
+    conn.Connection.flush(inout cli_r) catch |_| {
+        assert(false)
+    }
+    let _ = conn.Connection.poll_and_read(inout srv_r, 1000) catch |_| 0usize
+    // Close underlying socket FD (keeping buffered in_bytes/in_fds) so replying InvalidArgs fails BadFd.
+    let raw_srv_fd = conn.Connection.raw_fd(in srv_r)
+    let _ = posix.close_fd(raw_srv_fd)
+    srv_r.sock.fd = -1
+    var dispatch_failed = false
+    let _ = conn.Connection.dispatch(inout srv_r) catch |_| {
+        dispatch_failed = true
+        0usize
+    }
+    assert(dispatch_failed)
+    assert(tr.Transport.pending_in_fds(in srv_r.sock) == 0usize)
+}
+
+test "integration D-Bus v0.43 nesting depth limits, empty arrays, unknown headers, and wire validations" {
+    // 1. Separate variant_depth: 32 structs + 32 variants = 64 total MUST succeed;
+    // 32 structs + 33 variants = 65 MUST fail DepthLimitExceeded.
+    var s32_sig = Vec.[u8].new()
+    for _ in 0usize..32usize {
+        Vec.push(inout s32_sig, '(')
+    }
+    Vec.push(inout s32_sig, 'y')
+    for _ in 0usize..32usize {
+        Vec.push(inout s32_sig, ')')
+    }
+    // Wrap s32_sig inside 32 nested variants (total = 32 variants + 32 structs = 64).
+    var e64 = enc.Encoder.new()
+    for _ in 0usize..31usize {
+        enc.Encoder.begin_variant(inout e64, "v") catch |_| {
+            assert(false)
+        }
+    }
+    enc.Encoder.begin_variant(inout e64, Vec.as_slice(s32_sig)) catch |_| {
+        assert(false)
+    }
+    for _ in 0usize..32usize {
+        enc.Encoder.begin_struct(inout e64)
+    }
+    enc.Encoder.put_byte(inout e64, 7u8)
+    for _ in 0usize..32usize {
+        enc.Encoder.end_struct(inout e64)
+    }
+    var d64 = dec.Decoder.new(enc.Encoder.as_bytes(in e64), wt.Endian.native(), 0usize)
+    let _ = dec.Decoder.skip_value(inout d64, "v", 0usize) catch |_| {
+        assert(false)
+        0usize
+    }
+
+    // Wrap s32_sig inside 33 nested variants (total = 33 + 32 = 65 > 64) -> DepthLimitExceeded!
+    var e65 = enc.Encoder.new()
+    for _ in 0usize..32usize {
+        enc.Encoder.begin_variant(inout e65, "v") catch |_| {
+            assert(false)
+        }
+    }
+    enc.Encoder.begin_variant(inout e65, Vec.as_slice(s32_sig)) catch |_| {
+        assert(false)
+    }
+    for _ in 0usize..32usize {
+        enc.Encoder.begin_struct(inout e65)
+    }
+    enc.Encoder.put_byte(inout e65, 7u8)
+    for _ in 0usize..32usize {
+        enc.Encoder.end_struct(inout e65)
+    }
+    var d65 = dec.Decoder.new(enc.Encoder.as_bytes(in e65), wt.Endian.native(), 0usize)
+    var got_depth65 = false
+    let _ = dec.Decoder.skip_value(inout d65, "v", 0usize) catch |we| {
+        match we {
+            .DepthLimitExceeded => {
+                got_depth65 = true
+            }
+            _ => {}
+        }
+        0usize
+    }
+    assert(got_depth65)
+
+    // 2. Empty array inside 34 variants of 31 nested arrays (34 + 31 = 65 > 64) must NOT reset depth!
+    var a31_sig = Vec.[u8].new()
+    for _ in 0usize..31usize {
+        Vec.push(inout a31_sig, 'a')
+    }
+    Vec.push(inout a31_sig, 'y')
+    var e_empty_deep = enc.Encoder.new()
+    for _ in 0usize..33usize {
+        enc.Encoder.begin_variant(inout e_empty_deep, "v") catch |_| {
+            assert(false)
+        }
+    }
+    enc.Encoder.begin_variant(inout e_empty_deep, Vec.as_slice(a31_sig)) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout e_empty_deep, 0u32)
+    var d_empty_deep = dec.Decoder.new(enc.Encoder.as_bytes(in e_empty_deep), wt.Endian.native(), 0usize)
+    var got_empty_depth = false
+    let _ = dec.Decoder.skip_value(inout d_empty_deep, "v", 0usize) catch |we| {
+        match we {
+            .DepthLimitExceeded => {
+                got_empty_depth = true
+            }
+            _ => {}
+        }
+        0usize
+    }
+    assert(got_empty_depth)
+
+    // 3. Unknown header field starts at depth (1, 1, 1) inside a(yv): 32 arrays inside unknown field => 33 > 32!
+    var a32_sig = Vec.[u8].new()
+    for _ in 0usize..32usize {
+        Vec.push(inout a32_sig, 'a')
+    }
+    Vec.push(inout a32_sig, 'y')
+    var uh = enc.Encoder.new()
+    enc.Encoder.put_byte(inout uh, wt.ENDIAN_LITTLE_BYTE)
+    enc.Encoder.put_byte(inout uh, wt.MessageType.to_byte(wt.MessageType.Signal))
+    enc.Encoder.put_byte(inout uh, 0u8)
+    enc.Encoder.put_byte(inout uh, 1u8)
+    enc.Encoder.put_u32(inout uh, 0u32)
+    enc.Encoder.put_u32(inout uh, 1u32)
+    let uh_mark = enc.Encoder.begin_array(inout uh, 8usize)
+    enc.Encoder.begin_struct(inout uh)
+    enc.Encoder.put_byte(inout uh, 99u8)
+    enc.Encoder.begin_variant(inout uh, Vec.as_slice(a32_sig)) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_u32(inout uh, 0u32)
+    enc.Encoder.end_struct(inout uh)
+    enc.Encoder.end_array(inout uh, uh_mark) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.pad_to(inout uh, 8usize)
+    var got_hdr_depth = false
+    let _ = msg_mod.Message.decode(enc.Encoder.as_bytes(in uh), Vec.[i32].new()) catch |we| {
+        match we {
+            .DepthLimitExceeded => {
+                got_hdr_depth = true
+            }
+            _ => {}
+        }
+        msg_mod.Message.empty_sentinel()
+    }
+    assert(got_hdr_depth)
+
+    // 4. FixedHeader.header_total_len rejects fields_len > MAX_ARRAY_SIZE with ArrayTooLarge.
+    let big_hdr = wt.FixedHeader.{
+        endian: wt.Endian.Little,
+        msg_type: wt.MessageType.MethodCall,
+        flags: 0u8,
+        protocol_version: 1u8,
+        body_len: 0u32,
+        serial: 1u32,
+        fields_len: u32.trunc(wt.MAX_ARRAY_SIZE + 1usize),
+    }
+    var got_arr_big = false
+    let _ = wt.FixedHeader.header_total_len(in big_hdr) catch |we| {
+        match we {
+            .ArrayTooLarge => {
+                got_arr_big = true
+            }
+            _ => {}
+        }
+        0usize
+    }
+    assert(got_arr_big)
+
+    // 5. Unconditional header validation & has_unix_fds mismatch & non-empty sig with 0 body.
+    var bad_ret = msg_mod.Message.method_return(1u32, .None)
+    bad_ret.serial = 2u32
+    bad_ret.fields.interface_name = String.from_str("not_a_valid_iface")
+    var got_bad_iface = false
+    let _ = msg_mod.Message.encode(in bad_ret) catch |we| {
+        match we {
+            .InvalidInterfaceName => {
+                got_bad_iface = true
+            }
+            _ => {}
+        }
+        Vec.[u8].new()
+    }
+    assert(got_bad_iface)
+
+    var bad_sig_body = msg_mod.Message.method_return(1u32, .None)
+    bad_sig_body.serial = 3u32
+    bad_sig_body.fields.signature = String.from_str("u")
+    var got_trunc = false
+    let _ = msg_mod.Message.encode(in bad_sig_body) catch |we| {
+        match we {
+            .Truncated => {
+                got_trunc = true
+            }
+            _ => {}
+        }
+        Vec.[u8].new()
+    }
+    assert(got_trunc)
+
+    var bad_fd_decl = msg_mod.Message.method_return(1u32, .None)
+    bad_fd_decl.serial = 4u32
+    bad_fd_decl.fields.has_unix_fds = true
+    bad_fd_decl.fields.unix_fds = 2u32
+    var got_fd_mismatch = false
+    let _ = msg_mod.Message.encode(in bad_fd_decl) catch |we| {
+        match we {
+            .MissingFd => {
+                got_fd_mismatch = true
+            }
+            _ => {}
+        }
+        Vec.[u8].new()
+    }
+    assert(got_fd_mismatch)
+
+    // 6. Odd child_count in .Dict fails InvalidContainerState.
+    var bad_dict_tree = val_mod.ValueTree.new()
+    let odd_k = val_mod.ValueTree.add_str(inout bad_dict_tree, "only_key")
+    let odd_slice: [u32; 1] = [odd_k]
+    let d_id = val_mod.ValueTree.add_dict(inout bad_dict_tree, "s", "u", Slice.as_view(odd_slice))
+    var de_odd = enc.Encoder.new()
+    var got_odd_dict = false
+    val_mod.encode_node(inout de_odd, in bad_dict_tree, d_id) catch |we| {
+        match we {
+            .InvalidContainerState => {
+                got_odd_dict = true
+            }
+            _ => {}
+        }
+    }
+    assert(got_odd_dict)
+
+    // 7. call_async_message rejects FLAG_NO_REPLY_EXPECTED, and timeout_ms == 0 polls once non-blockingly.
+    let (ct, st) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var cc = conn.Connection.from_transport_raw(move ct, ":1.1", "0123456789abcdef0123456789abcdef", true)
+    var sc = conn.Connection.from_transport_raw(move st, ":1.2", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout cc)
+    defer conn.Connection.close(inout sc)
+
+    var no_reply_msg = msg_mod.Message.method_call(.Some(":1.2"), "/a", .Some("org.example.A"), "Ping")
+    no_reply_msg.flags = wt.FLAG_NO_REPLY_EXPECTED
+    var got_no_reply_err = false
+    let _ = conn.Connection.call_async_message(inout cc, inout no_reply_msg, 0u64) catch |e| {
+        match e {
+            .InvalidArgument => {
+                got_no_reply_err = true
+            }
+            _ => {}
+        }
+        conn.PendingCallId.null()
+    }
+    assert(got_no_reply_err)
+
+    // Pre-enqueue reply for serial 1 on server, then call_blocking_message with timeout_ms = 0 succeeds!
+    var pre_ret = msg_mod.Message.method_return(1u32, .None)
+    let _ = conn.Connection.send_message(inout sc, inout pre_ret) catch |_| 0u32
+    conn.Connection.flush(inout sc) catch |_| {
+        assert(false)
+    }
+    var zero_to_call = msg_mod.Message.method_call(.Some(":1.2"), "/a", .Some("org.example.A"), "Fast")
+    zero_to_call.serial = 1u32
+    var zero_ret = conn.Connection.call_blocking_message(inout cc, inout zero_to_call, 0) catch |_| {
+        assert(false)
+        msg_mod.Message.empty_sentinel()
+    }
+    msg_mod.Message.close_fds(inout zero_ret)
+}
+
+test "integration Properties.Set write-only suppression, UnixFd rejection, and empty interface lookup" {
+    let (c0, s0) = tr.Transport.pair() catch |_| {
+        assert(false)
+        return
+    }
+    var client = conn.Connection.from_transport_raw(move c0, ":1.10", "0123456789abcdef0123456789abcdef", true)
+    var server = conn.Connection.from_transport_raw(move s0, ":1.20", "0123456789abcdef0123456789abcdef", true)
+    defer conn.Connection.close(inout client)
+    defer conn.Connection.close(inout server)
+
+    let _ = conn.Connection.register_object(inout server, "/org/example/Obj", intro.NodeInfo.new("/org/example/Obj"), false) catch |_| {
+        assert(false)
+        return
+    }
+    // Secret: write-only property.
+    conn.Connection.set_exported_property(
+        inout server, "/org/example/Obj", "org.example.Sec", "Secret",
+        val_mod.SingleValue.str("init"), intro.PropertyAccess.Write, false,
+    ) catch |_| {
+        assert(false)
+    }
+    // UniqueName: exists on only one interface (tests unambiguous empty target_iface).
+    conn.Connection.set_exported_property(
+        inout server, "/org/example/Obj", "org.example.One", "UniqueProp",
+        val_mod.SingleValue.str("v1"), intro.PropertyAccess.ReadWrite, false,
+    ) catch |_| {
+        assert(false)
+    }
+    // SharedProp: exists on TWO interfaces (tests ambiguous empty target_iface -> InvalidArgs).
+    conn.Connection.set_exported_property(
+        inout server, "/org/example/Obj", "org.example.One", "SharedProp",
+        val_mod.SingleValue.u32_val(1u32), intro.PropertyAccess.ReadWrite, false,
+    ) catch |_| {
+        assert(false)
+    }
+    conn.Connection.set_exported_property(
+        inout server, "/org/example/Obj", "org.example.Two", "SharedProp",
+        val_mod.SingleValue.u32_val(2u32), intro.PropertyAccess.ReadWrite, false,
+    ) catch |_| {
+        assert(false)
+    }
+
+    // 1. Set write-only Secret -> must succeed WITHOUT emitting PropertiesChanged!
+    var e_wo = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_wo, "org.example.Sec") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout e_wo, "Secret") catch |_| {
+        assert(false)
+    }
+    val_mod.encode_single_as_variant(inout e_wo, in val_mod.SingleValue.str("top-secret")) catch |_| {
+        assert(false)
+    }
+    let (b_wo, f_wo) = enc.Encoder.into_parts(move e_wo)
+    let id_wo = conn.Connection.call_async(
+        inout client, .Some(":1.20"), "/org/example/Obj", .Some(wt.IFACE_PROPERTIES), "Set",
+        "ssv", move b_wo, move f_wo, 1u64,
+    ) catch |_| conn.PendingCallId.null()
+
+    // 2. Set with UnixFd nested inside variant struct -> must fail InvalidArgs!
+    let mfd = mmap.MemFd.create("dbus_prop_fd_inject", 8usize) catch |_| {
+        assert(false)
+        return
+    }
+    defer {
+        let _ = posix.close_fd(mfd.fd)
+    }
+    var e_fd = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_fd, "org.example.One") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout e_fd, "UniqueProp") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_variant(inout e_fd, "(sh)") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.begin_struct(inout e_fd)
+    enc.Encoder.put_str(inout e_fd, "x") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_unix_fd(inout e_fd, mfd.fd) catch |_| {
+        assert(false)
+    }
+    enc.Encoder.end_struct(inout e_fd)
+    let (b_fd, f_fd) = enc.Encoder.into_parts(move e_fd)
+    let id_fd = conn.Connection.call_async(
+        inout client, .Some(":1.20"), "/org/example/Obj", .Some(wt.IFACE_PROPERTIES), "Set",
+        "ssv", move b_fd, move f_fd, 2u64,
+    ) catch |_| conn.PendingCallId.null()
+
+    // 3. Unambiguous empty interface Set + Get on UniqueProp.
+    var e_emp_set = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_emp_set, "") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout e_emp_set, "UniqueProp") catch |_| {
+        assert(false)
+    }
+    val_mod.encode_single_as_variant(inout e_emp_set, in val_mod.SingleValue.str("v2")) catch |_| {
+        assert(false)
+    }
+    let (b_es, f_es) = enc.Encoder.into_parts(move e_emp_set)
+    let id_es = conn.Connection.call_async(
+        inout client, .Some(":1.20"), "/org/example/Obj", .Some(wt.IFACE_PROPERTIES), "Set",
+        "ssv", move b_es, move f_es, 3u64,
+    ) catch |_| conn.PendingCallId.null()
+
+    var e_emp_get = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_emp_get, "") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout e_emp_get, "UniqueProp") catch |_| {
+        assert(false)
+    }
+    let (b_eg, f_eg) = enc.Encoder.into_parts(move e_emp_get)
+    let id_eg = conn.Connection.call_async(
+        inout client, .Some(":1.20"), "/org/example/Obj", .Some(wt.IFACE_PROPERTIES), "Get",
+        "ss", move b_eg, move f_eg, 4u64,
+    ) catch |_| conn.PendingCallId.null()
+
+    // 4. Ambiguous empty interface Get on SharedProp -> must fail InvalidArgs!
+    var e_amb = enc.Encoder.new()
+    enc.Encoder.put_str(inout e_amb, "") catch |_| {
+        assert(false)
+    }
+    enc.Encoder.put_str(inout e_amb, "SharedProp") catch |_| {
+        assert(false)
+    }
+    let (b_amb, f_amb) = enc.Encoder.into_parts(move e_amb)
+    let id_amb = conn.Connection.call_async(
+        inout client, .Some(":1.20"), "/org/example/Obj", .Some(wt.IFACE_PROPERTIES), "Get",
+        "ss", move b_amb, move f_amb, 5u64,
+    ) catch |_| conn.PendingCallId.null()
+
+    conn.Connection.flush(inout client) catch |_| {
+        assert(false)
+    }
+    let _ = conn.Connection.poll_and_read(inout server, 1000) catch |_| 0usize
+    let _ = conn.Connection.dispatch(inout server) catch |_| 0usize
+    conn.Connection.flush(inout server) catch |_| {
+        assert(false)
+    }
+    let _ = conn.Connection.poll_and_read(inout client, 1000) catch |_| 0usize
+    let _ = conn.Connection.dispatch(inout client) catch |_| 0usize
+
+    // Verify replies.
+    match conn.Connection.take_reply(inout client, id_wo) {
+        .Some(r) => assert(!r.is_error),
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_fd) {
+        .Some(r) => assert(r.is_error and (String.as_str(r.error_name) == "org.freedesktop.DBus.Error.InvalidArgs")),
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_es) {
+        .Some(r) => assert(!r.is_error),
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_eg) {
+        .Some(r) => {
+            assert(!r.is_error)
+            var d = msg_mod.Message.body_decoder(in r.message)
+            let v = val_mod.decode_variant_unwrapped(inout d) catch |_| val_mod.SingleValue.str("")
+            assert(val_mod.SingleValue.as_str(in v) == "v2")
+        }
+        .None => assert(false),
+    }
+    match conn.Connection.take_reply(inout client, id_amb) {
+        .Some(r) => assert(r.is_error and (String.as_str(r.error_name) == "org.freedesktop.DBus.Error.InvalidArgs")),
+        .None => assert(false),
+    }
+
+    // Verify ONLY UniqueProp emitted PropertiesChanged (with resolved iface "org.example.One"), NEVER Secret!
+    var prop_sig_count: usize = 0usize
+    loop {
+        match conn.Connection.pop_signal(inout client) {
+            .Some(ms0) => {
+                var ms = move ms0
+                defer msg_mod.Message.close_fds(inout ms.message)
+                prop_sig_count = prop_sig_count + 1usize
+                var d = msg_mod.Message.body_decoder(in ms.message)
+                let sig_iface = dec.Decoder.get_string(inout d) catch |_| String.new()
+                assert(String.as_str(sig_iface) == "org.example.One")
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    assert(prop_sig_count == 1usize)
+}

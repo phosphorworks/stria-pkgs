@@ -44,6 +44,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui`: Pure-Stria zero-FFI UI core engine with four-phase SoA frames, linear `Group` pairing, `SignalGraph`, four-sweep O(N) layout, and Fenwick virtual lists.
 - `pkgs/ui`: Analytical springs, FLIP transitions, fade-exit ghosts, SIMD 4-wide hit-testing, focus scopes, chorded shortcuts, undo stack, reactive themes, and accessibility diffing.
 - `pkgs/ui_inspect`: Headless UI calipers with `FakeShell`, `OutlineText`, deterministic `Tape` replay, 18-rule layout linter, `DrawList` frame audits, and zero-alloc checks.
+- `pkgs/dbus`: Pure-Stria zero-FFI D-Bus v0.43 wire codec, SIMD validators, `AF_UNIX` and `SCM_RIGHTS` transport, and SASL `EXTERNAL` auth. Also adds match rules, XML introspection via `pkgs/xml`, and a client/service `Connection`.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

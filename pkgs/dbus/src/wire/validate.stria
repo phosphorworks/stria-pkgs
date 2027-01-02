@@ -1,0 +1,592 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// SIMD-accelerated D-Bus Specification v0.43 string, object-path, bus/interface/member name,
+// and complete-signature validators and signature type-cursor utilities.
+
+module wire/validate
+
+import std/text/utf8 as utf8
+import wire/types as wt
+
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= '0') and (b <= '9')
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) or is_ascii_digit(b) or (b == '_')
+}
+
+fn is_bus_ident_char(b: u8) -> bool {
+    is_ident_char(b) or (b == '-')
+}
+
+// SIMD u8x16 helper: returns true iff every byte in chunk is in [A-Za-z0-9_].
+fn simd_all_ident_chars(chunk: u8x16) -> bool {
+    let in_lower = (chunk -% u8x16.splat('a')) -| u8x16.splat(25u8)
+    let in_upper = (chunk -% u8x16.splat('A')) -| u8x16.splat(25u8)
+    let in_digit = (chunk -% u8x16.splat('0')) -| u8x16.splat(9u8)
+    let is_under = chunk ^ u8x16.splat('_')
+    let m = vec.min(vec.min(in_lower, in_upper), vec.min(in_digit, is_under))
+    !vec.any(m)
+}
+
+// SIMD u8x16 helper: returns true iff every byte in chunk is in [A-Za-z0-9_/].
+fn simd_all_path_chars(chunk: u8x16) -> bool {
+    let in_lower = (chunk -% u8x16.splat('a')) -| u8x16.splat(25u8)
+    let in_upper = (chunk -% u8x16.splat('A')) -| u8x16.splat(25u8)
+    let in_digit = (chunk -% u8x16.splat('0')) -| u8x16.splat(9u8)
+    let is_under = chunk ^ u8x16.splat('_')
+    let is_slash = chunk ^ u8x16.splat('/')
+    let m = vec.min(vec.min(vec.min(in_lower, in_upper), vec.min(in_digit, is_under)), is_slash)
+    !vec.any(m)
+}
+
+// Validates that bytes is valid RFC 3629 UTF-8 with NO interior NUL bytes (D-Bus STRING rule).
+// Uses a 16-byte u8x16 SIMD fast path for ASCII non-NUL chunks.
+pub fn validate_dbus_string_bytes(bytes: view [u8]) fails wt.WireError {
+    let n = Slice.len(bytes)
+    var pos: usize = 0usize
+    loop {
+        if (pos + 16usize) <= n {
+            let chunk = u8x16.load(bytes, pos)
+            if (vec.bitmask(chunk) == 0u32) and vec.all(chunk) {
+                pos = pos + 16usize
+                continue
+            }
+        }
+        if pos >= n {
+            return
+        }
+        let b0 = bytes[pos]
+        if b0 == 0u8 {
+            fail wt.WireError.InteriorNul
+        }
+        if b0 < 0x80u8 {
+            pos = pos + 1usize
+            continue
+        }
+        let dec = utf8.decode_next(bytes, pos)
+        if !dec.ok {
+            fail wt.WireError.InvalidUtf8
+        }
+        pos = pos + dec.len
+    }
+}
+
+pub fn is_valid_dbus_string(s: Str) -> bool {
+    validate_dbus_string_bytes(s) catch |_| {
+        return false
+    }
+    true
+}
+
+// Validates a D-Bus object path per Specification v0.43 using u8x16 SIMD fast paths.
+pub fn is_valid_object_path(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (s[0usize] != '/') {
+        return false
+    }
+    if n == 1usize {
+        return true
+    }
+    if s[n - 1usize] == '/' {
+        return false
+    }
+    // Check character class and no consecutive "//" in 16-byte SIMD windows.
+    var pos: usize = 0usize
+    let slash_vec = u8x16.splat('/')
+    loop {
+        if (pos + 17usize) > n {
+            break
+        }
+        let cur = u8x16.load(s, pos)
+        if !simd_all_path_chars(cur) {
+            return false
+        }
+        let next = u8x16.load(s, pos + 1usize)
+        // Lane is 0 iff both cur[i] == '/' and next[i] == '/'.
+        let pair_diff = (cur ^ slash_vec) | (next ^ slash_vec)
+        if !vec.all(pair_diff) {
+            return false
+        }
+        pos = pos + 16usize
+    }
+    var prev_slash = (pos > 0usize) and (s[pos - 1usize] == '/')
+    for i in pos..n {
+        let b = s[i]
+        if b == '/' {
+            if prev_slash {
+                return false
+            }
+            prev_slash = true
+        } else if is_ident_char(b) {
+            prev_slash = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_object_path(s: Str) fails wt.WireError {
+    if !is_valid_object_path(s) {
+        fail wt.WireError.InvalidObjectPath
+    }
+}
+
+// Validates a D-Bus member name: 1..=255 bytes, [A-Za-z0-9_], must not begin with a digit.
+pub fn is_valid_member_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > wt.MAX_NAME_LEN) {
+        return false
+    }
+    let first = s[0usize]
+    if (!is_ascii_alpha(first)) and (first != '_') {
+        return false
+    }
+    var pos: usize = 1usize
+    loop {
+        if (pos + 16usize) > n {
+            break
+        }
+        let chunk = u8x16.load(s, pos)
+        if !simd_all_ident_chars(chunk) {
+            return false
+        }
+        pos = pos + 16usize
+    }
+    for i in pos..n {
+        if !is_ident_char(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_member_name(s: Str) fails wt.WireError {
+    if !is_valid_member_name(s) {
+        fail wt.WireError.InvalidMemberName
+    }
+}
+
+// Validates a D-Bus interface name (and error name): 1..=255 bytes, >= 2 dot-separated elements,
+// each element non-empty, [A-Za-z0-9_], not starting with a digit.
+pub fn is_valid_interface_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > wt.MAX_NAME_LEN) {
+        return false
+    }
+    var elem_count: usize = 0usize
+    var elem_len: usize = 0usize
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '.' {
+            if elem_len == 0usize {
+                return false
+            }
+            elem_count = elem_count + 1usize
+            elem_len = 0usize
+        } else {
+            if elem_len == 0usize {
+                if (!is_ascii_alpha(b)) and (b != '_') {
+                    return false
+                }
+            } else {
+                if !is_ident_char(b) {
+                    return false
+                }
+            }
+            elem_len = elem_len + 1usize
+        }
+    }
+    if elem_len == 0usize {
+        return false
+    }
+    (elem_count + 1usize) >= 2usize
+}
+
+pub fn validate_interface_name(s: Str) fails wt.WireError {
+    if !is_valid_interface_name(s) {
+        fail wt.WireError.InvalidInterfaceName
+    }
+}
+
+pub fn is_valid_error_name(s: Str) -> bool {
+    is_valid_interface_name(s)
+}
+
+pub fn validate_error_name(s: Str) fails wt.WireError {
+    if !is_valid_error_name(s) {
+        fail wt.WireError.InvalidErrorName
+    }
+}
+
+// Validates a unique D-Bus connection name (e.g. ":1.42").
+pub fn is_unique_bus_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n < 4usize) or (n > wt.MAX_NAME_LEN) or (s[0usize] != ':') {
+        return false
+    }
+    var elem_count: usize = 0usize
+    var elem_len: usize = 0usize
+    for i in 1usize..n {
+        let b = s[i]
+        if b == '.' {
+            if elem_len == 0usize {
+                return false
+            }
+            elem_count = elem_count + 1usize
+            elem_len = 0usize
+        } else {
+            if !is_bus_ident_char(b) {
+                return false
+            }
+            elem_len = elem_len + 1usize
+        }
+    }
+    if elem_len == 0usize {
+        return false
+    }
+    (elem_count + 1usize) >= 2usize
+}
+
+// Validates a well-known D-Bus bus name (e.g. "org.freedesktop.DBus", "org.my-app.Service").
+pub fn is_well_known_bus_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > wt.MAX_NAME_LEN) or (s[0usize] == ':') {
+        return false
+    }
+    var elem_count: usize = 0usize
+    var elem_len: usize = 0usize
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '.' {
+            if elem_len == 0usize {
+                return false
+            }
+            elem_count = elem_count + 1usize
+            elem_len = 0usize
+        } else {
+            if elem_len == 0usize {
+                if (!is_ascii_alpha(b)) and (b != '_') and (b != '-') {
+                    return false
+                }
+            } else {
+                if !is_bus_ident_char(b) {
+                    return false
+                }
+            }
+            elem_len = elem_len + 1usize
+        }
+    }
+    if elem_len == 0usize {
+        return false
+    }
+    (elem_count + 1usize) >= 2usize
+}
+
+pub fn is_valid_bus_name(s: Str) -> bool {
+    if Slice.len(s) == 0usize {
+        return false
+    }
+    if s[0usize] == ':' {
+        return is_unique_bus_name(s)
+    }
+    is_well_known_bus_name(s)
+}
+
+pub fn validate_bus_name(s: Str) fails wt.WireError {
+    if !is_valid_bus_name(s) {
+        fail wt.WireError.InvalidBusName
+    }
+}
+
+// Parses one single complete type starting at sig[pos] with D-Bus v0.43 nesting depth tracking:
+// array_depth <= 32, struct_depth <= 32, and array_depth + struct_depth + variant_depth <= 64.
+// Returns the byte index immediately following the complete type.
+pub fn parse_complete_type_at_depth(
+    sig: view [u8],
+    pos: usize,
+    array_depth: usize,
+    struct_depth: usize,
+    variant_depth: usize,
+) -> usize fails wt.WireError {
+    let n = Slice.len(sig)
+    if pos >= n {
+        fail wt.WireError.InvalidSignature
+    }
+    let code = sig[pos]
+    if wt.is_basic_type(code) {
+        return pos + 1usize
+    }
+    if code == wt.TYPE_VARIANT {
+        if (array_depth + struct_depth + variant_depth + 1usize) > wt.MAX_CONTAINER_DEPTH {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        return pos + 1usize
+    }
+    if code == wt.TYPE_ARRAY {
+        let next_ad = array_depth + 1usize
+        if (next_ad > wt.MAX_ARRAY_DEPTH) or ((next_ad + struct_depth + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        let elem_pos = pos + 1usize
+        if elem_pos >= n {
+            fail wt.WireError.InvalidSignature
+        }
+        if sig[elem_pos] == wt.TYPE_DICT_OPEN {
+            let next_sd = struct_depth + 1usize
+            if (next_sd > wt.MAX_STRUCT_DEPTH) or ((next_ad + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+                fail wt.WireError.DepthLimitExceeded
+            }
+            let key_pos = elem_pos + 1usize
+            if key_pos >= n {
+                fail wt.WireError.InvalidSignature
+            }
+            // Dict-entry keys MUST be a basic type (no containers).
+            if !wt.is_basic_type(sig[key_pos]) {
+                fail wt.WireError.InvalidSignature
+            }
+            let val_end = parse_complete_type_at_depth(sig, key_pos + 1usize, next_ad, next_sd, variant_depth)?
+            if (val_end >= n) or (sig[val_end] != wt.TYPE_DICT_CLOSE) {
+                fail wt.WireError.InvalidSignature
+            }
+            return val_end + 1usize
+        }
+        return parse_complete_type_at_depth(sig, elem_pos, next_ad, struct_depth, variant_depth)?
+    }
+    if code == wt.TYPE_STRUCT_OPEN {
+        let next_sd = struct_depth + 1usize
+        if (next_sd > wt.MAX_STRUCT_DEPTH) or ((array_depth + next_sd + variant_depth) > wt.MAX_CONTAINER_DEPTH) {
+            fail wt.WireError.DepthLimitExceeded
+        }
+        var cur = pos + 1usize
+        if (cur >= n) or (sig[cur] == wt.TYPE_STRUCT_CLOSE) {
+            // Empty structs "()" are forbidden by the D-Bus specification.
+            fail wt.WireError.InvalidSignature
+        }
+        loop {
+            if cur >= n {
+                fail wt.WireError.InvalidSignature
+            }
+            if sig[cur] == wt.TYPE_STRUCT_CLOSE {
+                return cur + 1usize
+            }
+            cur = parse_complete_type_at_depth(sig, cur, array_depth, next_sd, variant_depth)?
+        }
+    }
+    // Bare ')', '{', '}', or unknown type code is invalid.
+    fail wt.WireError.InvalidSignature
+}
+
+// Validates a complete D-Bus signature (0 or more single complete types, <= 255 bytes).
+pub fn validate_signature_bytes(sig: view [u8]) fails wt.WireError {
+    let n = Slice.len(sig)
+    if n > wt.MAX_SIGNATURE_LEN {
+        fail wt.WireError.InvalidSignature
+    }
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            return
+        }
+        pos = parse_complete_type_at_depth(sig, pos, 0usize, 0usize, 0usize)?
+    }
+}
+
+pub fn validate_signature(sig: Str) fails wt.WireError {
+    validate_signature_bytes(sig)?
+}
+
+pub fn is_valid_signature(sig: Str) -> bool {
+    validate_signature(sig) catch |_| {
+        return false
+    }
+    true
+}
+
+// Validates that sig is exactly ONE single complete type (required for VARIANT signatures).
+pub fn validate_single_complete_type(sig: Str) fails wt.WireError {
+    let n = Slice.len(sig)
+    if (n == 0usize) or (n > wt.MAX_SIGNATURE_LEN) {
+        fail wt.WireError.InvalidSignature
+    }
+    let end = parse_complete_type_at_depth(sig, 0usize, 0usize, 0usize, 0usize)?
+    if end != n {
+        fail wt.WireError.InvalidSignature
+    }
+}
+
+pub fn is_valid_single_type(sig: Str) -> bool {
+    validate_single_complete_type(sig) catch |_| {
+        return false
+    }
+    true
+}
+
+// Returns the end offset of the single complete type starting at sig[start].
+pub fn next_complete_type(sig: Str, start: usize) -> usize fails wt.WireError {
+    parse_complete_type_at_depth(sig, start, 0usize, 0usize, 0usize)?
+}
+
+// Returns the end offset of the single complete type starting at sig[start] with caller-accumulated nesting depth.
+pub fn next_complete_type_at_depth(
+    sig: Str,
+    start: usize,
+    array_depth: usize,
+    struct_depth: usize,
+    variant_depth: usize,
+) -> usize fails wt.WireError {
+    parse_complete_type_at_depth(sig, start, array_depth, struct_depth, variant_depth)?
+}
+
+// Returns the wire alignment (1, 2, 4, or 8) of the complete type starting at sig[start].
+pub fn signature_alignment(sig: Str, start: usize) -> usize fails wt.WireError {
+    if start >= Slice.len(sig) {
+        fail wt.WireError.InvalidSignature
+    }
+    wt.type_alignment(sig[start])?
+}
+
+test "validate dbus strings utf8 and simd fast paths" {
+    assert(is_valid_dbus_string(""))
+    assert(is_valid_dbus_string("hello world"))
+    assert(is_valid_dbus_string("0123456789abcdef0123456789abcdef_long_ascii_string"))
+    assert(is_valid_dbus_string("héllo 🌐 мир 日本語"))
+
+    // Embedded NUL inside first 16 bytes and after 16 bytes must be rejected.
+    let nul_early: [u8; 4] = ['a', 0u8, 'b', 'c']
+    var err_early = false
+    validate_dbus_string_bytes(Slice.as_view(nul_early)) catch |e| {
+        match e {
+            .InteriorNul => {
+                err_early = true
+            }
+            _ => {}
+        }
+    }
+    assert(err_early)
+
+    let nul_late: [u8; 20] = [
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+        'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+        'q', 0u8, 's', 't',
+    ]
+    var err_late = false
+    validate_dbus_string_bytes(Slice.as_view(nul_late)) catch |e| {
+        match e {
+            .InteriorNul => {
+                err_late = true
+            }
+            _ => {}
+        }
+    }
+    assert(err_late)
+
+    // Invalid UTF-8 (overlong / surrogate / stray continuation).
+    let bad_utf8: [u8; 20] = [
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+        'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+        0xFFu8, 0xFEu8, 'x', 'y',
+    ]
+    var err_utf8 = false
+    validate_dbus_string_bytes(Slice.as_view(bad_utf8)) catch |e| {
+        match e {
+            .InvalidUtf8 => {
+                err_utf8 = true
+            }
+            _ => {}
+        }
+    }
+    assert(err_utf8)
+}
+
+test "validate object paths interface member and bus names" {
+    assert(is_valid_object_path("/"))
+    assert(is_valid_object_path("/org/freedesktop/DBus"))
+    assert(is_valid_object_path("/org/freedesktop/portal/desktop/request/1_42/token_0123456789"))
+    assert(!is_valid_object_path(""))
+    assert(!is_valid_object_path("org/freedesktop/DBus"))
+    assert(!is_valid_object_path("/org/freedesktop/DBus/"))
+    assert(!is_valid_object_path("/org//freedesktop"))
+    assert(!is_valid_object_path("/org/freedesktop/portal/desktop//extra/long/path"))
+    assert(!is_valid_object_path("/org/free-desktop"))
+    assert(!is_valid_object_path("/org/freedesktop/portal/desktop/bad-char-in-tail"))
+
+    assert(is_valid_interface_name("org.freedesktop.DBus"))
+    assert(is_valid_interface_name("org.freedesktop.DBus.Properties"))
+    assert(is_valid_interface_name("_a._b"))
+    assert(!is_valid_interface_name(""))
+    assert(!is_valid_interface_name("single"))
+    assert(!is_valid_interface_name(".leading.dot"))
+    assert(!is_valid_interface_name("trailing.dot."))
+    assert(!is_valid_interface_name("double..dot"))
+    assert(!is_valid_interface_name("org.1digit.Bad"))
+    assert(!is_valid_interface_name("org.has-hyphen.Bad"))
+
+    assert(is_valid_member_name("Hello"))
+    assert(is_valid_member_name("GetAllProperties_v2_long_identifier_name"))
+    assert(is_valid_member_name("_private"))
+    assert(!is_valid_member_name(""))
+    assert(!is_valid_member_name("0starts_with_digit"))
+    assert(!is_valid_member_name("has.dot"))
+    assert(!is_valid_member_name("has-hyphen"))
+
+    assert(is_valid_bus_name(":1.42"))
+    assert(is_unique_bus_name(":1.42"))
+    assert(!is_well_known_bus_name(":1.42"))
+    assert(is_valid_bus_name(":1.0-abc_9"))
+    assert(!is_valid_bus_name(":1"))
+    assert(!is_valid_bus_name(":1..2"))
+    assert(is_valid_bus_name("org.freedesktop.DBus"))
+    assert(is_valid_bus_name("org.my-app.StatusNotifierItem-1234-1"))
+    assert(is_well_known_bus_name("org.my-app.Service"))
+    assert(!is_valid_bus_name("org.123.Invalid"))
+    assert(!is_valid_bus_name("singleelement"))
+}
+
+test "validate complete signatures and depth limits" {
+    assert(is_valid_signature(""))
+    assert(is_valid_signature("ybnqiuxtdhsogv"))
+    assert(is_valid_signature("a{sv}"))
+    assert(is_valid_signature("(ua{sv}as)"))
+    assert(is_valid_signature("a{oa{sa{sv}}}"))
+    assert(is_valid_single_type("a{sv}"))
+    assert(is_valid_single_type("(ua{sv}as)"))
+    assert(!is_valid_single_type(""))
+    assert(!is_valid_single_type("ii"))
+
+    // Invalid signatures per spec:
+    assert(!is_valid_signature("()"))
+    assert(!is_valid_signature("a"))
+    assert(!is_valid_signature("{sv}"))
+    assert(!is_valid_signature("a{vs}"))
+    assert(!is_valid_signature("a{(ii)s}"))
+    assert(!is_valid_signature("a{asv}"))
+    assert(!is_valid_signature("a{s}"))
+    assert(!is_valid_signature("a{svv}"))
+    assert(!is_valid_signature("(ii"))
+    assert(!is_valid_signature("ii)"))
+    assert(!is_valid_signature("z"))
+
+    // Depth limits: 32 arrays ok, 33 arrays rejected.
+    assert(is_valid_signature("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay"))
+    assert(!is_valid_signature("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay"))
+    // 32 structs ok, 33 structs rejected.
+    assert(is_valid_signature("((((((((((((((((((((((((((((((((y))))))))))))))))))))))))))))))))"))
+    assert(!is_valid_signature("(((((((((((((((((((((((((((((((((y)))))))))))))))))))))))))))))))))"))
+    // 32 arrays + 32 structs = 64 nested containers ok.
+    assert(is_valid_signature("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa((((((((((((((((((((((((((((((((y))))))))))))))))))))))))))))))))"))
+
+    // next_complete_type iteration over "(ua{sv}as)s".
+    let sig = "(ua{sv}as)s"
+    let e1 = next_complete_type(sig, 0usize) catch |_| 0usize
+    assert(e1 == 10usize)
+    let e2 = next_complete_type(sig, e1) catch |_| 0usize
+    assert(e2 == 11usize)
+}

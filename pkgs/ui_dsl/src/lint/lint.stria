@@ -1,0 +1,2264 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Static linter and built-in desktop schema registry for .sui declarative UI files.
+// Integrates parser, compiler, capability, and SPIR-V diagnostics with nine dedicated
+// static lint rules (SUI-L001 through SUI-L009) and typo suggestions.
+
+module lint/lint
+
+import core/capability as caps
+import core/path_safety as path_safety
+import core/span as span
+import core/spirv_validator as spirv
+import core/types as types
+import ir/checker as checker
+import lexer/lexer as lexer
+import lexer/token as tok
+import parser/ast as ast
+import parser/parser as parser_mod
+
+@flat
+pub enum LintSeverity : u8 {
+    Error,
+    Warning,
+    Info,
+}
+
+@flat
+pub enum LintRuleId : u8 {
+    ParseError,
+    CompileError,
+    UnusedProperty,
+    UnreachableOrDuplicateState,
+    MissingAccessibleName,
+    MissingHoverOrFocusFeedback,
+    InvalidThemeToken,
+    UnknownWidgetOrProperty,
+    CapabilityOrSecretHygiene,
+    ShaderSafety,
+    EmptyBlockOrDeadBinding,
+}
+
+pub struct LintDiagnostic {
+    rule: LintRuleId,
+    severity: LintSeverity,
+    span: span.Span,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+    message: String,
+    hint: String,
+}
+
+@flat
+pub struct LintConfig {
+    strict: bool,
+    enable_unused_property: bool,
+    enable_state_checks: bool,
+    enable_accessible_name: bool,
+    enable_hover_focus: bool,
+    enable_theme_tokens: bool,
+    enable_widget_schema: bool,
+    enable_capability_secret: bool,
+    enable_shader_safety: bool,
+    enable_empty_or_dead: bool,
+}
+
+pub struct WidgetPropSchema {
+    name: String,
+    val_type: types.ValueType,
+    default_val: String,
+    doc: String,
+}
+
+pub struct WidgetSchema {
+    name: String,
+    doc: String,
+    interactive: bool,
+    focusable: bool,
+    props: Vec[WidgetPropSchema],
+}
+
+pub struct ThemeTokenEntry {
+    name: String,
+    val_type: types.ValueType,
+    category: String,
+    doc: String,
+}
+
+pub struct ThemeTokenCatalog {
+    tokens: Vec[ThemeTokenEntry],
+}
+
+pub struct ShaderBlobEntry {
+    path: String,
+    words: Vec[u32],
+}
+
+pub struct SchemaRegistry {
+    widgets: Vec[WidgetSchema],
+    theme_tokens: ThemeTokenCatalog,
+    host_registry: caps.HostRegistry,
+    policy: caps.CapabilityPolicy,
+    shader_blobs: Vec[ShaderBlobEntry],
+}
+
+impl LintRuleId {
+    pub fn code(r: LintRuleId) -> Str {
+        match r {
+            .ParseError => "SUI-E001",
+            .CompileError => "SUI-E002",
+            .UnusedProperty => "SUI-L001",
+            .UnreachableOrDuplicateState => "SUI-L002",
+            .MissingAccessibleName => "SUI-L003",
+            .MissingHoverOrFocusFeedback => "SUI-L004",
+            .InvalidThemeToken => "SUI-L005",
+            .UnknownWidgetOrProperty => "SUI-L006",
+            .CapabilityOrSecretHygiene => "SUI-L007",
+            .ShaderSafety => "SUI-L008",
+            .EmptyBlockOrDeadBinding => "SUI-L009",
+        }
+    }
+}
+
+impl LintConfig {
+    pub fn default_config() -> LintConfig {
+        LintConfig.{
+            strict: false,
+            enable_unused_property: true,
+            enable_state_checks: true,
+            enable_accessible_name: true,
+            enable_hover_focus: true,
+            enable_theme_tokens: true,
+            enable_widget_schema: true,
+            enable_capability_secret: true,
+            enable_shader_safety: true,
+            enable_empty_or_dead: true,
+        }
+    }
+
+    pub fn strict_config() -> LintConfig {
+        var cfg = LintConfig.default_config()
+        cfg.strict = true
+        cfg
+    }
+
+    pub fn set_rule_enabled(inout cfg: LintConfig, rule: LintRuleId, enabled: bool) {
+        match rule {
+            .UnusedProperty => { cfg.enable_unused_property = enabled }
+            .UnreachableOrDuplicateState => { cfg.enable_state_checks = enabled }
+            .MissingAccessibleName => { cfg.enable_accessible_name = enabled }
+            .MissingHoverOrFocusFeedback => { cfg.enable_hover_focus = enabled }
+            .InvalidThemeToken => { cfg.enable_theme_tokens = enabled }
+            .UnknownWidgetOrProperty => { cfg.enable_widget_schema = enabled }
+            .CapabilityOrSecretHygiene => { cfg.enable_capability_secret = enabled }
+            .ShaderSafety => { cfg.enable_shader_safety = enabled }
+            .EmptyBlockOrDeadBinding => { cfg.enable_empty_or_dead = enabled }
+            .ParseError | .CompileError => {}
+        }
+    }
+
+    pub fn is_rule_enabled(in cfg: LintConfig, rule: LintRuleId) -> bool {
+        match rule {
+            .ParseError | .CompileError => true,
+            .UnusedProperty => cfg.enable_unused_property,
+            .UnreachableOrDuplicateState => cfg.enable_state_checks,
+            .MissingAccessibleName => cfg.enable_accessible_name,
+            .MissingHoverOrFocusFeedback => cfg.enable_hover_focus,
+            .InvalidThemeToken => cfg.enable_theme_tokens,
+            .UnknownWidgetOrProperty => cfg.enable_widget_schema,
+            .CapabilityOrSecretHygiene => cfg.enable_capability_secret,
+            .ShaderSafety => cfg.enable_shader_safety,
+            .EmptyBlockOrDeadBinding => cfg.enable_empty_or_dead,
+        }
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+fn str_contains_ci(hay: Str, needle: Str) -> bool {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let lim = (hn - nn) + 1usize
+    for i in 0usize..lim {
+        var ok = true
+        for j in 0usize..nn {
+            if ascii_lower(hay[i + j]) != ascii_lower(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+const MAX_SUGGEST_LEN: usize = 128usize
+
+fn abs_diff_usize(a: usize, b: usize) -> usize {
+    if a >= b { a - b } else { b - a }
+}
+
+// Computes case-insensitive Levenshtein edit distance for typo suggestions.
+pub fn levenshtein_distance(a: Str, b: Str) -> usize needs Alloc {
+    let m0 = Slice.len(a)
+    let n0 = Slice.len(b)
+    if m0 == 0usize {
+        return n0
+    }
+    if n0 == 0usize {
+        return m0
+    }
+    let long_s = if m0 >= n0 { a } else { b }
+    let short_s = if m0 >= n0 { b } else { a }
+    let m = Slice.len(long_s)
+    let n = Slice.len(short_s)
+    var prev = Vec.[usize].with_capacity(n + 1usize)
+    var curr = Vec.[usize].with_capacity(n + 1usize)
+    for j in 0usize..(n + 1usize) {
+        Vec.push(inout prev, j)
+        Vec.push(inout curr, 0usize)
+    }
+    for i in 0usize..m {
+        curr[0usize] = i + 1usize
+        let ca = ascii_lower(long_s[i])
+        for j in 0usize..n {
+            let cost: usize = if ca == ascii_lower(short_s[j]) { 0usize } else { 1usize }
+            let del_c = prev[j + 1usize] + 1usize
+            let ins_c = curr[j] + 1usize
+            let sub_c = prev[j] + cost
+            var best = if del_c < ins_c { del_c } else { ins_c }
+            if sub_c < best {
+                best = sub_c
+            }
+            curr[j + 1usize] = best
+        }
+        for j in 0usize..(n + 1usize) {
+            prev[j] = curr[j]
+        }
+    }
+    prev[n]
+}
+
+impl ThemeTokenCatalog {
+    pub fn empty() -> ThemeTokenCatalog {
+        ThemeTokenCatalog.{ tokens: Vec.[ThemeTokenEntry].new() }
+    }
+
+    pub fn add(
+        inout c: ThemeTokenCatalog,
+        name: Str,
+        vt: types.ValueType,
+        category: Str,
+        doc: Str,
+    ) needs Alloc {
+        Vec.push(
+            inout c.tokens,
+            ThemeTokenEntry.{
+                name: String.from_str(name),
+                val_type: vt,
+                category: String.from_str(category),
+                doc: String.from_str(doc),
+            },
+        )
+    }
+
+    pub fn find(in c: ThemeTokenCatalog, name: Str) -> Option[usize] {
+        let n = Vec.len(c.tokens)
+        for i in 0usize..n {
+            if String.as_str(c.tokens[i].name) == name {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    pub fn suggest_closest(in c: ThemeTokenCatalog, name: Str) -> Option[String] needs Alloc {
+        let name_len = Slice.len(name)
+        if name_len > MAX_SUGGEST_LEN {
+            return Option.[String].None
+        }
+        let n = Vec.len(c.tokens)
+        var best_dist: usize = 5usize
+        var best_idx: usize = n
+        for i in 0usize..n {
+            let cand = String.as_str(c.tokens[i].name)
+            if abs_diff_usize(name_len, Slice.len(cand)) >= best_dist {
+                continue
+            }
+            let d = levenshtein_distance(name, cand)
+            if d < best_dist {
+                best_dist = d
+                best_idx = i
+            }
+        }
+        if best_idx < n {
+            return Option.[String].Some(String.from_str(String.as_str(c.tokens[best_idx].name)))
+        }
+        Option.[String].None
+    }
+}
+
+impl WidgetSchema {
+    pub fn new(name: Str, doc: Str, interactive: bool, focusable: bool) -> WidgetSchema needs Alloc {
+        WidgetSchema.{
+            name: String.from_str(name),
+            doc: String.from_str(doc),
+            interactive: interactive,
+            focusable: focusable,
+            props: Vec.[WidgetPropSchema].new(),
+        }
+    }
+
+    pub fn add_prop(
+        inout w: WidgetSchema,
+        name: Str,
+        vt: types.ValueType,
+        default_val: Str,
+        doc: Str,
+    ) needs Alloc {
+        let n = Vec.len(w.props)
+        for i in 0usize..n {
+            if String.as_str(w.props[i].name) == name {
+                return
+            }
+        }
+        Vec.push(
+            inout w.props,
+            WidgetPropSchema.{
+                name: String.from_str(name),
+                val_type: vt,
+                default_val: String.from_str(default_val),
+                doc: String.from_str(doc),
+            },
+        )
+    }
+
+    pub fn find_prop(in w: WidgetSchema, name: Str) -> Option[usize] {
+        let n = Vec.len(w.props)
+        for i in 0usize..n {
+            if String.as_str(w.props[i].name) == name {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+}
+
+impl SchemaRegistry {
+    pub fn empty() -> SchemaRegistry {
+        SchemaRegistry.{
+            widgets: Vec.[WidgetSchema].new(),
+            theme_tokens: ThemeTokenCatalog.empty(),
+            host_registry: caps.HostRegistry.empty(),
+            policy: caps.CapabilityPolicy.deny_all(),
+            shader_blobs: Vec.[ShaderBlobEntry].new(),
+        }
+    }
+
+    pub fn register_widget(inout s: SchemaRegistry, move w: WidgetSchema) needs Alloc {
+        Vec.push(inout s.widgets, move w)
+    }
+
+    pub fn add_shader_blob(inout s: SchemaRegistry, path: Str, move words: Vec[u32]) needs Alloc {
+        Vec.push(
+            inout s.shader_blobs,
+            ShaderBlobEntry.{
+                path: String.from_str(path),
+                words: move words,
+            },
+        )
+    }
+
+    pub fn find_shader_blob(in s: SchemaRegistry, path: Str) -> Option[usize] {
+        let n = Vec.len(s.shader_blobs)
+        for i in 0usize..n {
+            if String.as_str(s.shader_blobs[i].path) == path {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    pub fn find_widget(in s: SchemaRegistry, name: Str) -> Option[usize] {
+        let n = Vec.len(s.widgets)
+        for i in 0usize..n {
+            if String.as_str(s.widgets[i].name) == name {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    pub fn suggest_widget(in s: SchemaRegistry, name: Str) -> Option[String] needs Alloc {
+        let name_len = Slice.len(name)
+        if name_len > MAX_SUGGEST_LEN {
+            return Option.[String].None
+        }
+        let n = Vec.len(s.widgets)
+        var best_dist: usize = 5usize
+        var best_idx: usize = n
+        for i in 0usize..n {
+            let cand = String.as_str(s.widgets[i].name)
+            if abs_diff_usize(name_len, Slice.len(cand)) >= best_dist {
+                continue
+            }
+            let d = levenshtein_distance(name, cand)
+            if d < best_dist {
+                best_dist = d
+                best_idx = i
+            }
+        }
+        if best_idx < n {
+            return Option.[String].Some(String.from_str(String.as_str(s.widgets[best_idx].name)))
+        }
+        Option.[String].None
+    }
+
+    pub fn suggest_prop(in s: SchemaRegistry, widget_idx: usize, name: Str) -> Option[String] needs Alloc {
+        let name_len = Slice.len(name)
+        if (widget_idx >= Vec.len(s.widgets)) or (name_len > MAX_SUGGEST_LEN) {
+            return Option.[String].None
+        }
+        let n = Vec.len(s.widgets[widget_idx].props)
+        var best_dist: usize = 5usize
+        var best_idx: usize = n
+        for i in 0usize..n {
+            let cand = String.as_str(s.widgets[widget_idx].props[i].name)
+            if abs_diff_usize(name_len, Slice.len(cand)) >= best_dist {
+                continue
+            }
+            let d = levenshtein_distance(name, cand)
+            if d < best_dist {
+                best_dist = d
+                best_idx = i
+            }
+        }
+        if best_idx < n {
+            return Option.[String].Some(String.from_str(String.as_str(s.widgets[widget_idx].props[best_idx].name)))
+        }
+        Option.[String].None
+    }
+
+    pub fn suggest_service_action(in s: SchemaRegistry, svc_idx: usize, name: Str) -> Option[String] needs Alloc {
+        let name_len = Slice.len(name)
+        if (svc_idx >= Vec.len(s.host_registry.services)) or (name_len > MAX_SUGGEST_LEN) {
+            return Option.[String].None
+        }
+        let n = Vec.len(s.host_registry.services[svc_idx].actions)
+        var best_dist: usize = 5usize
+        var best_idx: usize = n
+        for i in 0usize..n {
+            let cand = String.as_str(s.host_registry.services[svc_idx].actions[i].name)
+            if abs_diff_usize(name_len, Slice.len(cand)) >= best_dist {
+                continue
+            }
+            let d = levenshtein_distance(name, cand)
+            if d < best_dist {
+                best_dist = d
+                best_idx = i
+            }
+        }
+        if best_idx < n {
+            return Option.[String].Some(String.from_str(String.as_str(s.host_registry.services[svc_idx].actions[best_idx].name)))
+        }
+        Option.[String].None
+    }
+}
+
+fn add_common_props(inout w: WidgetSchema) needs Alloc {
+    WidgetSchema.add_prop(inout w, "width", types.ValueType.Length, ".Auto", "Preferred element width in pixels, percentage, or .Fill/.Auto.")
+    WidgetSchema.add_prop(inout w, "height", types.ValueType.Length, ".Auto", "Preferred element height in pixels, percentage, or .Fill/.Auto.")
+    WidgetSchema.add_prop(inout w, "min_width", types.ValueType.Length, "0px", "Minimum layout width.")
+    WidgetSchema.add_prop(inout w, "max_width", types.ValueType.Length, ".Auto", "Maximum layout width.")
+    WidgetSchema.add_prop(inout w, "min_height", types.ValueType.Length, "0px", "Minimum layout height.")
+    WidgetSchema.add_prop(inout w, "max_height", types.ValueType.Length, ".Auto", "Maximum layout height.")
+    WidgetSchema.add_prop(inout w, "padding", types.ValueType.Insets, "insets(0)", "Inner padding around child content.")
+    WidgetSchema.add_prop(inout w, "margin", types.ValueType.Insets, "insets(0)", "Outer margin around the element.")
+    WidgetSchema.add_prop(inout w, "gap", types.ValueType.Length, "0px", "Spacing between consecutive children.")
+    WidgetSchema.add_prop(inout w, "align", types.ValueType.Enum, ".Start", "Cross-axis alignment (.Start, .Center, .End, .Fill).")
+    WidgetSchema.add_prop(inout w, "justify", types.ValueType.Enum, ".Start", "Main-axis distribution (.Start, .Center, .End).")
+    WidgetSchema.add_prop(inout w, "background", types.ValueType.Color, ".Transparent", "Surface fill color or theme token.")
+    WidgetSchema.add_prop(inout w, "hover_background", types.ValueType.Color, ".Transparent", "Background fill color while pointer hovers the element.")
+    WidgetSchema.add_prop(inout w, "active_background", types.ValueType.Color, ".Transparent", "Background fill color while pressed or active.")
+    WidgetSchema.add_prop(inout w, "focus_border_color", types.ValueType.Color, "theme.border_focus", "Focus ring border color for keyboard navigation.")
+    WidgetSchema.add_prop(inout w, "focus_ring", types.ValueType.Bool, "false", "Enables high-contrast keyboard focus ring.")
+    WidgetSchema.add_prop(inout w, "border_width", types.ValueType.Length, "0px", "Uniform border stroke width.")
+    WidgetSchema.add_prop(inout w, "border_top", types.ValueType.Length, "0px", "Top border stroke width.")
+    WidgetSchema.add_prop(inout w, "border_bottom", types.ValueType.Length, "0px", "Bottom border stroke width.")
+    WidgetSchema.add_prop(inout w, "border_left", types.ValueType.Length, "0px", "Left border stroke width.")
+    WidgetSchema.add_prop(inout w, "border_right", types.ValueType.Length, "0px", "Right border stroke width.")
+    WidgetSchema.add_prop(inout w, "border_color", types.ValueType.Color, ".Transparent", "Border stroke color.")
+    WidgetSchema.add_prop(inout w, "radius", types.ValueType.Length, "0px", "Corner radius in pixels or .Capsule.")
+    WidgetSchema.add_prop(inout w, "corners", types.ValueType.Enum, ".Rounded", "Corner geometry style (.Rounded, .Squircle, .Sharp).")
+    WidgetSchema.add_prop(inout w, "opacity", types.ValueType.F32, "1.0", "Opacity multiplier from 0.0 to 1.0.")
+    WidgetSchema.add_prop(inout w, "scale", types.ValueType.F32, "1.0", "Uniform visual scale factor.")
+    WidgetSchema.add_prop(inout w, "offset_x", types.ValueType.Length, "0px", "Horizontal visual translation offset.")
+    WidgetSchema.add_prop(inout w, "offset_y", types.ValueType.Length, "0px", "Vertical visual translation offset.")
+    WidgetSchema.add_prop(inout w, "visible", types.ValueType.Bool, "true", "Controls whether the element participates in layout and paint.")
+    WidgetSchema.add_prop(inout w, "disabled", types.ValueType.Bool, "false", "Disables pointer and keyboard interaction.")
+    WidgetSchema.add_prop(inout w, "clip", types.ValueType.Bool, "false", "Clips descendant rendering to element bounds.")
+    WidgetSchema.add_prop(inout w, "glass", types.ValueType.Enum, ".None", "Translucent glass material preset (.None, .Surface).")
+    WidgetSchema.add_prop(inout w, "backdrop_blur", types.ValueType.F32, "0.0", "Backdrop blur radius in pixels.")
+    WidgetSchema.add_prop(inout w, "shadow", types.ValueType.Shadow, "shadow(blur: 0, dy: 0, alpha: 0)", "Drop shadow specification.")
+    WidgetSchema.add_prop(inout w, "fade_enter", types.ValueType.Bool, "false", "Animates opacity on element entry.")
+    WidgetSchema.add_prop(inout w, "fade_exit", types.ValueType.Bool, "false", "Animates opacity on element removal.")
+    WidgetSchema.add_prop(inout w, "focusable", types.ValueType.Bool, "false", "Allows keyboard focus traversal to land on this element.")
+    WidgetSchema.add_prop(inout w, "tab_index", types.ValueType.I32, "0", "Explicit keyboard focus traversal order.")
+    WidgetSchema.add_prop(inout w, "accessible_name", types.ValueType.Str, "\"\"", "Accessible label read by assistive technologies.")
+    WidgetSchema.add_prop(inout w, "accessible_role", types.ValueType.Str, "\"\"", "Explicit accessibility role override.")
+    WidgetSchema.add_prop(inout w, "accessible_description", types.ValueType.Str, "\"\"", "Extended accessibility description.")
+    WidgetSchema.add_prop(inout w, "tooltip", types.ValueType.Str, "\"\"", "Hover tooltip text.")
+}
+
+fn populate_theme_catalog(inout cat: ThemeTokenCatalog) needs Alloc {
+    // ColorTokens matching pkgs/ui/src/theme/tokens.stria
+    ThemeTokenCatalog.add(inout cat, "bg", types.ValueType.Color, "color", "Primary application canvas background color.")
+    ThemeTokenCatalog.add(inout cat, "surface", types.ValueType.Color, "color", "Default elevated surface fill color.")
+    ThemeTokenCatalog.add(inout cat, "surface_elevated", types.ValueType.Color, "color", "Raised card and popover surface fill color.")
+    ThemeTokenCatalog.add(inout cat, "surface_muted", types.ValueType.Color, "color", "Subtle secondary surface fill color.")
+    ThemeTokenCatalog.add(inout cat, "surface_hover", types.ValueType.Color, "color", "Contrast-verified hover fill color for interactive surfaces.")
+    ThemeTokenCatalog.add(inout cat, "surface_active", types.ValueType.Color, "color", "Contrast-verified pressed or active fill color.")
+    ThemeTokenCatalog.add(inout cat, "panel_bg", types.ValueType.Color, "color", "Translucent desktop panel surface color.")
+    ThemeTokenCatalog.add(inout cat, "glass_surface", types.ValueType.Color, "color", "Translucent glass backdrop surface color.")
+    ThemeTokenCatalog.add(inout cat, "border", types.ValueType.Color, "color", "Standard element outline border color.")
+    ThemeTokenCatalog.add(inout cat, "border_subtle", types.ValueType.Color, "color", "Low-contrast divider and hairline border color.")
+    ThemeTokenCatalog.add(inout cat, "border_focus", types.ValueType.Color, "color", "High-contrast keyboard focus ring color.")
+    ThemeTokenCatalog.add(inout cat, "text", types.ValueType.Color, "color", "Primary foreground text color.")
+    ThemeTokenCatalog.add(inout cat, "text_muted", types.ValueType.Color, "color", "Secondary foreground text color.")
+    ThemeTokenCatalog.add(inout cat, "accent", types.ValueType.Color, "color", "Primary brand and selection accent color.")
+    ThemeTokenCatalog.add(inout cat, "on_accent", types.ValueType.Color, "color", "High-contrast foreground color rendered over accent.")
+    ThemeTokenCatalog.add(inout cat, "danger_bg", types.ValueType.Color, "color", "Destructive or error banner background color.")
+    ThemeTokenCatalog.add(inout cat, "danger_fg", types.ValueType.Color, "color", "Destructive or error foreground text color.")
+    ThemeTokenCatalog.add(inout cat, "warning_bg", types.ValueType.Color, "color", "Warning banner background color.")
+    ThemeTokenCatalog.add(inout cat, "warning_fg", types.ValueType.Color, "color", "Warning foreground text color.")
+    ThemeTokenCatalog.add(inout cat, "success_bg", types.ValueType.Color, "color", "Success banner background color.")
+    ThemeTokenCatalog.add(inout cat, "success_fg", types.ValueType.Color, "color", "Success foreground text color.")
+
+    // Scalar theme parameters
+    ThemeTokenCatalog.add(inout cat, "panel_blur", types.ValueType.F32, "surface", "Default backdrop blur radius for translucent panels.")
+    ThemeTokenCatalog.add(inout cat, "font_scale", types.ValueType.F32, "typography", "Global accessibility typography scale multiplier.")
+    ThemeTokenCatalog.add(inout cat, "rtl", types.ValueType.Bool, "layout", "True when right-to-left layout direction is active.")
+
+    // TypeTokens matching pkgs/ui/src/theme/tokens.stria and HostRegistry.standard_desktop
+    ThemeTokenCatalog.add(inout cat, "font_display", types.ValueType.Font, "typography", "Large display headline font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_headline", types.ValueType.Font, "typography", "Section headline font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_title", types.ValueType.Font, "typography", "Card and dialog title font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_body", types.ValueType.Font, "typography", "Primary body copy font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_label", types.ValueType.Font, "typography", "Compact control and pill label font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_caption", types.ValueType.Font, "typography", "Small metadata caption font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_mono", types.ValueType.Font, "typography", "Monospace font specification.")
+    ThemeTokenCatalog.add(inout cat, "font_mono_tabular", types.ValueType.Font, "typography", "Monospace font with tabular numerals for live counters and clocks.")
+
+    // SpaceTokens
+    ThemeTokenCatalog.add(inout cat, "space_xxs", types.ValueType.Length, "spacing", "Extra-extra-small density-scaled spacing token (2px base).")
+    ThemeTokenCatalog.add(inout cat, "space_xs", types.ValueType.Length, "spacing", "Extra-small density-scaled spacing token (4px base).")
+    ThemeTokenCatalog.add(inout cat, "space_sm", types.ValueType.Length, "spacing", "Small density-scaled spacing token (8px base).")
+    ThemeTokenCatalog.add(inout cat, "space_md", types.ValueType.Length, "spacing", "Medium density-scaled spacing token (12px base).")
+    ThemeTokenCatalog.add(inout cat, "space_lg", types.ValueType.Length, "spacing", "Large density-scaled spacing token (16px base).")
+    ThemeTokenCatalog.add(inout cat, "space_xl", types.ValueType.Length, "spacing", "Extra-large density-scaled spacing token (24px base).")
+    ThemeTokenCatalog.add(inout cat, "space_xxl", types.ValueType.Length, "spacing", "Extra-extra-large density-scaled spacing token (32px base).")
+
+    // RadiusTokens
+    ThemeTokenCatalog.add(inout cat, "radius_none", types.ValueType.Length, "radius", "Sharp 0px corner radius token.")
+    ThemeTokenCatalog.add(inout cat, "radius_sm", types.ValueType.Length, "radius", "Small 4px corner radius token.")
+    ThemeTokenCatalog.add(inout cat, "radius_md", types.ValueType.Length, "radius", "Medium 8px corner radius token.")
+    ThemeTokenCatalog.add(inout cat, "radius_lg", types.ValueType.Length, "radius", "Large 12px corner radius token.")
+    ThemeTokenCatalog.add(inout cat, "radius_xl", types.ValueType.Length, "radius", "Extra-large 20px corner radius token.")
+    ThemeTokenCatalog.add(inout cat, "radius_pill", types.ValueType.Length, "radius", "Full pill capsule corner radius token.")
+
+    // MotionTokens
+    ThemeTokenCatalog.add(inout cat, "motion_snappy", types.ValueType.Enum, "motion", "Snappy analytical spring transition preset.")
+    ThemeTokenCatalog.add(inout cat, "motion_gentle", types.ValueType.Enum, "motion", "Gentle analytical spring transition preset.")
+    ThemeTokenCatalog.add(inout cat, "motion_bouncy", types.ValueType.Enum, "motion", "Bouncy analytical spring transition preset.")
+    ThemeTokenCatalog.add(inout cat, "motion_stiff", types.ValueType.Enum, "motion", "Stiff analytical spring transition preset.")
+}
+
+// Builds the default desktop SchemaRegistry with standard widgets, theme tokens, and host services.
+pub fn default_desktop_schema() -> SchemaRegistry needs Alloc {
+    var reg = SchemaRegistry.empty()
+
+    populate_theme_catalog(inout reg.theme_tokens)
+
+    // Host services: start from standard_desktop and synchronize all catalog theme tokens.
+    var hreg = caps.HostRegistry.standard_desktop()
+    match caps.HostRegistry.find_service(in hreg, "theme") {
+        .Some(tidx) => {
+            let tn = Vec.len(reg.theme_tokens.tokens)
+            for i in 0usize..tn {
+                let tname = String.as_str(reg.theme_tokens.tokens[i].name)
+                match caps.HostRegistry.find_prop(in hreg, tidx, tname) {
+                    .Some(_) => {}
+                    .None => {
+                        let vt = reg.theme_tokens.tokens[i].val_type
+                        let inv = if (vt == types.ValueType.Font) or (vt == types.ValueType.Length) or (vt == types.ValueType.Bool) {
+                            types.InvalidationClass.LayoutOnly
+                        } else {
+                            types.InvalidationClass.PaintOnly
+                        }
+                        caps.HostServiceSchema.add_prop(inout hreg.services[tidx], tname, vt, inv)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    var notif_svc = caps.HostServiceSchema.new("notifications", "notifications")
+    caps.HostServiceSchema.add_prop(inout notif_svc, "unread_count", types.ValueType.I32, types.InvalidationClass.LayoutOnly)
+    caps.HostServiceSchema.add_prop(inout notif_svc, "dnd", types.ValueType.Bool, types.InvalidationClass.PaintOnly)
+    caps.HostServiceSchema.add_action0(inout notif_svc, "clear_all", types.ValueType.Unit, false)
+    caps.HostServiceSchema.add_action0(inout notif_svc, "toggle_dnd", types.ValueType.Unit, false)
+    caps.HostRegistry.register(inout hreg, move notif_svc)
+
+    var net_svc = caps.HostServiceSchema.new("network", "network")
+    caps.HostServiceSchema.add_prop(inout net_svc, "connected", types.ValueType.Bool, types.InvalidationClass.PaintOnly)
+    caps.HostServiceSchema.add_prop(inout net_svc, "ssid", types.ValueType.Str, types.InvalidationClass.LayoutOnly)
+    caps.HostServiceSchema.add_prop(inout net_svc, "strength", types.ValueType.I32, types.InvalidationClass.PaintOnly)
+    caps.HostServiceSchema.add_action0(inout net_svc, "toggle_wifi", types.ValueType.Unit, false)
+    caps.HostRegistry.register(inout hreg, move net_svc)
+
+    var mpris_svc = caps.HostServiceSchema.new("mpris", "mpris")
+    caps.HostServiceSchema.add_prop(inout mpris_svc, "playing", types.ValueType.Bool, types.InvalidationClass.PaintOnly)
+    caps.HostServiceSchema.add_prop(inout mpris_svc, "title", types.ValueType.Str, types.InvalidationClass.LayoutOnly)
+    caps.HostServiceSchema.add_prop(inout mpris_svc, "artist", types.ValueType.Str, types.InvalidationClass.LayoutOnly)
+    caps.HostServiceSchema.add_action0(inout mpris_svc, "play_pause", types.ValueType.Unit, false)
+    caps.HostServiceSchema.add_action0(inout mpris_svc, "next", types.ValueType.Unit, false)
+    caps.HostServiceSchema.add_action0(inout mpris_svc, "previous", types.ValueType.Unit, false)
+    caps.HostRegistry.register(inout hreg, move mpris_svc)
+
+    reg.host_registry = move hreg
+
+    var pol = caps.CapabilityPolicy.deny_all()
+    caps.CapabilityPolicy.allow(inout pol, "clock")
+    caps.CapabilityPolicy.allow(inout pol, "workspaces")
+    caps.CapabilityPolicy.allow(inout pol, "battery")
+    caps.CapabilityPolicy.allow(inout pol, "audio")
+    caps.CapabilityPolicy.allow(inout pol, "theme")
+    caps.CapabilityPolicy.allow(inout pol, "pam_auth")
+    caps.CapabilityPolicy.allow(inout pol, "shader_effect")
+    caps.CapabilityPolicy.allow(inout pol, "notifications")
+    caps.CapabilityPolicy.allow(inout pol, "network")
+    caps.CapabilityPolicy.allow(inout pol, "mpris")
+    caps.CapabilityPolicy.allow(inout pol, "session")
+    caps.CapabilityPolicy.allow(inout pol, "tray")
+    reg.policy = move pol
+
+    // Surfaces & Containers
+    var w_layer = WidgetSchema.new("LayerSurface", "Wayland layer-shell top-level overlay or panel surface.", false, false)
+    add_common_props(inout w_layer)
+    WidgetSchema.add_prop(inout w_layer, "layer", types.ValueType.Enum, ".Top", "Layer-shell stack level (.Background, .Bottom, .Top, .Overlay).")
+    WidgetSchema.add_prop(inout w_layer, "anchors", types.ValueType.Enum, ".Top", "Bitmask of screen edge anchors (.Top | .Left | .Right | .Bottom).")
+    WidgetSchema.add_prop(inout w_layer, "exclusive_zone", types.ValueType.Length, "0px", "Reserved exclusive margin along the anchored edge.")
+    WidgetSchema.add_prop(inout w_layer, "keyboard", types.ValueType.Enum, ".None", "Keyboard interactivity policy (.None, .OnDemand, .Exclusive).")
+    SchemaRegistry.register_widget(inout reg, move w_layer)
+
+    var w_lock = WidgetSchema.new("LockSurface", "Session-lock top-level surface for authentication.", false, false)
+    add_common_props(inout w_lock)
+    WidgetSchema.add_prop(inout w_lock, "keyboard", types.ValueType.Enum, ".Exclusive", "Keyboard interactivity policy for the lock surface.")
+    SchemaRegistry.register_widget(inout reg, move w_lock)
+
+    var w_win = WidgetSchema.new("Window", "Top-level application window surface.", false, false)
+    add_common_props(inout w_win)
+    WidgetSchema.add_prop(inout w_win, "title", types.ValueType.Str, "\"\"", "Window title displayed in decorations and task switchers.")
+    WidgetSchema.add_prop(inout w_win, "resizable", types.ValueType.Bool, "true", "Allows user resizing of the window.")
+    WidgetSchema.add_prop(inout w_win, "decorated", types.ValueType.Bool, "true", "Enables window frame decorations.")
+    SchemaRegistry.register_widget(inout reg, move w_win)
+
+    var w_row = WidgetSchema.new("Row", "Horizontal flex container arranging children left to right.", false, false)
+    add_common_props(inout w_row)
+    SchemaRegistry.register_widget(inout reg, move w_row)
+
+    var w_col = WidgetSchema.new("Column", "Vertical flex container arranging children top to bottom.", false, false)
+    add_common_props(inout w_col)
+    SchemaRegistry.register_widget(inout reg, move w_col)
+
+    var w_stack = WidgetSchema.new("Stack", "Layered container stacking children along the Z axis.", false, false)
+    add_common_props(inout w_stack)
+    SchemaRegistry.register_widget(inout reg, move w_stack)
+
+    var w_box = WidgetSchema.new("Box", "Styled rectangular surface container.", false, false)
+    add_common_props(inout w_box)
+    SchemaRegistry.register_widget(inout reg, move w_box)
+
+    var w_card = WidgetSchema.new("Card", "Elevated surface container with rounded corners.", false, false)
+    add_common_props(inout w_card)
+    SchemaRegistry.register_widget(inout reg, move w_card)
+
+    var w_scroll = WidgetSchema.new("ScrollView", "Scrollable viewport container.", false, true)
+    add_common_props(inout w_scroll)
+    SchemaRegistry.register_widget(inout reg, move w_scroll)
+
+    var w_spacer = WidgetSchema.new("Spacer", "Flexible empty space filler inside Row or Column layouts.", false, false)
+    add_common_props(inout w_spacer)
+    SchemaRegistry.register_widget(inout reg, move w_spacer)
+
+    var w_divider = WidgetSchema.new("Divider", "Hairline visual separator between sections.", false, false)
+    add_common_props(inout w_divider)
+    SchemaRegistry.register_widget(inout reg, move w_divider)
+
+    var w_popup = WidgetSchema.new("Popup", "Anchored transient popup surface.", false, false)
+    add_common_props(inout w_popup)
+    WidgetSchema.add_prop(inout w_popup, "anchor", types.ValueType.Enum, ".BottomLeft", "Anchor corner relative to parent element.")
+    WidgetSchema.add_prop(inout w_popup, "modal", types.ValueType.Bool, "false", "Blocks pointer interaction outside the popup.")
+    SchemaRegistry.register_widget(inout reg, move w_popup)
+
+    var w_rep = WidgetSchema.new("Repeater", "Instantiates a delegate template for each row in a ListModel.", false, false)
+    add_common_props(inout w_rep)
+    WidgetSchema.add_prop(inout w_rep, "model", types.ValueType.ListModel, "", "Host ListModel bound to this repeater.")
+    SchemaRegistry.register_widget(inout reg, move w_rep)
+
+    var w_vlist = WidgetSchema.new("VirtualList", "Virtualized list view rendering only visible ListModel rows.", false, true)
+    add_common_props(inout w_vlist)
+    WidgetSchema.add_prop(inout w_vlist, "model", types.ValueType.ListModel, "", "Host ListModel bound to this virtual list.")
+    WidgetSchema.add_prop(inout w_vlist, "item_height", types.ValueType.Length, "32px", "Estimated or fixed row height.")
+    SchemaRegistry.register_widget(inout reg, move w_vlist)
+
+    var w_shader = WidgetSchema.new("ShaderEffect", "Sandboxed custom SPIR-V fragment shader surface.", false, false)
+    add_common_props(inout w_shader)
+    WidgetSchema.add_prop(inout w_shader, "shader", types.ValueType.Str, "", "Static safe relative path to the fragment shader asset.")
+    WidgetSchema.add_prop(inout w_shader, "bounds", types.ValueType.Insets, "insets(0)", "Explicit render bounds for the shader pass.")
+    WidgetSchema.add_prop(inout w_shader, "max_fps", types.ValueType.I32, "60", "Optional frame rate cap for animated shaders.")
+    SchemaRegistry.register_widget(inout reg, move w_shader)
+
+    // Display widgets
+    var w_text = WidgetSchema.new("Text", "Shaped text display element.", false, false)
+    add_common_props(inout w_text)
+    WidgetSchema.add_prop(inout w_text, "text", types.ValueType.Str, "\"\"", "Text content rendered by the element.")
+    WidgetSchema.add_prop(inout w_text, "color", types.ValueType.Color, "theme.text", "Foreground text color.")
+    WidgetSchema.add_prop(inout w_text, "font", types.ValueType.Font, "theme.font_body", "Typography specification.")
+    WidgetSchema.add_prop(inout w_text, "wrap", types.ValueType.Bool, "false", "Enables multi-line text wrapping.")
+    WidgetSchema.add_prop(inout w_text, "max_lines", types.ValueType.I32, "0", "Maximum visible lines before elision.")
+    SchemaRegistry.register_widget(inout reg, move w_text)
+
+    var w_icon = WidgetSchema.new("Icon", "Symbolic vector icon element.", false, false)
+    add_common_props(inout w_icon)
+    WidgetSchema.add_prop(inout w_icon, "name", types.ValueType.Str, "\"\"", "Named icon identifier from the active icon theme.")
+    WidgetSchema.add_prop(inout w_icon, "size", types.ValueType.Length, "16px", "Square icon size in pixels.")
+    WidgetSchema.add_prop(inout w_icon, "color", types.ValueType.Color, "theme.text", "Icon foreground tint color.")
+    WidgetSchema.add_prop(inout w_icon, "tint", types.ValueType.Color, "theme.text", "Alias for icon foreground tint color.")
+    SchemaRegistry.register_widget(inout reg, move w_icon)
+
+    var w_img = WidgetSchema.new("Image", "Raster or SVG image display element.", false, false)
+    add_common_props(inout w_img)
+    WidgetSchema.add_prop(inout w_img, "source", types.ValueType.Str, "\"\"", "Image asset path or URI.")
+    WidgetSchema.add_prop(inout w_img, "fit", types.ValueType.Enum, ".Center", "Aspect-ratio fitting mode.")
+    SchemaRegistry.register_widget(inout reg, move w_img)
+
+    var w_prog = WidgetSchema.new("ProgressBar", "Linear progress indicator.", false, false)
+    add_common_props(inout w_prog)
+    WidgetSchema.add_prop(inout w_prog, "value", types.ValueType.F32, "0.0", "Current progress value.")
+    WidgetSchema.add_prop(inout w_prog, "min", types.ValueType.F32, "0.0", "Minimum progress bound.")
+    WidgetSchema.add_prop(inout w_prog, "max", types.ValueType.F32, "1.0", "Maximum progress bound.")
+    WidgetSchema.add_prop(inout w_prog, "indeterminate", types.ValueType.Bool, "false", "Shows animated indeterminate progress.")
+    SchemaRegistry.register_widget(inout reg, move w_prog)
+
+    // Interactive widgets
+    var w_btn = WidgetSchema.new("Button", "Interactive push button control.", true, true)
+    add_common_props(inout w_btn)
+    WidgetSchema.add_prop(inout w_btn, "text", types.ValueType.Str, "\"\"", "Visible button label text.")
+    WidgetSchema.add_prop(inout w_btn, "label", types.ValueType.Str, "\"\"", "Alternative visible label text.")
+    WidgetSchema.add_prop(inout w_btn, "icon", types.ValueType.Str, "\"\"", "Optional leading icon name.")
+    WidgetSchema.add_prop(inout w_btn, "color", types.ValueType.Color, "theme.text", "Label foreground color.")
+    WidgetSchema.add_prop(inout w_btn, "font", types.ValueType.Font, "theme.font_label", "Label typography.")
+    WidgetSchema.add_prop(inout w_btn, "variant", types.ValueType.Enum, ".Surface", "Visual style variant (.Surface, .Flat, .Pill).")
+    SchemaRegistry.register_widget(inout reg, move w_btn)
+
+    var w_ibtn = WidgetSchema.new("IconButton", "Compact icon-only interactive button control.", true, true)
+    add_common_props(inout w_ibtn)
+    WidgetSchema.add_prop(inout w_ibtn, "icon", types.ValueType.Str, "\"\"", "Icon identifier displayed inside the button.")
+    WidgetSchema.add_prop(inout w_ibtn, "name", types.ValueType.Str, "\"\"", "Icon identifier alias.")
+    WidgetSchema.add_prop(inout w_ibtn, "size", types.ValueType.Length, "16px", "Icon glyph size.")
+    WidgetSchema.add_prop(inout w_ibtn, "color", types.ValueType.Color, "theme.text", "Icon foreground color.")
+    SchemaRegistry.register_widget(inout reg, move w_ibtn)
+
+    var w_sw = WidgetSchema.new("Switch", "Binary toggle switch control.", true, true)
+    add_common_props(inout w_sw)
+    WidgetSchema.add_prop(inout w_sw, "checked", types.ValueType.Bool, "false", "Current on/off toggle state.")
+    WidgetSchema.add_prop(inout w_sw, "label", types.ValueType.Str, "\"\"", "Visible toggle label.")
+    WidgetSchema.add_prop(inout w_sw, "text", types.ValueType.Str, "\"\"", "Visible toggle text.")
+    SchemaRegistry.register_widget(inout reg, move w_sw)
+
+    var w_chk = WidgetSchema.new("Checkbox", "Binary or tri-state checkbox control.", true, true)
+    add_common_props(inout w_chk)
+    WidgetSchema.add_prop(inout w_chk, "checked", types.ValueType.Bool, "false", "Current checked state.")
+    WidgetSchema.add_prop(inout w_chk, "indeterminate", types.ValueType.Bool, "false", "Mixed/indeterminate selection state.")
+    WidgetSchema.add_prop(inout w_chk, "label", types.ValueType.Str, "\"\"", "Visible checkbox label.")
+    WidgetSchema.add_prop(inout w_chk, "text", types.ValueType.Str, "\"\"", "Visible checkbox text.")
+    SchemaRegistry.register_widget(inout reg, move w_chk)
+
+    var w_slider = WidgetSchema.new("Slider", "Continuous numeric range slider control.", true, true)
+    add_common_props(inout w_slider)
+    WidgetSchema.add_prop(inout w_slider, "value", types.ValueType.F32, "0.0", "Current slider value.")
+    WidgetSchema.add_prop(inout w_slider, "min", types.ValueType.F32, "0.0", "Minimum slider value.")
+    WidgetSchema.add_prop(inout w_slider, "max", types.ValueType.F32, "1.0", "Maximum slider value.")
+    WidgetSchema.add_prop(inout w_slider, "step", types.ValueType.F32, "0.0", "Optional discrete step increment.")
+    WidgetSchema.add_prop(inout w_slider, "label", types.ValueType.Str, "\"\"", "Optional visible slider label.")
+    SchemaRegistry.register_widget(inout reg, move w_slider)
+
+    var w_tf = WidgetSchema.new("TextField", "Single-line editable text input field.", true, true)
+    add_common_props(inout w_tf)
+    WidgetSchema.add_prop(inout w_tf, "text", types.ValueType.Str, "\"\"", "Current input text value.")
+    WidgetSchema.add_prop(inout w_tf, "placeholder", types.ValueType.Str, "\"\"", "Placeholder hint shown when empty.")
+    WidgetSchema.add_prop(inout w_tf, "label", types.ValueType.Str, "\"\"", "Visible field label.")
+    WidgetSchema.add_prop(inout w_tf, "readonly", types.ValueType.Bool, "false", "Prevents edits while allowing selection.")
+    WidgetSchema.add_prop(inout w_tf, "color", types.ValueType.Color, "theme.text", "Text color.")
+    WidgetSchema.add_prop(inout w_tf, "font", types.ValueType.Font, "theme.font_body", "Input font specification.")
+    SchemaRegistry.register_widget(inout reg, move w_tf)
+
+    var w_pw = WidgetSchema.new("PasswordField", "Hardened password input bound to a write-only SecretSink.", true, true)
+    add_common_props(inout w_pw)
+    WidgetSchema.add_prop(inout w_pw, "secret_sink", types.ValueType.SecretSink, "", "Write-only SecretSink handle receiving password bytes directly.")
+    WidgetSchema.add_prop(inout w_pw, "placeholder", types.ValueType.Str, "\"\"", "Placeholder text for an empty password field.")
+    WidgetSchema.add_prop(inout w_pw, "label", types.ValueType.Str, "\"\"", "Visible field label.")
+    WidgetSchema.add_prop(inout w_pw, "has_text", types.ValueType.Bool, "false", "Read-only boolean indicating non-empty secret buffer.")
+    WidgetSchema.add_prop(inout w_pw, "length", types.ValueType.I32, "0", "Read-only character length of entered secret.")
+    WidgetSchema.add_prop(inout w_pw, "color", types.ValueType.Color, "theme.text", "Mask glyph color.")
+    WidgetSchema.add_prop(inout w_pw, "font", types.ValueType.Font, "theme.font_body", "Input font specification.")
+    SchemaRegistry.register_widget(inout reg, move w_pw)
+
+    var w_combo = WidgetSchema.new("ComboBox", "Dropdown selection control.", true, true)
+    add_common_props(inout w_combo)
+    WidgetSchema.add_prop(inout w_combo, "model", types.ValueType.ListModel, "", "Model providing selectable options.")
+    WidgetSchema.add_prop(inout w_combo, "selected_index", types.ValueType.I32, "0", "Index of the currently selected option.")
+    WidgetSchema.add_prop(inout w_combo, "placeholder", types.ValueType.Str, "\"\"", "Placeholder text for an unselected combo box.")
+    WidgetSchema.add_prop(inout w_combo, "label", types.ValueType.Str, "\"\"", "Visible control label.")
+    SchemaRegistry.register_widget(inout reg, move w_combo)
+
+    var w_tab = WidgetSchema.new("Tab", "Selectable navigation tab item.", true, true)
+    add_common_props(inout w_tab)
+    WidgetSchema.add_prop(inout w_tab, "text", types.ValueType.Str, "\"\"", "Tab title text.")
+    WidgetSchema.add_prop(inout w_tab, "label", types.ValueType.Str, "\"\"", "Tab label alias.")
+    WidgetSchema.add_prop(inout w_tab, "icon", types.ValueType.Str, "\"\"", "Optional tab icon.")
+    WidgetSchema.add_prop(inout w_tab, "selected", types.ValueType.Bool, "false", "True when this tab is active.")
+    SchemaRegistry.register_widget(inout reg, move w_tab)
+
+    var w_mi = WidgetSchema.new("MenuItem", "Actionable item inside a popup menu.", true, true)
+    add_common_props(inout w_mi)
+    WidgetSchema.add_prop(inout w_mi, "text", types.ValueType.Str, "\"\"", "Menu item label text.")
+    WidgetSchema.add_prop(inout w_mi, "label", types.ValueType.Str, "\"\"", "Menu item label alias.")
+    WidgetSchema.add_prop(inout w_mi, "icon", types.ValueType.Str, "\"\"", "Optional leading icon.")
+    WidgetSchema.add_prop(inout w_mi, "shortcut", types.ValueType.Str, "\"\"", "Keyboard shortcut display text.")
+    SchemaRegistry.register_widget(inout reg, move w_mi)
+
+    reg
+}
+
+fn push_diag(
+    src: Str,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+    rule: LintRuleId,
+    raw_sev: LintSeverity,
+    sp: span.Span,
+    move msg: String,
+    move hint: String,
+) needs Alloc {
+    if !LintConfig.is_rule_enabled(in cfg, rule) {
+        return
+    }
+    let n = Vec.len(out)
+    for i in 0usize..n {
+        if (out[i].rule == rule) and (out[i].span.start == sp.start) and (out[i].span.end == sp.end) and (String.as_str(out[i].message) == String.as_str(msg)) {
+            return
+        }
+    }
+    let sev = if cfg.strict and (raw_sev == LintSeverity.Warning) {
+        LintSeverity.Error
+    } else {
+        raw_sev
+    }
+    let s_pos = span.SourcePos.from_offset(src, usize.from(sp.start))
+    let e_pos = span.SourcePos.from_offset(src, usize.from(sp.end))
+    Vec.push(
+        inout out,
+        LintDiagnostic.{
+            rule: rule,
+            severity: sev,
+            span: sp,
+            line: s_pos.line,
+            col: s_pos.col,
+            end_line: e_pos.line,
+            end_col: e_pos.col,
+            message: move msg,
+            hint: move hint,
+        },
+    )
+}
+
+fn is_ancestor_or_self(in doc: ast.AstDoc, ancestor: u32, node: u32) -> bool {
+    var cur = node
+    loop {
+        if cur == ancestor {
+            return true
+        }
+        if cur == ast.NO_IDX {
+            return false
+        }
+        let ci = usize.from(cur)
+        if ci >= Vec.len(doc.nodes.parent) {
+            return false
+        }
+        cur = doc.nodes.parent[ci]
+    }
+    false
+}
+
+fn expr_uses_ident(src: Str, in doc: ast.AstDoc, expr_idx: u32, target: Str) -> bool {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return false
+    }
+    let ek = doc.exprs.kind[eidx]
+    match ek {
+        .Ident => {
+            let s = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[eidx], end: doc.exprs.span_end[eidx] })
+            s == target
+        }
+        .Member => expr_uses_ident(src, in doc, doc.exprs.a[eidx], target),
+        .Unary => expr_uses_ident(src, in doc, doc.exprs.a[eidx], target),
+        .Binary => expr_uses_ident(src, in doc, doc.exprs.a[eidx], target) or expr_uses_ident(src, in doc, doc.exprs.b[eidx], target),
+        .Ternary => expr_uses_ident(src, in doc, doc.exprs.a[eidx], target) or expr_uses_ident(src, in doc, doc.exprs.b[eidx], target) or expr_uses_ident(src, in doc, doc.exprs.c[eidx], target),
+        .Call => {
+            if expr_uses_ident(src, in doc, doc.exprs.a[eidx], target) {
+                return true
+            }
+            let astart = usize.from(doc.exprs.b[eidx])
+            let acount = usize.from(doc.exprs.c[eidx])
+            for i in 0usize..acount {
+                if expr_uses_ident(src, in doc, doc.call_args.expr_idx[astart + i], target) {
+                    return true
+                }
+            }
+            false
+        }
+        .Interp => {
+            let pstart = usize.from(doc.exprs.a[eidx])
+            let pcount = usize.from(doc.exprs.b[eidx])
+            for i in 0usize..pcount {
+                if expr_uses_ident(src, in doc, doc.interp_parts[pstart + i], target) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn expr_uses_member(src: Str, in doc: ast.AstDoc, expr_idx: u32, base_name: Str, member_name: Str) -> bool {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return false
+    }
+    let ek = doc.exprs.kind[eidx]
+    match ek {
+        .Member => {
+            let b = doc.exprs.a[eidx]
+            let bi = usize.from(b)
+            if (bi < Vec.len(doc.exprs.kind)) and (doc.exprs.kind[bi] == ast.ExprKind.Ident) {
+                let bn = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[bi], end: doc.exprs.span_end[bi] })
+                let mn = span.Span.slice(src, span.Span.{ start: doc.exprs.c[eidx], end: doc.exprs.d[eidx] })
+                if (bn == base_name) and (mn == member_name) {
+                    return true
+                }
+            }
+            expr_uses_member(src, in doc, b, base_name, member_name)
+        }
+        .Unary => expr_uses_member(src, in doc, doc.exprs.a[eidx], base_name, member_name),
+        .Binary => expr_uses_member(src, in doc, doc.exprs.a[eidx], base_name, member_name) or expr_uses_member(src, in doc, doc.exprs.b[eidx], base_name, member_name),
+        .Ternary => expr_uses_member(src, in doc, doc.exprs.a[eidx], base_name, member_name) or expr_uses_member(src, in doc, doc.exprs.b[eidx], base_name, member_name) or expr_uses_member(src, in doc, doc.exprs.c[eidx], base_name, member_name),
+        .Call => {
+            if expr_uses_member(src, in doc, doc.exprs.a[eidx], base_name, member_name) {
+                return true
+            }
+            let astart = usize.from(doc.exprs.b[eidx])
+            let acount = usize.from(doc.exprs.c[eidx])
+            for i in 0usize..acount {
+                if expr_uses_member(src, in doc, doc.call_args.expr_idx[astart + i], base_name, member_name) {
+                    return true
+                }
+            }
+            false
+        }
+        .Interp => {
+            let pstart = usize.from(doc.exprs.a[eidx])
+            let pcount = usize.from(doc.exprs.b[eidx])
+            for i in 0usize..pcount {
+                if expr_uses_member(src, in doc, doc.interp_parts[pstart + i], base_name, member_name) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn stmts_use_prop(
+    src: Str,
+    in doc: ast.AstDoc,
+    stmt_start: usize,
+    stmt_count: usize,
+    handler_node: u32,
+    decl_node: u32,
+    decl_id: Str,
+    prop_name: Str,
+) -> bool {
+    let in_scope = is_ancestor_or_self(in doc, decl_node, handler_node)
+    for i in 0usize..stmt_count {
+        let sidx = stmt_start + i
+        let sk = doc.stmts.kind[sidx]
+        if sk == ast.StmtKind.Assign {
+            let tstr = span.Span.slice(
+                src,
+                span.Span.{ start: doc.stmts.target_start[sidx], end: doc.stmts.target_end[sidx] },
+            )
+            if in_scope and (tstr == prop_name) {
+                return true
+            }
+            if Slice.len(decl_id) > 0usize {
+                let tn = Slice.len(tstr)
+                let idn = Slice.len(decl_id)
+                if (tn == (idn + 1usize + Slice.len(prop_name))) and (Slice.sub(tstr, 0usize, idn) == decl_id) and (tstr[idn] == '.') and (Slice.sub(tstr, idn + 1usize, tn) == prop_name) {
+                    return true
+                }
+            }
+            if in_scope and expr_uses_ident(src, in doc, doc.stmts.expr_idx[sidx], prop_name) {
+                return true
+            }
+            if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, doc.stmts.expr_idx[sidx], decl_id, prop_name) {
+                return true
+            }
+        } else if sk == ast.StmtKind.ExprCall {
+            if in_scope and expr_uses_ident(src, in doc, doc.stmts.expr_idx[sidx], prop_name) {
+                return true
+            }
+            if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, doc.stmts.expr_idx[sidx], decl_id, prop_name) {
+                return true
+            }
+        } else {
+            if in_scope and expr_uses_ident(src, in doc, doc.stmts.expr_idx[sidx], prop_name) {
+                return true
+            }
+            if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, doc.stmts.expr_idx[sidx], decl_id, prop_name) {
+                return true
+            }
+            let bs = usize.from(doc.stmts.body_start[sidx])
+            let bc = usize.from(doc.stmts.body_count[sidx])
+            if stmts_use_prop(src, in doc, bs, bc, handler_node, decl_node, decl_id, prop_name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn eval_const_i64(src: Str, in doc: ast.AstDoc, expr_idx: u32) -> Option[i64] {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return Option.[i64].None
+    }
+    if doc.exprs.kind[eidx] == ast.ExprKind.IntLit {
+        let s = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[eidx], end: doc.exprs.span_end[eidx] })
+        let n = Slice.len(s)
+        var acc: i64 = 0i64
+        for i in 0usize..n {
+            if (s[i] >= '0') and (s[i] <= '9') {
+                let d = i64.from(s[i] - '0')
+                if acc > ((i64.MAX - d) / 10i64) {
+                    return Option.[i64].None
+                }
+                acc = (acc * 10i64) + d
+            }
+        }
+        return Option.[i64].Some(acc)
+    }
+    if (doc.exprs.kind[eidx] == ast.ExprKind.Unary) and (doc.exprs.d[eidx] == 0u32) {
+        return match eval_const_i64(src, in doc, doc.exprs.a[eidx]) {
+            .Some(v) => if v == i64.MIN { Option.[i64].None } else { Option.[i64].Some(-v) },
+            .None => Option.[i64].None,
+        }
+    }
+    Option.[i64].None
+}
+
+fn eval_const_bool(src: Str, in doc: ast.AstDoc, expr_idx: u32) -> Option[bool] {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return Option.[bool].None
+    }
+    let ek = doc.exprs.kind[eidx]
+    if ek == ast.ExprKind.BoolLit {
+        return Option.[bool].Some(doc.exprs.a[eidx] != 0u32)
+    }
+    if (ek == ast.ExprKind.Unary) and (doc.exprs.d[eidx] == 1u32) {
+        return match eval_const_bool(src, in doc, doc.exprs.a[eidx]) {
+            .Some(b) => Option.[bool].Some(!b),
+            .None => Option.[bool].None,
+        }
+    }
+    if ek == ast.ExprKind.Binary {
+        let op = parser_mod.u32_to_binop(doc.exprs.d[eidx])
+        let lhs = doc.exprs.a[eidx]
+        let rhs = doc.exprs.b[eidx]
+        if op == ast.BinaryOp.And {
+            let lb = eval_const_bool(src, in doc, lhs)
+            let rb = eval_const_bool(src, in doc, rhs)
+            if match lb { .Some(v) => !v, .None => false } {
+                return Option.[bool].Some(false)
+            }
+            if match rb { .Some(v) => !v, .None => false } {
+                return Option.[bool].Some(false)
+            }
+            if (match lb { .Some(v) => v, .None => false }) and (match rb { .Some(v) => v, .None => false }) {
+                return Option.[bool].Some(true)
+            }
+            return Option.[bool].None
+        }
+        if op == ast.BinaryOp.Or {
+            let lb = eval_const_bool(src, in doc, lhs)
+            let rb = eval_const_bool(src, in doc, rhs)
+            if match lb { .Some(v) => v, .None => false } {
+                return Option.[bool].Some(true)
+            }
+            if match rb { .Some(v) => v, .None => false } {
+                return Option.[bool].Some(true)
+            }
+            if (match lb { .Some(v) => !v, .None => false }) and (match rb { .Some(v) => !v, .None => false }) {
+                return Option.[bool].Some(false)
+            }
+            return Option.[bool].None
+        }
+        match eval_const_i64(src, in doc, lhs) {
+            .Some(lv) => {
+                match eval_const_i64(src, in doc, rhs) {
+                    .Some(rv) => {
+                        match op {
+                            .Eq => { return Option.[bool].Some(lv == rv) }
+                            .Ne => { return Option.[bool].Some(lv != rv) }
+                            .Lt => { return Option.[bool].Some(lv < rv) }
+                            .Le => { return Option.[bool].Some(lv <= rv) }
+                            .Gt => { return Option.[bool].Some(lv > rv) }
+                            .Ge => { return Option.[bool].Some(lv >= rv) }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if op == ast.BinaryOp.Ne {
+            let li = usize.from(lhs)
+            let ri = usize.from(rhs)
+            if (doc.exprs.kind[li] == ast.ExprKind.Ident) and (doc.exprs.kind[ri] == ast.ExprKind.Ident) {
+                let ls = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[li], end: doc.exprs.span_end[li] })
+                let rs = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[ri], end: doc.exprs.span_end[ri] })
+                if ls == rs {
+                    return Option.[bool].Some(false)
+                }
+            }
+        }
+    }
+    Option.[bool].None
+}
+
+fn node_has_binding(src: Str, in doc: ast.AstDoc, node_idx: u32, prop_name: Str) -> bool {
+    let nb = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..nb {
+        if doc.bindings.node_idx[i] == node_idx {
+            let bn = span.Span.slice(
+                src,
+                span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] },
+            )
+            if bn == prop_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn node_has_declared_prop(src: Str, in doc: ast.AstDoc, node_idx: u32, prop_name: Str) -> bool {
+    let np = Vec.len(doc.prop_decls.node_idx)
+    for i in 0usize..np {
+        if doc.prop_decls.node_idx[i] == node_idx {
+            let pn = span.Span.slice(
+                src,
+                span.Span.{ start: doc.prop_decls.name_start[i], end: doc.prop_decls.name_end[i] },
+            )
+            if pn == prop_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn node_has_interactive_handler(src: Str, in doc: ast.AstDoc, node_idx: u32) -> bool {
+    let nh = Vec.len(doc.handlers.node_idx)
+    for i in 0usize..nh {
+        if doc.handlers.node_idx[i] == node_idx {
+            let t = span.Span.slice(
+                src,
+                span.Span.{ start: doc.handlers.target_start[i], end: doc.handlers.target_end[i] },
+            )
+            if (t == "click") or (t == "press") or (t == "right_click") or (t == "submit") or (t == "activate") or (t == "on_click") or (t == "on_activate") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn node_has_nonempty_binding(src: Str, in doc: ast.AstDoc, node_idx: u32, prop_name: Str) -> bool {
+    let nb = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..nb {
+        if doc.bindings.node_idx[i] == node_idx {
+            let bn = span.Span.slice(
+                src,
+                span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] },
+            )
+            if bn == prop_name {
+                let be = usize.from(doc.bindings.expr_idx[i])
+                if (be < Vec.len(doc.exprs.kind)) and (doc.exprs.kind[be] == ast.ExprKind.StringLit) {
+                    if doc.exprs.span_end[be] <= doc.exprs.span_start[be] {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn node_has_descendant_text(src: Str, in doc: ast.AstDoc, node_idx: usize) -> bool {
+    let end_idx = usize.from(doc.nodes.end[node_idx])
+    let n_nodes = Vec.len(doc.nodes.parent)
+    let lim = if end_idx < n_nodes { end_idx } else { n_nodes }
+    for c in (node_idx + 1usize)..lim {
+        let tname = span.Span.slice(
+            src,
+            span.Span.{ start: doc.nodes.type_start[c], end: doc.nodes.type_end[c] },
+        )
+        if (tname == "Text") and node_has_nonempty_binding(src, in doc, u32.trunc(c), "text") {
+            return true
+        }
+    }
+    false
+}
+
+fn node_focusable_binding(src: Str, in doc: ast.AstDoc, node_idx: u32) -> Option[bool] {
+    let nb = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..nb {
+        if doc.bindings.node_idx[i] == node_idx {
+            let bn = span.Span.slice(
+                src,
+                span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] },
+            )
+            if bn == "focusable" {
+                return match eval_const_bool(src, in doc, doc.bindings.expr_idx[i]) {
+                    .Some(v) => Option.[bool].Some(v),
+                    .None => Option.[bool].Some(true),
+                }
+            }
+        }
+    }
+    Option.[bool].None
+}
+
+fn node_has_hover_or_focus_feedback(src: Str, in doc: ast.AstDoc, node_idx: u32) -> bool {
+    let nb = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..nb {
+        if doc.bindings.node_idx[i] == node_idx {
+            let bn = span.Span.slice(
+                src,
+                span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] },
+            )
+            if (bn == "hover_background") or (bn == "focus_border_color") or (bn == "active_background") {
+                return true
+            }
+            if bn == "focus_ring" {
+                let ring_on = match eval_const_bool(src, in doc, doc.bindings.expr_idx[i]) {
+                    .Some(v) => v,
+                    .None => true,
+                }
+                if ring_on {
+                    return true
+                }
+            }
+            if expr_uses_ident(src, in doc, doc.bindings.expr_idx[i], "hovered") or expr_uses_ident(src, in doc, doc.bindings.expr_idx[i], "focused") {
+                return true
+            }
+        }
+    }
+    let ns = Vec.len(doc.states.node_idx)
+    for i in 0usize..ns {
+        if doc.states.node_idx[i] == node_idx {
+            let sname = span.Span.slice(
+                src,
+                span.Span.{ start: doc.states.name_start[i], end: doc.states.name_end[i] },
+            )
+            if str_contains_ci(sname, "hover") or str_contains_ci(sname, "focus") {
+                return true
+            }
+            if expr_uses_ident(src, in doc, doc.states.cond_expr[i], "hovered") or expr_uses_ident(src, in doc, doc.states.cond_expr[i], "focused") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_local_component_def(src: Str, in doc: ast.AstDoc, name: Str) -> bool {
+    let n = Vec.len(doc.nodes.parent)
+    for i in 0usize..n {
+        if doc.nodes.is_component_def[i] {
+            let tname = span.Span.slice(
+                src,
+                span.Span.{ start: doc.nodes.type_start[i], end: doc.nodes.type_end[i] },
+            )
+            if tname == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_imported_qualifier(src: Str, in doc: ast.AstDoc, qual: Str) -> bool {
+    if Slice.len(qual) == 0usize {
+        return false
+    }
+    let n_imp = Vec.len(doc.imports.path_start)
+    for i in 0usize..n_imp {
+        if doc.imports.has_alias[i] {
+            let alias = span.Span.slice(
+                src,
+                span.Span.{ start: doc.imports.alias_start[i], end: doc.imports.alias_end[i] },
+            )
+            if alias == qual {
+                return true
+            }
+        } else {
+            let path = span.Span.slice(
+                src,
+                span.Span.{ start: doc.imports.path_start[i], end: doc.imports.path_end[i] },
+            )
+            let pn = Slice.len(path)
+            var last_start: usize = 0usize
+            for k in 0usize..pn {
+                if path[k] == '.' {
+                    last_start = k + 1usize
+                }
+            }
+            if Slice.sub(path, last_start, pn) == qual {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_empty_container_type(name: Str) -> bool {
+    (name == "Row") or (name == "Column") or (name == "Stack") or (name == "Box") or (name == "Popup") or (name == "Repeater") or (name == "VirtualList")
+}
+
+fn check_shader_path_safe(path: Str) -> bool needs Alloc {
+    let _ = path_safety.split_rel_segments(path, 16usize) catch |_| {
+        return false
+    }
+    true
+}
+
+fn spirv_reason_str(r: spirv.SpirvRejectReason) -> Str {
+    match r {
+        .EmptyOrTruncated => "empty or truncated SPIR-V binary",
+        .BadMagic => "invalid SPIR-V magic header",
+        .UnsupportedVersion => "unsupported SPIR-V version",
+        .MalformedInstruction => "malformed SPIR-V instruction",
+        .SizeLimitExceeded => "SPIR-V size limit exceeded",
+        .InstructionLimitExceeded => "SPIR-V instruction count limit exceeded",
+        .DisallowedCapability => "disallowed SPIR-V capability",
+        .DisallowedExtension => "disallowed SPIR-V extension",
+        .DisallowedExecutionModel => "shader must use Fragment execution model",
+        .MissingFragmentEntry => "missing Fragment entry point",
+        .DisallowedStorageClass => "disallowed SPIR-V storage class",
+        .DisallowedImageWrite => "sandboxed shaders forbid image writes",
+        .DisallowedOpcode => "disallowed SPIR-V opcode (atomic or barrier)",
+        .LoopOrBackwardBranch => "sandboxed shaders forbid loops and backward branches",
+        .TextureFetchLimitExceeded => "texture fetch limit exceeded",
+    }
+}
+
+fn check_unused_properties(
+    src: Str,
+    in doc: ast.AstDoc,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    let n_pd = Vec.len(doc.prop_decls.node_idx)
+    let n_bind = Vec.len(doc.bindings.node_idx)
+    let n_st = Vec.len(doc.states.node_idx)
+    let n_tr = Vec.len(doc.transitions.node_idx)
+    let n_hand = Vec.len(doc.handlers.node_idx)
+
+    for i in 0usize..n_pd {
+        if doc.prop_decls.is_uniform[i] {
+            continue
+        }
+        let decl_node = doc.prop_decls.node_idx[i]
+        let pname = span.Span.slice(
+            src,
+            span.Span.{ start: doc.prop_decls.name_start[i], end: doc.prop_decls.name_end[i] },
+        )
+        let decl_ni = usize.from(decl_node)
+        let decl_id = if (decl_ni < Vec.len(doc.nodes.has_id)) and doc.nodes.has_id[decl_ni] {
+            span.Span.slice(src, span.Span.{ start: doc.nodes.id_start[decl_ni], end: doc.nodes.id_end[decl_ni] })
+        } else {
+            ""
+        }
+        var used = false
+
+        // 1. Check other property initializers.
+        for j in 0usize..n_pd {
+            if j == i {
+                continue
+            }
+            let init_e = doc.prop_decls.init_expr[j]
+            if init_e == ast.NO_IDX {
+                continue
+            }
+            if is_ancestor_or_self(in doc, decl_node, doc.prop_decls.node_idx[j]) and expr_uses_ident(src, in doc, init_e, pname) {
+                used = true
+                break
+            }
+            if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, init_e, decl_id, pname) {
+                used = true
+                break
+            }
+        }
+
+        // 2. Check bindings.
+        if !used {
+            for j in 0usize..n_bind {
+                let bnode = doc.bindings.node_idx[j]
+                let bexpr = doc.bindings.expr_idx[j]
+                if (bnode == decl_node) {
+                    let bname = span.Span.slice(src, span.Span.{ start: doc.bindings.name_start[j], end: doc.bindings.name_end[j] })
+                    if bname == pname {
+                        used = true
+                        break
+                    }
+                }
+                if is_ancestor_or_self(in doc, decl_node, bnode) and expr_uses_ident(src, in doc, bexpr, pname) {
+                    used = true
+                    break
+                }
+                if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, bexpr, decl_id, pname) {
+                    used = true
+                    break
+                }
+            }
+        }
+
+        // 3. Check states and state overrides.
+        if !used {
+            for j in 0usize..n_st {
+                let snode = doc.states.node_idx[j]
+                let in_scope = is_ancestor_or_self(in doc, decl_node, snode)
+                if in_scope and expr_uses_ident(src, in doc, doc.states.cond_expr[j], pname) {
+                    used = true
+                    break
+                }
+                if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, doc.states.cond_expr[j], decl_id, pname) {
+                    used = true
+                    break
+                }
+                let os = usize.from(doc.states.override_start[j])
+                let oc = usize.from(doc.states.override_count[j])
+                for k in 0usize..oc {
+                    let oi = os + k
+                    if snode == decl_node {
+                        let oname = span.Span.slice(src, span.Span.{ start: doc.state_overrides.prop_start[oi], end: doc.state_overrides.prop_end[oi] })
+                        if oname == pname {
+                            used = true
+                            break
+                        }
+                    }
+                    if in_scope and expr_uses_ident(src, in doc, doc.state_overrides.expr_idx[oi], pname) {
+                        used = true
+                        break
+                    }
+                    if (Slice.len(decl_id) > 0usize) and expr_uses_member(src, in doc, doc.state_overrides.expr_idx[oi], decl_id, pname) {
+                        used = true
+                        break
+                    }
+                }
+                if used {
+                    break
+                }
+            }
+        }
+
+        // 4. Check transitions.
+        if !used {
+            for j in 0usize..n_tr {
+                if doc.transitions.node_idx[j] == decl_node {
+                    let tprop = span.Span.slice(src, span.Span.{ start: doc.transitions.prop_start[j], end: doc.transitions.prop_end[j] })
+                    if tprop == pname {
+                        used = true
+                        break
+                    }
+                }
+            }
+        }
+
+        // 5. Check handlers.
+        if !used {
+            for j in 0usize..n_hand {
+                let hnode = doc.handlers.node_idx[j]
+                let ss = usize.from(doc.handlers.stmt_start[j])
+                let sc = usize.from(doc.handlers.stmt_count[j])
+                if stmts_use_prop(src, in doc, ss, sc, hnode, decl_node, decl_id, pname) {
+                    used = true
+                    break
+                }
+            }
+        }
+
+        if !used {
+            let sp = span.Span.{ start: doc.prop_decls.span_start[i], end: doc.prop_decls.span_end[i] }
+            let msg = String.fmt("unused property '{}'", pname)
+            let hint = String.fmt("Remove property '{}' or reference it in a binding, state, or handler.", pname)
+            push_diag(src, in cfg, inout out, LintRuleId.UnusedProperty, LintSeverity.Warning, sp, move msg, move hint)
+        }
+    }
+}
+
+fn check_states(
+    src: Str,
+    in doc: ast.AstDoc,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    let n_st = Vec.len(doc.states.node_idx)
+    for i in 0usize..n_st {
+        let nid = doc.states.node_idx[i]
+        let sname = span.Span.slice(src, span.Span.{ start: doc.states.name_start[i], end: doc.states.name_end[i] })
+        let sp = span.Span.{ start: doc.states.span_start[i], end: doc.states.span_end[i] }
+
+        // Duplicate state name on the same node.
+        for j in 0usize..i {
+            if doc.states.node_idx[j] == nid {
+                let prev_name = span.Span.slice(src, span.Span.{ start: doc.states.name_start[j], end: doc.states.name_end[j] })
+                if prev_name == sname {
+                    let msg = String.fmt("duplicate state '{}' on the same element", sname)
+                    let hint = String.from_str("Rename or merge the duplicate state block.")
+                    push_diag(src, in cfg, inout out, LintRuleId.UnreachableOrDuplicateState, LintSeverity.Warning, sp, move msg, move hint)
+                    break
+                }
+            }
+        }
+
+        // Unreachable constant-false `when` condition.
+        let cond_e = doc.states.cond_expr[i]
+        match eval_const_bool(src, in doc, cond_e) {
+            .Some(val) => {
+                if !val {
+                    let csp = span.Span.{
+                        start: doc.exprs.span_start[usize.from(cond_e)],
+                        end: doc.exprs.span_end[usize.from(cond_e)],
+                    }
+                    let msg = String.fmt("state '{}' has a constant-false 'when' condition and is unreachable", sname)
+                    let hint = String.from_str("Replace the condition with a reactive property or host signal.")
+                    push_diag(src, in cfg, inout out, LintRuleId.UnreachableOrDuplicateState, LintSeverity.Warning, csp, move msg, move hint)
+                }
+            }
+            .None => {}
+        }
+
+        // SUI-L009: empty state block.
+        if doc.states.override_count[i] == 0u32 {
+            let msg = String.fmt("state '{}' has an empty body", sname)
+            let hint = String.from_str("Add property overrides or remove the empty state block.")
+            push_diag(src, in cfg, inout out, LintRuleId.EmptyBlockOrDeadBinding, LintSeverity.Warning, sp, move msg, move hint)
+        }
+    }
+}
+
+fn check_theme_tokens(
+    src: Str,
+    in doc: ast.AstDoc,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    let n_expr = Vec.len(doc.exprs.kind)
+    for i in 0usize..n_expr {
+        if doc.exprs.kind[i] != ast.ExprKind.Member {
+            continue
+        }
+        let base = usize.from(doc.exprs.a[i])
+        if (base >= n_expr) or (doc.exprs.kind[base] != ast.ExprKind.Ident) {
+            continue
+        }
+        let bname = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[base], end: doc.exprs.span_end[base] })
+        if bname != "theme" {
+            continue
+        }
+        let mname = span.Span.slice(src, span.Span.{ start: doc.exprs.c[i], end: doc.exprs.d[i] })
+        match ThemeTokenCatalog.find(in schema.theme_tokens, mname) {
+            .Some(_) => {}
+            .None => {
+                let sp = span.Span.{ start: doc.exprs.span_start[i], end: doc.exprs.span_end[i] }
+                let msg = String.fmt("unknown theme token 'theme.{}'", mname)
+                let hint = match ThemeTokenCatalog.suggest_closest(in schema.theme_tokens, mname) {
+                    .Some(sugg) => String.fmt("Did you mean 'theme.{}'?", String.as_str(sugg)),
+                    .None => String.from_str("Use a canonical token from ThemeTokenCatalog."),
+                }
+                push_diag(src, in cfg, inout out, LintRuleId.InvalidThemeToken, LintSeverity.Error, sp, move msg, move hint)
+            }
+        }
+    }
+}
+
+fn check_nodes_a11y_schema_shader_empty(
+    src: Str,
+    in doc: ast.AstDoc,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    let n_nodes = Vec.len(doc.nodes.parent)
+    let n_bind = Vec.len(doc.bindings.node_idx)
+    let n_st = Vec.len(doc.states.node_idx)
+    let n_pd = Vec.len(doc.prop_decls.node_idx)
+    let n_sig = Vec.len(doc.signals.node_idx)
+    let n_tr = Vec.len(doc.transitions.node_idx)
+    let n_hand = Vec.len(doc.handlers.node_idx)
+
+    for i in 0usize..n_nodes {
+        let nid = u32.trunc(i)
+        let tname = span.Span.slice(src, span.Span.{ start: doc.nodes.type_start[i], end: doc.nodes.type_end[i] })
+        let type_sp = span.Span.{ start: doc.nodes.type_start[i], end: doc.nodes.type_end[i] }
+        let node_sp = span.Span.{ start: doc.nodes.span_start[i], end: doc.nodes.span_end[i] }
+
+        // SUI-L006: Unknown widget or property.
+        var is_interactive = false
+        var is_focusable = false
+        let w_opt = SchemaRegistry.find_widget(in schema, tname)
+        match w_opt {
+            .Some(widx) => {
+                is_interactive = schema.widgets[widx].interactive
+                is_focusable = schema.widgets[widx].focusable
+                // Check all bindings on this node against WidgetSchema.
+                for b in 0usize..n_bind {
+                    if doc.bindings.node_idx[b] == nid {
+                        let bname = span.Span.slice(src, span.Span.{ start: doc.bindings.name_start[b], end: doc.bindings.name_end[b] })
+                        if !node_has_declared_prop(src, in doc, nid, bname) {
+                            match WidgetSchema.find_prop(in schema.widgets[widx], bname) {
+                                .Some(_) => {}
+                                .None => {
+                                    let bsp = span.Span.{ start: doc.bindings.name_start[b], end: doc.bindings.name_end[b] }
+                                    let msg = String.fmt("unknown property '{}' on widget '{}'", bname, tname)
+                                    let hint = match SchemaRegistry.suggest_prop(in schema, widx, bname) {
+                                        .Some(sugg) => String.fmt("Did you mean '{}'?", String.as_str(sugg)),
+                                        .None => String.from_str("Check the widget property schema or declare a custom property."),
+                                    }
+                                    push_diag(src, in cfg, inout out, LintRuleId.UnknownWidgetOrProperty, LintSeverity.Warning, bsp, move msg, move hint)
+                                }
+                            }
+                        }
+                    }
+                }
+                // Check state overrides against WidgetSchema.
+                for s in 0usize..n_st {
+                    if doc.states.node_idx[s] == nid {
+                        let os = usize.from(doc.states.override_start[s])
+                        let oc = usize.from(doc.states.override_count[s])
+                        for k in 0usize..oc {
+                            let oi = os + k
+                            let oname = span.Span.slice(src, span.Span.{ start: doc.state_overrides.prop_start[oi], end: doc.state_overrides.prop_end[oi] })
+                            if !node_has_declared_prop(src, in doc, nid, oname) {
+                                match WidgetSchema.find_prop(in schema.widgets[widx], oname) {
+                                    .Some(_) => {}
+                                    .None => {
+                                        let osp = span.Span.{ start: doc.state_overrides.prop_start[oi], end: doc.state_overrides.prop_end[oi] }
+                                        let msg = String.fmt("unknown property '{}' in state override on '{}'", oname, tname)
+                                        let hint = match SchemaRegistry.suggest_prop(in schema, widx, oname) {
+                                            .Some(sugg) => String.fmt("Did you mean '{}'?", String.as_str(sugg)),
+                                            .None => String.from_str("Check the widget property schema."),
+                                        }
+                                        push_diag(src, in cfg, inout out, LintRuleId.UnknownWidgetOrProperty, LintSeverity.Warning, osp, move msg, move hint)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                let qname = if doc.nodes.qual_end[i] > doc.nodes.qual_start[i] {
+                    span.Span.slice(src, span.Span.{ start: doc.nodes.qual_start[i], end: doc.nodes.qual_end[i] })
+                } else {
+                    ""
+                }
+                if !doc.nodes.is_component_def[i] and !is_local_component_def(src, in doc, tname) and !is_imported_qualifier(src, in doc, qname) {
+                    let msg = String.fmt("unknown widget type '{}'", tname)
+                    let hint = match SchemaRegistry.suggest_widget(in schema, tname) {
+                        .Some(sugg) => String.fmt("Did you mean '{}'?", String.as_str(sugg)),
+                        .None => String.from_str("Register the widget in SchemaRegistry or use a standard widget type."),
+                    }
+                    push_diag(src, in cfg, inout out, LintRuleId.UnknownWidgetOrProperty, LintSeverity.Warning, type_sp, move msg, move hint)
+                }
+            }
+        }
+
+        match node_focusable_binding(src, in doc, nid) {
+            .Some(explicit_focusable) => { is_focusable = explicit_focusable }
+            .None => {}
+        }
+
+        let has_click = node_has_interactive_handler(src, in doc, nid)
+        let interactive_surface = is_interactive or has_click
+
+        // SUI-L003: Missing Accessible.name on interactive widgets.
+        if interactive_surface {
+            let has_name = node_has_nonempty_binding(src, in doc, nid, "accessible_name") or node_has_nonempty_binding(src, in doc, nid, "text") or node_has_nonempty_binding(src, in doc, nid, "label") or node_has_nonempty_binding(src, in doc, nid, "placeholder") or node_has_nonempty_binding(src, in doc, nid, "title") or node_has_nonempty_binding(src, in doc, nid, "tooltip") or node_has_descendant_text(src, in doc, i)
+            if !has_name {
+                let msg = String.fmt("interactive '{}' is missing an accessible name (text, label, or accessible_name)", tname)
+                let hint = String.from_str("Add 'accessible_name: \"...\"' (Accessible.name) or a visible 'text'/'label' property.")
+                push_diag(src, in cfg, inout out, LintRuleId.MissingAccessibleName, LintSeverity.Warning, type_sp, move msg, move hint)
+            }
+        }
+
+        // SUI-L004: Missing hover/focus feedback on interactive clickable/focusable surfaces.
+        if interactive_surface or is_focusable {
+            if !node_has_hover_or_focus_feedback(src, in doc, nid) {
+                let msg = String.fmt("interactive or focusable '{}' is missing hover or focus visual feedback", tname)
+                let hint = String.from_str("Add 'hover_background', 'focus_ring: true', 'focus_border_color', or a hover/focus state.")
+                push_diag(src, in cfg, inout out, LintRuleId.MissingHoverOrFocusFeedback, LintSeverity.Warning, type_sp, move msg, move hint)
+            }
+        }
+
+        // SUI-L008: ShaderEffect bounds and static SPIR-V hygiene.
+        if tname == "ShaderEffect" {
+            let has_bounds = node_has_binding(src, in doc, nid, "bounds") or (node_has_binding(src, in doc, nid, "width") and node_has_binding(src, in doc, nid, "height"))
+            if !has_bounds {
+                let msg = String.from_str("ShaderEffect is missing explicit width and height bounds")
+                let hint = String.from_str("Specify 'width' and 'height' (or 'bounds') to constrain the GPU shader pass.")
+                push_diag(src, in cfg, inout out, LintRuleId.ShaderSafety, LintSeverity.Warning, type_sp, move msg, move hint)
+            }
+            var found_shader_prop = false
+            for b in 0usize..n_bind {
+                if doc.bindings.node_idx[b] == nid {
+                    let bname = span.Span.slice(src, span.Span.{ start: doc.bindings.name_start[b], end: doc.bindings.name_end[b] })
+                    if bname == "shader" {
+                        found_shader_prop = true
+                        let be = usize.from(doc.bindings.expr_idx[b])
+                        let bsp = span.Span.{ start: doc.bindings.span_start[b], end: doc.bindings.span_end[b] }
+                        if (be < Vec.len(doc.exprs.kind)) and (doc.exprs.kind[be] == ast.ExprKind.StringLit) {
+                            let raw_path = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[be], end: doc.exprs.span_end[be] })
+                            let has_esc = (doc.exprs.d[be] & u32.from(tok.TOK_FLAG_HAS_ESCAPE)) != 0u32
+                            let decoded = lexer.unescape_string(raw_path, has_esc)
+                            let path_str = String.as_str(decoded)
+                            let safe = check_shader_path_safe(path_str)
+                            if !safe {
+                                let msg = String.fmt("ShaderEffect shader path '{}' is unsafe", path_str)
+                                let hint = String.from_str("Use a clean relative path without '..' or leading '/'.")
+                                push_diag(src, in cfg, inout out, LintRuleId.ShaderSafety, LintSeverity.Error, bsp, move msg, move hint)
+                            } else {
+                                match SchemaRegistry.find_shader_blob(in schema, path_str) {
+                                    .Some(blob_idx) => {
+                                        let lim = spirv.SpirvLimits.sandbox_default()
+                                        let _ = (spirv.validate_spirv_words(Vec.as_slice(schema.shader_blobs[blob_idx].words), lim) catch |spv_e| {
+                                            let reason = spirv_reason_str(spv_e.reason)
+                                            let msg = String.fmt("ShaderEffect '{}' failed SPIR-V validation: {}", path_str, reason)
+                                            let hint = String.from_str("Ensure the fragment shader uses only allowlisted capabilities, no loops, and bounded texture fetches.")
+                                            push_diag(src, in cfg, inout out, LintRuleId.ShaderSafety, LintSeverity.Error, bsp, move msg, move hint)
+                                            spirv.SpirvValidationSummary.{ version: 0u32, instruction_count: 0u32, texture_fetch_count: 0u32, fragment_entries: 0u32 }
+                                        })
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        } else {
+                            let msg = String.from_str("ShaderEffect.shader must be a static string literal path")
+                            let hint = String.from_str("Replace the dynamic shader expression with a static relative string literal.")
+                            push_diag(src, in cfg, inout out, LintRuleId.ShaderSafety, LintSeverity.Error, bsp, move msg, move hint)
+                        }
+                    }
+                }
+            }
+            if !found_shader_prop {
+                let msg = String.from_str("ShaderEffect is missing required 'shader' property")
+                let hint = String.from_str("Add 'shader: \"effects/example.frag\"' to the ShaderEffect.")
+                push_diag(src, in cfg, inout out, LintRuleId.ShaderSafety, LintSeverity.Error, type_sp, move msg, move hint)
+            }
+        }
+
+        // SUI-L009: Empty container child block.
+        if (doc.nodes.parent[i] != ast.NO_IDX) and !doc.nodes.has_id[i] and is_empty_container_type(tname) {
+            var has_any = false
+            if doc.nodes.end[i] > (nid +% 1u32) {
+                has_any = true
+            }
+            if !has_any {
+                for b in 0usize..n_bind {
+                    if doc.bindings.node_idx[b] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                for p in 0usize..n_pd {
+                    if doc.prop_decls.node_idx[p] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                for s in 0usize..n_st {
+                    if doc.states.node_idx[s] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                for s in 0usize..n_sig {
+                    if doc.signals.node_idx[s] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                for t in 0usize..n_tr {
+                    if doc.transitions.node_idx[t] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                for h in 0usize..n_hand {
+                    if doc.handlers.node_idx[h] == nid {
+                        has_any = true
+                        break
+                    }
+                }
+            }
+            if !has_any {
+                let msg = String.fmt("empty '{}' block has no properties or children", tname)
+                let hint = String.from_str("Remove the empty container or add properties/children.")
+                push_diag(src, in cfg, inout out, LintRuleId.EmptyBlockOrDeadBinding, LintSeverity.Warning, node_sp, move msg, move hint)
+            }
+        }
+    }
+}
+
+fn check_dead_bindings_and_empty_handlers(
+    src: Str,
+    in doc: ast.AstDoc,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    // Self-assigning bindings: `prop: prop` or `prop: self_id.prop`.
+    let n_bind = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..n_bind {
+        let nid = usize.from(doc.bindings.node_idx[i])
+        let bname = span.Span.slice(src, span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] })
+        let be = usize.from(doc.bindings.expr_idx[i])
+        if be >= Vec.len(doc.exprs.kind) {
+            continue
+        }
+        var is_self = false
+        if doc.exprs.kind[be] == ast.ExprKind.Ident {
+            let rhs = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[be], end: doc.exprs.span_end[be] })
+            if rhs == bname {
+                is_self = true
+            }
+        } else if (doc.exprs.kind[be] == ast.ExprKind.Member) and (nid < Vec.len(doc.nodes.has_id)) and doc.nodes.has_id[nid] {
+            let self_id = span.Span.slice(src, span.Span.{ start: doc.nodes.id_start[nid], end: doc.nodes.id_end[nid] })
+            let base = usize.from(doc.exprs.a[be])
+            if (base < Vec.len(doc.exprs.kind)) and (doc.exprs.kind[base] == ast.ExprKind.Ident) {
+                let bn = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[base], end: doc.exprs.span_end[base] })
+                let mn = span.Span.slice(src, span.Span.{ start: doc.exprs.c[be], end: doc.exprs.d[be] })
+                if (bn == self_id) and (mn == bname) {
+                    is_self = true
+                }
+            }
+        }
+        if is_self {
+            let sp = span.Span.{ start: doc.bindings.span_start[i], end: doc.bindings.span_end[i] }
+            let msg = String.fmt("dead self-assigning binding on property '{}'", bname)
+            let hint = String.from_str("Remove the redundant binding or bind to a different expression.")
+            push_diag(src, in cfg, inout out, LintRuleId.EmptyBlockOrDeadBinding, LintSeverity.Warning, sp, move msg, move hint)
+        }
+    }
+
+    // Empty handler bodies and self-assigning handler statements (`x = x`).
+    let n_hand = Vec.len(doc.handlers.node_idx)
+    for i in 0usize..n_hand {
+        if doc.handlers.stmt_count[i] == 0u32 {
+            let sp = span.Span.{ start: doc.handlers.span_start[i], end: doc.handlers.span_end[i] }
+            let msg = String.from_str("event handler has an empty body")
+            let hint = String.from_str("Add action statements or remove the empty handler.")
+            push_diag(src, in cfg, inout out, LintRuleId.EmptyBlockOrDeadBinding, LintSeverity.Warning, sp, move msg, move hint)
+        }
+    }
+
+    let n_stmts = Vec.len(doc.stmts.kind)
+    for i in 0usize..n_stmts {
+        if doc.stmts.kind[i] == ast.StmtKind.Assign {
+            let target = span.Span.slice(src, span.Span.{ start: doc.stmts.target_start[i], end: doc.stmts.target_end[i] })
+            let rhs_e = usize.from(doc.stmts.expr_idx[i])
+            if (rhs_e < Vec.len(doc.exprs.kind)) and ((doc.exprs.kind[rhs_e] == ast.ExprKind.Ident) or (doc.exprs.kind[rhs_e] == ast.ExprKind.Member)) {
+                let rhs = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[rhs_e], end: doc.exprs.span_end[rhs_e] })
+                if target == rhs {
+                    let sp = span.Span.{ start: doc.stmts.span_start[i], end: doc.stmts.span_end[i] }
+                    let msg = String.fmt("self-assigning statement '{} = {}' has no effect", target, rhs)
+                    let hint = String.from_str("Remove the no-op assignment.")
+                    push_diag(src, in cfg, inout out, LintRuleId.EmptyBlockOrDeadBinding, LintSeverity.Warning, sp, move msg, move hint)
+                }
+            }
+        }
+    }
+}
+
+fn is_password_field_id(src: Str, in doc: ast.AstDoc, id_name: Str) -> bool {
+    let n_nodes = Vec.len(doc.nodes.parent)
+    for i in 0usize..n_nodes {
+        if doc.nodes.has_id[i] {
+            let id_s = span.Span.slice(src, span.Span.{ start: doc.nodes.id_start[i], end: doc.nodes.id_end[i] })
+            if id_s == id_name {
+                let tn = span.Span.slice(src, span.Span.{ start: doc.nodes.type_start[i], end: doc.nodes.type_end[i] })
+                return tn == "PasswordField"
+            }
+        }
+    }
+    false
+}
+
+fn is_secret_sink_passthrough_expr(src: Str, in doc: ast.AstDoc, expr_idx: u32) -> bool {
+    let n_bind = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..n_bind {
+        if doc.bindings.expr_idx[i] == expr_idx {
+            let bname = span.Span.slice(src, span.Span.{ start: doc.bindings.name_start[i], end: doc.bindings.name_end[i] })
+            if bname == "secret_sink" {
+                let ni = usize.from(doc.bindings.node_idx[i])
+                if ni < Vec.len(doc.nodes.type_start) {
+                    let tn = span.Span.slice(src, span.Span.{ start: doc.nodes.type_start[ni], end: doc.nodes.type_end[ni] })
+                    if tn == "PasswordField" {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_ast_capability_use(
+    src: Str,
+    in declared: caps.CapabilitySet,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+    cap_name: Str,
+    sp: span.Span,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    if !caps.CapabilitySet.contains(in declared, cap_name) {
+        let msg = String.fmt("use of capability '{}' requires 'requires capability {}'", cap_name, cap_name)
+        let hint = String.from_str("Declare required capabilities with 'requires capability <name>' and ensure host policy permits them.")
+        push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+    } else if !caps.CapabilityPolicy.is_allowed(in schema.policy, cap_name) {
+        let msg = String.fmt("capability '{}' is denied by host policy", cap_name)
+        let hint = String.from_str("Declare required capabilities with 'requires capability <name>' and ensure host policy permits them.")
+        push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+    }
+}
+
+// AST-level capability and write-only SecretSink hygiene pass (runs even when document has syntax errors).
+fn check_secret_sink_and_capabilities(
+    src: Str,
+    in doc: ast.AstDoc,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    var declared = caps.CapabilitySet.empty()
+    let n_caps = Vec.len(doc.cap_reqs.name_start)
+    for i in 0usize..n_caps {
+        let cname = span.Span.slice(src, span.Span.{ start: doc.cap_reqs.name_start[i], end: doc.cap_reqs.name_end[i] })
+        let sp = span.Span.{ start: doc.cap_reqs.span_start[i], end: doc.cap_reqs.span_end[i] }
+        caps.CapabilitySet.add(inout declared, cname)
+        if !caps.CapabilityPolicy.is_allowed(in schema.policy, cname) {
+            let msg = String.fmt("requested capability '{}' is denied by host policy", cname)
+            let hint = String.from_str("Declare required capabilities with 'requires capability <name>' and ensure host policy permits them.")
+            push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+        }
+    }
+
+    let n_nodes = Vec.len(doc.nodes.parent)
+    for i in 0usize..n_nodes {
+        let tname = span.Span.slice(src, span.Span.{ start: doc.nodes.type_start[i], end: doc.nodes.type_end[i] })
+        if tname == "ShaderEffect" {
+            let sp = span.Span.{ start: doc.nodes.span_start[i], end: doc.nodes.span_end[i] }
+            check_ast_capability_use(src, in declared, in schema, in cfg, "shader_effect", sp, inout out)
+        }
+    }
+
+    let n_expr = Vec.len(doc.exprs.kind)
+    for i in 0usize..n_expr {
+        if doc.exprs.kind[i] != ast.ExprKind.Member {
+            continue
+        }
+        let base = usize.from(doc.exprs.a[i])
+        if (base >= n_expr) or (doc.exprs.kind[base] != ast.ExprKind.Ident) {
+            continue
+        }
+        let base_name = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[base], end: doc.exprs.span_end[base] })
+        let member_name = span.Span.slice(src, span.Span.{ start: doc.exprs.c[i], end: doc.exprs.d[i] })
+        let sp = span.Span.{ start: doc.exprs.span_start[i], end: doc.exprs.span_end[i] }
+
+        if is_password_field_id(src, in doc, base_name) and ((member_name == "secret_sink") or (member_name == "text") or (member_name == "value")) {
+            let msg = String.from_str("cannot read plaintext or secret_sink from PasswordField (only has_text and length are readable)")
+            let hint = String.from_str("SecretSink fields are write-only. Use 'has_text', 'length', 'busy', or 'error' instead.")
+            push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+            continue
+        }
+
+        match caps.HostRegistry.find_service(in schema.host_registry, base_name) {
+            .Some(svc_idx) => {
+                let cap_name = String.as_str(schema.host_registry.services[svc_idx].capability)
+                check_ast_capability_use(src, in declared, in schema, in cfg, cap_name, sp, inout out)
+                match caps.HostRegistry.find_prop(in schema.host_registry, svc_idx, member_name) {
+                    .Some(pidx) => {
+                        let is_wo = schema.host_registry.services[svc_idx].props[pidx].write_only or (schema.host_registry.services[svc_idx].props[pidx].val_type == types.ValueType.SecretSink)
+                        if is_wo and !is_secret_sink_passthrough_expr(src, in doc, u32.trunc(i)) {
+                            let msg = String.fmt("cannot read write-only SecretSink '{}.{}' in expression", base_name, member_name)
+                            let hint = String.from_str("SecretSink fields are write-only. Use 'has_text', 'length', 'busy', or 'error' instead.")
+                            push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let n_hand = Vec.len(doc.handlers.node_idx)
+    for i in 0usize..n_hand {
+        let target = span.Span.slice(src, span.Span.{ start: doc.handlers.target_start[i], end: doc.handlers.target_end[i] })
+        let tn = Slice.len(target)
+        var dot_pos = tn
+        for k in 0usize..tn {
+            if target[k] == '.' {
+                dot_pos = k
+                break
+            }
+        }
+        if dot_pos < tn {
+            let svc_name = Slice.sub(target, 0usize, dot_pos)
+            match caps.HostRegistry.find_service(in schema.host_registry, svc_name) {
+                .Some(svc_idx) => {
+                    let cap_name = String.as_str(schema.host_registry.services[svc_idx].capability)
+                    let sp = span.Span.{ start: doc.handlers.span_start[i], end: doc.handlers.span_end[i] }
+                    check_ast_capability_use(src, in declared, in schema, in cfg, cap_name, sp, inout out)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+fn check_service_call_hygiene(
+    src: Str,
+    in doc: ast.AstDoc,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+    inout out: Vec[LintDiagnostic],
+) needs Alloc {
+    let n_expr = Vec.len(doc.exprs.kind)
+    for i in 0usize..n_expr {
+        if doc.exprs.kind[i] != ast.ExprKind.Call {
+            continue
+        }
+        let callee = usize.from(doc.exprs.a[i])
+        if (callee >= n_expr) or (doc.exprs.kind[callee] != ast.ExprKind.Member) {
+            continue
+        }
+        let base = usize.from(doc.exprs.a[callee])
+        if (base >= n_expr) or (doc.exprs.kind[base] != ast.ExprKind.Ident) {
+            continue
+        }
+        let svc_name = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[base], end: doc.exprs.span_end[base] })
+        let meth_name = span.Span.slice(src, span.Span.{ start: doc.exprs.c[callee], end: doc.exprs.d[callee] })
+        match caps.HostRegistry.find_service(in schema.host_registry, svc_name) {
+            .Some(svc_idx) => {
+                match caps.HostRegistry.find_action(in schema.host_registry, svc_idx, meth_name) {
+                    .Some(_) => {}
+                    .None => {
+                        let sp = span.Span.{ start: doc.exprs.span_start[i], end: doc.exprs.span_end[i] }
+                        let msg = String.fmt("host service '{}' has no method '{}'", svc_name, meth_name)
+                        let hint = match SchemaRegistry.suggest_service_action(in schema, svc_idx, meth_name) {
+                            .Some(sugg) => String.fmt("Did you mean '{}.{}'?", svc_name, String.as_str(sugg)),
+                            .None => String.from_str("Declare the method in HostServiceSchema or fix the method name."),
+                        }
+                        push_diag(src, in cfg, inout out, LintRuleId.CapabilityOrSecretHygiene, LintSeverity.Error, sp, move msg, move hint)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+fn has_diag_at(in out: Vec[LintDiagnostic], rule: LintRuleId, sp: span.Span) -> bool {
+    let n = Vec.len(out)
+    for i in 0usize..n {
+        if (out[i].rule == rule) and (out[i].span.start == sp.start) and (out[i].span.end == sp.end) {
+            return true
+        }
+    }
+    false
+}
+
+// Runs parser, static compiler checks, and all enabled SUI-L001..SUI-L009 lint rules on source.
+pub fn lint_sui(
+    source: Str,
+    in schema: SchemaRegistry,
+    in cfg: LintConfig,
+) -> Vec[LintDiagnostic] needs Alloc {
+    var out = Vec.[LintDiagnostic].new()
+    let doc = parser_mod.parse(source)
+
+    // 1. Report parse / lex errors immediately.
+    let n_pdiags = span.DiagList.len(in doc.diags)
+    for i in 0usize..n_pdiags {
+        let sev = match doc.diags.items[i].severity {
+            .Error => LintSeverity.Error,
+            .Warning => LintSeverity.Warning,
+        }
+        push_diag(
+            source,
+            in cfg,
+            inout out,
+            LintRuleId.ParseError,
+            sev,
+            doc.diags.items[i].span,
+            String.from_str(String.as_str(doc.diags.items[i].message)),
+            String.new(),
+        )
+    }
+
+    // 2. Run static AST lint rules even on partially valid documents.
+    check_theme_tokens(source, in doc, in schema, in cfg, inout out)
+    check_service_call_hygiene(source, in doc, in schema, in cfg, inout out)
+    check_unused_properties(source, in doc, in cfg, inout out)
+    check_states(source, in doc, in cfg, inout out)
+    check_nodes_a11y_schema_shader_empty(source, in doc, in schema, in cfg, inout out)
+    check_dead_bindings_and_empty_handlers(source, in doc, in cfg, inout out)
+
+    // 3. When syntax is valid, run the full static typechecker / capability / SecretSink / cycle checker.
+    if !span.DiagList.has_errors(in doc.diags) {
+        let check_out = checker.check_and_lower(source, move doc, in schema.policy, in schema.host_registry)
+        let n_cdiags = span.DiagList.len(in check_out.diags)
+        for i in 0usize..n_cdiags {
+            let dk = check_out.diags.items[i].kind
+            let dsp = check_out.diags.items[i].span
+            let dmsg = String.as_str(check_out.diags.items[i].message)
+            let dsev = match check_out.diags.items[i].severity {
+                .Error => LintSeverity.Error,
+                .Warning => LintSeverity.Warning,
+            }
+            if (dk == span.DiagnosticKind.UndeclaredCapability) or (dk == span.DiagnosticKind.CapabilityDenied) {
+                push_diag(
+                    source,
+                    in cfg,
+                    inout out,
+                    LintRuleId.CapabilityOrSecretHygiene,
+                    dsev,
+                    dsp,
+                    String.from_str(dmsg),
+                    String.from_str("Declare required capabilities with 'requires capability <name>' and ensure host policy permits them."),
+                )
+            } else if dk == span.DiagnosticKind.SecretSinkRead {
+                push_diag(
+                    source,
+                    in cfg,
+                    inout out,
+                    LintRuleId.CapabilityOrSecretHygiene,
+                    dsev,
+                    dsp,
+                    String.from_str(dmsg),
+                    String.from_str("SecretSink fields are write-only. Use 'has_text', 'length', 'busy', or 'error' instead."),
+                )
+            } else if dk == span.DiagnosticKind.ShaderValidation {
+                push_diag(
+                    source,
+                    in cfg,
+                    inout out,
+                    LintRuleId.ShaderSafety,
+                    dsev,
+                    dsp,
+                    String.from_str(dmsg),
+                    String.from_str("Use a static safe relative shader path without mutating ShaderEffect.shader dynamically."),
+                )
+            } else {
+                let is_standalone_decl_note = (dk == span.DiagnosticKind.SyntaxError) and ((dmsg == "inline component definitions are not supported in standalone .sui documents") or (dmsg == "custom signal declarations are not supported in standalone .sui documents"))
+                // Skip redundant UndefinedSymbol if SUI-L005 or SUI-L007 already gave a richer diagnostic for this span.
+                if !is_standalone_decl_note and !has_diag_at(in out, LintRuleId.InvalidThemeToken, dsp) and !has_diag_at(in out, LintRuleId.CapabilityOrSecretHygiene, dsp) {
+                    push_diag(
+                        source,
+                        in cfg,
+                        inout out,
+                        LintRuleId.CompileError,
+                        dsev,
+                        dsp,
+                        String.from_str(dmsg),
+                        String.new(),
+                    )
+                }
+            }
+        }
+    } else {
+        // When syntax errors block full lowering, run AST capability and SecretSink checks.
+        check_secret_sink_and_capabilities(source, in doc, in schema, in cfg, inout out)
+    }
+
+    out
+}
+
+pub fn has_rule(in diags: Vec[LintDiagnostic], rule: LintRuleId) -> bool {
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        if diags[i].rule == rule {
+            return true
+        }
+    }
+    false
+}

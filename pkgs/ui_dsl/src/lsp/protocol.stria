@@ -1,0 +1,455 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Pure-Stria JSON-RPC 2.0 and LSP Content-Length framing codec over std/json.
+// Supports partial/chunked frames, multiple buffered messages, strict Content-Length
+// and header bounds caps, and RFC 8259 string escaping without any FFI dependencies.
+
+module lsp/protocol
+
+import std/json as json
+import std/json/doc as jdoc
+import std/text/utf8 as utf8
+
+pub const MAX_CONTENT_LENGTH: usize = 4194304usize
+pub const MAX_HEADER_BYTES: usize = 8192usize
+
+// JSON-RPC 2.0 and LSP standard error codes.
+pub const ERR_PARSE_ERROR: i64 = -32700i64
+pub const ERR_INVALID_REQUEST: i64 = -32600i64
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601i64
+pub const ERR_INVALID_PARAMS: i64 = -32602i64
+pub const ERR_INTERNAL_ERROR: i64 = -32603i64
+pub const ERR_SERVER_NOT_INITIALIZED: i64 = -32002i64
+
+// LSP DiagnosticSeverity values.
+pub const LSP_SEV_ERROR: i64 = 1i64
+pub const LSP_SEV_WARNING: i64 = 2i64
+pub const LSP_SEV_INFORMATION: i64 = 3i64
+pub const LSP_SEV_HINT: i64 = 4i64
+
+// LSP CompletionItemKind values.
+pub const LSP_COMP_METHOD: i64 = 2i64
+pub const LSP_COMP_FIELD: i64 = 5i64
+pub const LSP_COMP_VARIABLE: i64 = 6i64
+pub const LSP_COMP_CLASS: i64 = 7i64
+pub const LSP_COMP_MODULE: i64 = 9i64
+pub const LSP_COMP_PROPERTY: i64 = 10i64
+pub const LSP_COMP_VALUE: i64 = 12i64
+pub const LSP_COMP_ENUM: i64 = 13i64
+pub const LSP_COMP_KEYWORD: i64 = 14i64
+pub const LSP_COMP_COLOR: i64 = 16i64
+pub const LSP_COMP_CONSTANT: i64 = 21i64
+pub const LSP_COMP_EVENT: i64 = 23i64
+
+// LSP TextDocumentSyncKind values.
+pub const LSP_SYNC_FULL: i64 = 1i64
+pub const LSP_SYNC_INCREMENTAL: i64 = 2i64
+
+@flat
+pub enum FrameError : u8 {
+    HeaderTooLarge,
+    InvalidHeader,
+    MissingContentLength,
+    InvalidContentLength,
+    ContentLengthExceeded,
+    InvalidUtf8,
+}
+
+@flat
+pub enum RpcIdKind : u8 {
+    Null,
+    Int,
+    Str,
+}
+
+pub struct RpcId {
+    kind: RpcIdKind,
+    int_val: i64,
+    str_val: String,
+}
+
+pub struct FrameDecoder {
+    buf: Vec[u8],
+    read_pos: usize,
+    max_content_length: usize,
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        return b + 32u8
+    }
+    b
+}
+
+fn eq_ascii_ci(a: view [u8], b: Str) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_ascii_ws(s: view [u8]) -> view [u8] {
+    let n = Slice.len(s)
+    var lo: usize = 0usize
+    loop {
+        if lo >= n {
+            break
+        }
+        let b = s[lo]
+        if (b == ' ') or (b == '\t') or (b == '\r') {
+            lo = lo + 1usize
+        } else {
+            break
+        }
+    }
+    var hi = n
+    loop {
+        if hi <= lo {
+            break
+        }
+        let b = s[hi - 1usize]
+        if (b == ' ') or (b == '\t') or (b == '\r') {
+            hi = hi - 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(s, lo, hi)
+}
+
+fn parse_content_length_value(val: view [u8], max_cap: usize) -> usize fails FrameError {
+    let trimmed = trim_ascii_ws(val)
+    let n = Slice.len(trimmed)
+    if n == 0usize {
+        fail FrameError.InvalidContentLength
+    }
+    var acc: usize = 0usize
+    for i in 0usize..n {
+        let b = trimmed[i]
+        if (b < '0') or (b > '9') {
+            fail FrameError.InvalidContentLength
+        }
+        let digit = usize.from(b - '0')
+        if acc > ((usize.MAX - digit) / 10usize) {
+            fail FrameError.ContentLengthExceeded
+        }
+        acc = (acc * 10usize) + digit
+        if acc > max_cap {
+            fail FrameError.ContentLengthExceeded
+        }
+    }
+    acc
+}
+
+fn find_header_end(buf: view [u8], start: usize) -> Option[usize] {
+    let n = Slice.len(buf)
+    if n < (start + 4usize) {
+        return Option.[usize].None
+    }
+    let lim = n - 3usize
+    for i in start..lim {
+        if (buf[i] == '\r') and (buf[i + 1usize] == '\n') and (buf[i + 2usize] == '\r') and (buf[i + 3usize] == '\n') {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+impl FrameError {
+    pub fn message(e: FrameError) -> Str {
+        match e {
+            .HeaderTooLarge => "LSP header section exceeds maximum byte limit",
+            .InvalidHeader => "malformed LSP frame header",
+            .MissingContentLength => "missing Content-Length header in LSP frame",
+            .InvalidContentLength => "invalid Content-Length header value",
+            .ContentLengthExceeded => "Content-Length exceeds maximum allowed frame size",
+            .InvalidUtf8 => "LSP frame body is not valid UTF-8",
+        }
+    }
+}
+
+impl FrameDecoder {
+    pub fn new() -> FrameDecoder {
+        FrameDecoder.{
+            buf: Vec.[u8].new(),
+            read_pos: 0usize,
+            max_content_length: MAX_CONTENT_LENGTH,
+        }
+    }
+
+    pub fn with_max_bytes(limit: usize) -> FrameDecoder {
+        FrameDecoder.{
+            buf: Vec.[u8].new(),
+            read_pos: 0usize,
+            max_content_length: limit,
+        }
+    }
+
+    pub fn pending_len(in self: FrameDecoder) -> usize {
+        let total = Vec.len(self.buf)
+        if self.read_pos >= total {
+            return 0usize
+        }
+        total - self.read_pos
+    }
+
+    pub fn reset(inout self: FrameDecoder) {
+        Vec.clear(inout self.buf)
+        self.read_pos = 0usize
+    }
+
+    pub fn feed(inout self: FrameDecoder, chunk: view [u8]) needs Alloc {
+        if Slice.len(chunk) == 0usize {
+            return
+        }
+        Vec.extend_from_slice(inout self.buf, chunk)
+    }
+
+    fn compact(inout self: FrameDecoder) needs Alloc {
+        let total = Vec.len(self.buf)
+        if self.read_pos >= total {
+            Vec.clear(inout self.buf)
+            self.read_pos = 0usize
+            return
+        }
+        if (self.read_pos >= 4096usize) and (self.read_pos >= (total / 2usize)) {
+            let rem = total - self.read_pos
+            var next_buf = Vec.[u8].with_capacity(rem)
+            Vec.extend_from_slice(inout next_buf, Slice.sub(Vec.as_slice(self.buf), self.read_pos, total))
+            self.buf = move next_buf
+            self.read_pos = 0usize
+        }
+    }
+
+    // Decodes the next complete Content-Length framed JSON-RPC message, or returns None if incomplete.
+    pub fn next_frame(inout self: FrameDecoder) -> Option[String] needs Alloc fails FrameError {
+        let total = Vec.len(self.buf)
+        if self.read_pos >= total {
+            return Option.[String].None
+        }
+        let avail = total - self.read_pos
+        let hdr_end = match find_header_end(Vec.as_slice(self.buf), self.read_pos) {
+            .Some(pos) => pos,
+            .None => {
+                if avail > MAX_HEADER_BYTES {
+                    FrameDecoder.reset(inout self)
+                    fail FrameError.HeaderTooLarge
+                }
+                return Option.[String].None
+            }
+        }
+        let hdr_len = hdr_end - self.read_pos
+        if hdr_len > MAX_HEADER_BYTES {
+            FrameDecoder.reset(inout self)
+            fail FrameError.HeaderTooLarge
+        }
+
+        let header_slice = Slice.sub(Vec.as_slice(self.buf), self.read_pos, hdr_end)
+        var has_cl = false
+        var content_len: usize = 0usize
+        var pos: usize = 0usize
+        loop {
+            if pos >= hdr_len {
+                break
+            }
+            let line_start = pos
+            loop {
+                if (pos >= hdr_len) or (header_slice[pos] == '\n') {
+                    break
+                }
+                pos = pos + 1usize
+            }
+            var line_end = pos
+            if (line_end > line_start) and (header_slice[line_end - 1usize] == '\r') {
+                line_end = line_end - 1usize
+            }
+            if (pos < hdr_len) and (header_slice[pos] == '\n') {
+                pos = pos + 1usize
+            }
+            if line_end == line_start {
+                continue
+            }
+            let line = Slice.sub(header_slice, line_start, line_end)
+            let ln = Slice.len(line)
+            var colon_pos = ln
+            for k in 0usize..ln {
+                if line[k] == ':' {
+                    colon_pos = k
+                    break
+                }
+            }
+            if colon_pos >= ln {
+                FrameDecoder.reset(inout self)
+                fail FrameError.InvalidHeader
+            }
+            let name = trim_ascii_ws(Slice.sub(line, 0usize, colon_pos))
+            let val = Slice.sub(line, colon_pos + 1usize, ln)
+            if eq_ascii_ci(name, "Content-Length") {
+                let parsed = parse_content_length_value(val, self.max_content_length) catch |fe| {
+                    FrameDecoder.reset(inout self)
+                    fail fe
+                }
+                if has_cl and (parsed != content_len) {
+                    FrameDecoder.reset(inout self)
+                    fail FrameError.InvalidContentLength
+                }
+                content_len = parsed
+                has_cl = true
+            }
+        }
+
+        if !has_cl {
+            FrameDecoder.reset(inout self)
+            fail FrameError.MissingContentLength
+        }
+
+        let body_start = hdr_end + 4usize
+        if (total - body_start) < content_len {
+            return Option.[String].None
+        }
+        let body_end = body_start + content_len
+        let body_bytes = Slice.sub(Vec.as_slice(self.buf), body_start, body_end)
+        if !utf8.is_valid_utf8(body_bytes) {
+            self.read_pos = body_end
+            FrameDecoder.compact(inout self)
+            fail FrameError.InvalidUtf8
+        }
+        let out = String.from_str(body_bytes)
+        self.read_pos = body_end
+        FrameDecoder.compact(inout self)
+        Option.[String].Some(move out)
+    }
+}
+
+// Encodes a UTF-8 JSON-RPC body with a Content-Length header.
+pub fn encode_frame(json_body: Str) -> String needs Alloc {
+    let n = Slice.len(json_body)
+    var out = String.fmt("Content-Length: {}\r\n\r\n", n)
+    String.push_str(inout out, json_body)
+    out
+}
+
+// Appends a Content-Length framed JSON-RPC message directly into a byte buffer.
+pub fn append_frame_bytes(json_body: Str, inout out: Vec[u8]) needs Alloc {
+    let framed = encode_frame(json_body)
+    Vec.extend_from_slice(inout out, String.as_str(framed))
+}
+
+impl RpcId {
+    pub fn null_id() -> RpcId {
+        RpcId.{
+            kind: RpcIdKind.Null,
+            int_val: 0i64,
+            str_val: String.new(),
+        }
+    }
+
+    pub fn int_id(v: i64) -> RpcId {
+        RpcId.{
+            kind: RpcIdKind.Int,
+            int_val: v,
+            str_val: String.new(),
+        }
+    }
+
+    pub fn str_id(s: Str) -> RpcId needs Alloc {
+        RpcId.{
+            kind: RpcIdKind.Str,
+            int_val: 0i64,
+            str_val: String.from_str(s),
+        }
+    }
+
+    pub fn try_from_json(in doc: jdoc.JsonDoc, id_node: jdoc.NodeId) -> Option[RpcId] needs Alloc {
+        if jdoc.JsonDoc.is_null(in doc, id_node) {
+            return Option.[RpcId].Some(RpcId.null_id())
+        }
+        match jdoc.JsonDoc.as_i64(in doc, id_node) {
+            .Some(v) => { return Option.[RpcId].Some(RpcId.int_id(v)) }
+            .None => {}
+        }
+        match jdoc.JsonDoc.as_str(in doc, id_node) {
+            .Some(s) => { return Option.[RpcId].Some(RpcId.str_id(s)) }
+            .None => {}
+        }
+        Option.[RpcId].None
+    }
+
+    pub fn from_json(in doc: jdoc.JsonDoc, id_node: jdoc.NodeId) -> RpcId needs Alloc {
+        match RpcId.try_from_json(in doc, id_node) {
+            .Some(v) => move v,
+            .None => RpcId.null_id(),
+        }
+    }
+
+    pub fn to_json(in self: RpcId, inout doc: jdoc.JsonDoc) -> jdoc.NodeId needs Alloc {
+        match self.kind {
+            .Null => jdoc.JsonDoc.add_null(inout doc),
+            .Int => jdoc.JsonDoc.add_i64(inout doc, self.int_val),
+            .Str => jdoc.JsonDoc.add_string(inout doc, String.as_str(self.str_val)),
+        }
+    }
+}
+
+pub fn build_response(in id: RpcId, in result_doc: jdoc.JsonDoc, result_root: jdoc.NodeId) -> String needs Alloc {
+    var doc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout doc)
+    let ver = jdoc.JsonDoc.add_string(inout doc, "2.0")
+    jdoc.JsonDoc.object_set(inout doc, root, "jsonrpc", ver)
+    let id_node = RpcId.to_json(in id, inout doc)
+    jdoc.JsonDoc.object_set(inout doc, root, "id", id_node)
+    let cloned = json.clone_subtree(inout doc, in result_doc, result_root)
+    jdoc.JsonDoc.object_set(inout doc, root, "result", cloned)
+    jdoc.JsonDoc.set_root(inout doc, root)
+    json.format_compact(in doc)
+}
+
+pub fn build_null_response(in id: RpcId) -> String needs Alloc {
+    var doc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout doc)
+    let ver = jdoc.JsonDoc.add_string(inout doc, "2.0")
+    jdoc.JsonDoc.object_set(inout doc, root, "jsonrpc", ver)
+    let id_node = RpcId.to_json(in id, inout doc)
+    jdoc.JsonDoc.object_set(inout doc, root, "id", id_node)
+    let nul = jdoc.JsonDoc.add_null(inout doc)
+    jdoc.JsonDoc.object_set(inout doc, root, "result", nul)
+    jdoc.JsonDoc.set_root(inout doc, root)
+    json.format_compact(in doc)
+}
+
+pub fn build_error_response(in id: RpcId, code: i64, message: Str) -> String needs Alloc {
+    var doc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout doc)
+    let ver = jdoc.JsonDoc.add_string(inout doc, "2.0")
+    jdoc.JsonDoc.object_set(inout doc, root, "jsonrpc", ver)
+    let id_node = RpcId.to_json(in id, inout doc)
+    jdoc.JsonDoc.object_set(inout doc, root, "id", id_node)
+    let err_obj = jdoc.JsonDoc.add_object(inout doc)
+    let code_n = jdoc.JsonDoc.add_i64(inout doc, code)
+    let msg_n = jdoc.JsonDoc.add_string(inout doc, message)
+    jdoc.JsonDoc.object_set(inout doc, err_obj, "code", code_n)
+    jdoc.JsonDoc.object_set(inout doc, err_obj, "message", msg_n)
+    jdoc.JsonDoc.object_set(inout doc, root, "error", err_obj)
+    jdoc.JsonDoc.set_root(inout doc, root)
+    json.format_compact(in doc)
+}
+
+pub fn build_notification(method: Str, in params_doc: jdoc.JsonDoc, params_root: jdoc.NodeId) -> String needs Alloc {
+    var doc = json.new_doc()
+    let root = jdoc.JsonDoc.add_object(inout doc)
+    let ver = jdoc.JsonDoc.add_string(inout doc, "2.0")
+    jdoc.JsonDoc.object_set(inout doc, root, "jsonrpc", ver)
+    let m_node = jdoc.JsonDoc.add_string(inout doc, method)
+    jdoc.JsonDoc.object_set(inout doc, root, "method", m_node)
+    let cloned = json.clone_subtree(inout doc, in params_doc, params_root)
+    jdoc.JsonDoc.object_set(inout doc, root, "params", cloned)
+    jdoc.JsonDoc.set_root(inout doc, root)
+    json.format_compact(in doc)
+}

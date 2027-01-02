@@ -1,0 +1,1776 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// Canonical idempotent formatter for .sui declarative UI source files.
+// Preserves line and block comments, normalizes whitespace and indentation,
+// and guarantees semantic equivalence across round-trips.
+
+module fmt/format
+
+import core/span as span
+import lexer/token as tok
+import parser/ast as ast
+import parser/parser as parser_mod
+import std/core as core
+
+const INDENT_WIDTH: usize = 4usize
+const SINGLE_LINE_MAX_COL: usize = 80usize
+
+pub struct FormatError {
+    line: u32,
+    col: u32,
+    message: String,
+}
+
+@flat
+enum CommentKind : u8 {
+    Line,
+    Block,
+}
+
+@flat
+struct Comment {
+    kind: CommentKind,
+    start: u32,
+    end: u32,
+    line: u32,
+    end_line: u32,
+    is_trailing: bool,
+}
+
+@flat
+enum TopItemKind : u8 {
+    CapReqGroup,
+    Import,
+    ComponentDef,
+    RootElement,
+}
+
+@flat
+struct TopItem {
+    kind: TopItemKind,
+    span_start: u32,
+    span_end: u32,
+    index: u32,
+    count: u32,
+}
+
+@flat
+enum BodyItemKind : u8 {
+    Id,
+    PropDecl,
+    Signal,
+    Binding,
+    State,
+    TransitionGroup,
+    Handler,
+    ChildNode,
+}
+
+@flat
+struct BodyItem {
+    kind: BodyItemKind,
+    span_start: u32,
+    span_end: u32,
+    index: u32,
+    count: u32,
+    is_multiline: bool,
+}
+
+struct FmtCtx {
+    doc: ast.AstDoc,
+    comments: Vec[Comment],
+    line_starts: Vec[usize],
+    node_bodies: Vec[Vec[BodyItem]],
+    comment_idx: usize,
+    out: String,
+}
+
+fn push_indent(inout out: String, depth: usize) needs Alloc {
+    for _ in 0usize..depth {
+        String.push_str(inout out, "    ")
+    }
+}
+
+fn build_line_starts(src: Str) -> Vec[usize] needs Alloc {
+    var starts = Vec.[usize].new()
+    Vec.push(inout starts, 0usize)
+    let n = Slice.len(src)
+    for i in 0usize..n {
+        if src[i] == '\n' {
+            Vec.push(inout starts, i + 1usize)
+        }
+    }
+    starts
+}
+
+fn line_of_offset(in line_starts: Vec[usize], off: usize) -> u32 {
+    let n = Vec.len(line_starts)
+    if n == 0usize {
+        return 1u32
+    }
+    var lo: usize = 0usize
+    var hi: usize = n
+    loop {
+        if (lo + 1usize) >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    u32.trunc(lo) +% 1u32
+}
+
+fn last_byte_line(in line_starts: Vec[usize], end_off: usize) -> u32 {
+    if end_off == 0usize {
+        return 1u32
+    }
+    line_of_offset(in line_starts, end_off - 1usize)
+}
+
+fn trim_end_horiz(s: Str) -> Str {
+    var end = Slice.len(s)
+    loop {
+        if end == 0usize {
+            break
+        }
+        let b = s[end - 1usize]
+        if (b == ' ') or (b == '\t') or (b == '\r') {
+            end = end - 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(s, 0usize, end)
+}
+
+fn trim_start_horiz(s: Str) -> Str {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s[i]
+        if (b == ' ') or (b == '\t') {
+            i = i + 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(s, i, n)
+}
+
+// Scans all line (//) and block (/* ... */) comments while respecting strings and ${...} interpolation.
+fn scan_comments(src: Str) -> Vec[Comment] needs Alloc {
+    var out = Vec.[Comment].new()
+    let n = Slice.len(src)
+    var p: usize = 0usize
+    if (n >= 3usize) and (src[0usize] == 0xEFu8) and (src[1usize] == 0xBBu8) and (src[2usize] == 0xBFu8) {
+        p = 3usize
+    }
+
+    var line: u32 = 1u32
+    var seen_code = false
+    var in_string = false
+    var interp_depth: usize = 0usize
+    var interp_braces: [u32; 16] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+
+    loop {
+        if p >= n {
+            break
+        }
+        let b = src[p]
+        if in_string {
+            if b == '\\' {
+                p = p + 2usize
+                continue
+            }
+            if b == '"' {
+                in_string = false
+                p = p + 1usize
+                continue
+            }
+            if (b == '$') and ((p + 1usize) < n) and (src[p + 1usize] == '{') {
+                if interp_depth < 16usize {
+                    interp_braces[interp_depth] = 0u32
+                    interp_depth = interp_depth + 1usize
+                }
+                in_string = false
+                p = p + 2usize
+                continue
+            }
+            if b == '\n' {
+                line = line +% 1u32
+                seen_code = false
+            }
+            p = p + 1usize
+            continue
+        }
+
+        if b == '\n' {
+            line = line +% 1u32
+            seen_code = false
+            p = p + 1usize
+            continue
+        }
+        if (b == ' ') or (b == '\t') or (b == '\r') {
+            p = p + 1usize
+            continue
+        }
+        if (b == '/') and ((p + 1usize) < n) and (src[p + 1usize] == '/') {
+            let c_start = p
+            p = p + 2usize
+            loop {
+                if (p >= n) or (src[p] == '\n') {
+                    break
+                }
+                p = p + 1usize
+            }
+            var c_end = p
+            if (c_end > c_start) and (src[c_end - 1usize] == '\r') {
+                c_end = c_end - 1usize
+            }
+            Vec.push(
+                inout out,
+                Comment.{
+                    kind: CommentKind.Line,
+                    start: u32.trunc(c_start),
+                    end: u32.trunc(c_end),
+                    line: line,
+                    end_line: line,
+                    is_trailing: seen_code,
+                },
+            )
+            continue
+        }
+        if (b == '/') and ((p + 1usize) < n) and (src[p + 1usize] == '*') {
+            let c_start = p
+            let start_line = line
+            let trailing = seen_code
+            p = p + 2usize
+            loop {
+                if (p + 1usize) >= n {
+                    p = n
+                    break
+                }
+                if src[p] == '\n' {
+                    line = line +% 1u32
+                    seen_code = false
+                }
+                if (src[p] == '*') and (src[p + 1usize] == '/') {
+                    p = p + 2usize
+                    break
+                }
+                p = p + 1usize
+            }
+            Vec.push(
+                inout out,
+                Comment.{
+                    kind: CommentKind.Block,
+                    start: u32.trunc(c_start),
+                    end: u32.trunc(p),
+                    line: start_line,
+                    end_line: line,
+                    is_trailing: trailing,
+                },
+            )
+            continue
+        }
+        if b == '"' {
+            seen_code = true
+            in_string = true
+            p = p + 1usize
+            continue
+        }
+        if b == '{' {
+            seen_code = true
+            if interp_depth > 0usize {
+                interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] +% 1u32
+            }
+            p = p + 1usize
+            continue
+        }
+        if b == '}' {
+            seen_code = true
+            if (interp_depth > 0usize) and (interp_braces[interp_depth - 1usize] == 0u32) {
+                interp_depth = interp_depth - 1usize
+                in_string = true
+                p = p + 1usize
+                continue
+            }
+            if interp_depth > 0usize {
+                interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] - 1u32
+            }
+            p = p + 1usize
+            continue
+        }
+        seen_code = true
+        p = p + 1usize
+    }
+    out
+}
+
+fn has_comment_in_range_list(in comments: Vec[Comment], start_idx: usize, start_off: u32, end_off: u32) -> bool {
+    let n = Vec.len(comments)
+    for i in start_idx..n {
+        let c = comments[i]
+        if c.start >= end_off {
+            break
+        }
+        if (c.start >= start_off) and (c.end <= end_off) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_comment_in_range(in ctx: FmtCtx, start_off: u32, end_off: u32) -> bool {
+    has_comment_in_range_list(in ctx.comments, ctx.comment_idx, start_off, end_off)
+}
+
+fn comment_containing(in comments: Vec[Comment], pos: usize) -> Option[usize] {
+    let n = Vec.len(comments)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var lo: usize = 0usize
+    var hi: usize = n
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        let cs = usize.from(comments[mid].start)
+        let ce = usize.from(comments[mid].end)
+        if pos < cs {
+            hi = mid
+        } else if pos >= ce {
+            lo = mid + 1usize
+        } else {
+            return Option.[usize].Some(mid)
+        }
+    }
+    Option.[usize].None
+}
+
+fn emit_comment_text(src: Str, inout out: String, c: Comment, depth: usize) needs Alloc {
+    let raw = Slice.sub(src, usize.from(c.start), usize.from(c.end))
+    if c.kind == CommentKind.Line {
+        String.push_str(inout out, trim_end_horiz(raw))
+        return
+    }
+    // Block comment: emit single-line verbatim, normalize multi-line indentation cleanly.
+    let rn = Slice.len(raw)
+    var has_nl = false
+    for i in 0usize..rn {
+        if raw[i] == '\n' {
+            has_nl = true
+            break
+        }
+    }
+    if !has_nl {
+        String.push_str(inout out, trim_end_horiz(raw))
+        return
+    }
+    var pos: usize = 0usize
+    var first_line = true
+    loop {
+        if pos >= rn {
+            break
+        }
+        let line_start = pos
+        loop {
+            if (pos >= rn) or (raw[pos] == '\n') {
+                break
+            }
+            pos = pos + 1usize
+        }
+        let seg = trim_end_horiz(Slice.sub(raw, line_start, pos))
+        if first_line {
+            String.push_str(inout out, seg)
+            first_line = false
+        } else {
+            String.push_str(inout out, "\n")
+            let trimmed = trim_start_horiz(seg)
+            if Slice.len(trimmed) > 0usize {
+                push_indent(inout out, depth)
+                if trimmed[0usize] == '*' {
+                    String.push_str(inout out, " ")
+                }
+                String.push_str(inout out, trimmed)
+            }
+        }
+        if (pos < rn) and (raw[pos] == '\n') {
+            pos = pos + 1usize
+        }
+    }
+}
+
+fn emit_leading_comments(src: Str, inout ctx: FmtCtx, before_off: u32, depth: usize) -> bool needs Alloc {
+    let n = Vec.len(ctx.comments)
+    var emitted_any = false
+    var prev_end_line: u32 = 0u32
+    loop {
+        if ctx.comment_idx >= n {
+            break
+        }
+        let c = ctx.comments[ctx.comment_idx]
+        if c.end > before_off {
+            break
+        }
+        if emitted_any and (c.line > (prev_end_line +% 1u32)) {
+            String.push_str(inout ctx.out, "\n")
+        }
+        push_indent(inout ctx.out, depth)
+        emit_comment_text(src, inout ctx.out, c, depth)
+        String.push_str(inout ctx.out, "\n")
+        prev_end_line = c.end_line
+        ctx.comment_idx = ctx.comment_idx + 1usize
+        emitted_any = true
+    }
+    emitted_any
+}
+
+fn emit_trailing_comment(src: Str, inout ctx: FmtCtx, item_end: u32, next_boundary: u32, depth: usize) needs Alloc {
+    let n = Vec.len(ctx.comments)
+    if ctx.comment_idx >= n {
+        return
+    }
+    let c = ctx.comments[ctx.comment_idx]
+    if (c.start < item_end) or (c.end > next_boundary) or !c.is_trailing {
+        return
+    }
+    let item_line = last_byte_line(in ctx.line_starts, usize.from(item_end))
+    if c.line != item_line {
+        return
+    }
+    if c.kind == CommentKind.Block {
+        let src_len = u32.trunc(Slice.len(src))
+        if next_boundary < src_len {
+            let next_line = line_of_offset(in ctx.line_starts, usize.from(next_boundary))
+            if next_line <= c.end_line {
+                return
+            }
+        }
+    }
+    String.push_str(inout ctx.out, " ")
+    emit_comment_text(src, inout ctx.out, c, depth)
+    ctx.comment_idx = ctx.comment_idx + 1usize
+}
+
+// Finds the byte offset of the keyword immediately preceding an anchor (such as `id:`, `delegate:`, or `Transition`).
+fn find_keyword_before(src: Str, in comments: Vec[Comment], anchor: u32, kw: Str) -> u32 {
+    let kw_len = Slice.len(kw)
+    var p = usize.from(anchor)
+    loop {
+        if p == 0usize {
+            break
+        }
+        p = p - 1usize
+        match comment_containing(in comments, p) {
+            .Some(ci) => {
+                p = usize.from(comments[ci].start)
+                continue
+            }
+            .None => {}
+        }
+        let b = src[p]
+        if (b == ' ') or (b == '\t') or (b == '\r') or (b == '\n') or (b == ':') or (b == '{') or (b == ';') {
+            continue
+        }
+        if (p + 1usize) >= kw_len {
+            let cand_start = (p + 1usize) - kw_len
+            if Slice.sub(src, cand_start, p + 1usize) == kw {
+                let before_ok = if cand_start == 0usize {
+                    true
+                } else {
+                    let prev = src[cand_start - 1usize]
+                    !(((prev >= 'a') and (prev <= 'z')) or ((prev >= 'A') and (prev <= 'Z')) or ((prev >= '0') and (prev <= '9')) or (prev == '_'))
+                }
+                if before_ok {
+                    return u32.trunc(cand_start)
+                }
+            }
+        }
+        break
+    }
+    anchor
+}
+
+// Finds the byte offset right after the opening '{' starting from header_start.
+fn find_lbrace_end(src: Str, start_off: u32, limit_off: u32) -> u32 {
+    let lim = if usize.from(limit_off) < Slice.len(src) { usize.from(limit_off) } else { Slice.len(src) }
+    var p = usize.from(start_off)
+    var in_str = false
+    var interp_depth: usize = 0usize
+    var interp_braces: [u32; 16] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    loop {
+        if p >= lim {
+            break
+        }
+        let b = src[p]
+        if in_str {
+            if b == '\\' {
+                p = if (p + 2usize) <= lim { p + 2usize } else { lim }
+                continue
+            }
+            if b == '"' {
+                in_str = false
+                p = p + 1usize
+                continue
+            }
+            if (b == '$') and ((p + 1usize) < lim) and (src[p + 1usize] == '{') {
+                if interp_depth < 16usize {
+                    interp_braces[interp_depth] = 0u32
+                    interp_depth = interp_depth + 1usize
+                }
+                in_str = false
+                p = p + 2usize
+                continue
+            }
+            p = p + 1usize
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            p = p + 1usize
+            continue
+        }
+        if (b == '/') and ((p + 1usize) < lim) and (src[p + 1usize] == '/') {
+            p = p + 2usize
+            loop {
+                if (p >= lim) or (src[p] == '\n') {
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        if (b == '/') and ((p + 1usize) < lim) and (src[p + 1usize] == '*') {
+            p = p + 2usize
+            loop {
+                if (p + 1usize) >= lim {
+                    p = lim
+                    break
+                }
+                if (src[p] == '*') and (src[p + 1usize] == '/') {
+                    p = p + 2usize
+                    break
+                }
+                p = p + 1usize
+            }
+            continue
+        }
+        if b == '{' {
+            if interp_depth == 0usize {
+                return u32.trunc(p + 1usize)
+            }
+            interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] +% 1u32
+            p = p + 1usize
+            continue
+        }
+        if b == '}' {
+            if (interp_depth > 0usize) and (interp_braces[interp_depth - 1usize] == 0u32) {
+                interp_depth = interp_depth - 1usize
+                in_str = true
+                p = p + 1usize
+                continue
+            }
+            if interp_depth > 0usize {
+                interp_braces[interp_depth - 1usize] = interp_braces[interp_depth - 1usize] - 1u32
+            }
+            p = p + 1usize
+            continue
+        }
+        p = p + 1usize
+    }
+    start_off
+}
+
+fn unit_suffix(u: tok.UnitTag) -> Str {
+    match u {
+        .None => "",
+        .Px => "px",
+        .Pt => "pt",
+        .Ms => "ms",
+        .Sec => "s",
+        .Percent => "%",
+        .Fr => "fr",
+    }
+}
+
+fn binop_str(op: ast.BinaryOp) -> Str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .And => "&&",
+        .Or => "||",
+        .BitOr => "|",
+        .BitAnd => "&",
+    }
+}
+
+fn binop_prec(op: ast.BinaryOp) -> u8 {
+    match op {
+        .Or => 3u8,
+        .And => 5u8,
+        .BitOr => 7u8,
+        .BitAnd => 9u8,
+        .Eq | .Ne => 11u8,
+        .Lt | .Le | .Gt | .Ge => 13u8,
+        .Add | .Sub => 15u8,
+        .Mul | .Div | .Mod => 17u8,
+    }
+}
+
+fn expr_prec(in doc: ast.AstDoc, expr_idx: u32) -> u8 {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return 23u8
+    }
+    match doc.exprs.kind[eidx] {
+        .Ternary => 2u8,
+        .Binary => binop_prec(parser_mod.u32_to_binop(doc.exprs.d[eidx])),
+        .Unary => 19u8,
+        .Member | .Call => 21u8,
+        _ => 23u8,
+    }
+}
+
+fn format_expr_into(src: Str, in doc: ast.AstDoc, expr_idx: u32, min_prec: u8, inout out: String) needs Alloc {
+    let eidx = usize.from(expr_idx)
+    if eidx >= Vec.len(doc.exprs.kind) {
+        return
+    }
+    let prec = expr_prec(in doc, expr_idx)
+    let need_parens = prec < min_prec
+    if need_parens {
+        String.push_str(inout out, "(")
+    }
+
+    let ek = doc.exprs.kind[eidx]
+    let sp = span.Span.{ start: doc.exprs.span_start[eidx], end: doc.exprs.span_end[eidx] }
+    let text = span.Span.slice(src, sp)
+
+    match ek {
+        .BoolLit => {
+            if doc.exprs.a[eidx] != 0u32 {
+                String.push_str(inout out, "true")
+            } else {
+                String.push_str(inout out, "false")
+            }
+        }
+        .IntLit | .FloatLit | .ColorLit | .Ident => {
+            String.push_str(inout out, text)
+        }
+        .UnitLit => {
+            String.push_str(inout out, text)
+            String.push_str(inout out, unit_suffix(doc.exprs.unit[eidx]))
+        }
+        .StringLit => {
+            String.push_str(inout out, "\"")
+            String.push_str(inout out, text)
+            String.push_str(inout out, "\"")
+        }
+        .EnumShort => {
+            String.push_str(inout out, ".")
+            let vname = span.Span.slice(src, span.Span.{ start: doc.exprs.c[eidx], end: doc.exprs.d[eidx] })
+            String.push_str(inout out, vname)
+        }
+        .Member => {
+            let base = doc.exprs.a[eidx]
+            format_expr_into(src, in doc, base, 21u8, inout out)
+            String.push_str(inout out, ".")
+            let mname = span.Span.slice(src, span.Span.{ start: doc.exprs.c[eidx], end: doc.exprs.d[eidx] })
+            String.push_str(inout out, mname)
+        }
+        .Call => {
+            let callee = doc.exprs.a[eidx]
+            let astart = usize.from(doc.exprs.b[eidx])
+            let acount = usize.from(doc.exprs.c[eidx])
+            format_expr_into(src, in doc, callee, 21u8, inout out)
+            String.push_str(inout out, "(")
+            for i in 0usize..acount {
+                if i > 0usize {
+                    String.push_str(inout out, ", ")
+                }
+                let idx = astart + i
+                if doc.call_args.has_name[idx] {
+                    let aname = span.Span.slice(
+                        src,
+                        span.Span.{ start: doc.call_args.name_start[idx], end: doc.call_args.name_end[idx] },
+                    )
+                    String.push_str(inout out, aname)
+                    String.push_str(inout out, ": ")
+                }
+                format_expr_into(src, in doc, doc.call_args.expr_idx[idx], 0u8, inout out)
+            }
+            String.push_str(inout out, ")")
+        }
+        .Unary => {
+            let op_tag = doc.exprs.d[eidx]
+            let operand = doc.exprs.a[eidx]
+            if op_tag == 0u32 {
+                String.push_str(inout out, "-")
+            } else {
+                String.push_str(inout out, "!")
+            }
+            let op_eidx = usize.from(operand)
+            let same_unary = (op_eidx < Vec.len(doc.exprs.kind)) and (doc.exprs.kind[op_eidx] == ast.ExprKind.Unary) and (doc.exprs.d[op_eidx] == op_tag)
+            let child_min = if same_unary { 20u8 } else { 19u8 }
+            format_expr_into(src, in doc, operand, child_min, inout out)
+        }
+        .Binary => {
+            let op = parser_mod.u32_to_binop(doc.exprs.d[eidx])
+            let bp = binop_prec(op)
+            format_expr_into(src, in doc, doc.exprs.a[eidx], bp, inout out)
+            String.push_str(inout out, " ")
+            String.push_str(inout out, binop_str(op))
+            String.push_str(inout out, " ")
+            format_expr_into(src, in doc, doc.exprs.b[eidx], bp +% 1u8, inout out)
+        }
+        .Ternary => {
+            format_expr_into(src, in doc, doc.exprs.a[eidx], 3u8, inout out)
+            String.push_str(inout out, " ? ")
+            format_expr_into(src, in doc, doc.exprs.b[eidx], 0u8, inout out)
+            String.push_str(inout out, " : ")
+            format_expr_into(src, in doc, doc.exprs.c[eidx], 2u8, inout out)
+        }
+        .Interp => {
+            let pstart = usize.from(doc.exprs.a[eidx])
+            let pcount = usize.from(doc.exprs.b[eidx])
+            String.push_str(inout out, "\"")
+            for i in 0usize..pcount {
+                let part = doc.interp_parts[pstart + i]
+                let pe = usize.from(part)
+                if (i % 2usize) == 0usize {
+                    let lit = span.Span.slice(src, span.Span.{ start: doc.exprs.span_start[pe], end: doc.exprs.span_end[pe] })
+                    String.push_str(inout out, lit)
+                } else {
+                    String.push_str(inout out, "${")
+                    format_expr_into(src, in doc, part, 0u8, inout out)
+                    String.push_str(inout out, "}")
+                }
+            }
+            String.push_str(inout out, "\"")
+        }
+        .Error => {
+            String.push_str(inout out, text)
+        }
+    }
+
+    if need_parens {
+        String.push_str(inout out, ")")
+    }
+}
+
+fn format_expr(src: Str, in doc: ast.AstDoc, expr_idx: u32) -> String needs Alloc {
+    var out = String.new()
+    format_expr_into(src, in doc, expr_idx, 0u8, inout out)
+    out
+}
+
+fn format_stmt_single_line(src: Str, in doc: ast.AstDoc, sidx: usize, inout out: String) needs Alloc {
+    let sk = doc.stmts.kind[sidx]
+    match sk {
+        .Assign => {
+            let target = span.Span.slice(
+                src,
+                span.Span.{ start: doc.stmts.target_start[sidx], end: doc.stmts.target_end[sidx] },
+            )
+            String.push_str(inout out, target)
+            String.push_str(inout out, " = ")
+            format_expr_into(src, in doc, doc.stmts.expr_idx[sidx], 0u8, inout out)
+        }
+        .ExprCall => {
+            format_expr_into(src, in doc, doc.stmts.expr_idx[sidx], 0u8, inout out)
+        }
+        .AfterTimer => {
+            String.push_str(inout out, "after(")
+            format_expr_into(src, in doc, doc.stmts.expr_idx[sidx], 0u8, inout out)
+            String.push_str(inout out, ") => { ")
+            let bs = usize.from(doc.stmts.body_start[sidx])
+            let bc = usize.from(doc.stmts.body_count[sidx])
+            for i in 0usize..bc {
+                if i > 0usize {
+                    String.push_str(inout out, "; ")
+                }
+                format_stmt_single_line(src, in doc, bs + i, inout out)
+            }
+            String.push_str(inout out, " }")
+        }
+    }
+}
+
+fn stmt_can_be_inline_raw(in doc: ast.AstDoc, in comments: Vec[Comment], sidx: usize) -> bool {
+    let sk = doc.stmts.kind[sidx]
+    if sk != ast.StmtKind.AfterTimer {
+        return true
+    }
+    let bc = usize.from(doc.stmts.body_count[sidx])
+    if bc != 1usize {
+        return false
+    }
+    let sub = usize.from(doc.stmts.body_start[sidx])
+    if doc.stmts.kind[sub] == ast.StmtKind.AfterTimer {
+        return false
+    }
+    !has_comment_in_range_list(in comments, 0usize, doc.stmts.span_start[sidx], doc.stmts.span_end[sidx])
+}
+
+fn stmt_can_be_inline(in ctx: FmtCtx, sidx: usize) -> bool {
+    stmt_can_be_inline_raw(in ctx.doc, in ctx.comments, sidx)
+}
+
+fn emit_stmt_block(src: Str, inout ctx: FmtCtx, stmt_start: usize, stmt_count: usize, block_end: u32, depth: usize) needs Alloc {
+    for i in 0usize..stmt_count {
+        let sidx = stmt_start + i
+        let sstart = ctx.doc.stmts.span_start[sidx]
+        let send = ctx.doc.stmts.span_end[sidx]
+        let next_bound = if (i + 1usize) < stmt_count {
+            ctx.doc.stmts.span_start[stmt_start + i + 1usize]
+        } else {
+            block_end
+        }
+        let _ = emit_leading_comments(src, inout ctx, sstart, depth)
+        push_indent(inout ctx.out, depth)
+        let sk = ctx.doc.stmts.kind[sidx]
+        if (sk == ast.StmtKind.AfterTimer) and !stmt_can_be_inline(in ctx, sidx) {
+            String.push_str(inout ctx.out, "after(")
+            let dur_s = format_expr(src, in ctx.doc, ctx.doc.stmts.expr_idx[sidx])
+            String.push_str(inout ctx.out, String.as_str(dur_s))
+            String.push_str(inout ctx.out, ") => {")
+            let bs = usize.from(ctx.doc.stmts.body_start[sidx])
+            let bc = usize.from(ctx.doc.stmts.body_count[sidx])
+            let lb_end = find_lbrace_end(src, sstart, send)
+            let first_sub = if bc > 0usize { ctx.doc.stmts.span_start[bs] } else { send }
+            emit_trailing_comment(src, inout ctx, lb_end, first_sub, depth)
+            String.push_str(inout ctx.out, "\n")
+            emit_stmt_block(src, inout ctx, bs, bc, send, depth + 1usize)
+            let _ = emit_leading_comments(src, inout ctx, send, depth + 1usize)
+            push_indent(inout ctx.out, depth)
+            String.push_str(inout ctx.out, "}")
+        } else {
+            var line_buf = String.new()
+            format_stmt_single_line(src, in ctx.doc, sidx, inout line_buf)
+            String.push_str(inout ctx.out, String.as_str(line_buf))
+        }
+        emit_trailing_comment(src, inout ctx, send, next_bound, depth)
+        String.push_str(inout ctx.out, "\n")
+    }
+}
+
+fn handler_is_multiline_raw(src: Str, in doc: ast.AstDoc, in comments: Vec[Comment], hidx: usize, depth: usize) -> bool needs Alloc {
+    let sc = usize.from(doc.handlers.stmt_count[hidx])
+    if sc != 1usize {
+        return true
+    }
+    let sidx = usize.from(doc.handlers.stmt_start[hidx])
+    if !stmt_can_be_inline_raw(in doc, in comments, sidx) {
+        return true
+    }
+    let hstart = doc.handlers.span_start[hidx]
+    let hend = doc.handlers.span_end[hidx]
+    if has_comment_in_range_list(in comments, 0usize, hstart, hend) {
+        return true
+    }
+    let target = span.Span.slice(
+        src,
+        span.Span.{ start: doc.handlers.target_start[hidx], end: doc.handlers.target_end[hidx] },
+    )
+    var preview = String.new()
+    String.push_str(inout preview, "on ")
+    String.push_str(inout preview, target)
+    if doc.handlers.has_param[hidx] {
+        let param = span.Span.slice(
+            src,
+            span.Span.{ start: doc.handlers.param_start[hidx], end: doc.handlers.param_end[hidx] },
+        )
+        String.push_str(inout preview, "(")
+        String.push_str(inout preview, param)
+        String.push_str(inout preview, ")")
+    }
+    String.push_str(inout preview, " => ")
+    let is_assign = doc.stmts.kind[sidx] == ast.StmtKind.Assign
+    if is_assign {
+        String.push_str(inout preview, "{ ")
+    }
+    format_stmt_single_line(src, in doc, sidx, inout preview)
+    if is_assign {
+        String.push_str(inout preview, " }")
+    }
+    ((depth * INDENT_WIDTH) + Slice.len(String.as_str(preview))) > SINGLE_LINE_MAX_COL
+}
+
+fn node_header_str(src: Str, in doc: ast.AstDoc, node_idx: usize) -> String needs Alloc {
+    var out = String.new()
+    if doc.nodes.is_component_def[node_idx] {
+        String.push_str(inout out, "component ")
+    } else if doc.nodes.is_delegate[node_idx] {
+        String.push_str(inout out, "delegate: ")
+    }
+    if doc.nodes.qual_end[node_idx] > doc.nodes.qual_start[node_idx] {
+        let q = span.Span.slice(
+            src,
+            span.Span.{ start: doc.nodes.qual_start[node_idx], end: doc.nodes.qual_end[node_idx] },
+        )
+        String.push_str(inout out, q)
+        String.push_str(inout out, ".")
+    }
+    let t = span.Span.slice(
+        src,
+        span.Span.{ start: doc.nodes.type_start[node_idx], end: doc.nodes.type_end[node_idx] },
+    )
+    String.push_str(inout out, t)
+    out
+}
+
+fn has_uncommented_rbrace(src: Str, in comments: Vec[Comment], start_off: usize, end_off: usize) -> bool {
+    var p = start_off
+    let lim = if end_off < Slice.len(src) { end_off } else { Slice.len(src) }
+    loop {
+        if p >= lim {
+            break
+        }
+        match comment_containing(in comments, p) {
+            .Some(ci) => {
+                let ce = usize.from(comments[ci].end)
+                p = if ce > p { ce } else { p + 1usize }
+                continue
+            }
+            .None => {}
+        }
+        if src[p] == '}' {
+            return true
+        }
+        p = p + 1usize
+    }
+    false
+}
+
+fn find_uncommented_rbrace_end(src: Str, in comments: Vec[Comment], start_off: usize) -> usize {
+    var p = start_off
+    let sn = Slice.len(src)
+    loop {
+        if p >= sn {
+            break
+        }
+        match comment_containing(in comments, p) {
+            .Some(ci) => {
+                let ce = usize.from(comments[ci].end)
+                p = if ce > p { ce } else { p + 1usize }
+                continue
+            }
+            .None => {}
+        }
+        if src[p] == '}' {
+            return p + 1usize
+        }
+        p = p + 1usize
+    }
+    p
+}
+
+// Pre-groups all AST body items by owning node in a single linear pass.
+fn build_node_bodies(src: Str, in doc: ast.AstDoc, in comments: Vec[Comment]) -> Vec[Vec[BodyItem]] needs Alloc {
+    let n_nodes = Vec.len(doc.nodes.parent)
+    var bodies = Vec.[Vec[BodyItem]].with_capacity(n_nodes)
+    var depths = Vec.[usize].with_capacity(n_nodes)
+    for i in 0usize..n_nodes {
+        Vec.push(inout bodies, Vec.[BodyItem].new())
+        let parent_idx = doc.nodes.parent[i]
+        let d: usize = if (parent_idx == ast.NO_IDX) or (usize.from(parent_idx) >= i) {
+            0usize
+        } else {
+            depths[usize.from(parent_idx)] + 1usize
+        }
+        Vec.push(inout depths, d)
+    }
+
+    for i in 0usize..n_nodes {
+        if doc.nodes.has_id[i] {
+            let id_s = doc.nodes.id_start[i]
+            let id_e = doc.nodes.id_end[i]
+            let kw_s = find_keyword_before(src, in comments, id_s, "id")
+            Vec.push(
+                inout bodies[i],
+                BodyItem.{
+                    kind: BodyItemKind.Id,
+                    span_start: kw_s,
+                    span_end: id_e,
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: false,
+                },
+            )
+        }
+        let parent_idx = doc.nodes.parent[i]
+        if (parent_idx != ast.NO_IDX) and (usize.from(parent_idx) < n_nodes) {
+            let raw_start = doc.nodes.span_start[i]
+            let sstart = if doc.nodes.is_delegate[i] {
+                find_keyword_before(src, in comments, raw_start, "delegate")
+            } else {
+                raw_start
+            }
+            Vec.push(
+                inout bodies[usize.from(parent_idx)],
+                BodyItem.{
+                    kind: BodyItemKind.ChildNode,
+                    span_start: sstart,
+                    span_end: doc.nodes.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: true,
+                },
+            )
+        }
+    }
+
+    let n_pd = Vec.len(doc.prop_decls.node_idx)
+    for i in 0usize..n_pd {
+        let ni = usize.from(doc.prop_decls.node_idx[i])
+        if ni < n_nodes {
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.PropDecl,
+                    span_start: doc.prop_decls.span_start[i],
+                    span_end: doc.prop_decls.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: false,
+                },
+            )
+        }
+    }
+
+    let n_sig = Vec.len(doc.signals.node_idx)
+    for i in 0usize..n_sig {
+        let ni = usize.from(doc.signals.node_idx[i])
+        if ni < n_nodes {
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.Signal,
+                    span_start: doc.signals.span_start[i],
+                    span_end: doc.signals.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: false,
+                },
+            )
+        }
+    }
+
+    let n_bind = Vec.len(doc.bindings.node_idx)
+    for i in 0usize..n_bind {
+        let ni = usize.from(doc.bindings.node_idx[i])
+        if ni < n_nodes {
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.Binding,
+                    span_start: doc.bindings.span_start[i],
+                    span_end: doc.bindings.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: false,
+                },
+            )
+        }
+    }
+
+    let n_st = Vec.len(doc.states.node_idx)
+    for i in 0usize..n_st {
+        let ni = usize.from(doc.states.node_idx[i])
+        if ni < n_nodes {
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.State,
+                    span_start: doc.states.span_start[i],
+                    span_end: doc.states.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: true,
+                },
+            )
+        }
+    }
+
+    // Group contiguous animate clauses belonging to the same Transition block, skipping comments.
+    let n_tr = Vec.len(doc.transitions.node_idx)
+    var ti: usize = 0usize
+    loop {
+        if ti >= n_tr {
+            break
+        }
+        let owner = doc.transitions.node_idx[ti]
+        let ni = usize.from(owner)
+        let g_start = ti
+        let first_anim_start = doc.transitions.span_start[ti]
+        let tr_kw_start = find_keyword_before(src, in comments, first_anim_start, "Transition")
+        var g_end_off = doc.transitions.span_end[ti]
+        ti = ti + 1usize
+        loop {
+            if (ti >= n_tr) or (doc.transitions.node_idx[ti] != owner) {
+                break
+            }
+            let prev_end = usize.from(g_end_off)
+            let next_start = usize.from(doc.transitions.span_start[ti])
+            if (next_start > prev_end) and has_uncommented_rbrace(src, in comments, prev_end, next_start) {
+                break
+            }
+            if doc.transitions.span_end[ti] > g_end_off {
+                g_end_off = doc.transitions.span_end[ti]
+            }
+            ti = ti + 1usize
+        }
+        let tr_end = find_uncommented_rbrace_end(src, in comments, usize.from(g_end_off))
+        if ni < n_nodes {
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.TransitionGroup,
+                    span_start: tr_kw_start,
+                    span_end: u32.trunc(tr_end),
+                    index: u32.trunc(g_start),
+                    count: u32.trunc(ti - g_start),
+                    is_multiline: true,
+                },
+            )
+        }
+    }
+
+    let n_hand = Vec.len(doc.handlers.node_idx)
+    for i in 0usize..n_hand {
+        let ni = usize.from(doc.handlers.node_idx[i])
+        if ni < n_nodes {
+            let ml = handler_is_multiline_raw(src, in doc, in comments, i, depths[ni] + 1usize)
+            Vec.push(
+                inout bodies[ni],
+                BodyItem.{
+                    kind: BodyItemKind.Handler,
+                    span_start: doc.handlers.span_start[i],
+                    span_end: doc.handlers.span_end[i],
+                    index: u32.trunc(i),
+                    count: 1u32,
+                    is_multiline: ml,
+                },
+            )
+        }
+    }
+
+    for ni in 0usize..n_nodes {
+        let n = Vec.len(bodies[ni])
+        for i in 1usize..n {
+            let key = bodies[ni][i]
+            var j = i
+            loop {
+                if (j == 0usize) or (bodies[ni][j - 1usize].span_start <= key.span_start) {
+                    break
+                }
+                bodies[ni][j] = bodies[ni][j - 1usize]
+                j = j - 1usize
+            }
+            bodies[ni][j] = key
+        }
+    }
+    bodies
+}
+
+fn can_format_node_inline(src: Str, in ctx: FmtCtx, node_idx: usize, item_start: u32, depth: usize) -> bool needs Alloc {
+    let n = Vec.len(ctx.node_bodies[node_idx])
+    if n > 1usize {
+        return false
+    }
+    let n_end = ctx.doc.nodes.span_end[node_idx]
+    if has_comment_in_range(in ctx, item_start, n_end) {
+        return false
+    }
+    if n == 0usize {
+        return true
+    }
+    if ctx.doc.nodes.is_component_def[node_idx] or ctx.doc.nodes.is_delegate[node_idx] {
+        return false
+    }
+    let item = ctx.node_bodies[node_idx][0usize]
+    if (item.kind != BodyItemKind.Binding) and (item.kind != BodyItemKind.Id) {
+        return false
+    }
+    let hdr = node_header_str(src, in ctx.doc, node_idx)
+    var preview = String.from_str(String.as_str(hdr))
+    String.push_str(inout preview, " { ")
+    if item.kind == BodyItemKind.Id {
+        String.push_str(inout preview, "id: ")
+        let id_s = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.nodes.id_start[node_idx], end: ctx.doc.nodes.id_end[node_idx] },
+        )
+        String.push_str(inout preview, id_s)
+    } else {
+        let bi = usize.from(item.index)
+        let bname = span.Span.slice(
+            src,
+            span.Span.{ start: ctx.doc.bindings.name_start[bi], end: ctx.doc.bindings.name_end[bi] },
+        )
+        String.push_str(inout preview, bname)
+        String.push_str(inout preview, ": ")
+        let val = format_expr(src, in ctx.doc, ctx.doc.bindings.expr_idx[bi])
+        String.push_str(inout preview, String.as_str(val))
+    }
+    String.push_str(inout preview, " }")
+    ((depth * INDENT_WIDTH) + Slice.len(String.as_str(preview))) <= SINGLE_LINE_MAX_COL
+}
+
+fn format_node(src: Str, inout ctx: FmtCtx, node_idx: usize, item_start: u32, depth: usize, next_boundary: u32) needs Alloc {
+    let hdr = node_header_str(src, in ctx.doc, node_idx)
+    let n_start = ctx.doc.nodes.span_start[node_idx]
+    let n_end = ctx.doc.nodes.span_end[node_idx]
+
+    push_indent(inout ctx.out, depth)
+    String.push_str(inout ctx.out, String.as_str(hdr))
+
+    let n_items = Vec.len(ctx.node_bodies[node_idx])
+    if can_format_node_inline(src, in ctx, node_idx, item_start, depth) {
+        if n_items == 0usize {
+            String.push_str(inout ctx.out, " {}")
+        } else {
+            String.push_str(inout ctx.out, " { ")
+            let it = ctx.node_bodies[node_idx][0usize]
+            if it.kind == BodyItemKind.Id {
+                String.push_str(inout ctx.out, "id: ")
+                let id_s = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.nodes.id_start[node_idx], end: ctx.doc.nodes.id_end[node_idx] },
+                )
+                String.push_str(inout ctx.out, id_s)
+            } else {
+                let bi = usize.from(it.index)
+                let bname = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.bindings.name_start[bi], end: ctx.doc.bindings.name_end[bi] },
+                )
+                String.push_str(inout ctx.out, bname)
+                String.push_str(inout ctx.out, ": ")
+                let val = format_expr(src, in ctx.doc, ctx.doc.bindings.expr_idx[bi])
+                String.push_str(inout ctx.out, String.as_str(val))
+            }
+            String.push_str(inout ctx.out, " }")
+        }
+        emit_trailing_comment(src, inout ctx, n_end, next_boundary, depth)
+        String.push_str(inout ctx.out, "\n")
+        return
+    }
+
+    String.push_str(inout ctx.out, " {")
+    let lb_end = find_lbrace_end(src, n_start, n_end)
+    let first_bound = if n_items > 0usize { ctx.node_bodies[node_idx][0usize].span_start } else { n_end }
+    emit_trailing_comment(src, inout ctx, lb_end, first_bound, depth)
+    String.push_str(inout ctx.out, "\n")
+
+    var prev_multiline = false
+    for i in 0usize..n_items {
+        let it = ctx.node_bodies[node_idx][i]
+        let next_it_bound = if (i + 1usize) < n_items { ctx.node_bodies[node_idx][i + 1usize].span_start } else { n_end }
+
+        // Check whether this child node renders inline or across multiple lines.
+        var cur_multiline = it.is_multiline
+        if it.kind == BodyItemKind.ChildNode {
+            cur_multiline = !can_format_node_inline(src, in ctx, usize.from(it.index), it.span_start, depth + 1usize)
+        }
+
+        if i > 0usize {
+            if cur_multiline or prev_multiline {
+                String.push_str(inout ctx.out, "\n")
+            }
+        }
+
+        let _ = emit_leading_comments(src, inout ctx, it.span_start, depth + 1usize)
+
+        match it.kind {
+            .Id => {
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "id: ")
+                let id_s = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.nodes.id_start[node_idx], end: ctx.doc.nodes.id_end[node_idx] },
+                )
+                String.push_str(inout ctx.out, id_s)
+                emit_trailing_comment(src, inout ctx, it.span_end, next_it_bound, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .PropDecl => {
+                let pi = usize.from(it.index)
+                push_indent(inout ctx.out, depth + 1usize)
+                if ctx.doc.prop_decls.is_uniform[pi] {
+                    String.push_str(inout ctx.out, "uniform ")
+                } else {
+                    String.push_str(inout ctx.out, "property ")
+                    if ctx.doc.prop_decls.is_persistent[pi] {
+                        String.push_str(inout ctx.out, "persistent ")
+                    }
+                }
+                let pt = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.prop_decls.type_start[pi], end: ctx.doc.prop_decls.type_end[pi] },
+                )
+                let pn = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.prop_decls.name_start[pi], end: ctx.doc.prop_decls.name_end[pi] },
+                )
+                String.push_str(inout ctx.out, pt)
+                String.push_str(inout ctx.out, " ")
+                String.push_str(inout ctx.out, pn)
+                let init_e = ctx.doc.prop_decls.init_expr[pi]
+                if init_e != ast.NO_IDX {
+                    String.push_str(inout ctx.out, ": ")
+                    let val = format_expr(src, in ctx.doc, init_e)
+                    String.push_str(inout ctx.out, String.as_str(val))
+                }
+                emit_trailing_comment(src, inout ctx, it.span_end, next_it_bound, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .Signal => {
+                let si = usize.from(it.index)
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "signal ")
+                let sn = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.signals.name_start[si], end: ctx.doc.signals.name_end[si] },
+                )
+                String.push_str(inout ctx.out, sn)
+                if ctx.doc.signals.has_param[si] {
+                    let pn = span.Span.slice(
+                        src,
+                        span.Span.{ start: ctx.doc.signals.param_name_start[si], end: ctx.doc.signals.param_name_end[si] },
+                    )
+                    let pt = span.Span.slice(
+                        src,
+                        span.Span.{ start: ctx.doc.signals.param_type_start[si], end: ctx.doc.signals.param_type_end[si] },
+                    )
+                    String.push_str(inout ctx.out, "(")
+                    String.push_str(inout ctx.out, pn)
+                    String.push_str(inout ctx.out, ": ")
+                    String.push_str(inout ctx.out, pt)
+                    String.push_str(inout ctx.out, ")")
+                }
+                emit_trailing_comment(src, inout ctx, it.span_end, next_it_bound, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .Binding => {
+                let bi = usize.from(it.index)
+                push_indent(inout ctx.out, depth + 1usize)
+                let bn = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.bindings.name_start[bi], end: ctx.doc.bindings.name_end[bi] },
+                )
+                String.push_str(inout ctx.out, bn)
+                String.push_str(inout ctx.out, ": ")
+                let val = format_expr(src, in ctx.doc, ctx.doc.bindings.expr_idx[bi])
+                String.push_str(inout ctx.out, String.as_str(val))
+                emit_trailing_comment(src, inout ctx, it.span_end, next_it_bound, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .State => {
+                let si = usize.from(it.index)
+                let st_start = ctx.doc.states.span_start[si]
+                let st_end = ctx.doc.states.span_end[si]
+                let ov_start = usize.from(ctx.doc.states.override_start[si])
+                let ov_count = usize.from(ctx.doc.states.override_count[si])
+                let sname = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.states.name_start[si], end: ctx.doc.states.name_end[si] },
+                )
+                let cond_s = format_expr(src, in ctx.doc, ctx.doc.states.cond_expr[si])
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "state \"")
+                String.push_str(inout ctx.out, sname)
+                String.push_str(inout ctx.out, "\" when ")
+                String.push_str(inout ctx.out, String.as_str(cond_s))
+                if (ov_count == 0usize) and !has_comment_in_range(in ctx, st_start, st_end) {
+                    String.push_str(inout ctx.out, " {}")
+                    emit_trailing_comment(src, inout ctx, st_end, next_it_bound, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                } else {
+                    String.push_str(inout ctx.out, " {")
+                    let st_lb = find_lbrace_end(src, st_start, st_end)
+                    let first_ov = if ov_count > 0usize { ctx.doc.state_overrides.span_start[ov_start] } else { st_end }
+                    emit_trailing_comment(src, inout ctx, st_lb, first_ov, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                    for j in 0usize..ov_count {
+                        let oi = ov_start + j
+                        let o_start = ctx.doc.state_overrides.span_start[oi]
+                        let o_end = ctx.doc.state_overrides.span_end[oi]
+                        let o_next = if (j + 1usize) < ov_count {
+                            ctx.doc.state_overrides.span_start[ov_start + j + 1usize]
+                        } else {
+                            st_end
+                        }
+                        let _ = emit_leading_comments(src, inout ctx, o_start, depth + 2usize)
+                        push_indent(inout ctx.out, depth + 2usize)
+                        let pn = span.Span.slice(
+                            src,
+                            span.Span.{ start: ctx.doc.state_overrides.prop_start[oi], end: ctx.doc.state_overrides.prop_end[oi] },
+                        )
+                        String.push_str(inout ctx.out, pn)
+                        String.push_str(inout ctx.out, ": ")
+                        let val = format_expr(src, in ctx.doc, ctx.doc.state_overrides.expr_idx[oi])
+                        String.push_str(inout ctx.out, String.as_str(val))
+                        emit_trailing_comment(src, inout ctx, o_end, o_next, depth + 2usize)
+                        String.push_str(inout ctx.out, "\n")
+                    }
+                    let _ = emit_leading_comments(src, inout ctx, st_end, depth + 2usize)
+                    push_indent(inout ctx.out, depth + 1usize)
+                    String.push_str(inout ctx.out, "}")
+                    emit_trailing_comment(src, inout ctx, st_end, next_it_bound, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                }
+            }
+            .TransitionGroup => {
+                let g_start = usize.from(it.index)
+                let g_count = usize.from(it.count)
+                let tr_start = it.span_start
+                let tr_end = it.span_end
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "Transition {")
+                let tr_lb = find_lbrace_end(src, tr_start, tr_end)
+                let first_tr = ctx.doc.transitions.span_start[g_start]
+                emit_trailing_comment(src, inout ctx, tr_lb, first_tr, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+                var k: usize = 0usize
+                loop {
+                    if k >= g_count {
+                        break
+                    }
+                    let clause_idx = g_start + k
+                    let clause_start = ctx.doc.transitions.span_start[clause_idx]
+                    let clause_end = ctx.doc.transitions.span_end[clause_idx]
+                    let curve_e = ctx.doc.transitions.curve_expr[clause_idx]
+                    var end_k = k + 1usize
+                    loop {
+                        if (end_k >= g_count) or (ctx.doc.transitions.span_start[g_start + end_k] != clause_start) {
+                            break
+                        }
+                        end_k = end_k + 1usize
+                    }
+                    let next_clause_bound = if end_k < g_count {
+                        ctx.doc.transitions.span_start[g_start + end_k]
+                    } else {
+                        tr_end
+                    }
+                    let _ = emit_leading_comments(src, inout ctx, clause_start, depth + 2usize)
+                    push_indent(inout ctx.out, depth + 2usize)
+                    String.push_str(inout ctx.out, "animate ")
+                    for m in k..end_k {
+                        if m > k {
+                            String.push_str(inout ctx.out, ", ")
+                        }
+                        let mi = g_start + m
+                        let pn = span.Span.slice(
+                            src,
+                            span.Span.{ start: ctx.doc.transitions.prop_start[mi], end: ctx.doc.transitions.prop_end[mi] },
+                        )
+                        String.push_str(inout ctx.out, pn)
+                    }
+                    String.push_str(inout ctx.out, " using ")
+                    let curve_s = format_expr(src, in ctx.doc, curve_e)
+                    String.push_str(inout ctx.out, String.as_str(curve_s))
+                    emit_trailing_comment(src, inout ctx, clause_end, next_clause_bound, depth + 2usize)
+                    String.push_str(inout ctx.out, "\n")
+                    k = end_k
+                }
+                let _ = emit_leading_comments(src, inout ctx, tr_end, depth + 2usize)
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "}")
+                emit_trailing_comment(src, inout ctx, tr_end, next_it_bound, depth + 1usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .Handler => {
+                let hi = usize.from(it.index)
+                let hstart = ctx.doc.handlers.span_start[hi]
+                let hend = ctx.doc.handlers.span_end[hi]
+                let target = span.Span.slice(
+                    src,
+                    span.Span.{ start: ctx.doc.handlers.target_start[hi], end: ctx.doc.handlers.target_end[hi] },
+                )
+                push_indent(inout ctx.out, depth + 1usize)
+                String.push_str(inout ctx.out, "on ")
+                String.push_str(inout ctx.out, target)
+                if ctx.doc.handlers.has_param[hi] {
+                    let param = span.Span.slice(
+                        src,
+                        span.Span.{ start: ctx.doc.handlers.param_start[hi], end: ctx.doc.handlers.param_end[hi] },
+                    )
+                    String.push_str(inout ctx.out, "(")
+                    String.push_str(inout ctx.out, param)
+                    String.push_str(inout ctx.out, ")")
+                }
+                String.push_str(inout ctx.out, " => ")
+                let ss = usize.from(ctx.doc.handlers.stmt_start[hi])
+                let sc = usize.from(ctx.doc.handlers.stmt_count[hi])
+                if !cur_multiline and (sc == 1usize) {
+                    let is_assign = ctx.doc.stmts.kind[ss] == ast.StmtKind.Assign
+                    if is_assign {
+                        String.push_str(inout ctx.out, "{ ")
+                    }
+                    var line_buf = String.new()
+                    format_stmt_single_line(src, in ctx.doc, ss, inout line_buf)
+                    String.push_str(inout ctx.out, String.as_str(line_buf))
+                    if is_assign {
+                        String.push_str(inout ctx.out, " }")
+                    }
+                    emit_trailing_comment(src, inout ctx, hend, next_it_bound, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                } else if (sc == 0usize) and !has_comment_in_range(in ctx, hstart, hend) {
+                    String.push_str(inout ctx.out, "{}")
+                    emit_trailing_comment(src, inout ctx, hend, next_it_bound, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                } else {
+                    String.push_str(inout ctx.out, "{")
+                    let h_lb = find_lbrace_end(src, hstart, hend)
+                    let first_st = if sc > 0usize { ctx.doc.stmts.span_start[ss] } else { hend }
+                    emit_trailing_comment(src, inout ctx, h_lb, first_st, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                    emit_stmt_block(src, inout ctx, ss, sc, hend, depth + 2usize)
+                    let _ = emit_leading_comments(src, inout ctx, hend, depth + 2usize)
+                    push_indent(inout ctx.out, depth + 1usize)
+                    String.push_str(inout ctx.out, "}")
+                    emit_trailing_comment(src, inout ctx, hend, next_it_bound, depth + 1usize)
+                    String.push_str(inout ctx.out, "\n")
+                }
+            }
+            .ChildNode => {
+                format_node(src, inout ctx, usize.from(it.index), it.span_start, depth + 1usize, next_it_bound)
+            }
+        }
+        prev_multiline = cur_multiline
+    }
+
+    let _ = emit_leading_comments(src, inout ctx, n_end, depth + 1usize)
+    push_indent(inout ctx.out, depth)
+    String.push_str(inout ctx.out, "}")
+    emit_trailing_comment(src, inout ctx, n_end, next_boundary, depth)
+    String.push_str(inout ctx.out, "\n")
+}
+
+fn collect_top_items(src: Str, in doc: ast.AstDoc, in comments: Vec[Comment]) -> Vec[TopItem] needs Alloc {
+    var items = Vec.[TopItem].new()
+
+    // Group requires capability items that share the same span_start.
+    let n_caps = Vec.len(doc.cap_reqs.name_start)
+    var ci: usize = 0usize
+    loop {
+        if ci >= n_caps {
+            break
+        }
+        let sstart = doc.cap_reqs.span_start[ci]
+        var send = doc.cap_reqs.span_end[ci]
+        let g_start = ci
+        ci = ci + 1usize
+        loop {
+            if (ci >= n_caps) or (doc.cap_reqs.span_start[ci] != sstart) {
+                break
+            }
+            if doc.cap_reqs.span_end[ci] > send {
+                send = doc.cap_reqs.span_end[ci]
+            }
+            ci = ci + 1usize
+        }
+        Vec.push(
+            inout items,
+            TopItem.{
+                kind: TopItemKind.CapReqGroup,
+                span_start: sstart,
+                span_end: send,
+                index: u32.trunc(g_start),
+                count: u32.trunc(ci - g_start),
+            },
+        )
+    }
+
+    let n_imp = Vec.len(doc.imports.path_start)
+    for i in 0usize..n_imp {
+        Vec.push(
+            inout items,
+            TopItem.{
+                kind: TopItemKind.Import,
+                span_start: doc.imports.span_start[i],
+                span_end: doc.imports.span_end[i],
+                index: u32.trunc(i),
+                count: 1u32,
+            },
+        )
+    }
+
+    let n_nodes = Vec.len(doc.nodes.parent)
+    for i in 0usize..n_nodes {
+        if doc.nodes.parent[i] == ast.NO_IDX {
+            if doc.nodes.is_component_def[i] {
+                let cstart = find_keyword_before(src, in comments, doc.nodes.span_start[i], "component")
+                Vec.push(
+                    inout items,
+                    TopItem.{
+                        kind: TopItemKind.ComponentDef,
+                        span_start: cstart,
+                        span_end: doc.nodes.span_end[i],
+                        index: u32.trunc(i),
+                        count: 1u32,
+                    },
+                )
+            } else {
+                Vec.push(
+                    inout items,
+                    TopItem.{
+                        kind: TopItemKind.RootElement,
+                        span_start: doc.nodes.span_start[i],
+                        span_end: doc.nodes.span_end[i],
+                        index: u32.trunc(i),
+                        count: 1u32,
+                    },
+                )
+            }
+        }
+    }
+
+    let n = Vec.len(items)
+    for i in 1usize..n {
+        let key = items[i]
+        var j = i
+        loop {
+            if (j == 0usize) or (items[j - 1usize].span_start <= key.span_start) {
+                break
+            }
+            items[j] = items[j - 1usize]
+            j = j - 1usize
+        }
+        items[j] = key
+    }
+    items
+}
+
+// Formats a .sui source string into canonical idempotent layout while preserving comments.
+pub fn format_sui(source: Str) -> String needs Alloc fails FormatError {
+    let doc = parser_mod.parse(source)
+    if span.DiagList.has_errors(in doc.diags) {
+        if span.DiagList.len(in doc.diags) > 0usize {
+            fail FormatError.{
+                line: doc.diags.items[0usize].line,
+                col: doc.diags.items[0usize].col,
+                message: String.from_str(String.as_str(doc.diags.items[0usize].message)),
+            }
+        }
+        fail FormatError.{
+            line: 1u32,
+            col: 1u32,
+            message: String.from_str("syntax error in .sui source"),
+        }
+    }
+
+    let comments = scan_comments(source)
+    let line_starts = build_line_starts(source)
+    let node_bodies = build_node_bodies(source, in doc, in comments)
+    let top_items = collect_top_items(source, in doc, in comments)
+    let src_len = u32.trunc(Slice.len(source))
+
+    var ctx = FmtCtx.{
+        doc: move doc,
+        comments: move comments,
+        line_starts: move line_starts,
+        node_bodies: move node_bodies,
+        comment_idx: 0usize,
+        out: String.with_capacity(Slice.len(source) + 64usize),
+    }
+
+    let n_top = Vec.len(top_items)
+    for i in 0usize..n_top {
+        let it = top_items[i]
+        let next_bound = if (i + 1usize) < n_top { top_items[i + 1usize].span_start } else { src_len }
+
+        if i > 0usize {
+            let prev = top_items[i - 1usize]
+            let same_header_group = ((prev.kind == TopItemKind.CapReqGroup) and (it.kind == TopItemKind.CapReqGroup)) or ((prev.kind == TopItemKind.Import) and (it.kind == TopItemKind.Import))
+            if !same_header_group {
+                String.push_str(inout ctx.out, "\n")
+            }
+        }
+
+        let _ = emit_leading_comments(source, inout ctx, it.span_start, 0usize)
+
+        match it.kind {
+            .CapReqGroup => {
+                let g_start = usize.from(it.index)
+                let g_count = usize.from(it.count)
+                String.push_str(inout ctx.out, "requires capability ")
+                for k in 0usize..g_count {
+                    if k > 0usize {
+                        String.push_str(inout ctx.out, ", ")
+                    }
+                    let ci = g_start + k
+                    let cname = span.Span.slice(
+                        source,
+                        span.Span.{ start: ctx.doc.cap_reqs.name_start[ci], end: ctx.doc.cap_reqs.name_end[ci] },
+                    )
+                    String.push_str(inout ctx.out, cname)
+                }
+                emit_trailing_comment(source, inout ctx, it.span_end, next_bound, 0usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .Import => {
+                let ii = usize.from(it.index)
+                let path = span.Span.slice(
+                    source,
+                    span.Span.{ start: ctx.doc.imports.path_start[ii], end: ctx.doc.imports.path_end[ii] },
+                )
+                String.push_str(inout ctx.out, "import ")
+                String.push_str(inout ctx.out, path)
+                if ctx.doc.imports.has_alias[ii] {
+                    let alias = span.Span.slice(
+                        source,
+                        span.Span.{ start: ctx.doc.imports.alias_start[ii], end: ctx.doc.imports.alias_end[ii] },
+                    )
+                    String.push_str(inout ctx.out, " as ")
+                    String.push_str(inout ctx.out, alias)
+                }
+                emit_trailing_comment(source, inout ctx, it.span_end, next_bound, 0usize)
+                String.push_str(inout ctx.out, "\n")
+            }
+            .ComponentDef | .RootElement => {
+                format_node(source, inout ctx, usize.from(it.index), it.span_start, 0usize, next_bound)
+            }
+        }
+    }
+
+    // Emit any remaining trailing EOF comments.
+    let _ = emit_leading_comments(source, inout ctx, src_len, 0usize)
+
+    core.replace(inout ctx.out, String.new())
+}
+
+// Returns true when source is already in canonical formatted layout.
+pub fn check_formatted(source: Str) -> bool needs Alloc {
+    let formatted = format_sui(source) catch |_| {
+        return false
+    }
+    String.as_str(formatted) == source
+}

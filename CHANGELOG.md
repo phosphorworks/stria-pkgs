@@ -55,6 +55,7 @@ All notable changes to `stria-pkgs` appear in this file.
 - `pkgs/ui_dsl`: Pure-Stria `.sui` declarative UI frontend, SIMD lexer, static typechecker, capability and write-only `SecretSink` validator, and flat SoA `SuiIr`.
 - `pkgs/ui_dsl`: AOT Stria v0.4 source generator and fuel-metered 8-byte `@flat` bytecode `ExprVm` over a lazy push-pull Reactive DAG.
 - `pkgs/ui_dsl`: Atomic `std/sys/watch` `HotReloader`, `openat(O_NOFOLLOW)` `PathSafety` loader, and static SPIR-V fragment validator.
+- `pkgs/ui_dsl`: Canonical idempotent `.sui` formatter with comment preservation, static linter (`SUI-L001` through `SUI-L009`), and pure-Stria JSON-RPC 2.0 LSP server.
 - CI smoke check and documentation for consuming individual packages through `git` dependencies with `subdir`.
 
 ### Changed

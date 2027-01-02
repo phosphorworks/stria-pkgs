@@ -10,10 +10,12 @@ module writer/writer
 import core/chars as ch
 import core/error as err_mod
 import dom/node as dn
+import std/mem as mem
 import std/text/utf8 as utf8
 import writer/escape as esc
 
 const MAX_INDENT_SPACES: usize = 1024usize
+const INDENT_CHUNK_64: Str = "                                                                "
 
 struct OpenElemState {
     name: String,
@@ -33,6 +35,68 @@ pub struct XmlWriter {
 }
 
 fn validate_writer_str(s: Str) fails err_mod.XmlError {
+    // Fast single-pass printable-ASCII check: bytes in [0x20..0x7F] or LF/TAB/CR
+    // are guaranteed valid UTF-8 and valid XML 1.0 Char.
+    let n = Slice.len(s)
+    var pos: usize = 0usize
+    if n >= 16usize {
+        let lo_bias = u8x16.splat(0x60u8)
+        let hi_mask = u8x16.splat(0x80u8)
+        let bias = u8x16.splat(0x7Fu8)
+        let lf_v = u8x16.splat(0x0Au8)
+        var all_clean = true
+        loop {
+            if (n - pos) < 32usize {
+                break
+            }
+            let v0 = u8x16.load(s, pos)
+            let c0 = ((v0 +| lo_bias) | (((v0 ^ lf_v) +| bias) ^ hi_mask)) & (v0 ^ hi_mask)
+            let v1 = u8x16.load(s, pos +% 16usize)
+            let c1 = ((v1 +| lo_bias) | (((v1 ^ lf_v) +| bias) ^ hi_mask)) & (v1 ^ hi_mask)
+            if ((c0 & c1) & hi_mask) != hi_mask {
+                all_clean = false
+                break
+            }
+            pos = pos +% 32usize
+        }
+        if all_clean and ((n - pos) >= 16usize) {
+            let v = u8x16.load(s, pos)
+            let c = ((v +| lo_bias) | (((v ^ lf_v) +| bias) ^ hi_mask)) & (v ^ hi_mask)
+            if (c & hi_mask) == hi_mask {
+                pos = pos +% 16usize
+            } else {
+                all_clean = false
+            }
+        }
+        if all_clean {
+            loop {
+                if pos >= n {
+                    return
+                }
+                let b = s[pos]
+                if (b < 0x20u8) or (b >= 0x80u8) {
+                    if (b != 0x09u8) and (b != 0x0Au8) and (b != 0x0Du8) {
+                        break
+                    }
+                }
+                pos = pos +% 1usize
+            }
+        }
+    } else {
+        var all_ok = true
+        for i in 0usize..n {
+            let b = s[i]
+            if (b < 0x20u8) or (b >= 0x80u8) {
+                if (b != 0x09u8) and (b != 0x0Au8) and (b != 0x0Du8) {
+                    all_ok = false
+                    break
+                }
+            }
+        }
+        if all_ok {
+            return
+        }
+    }
     if !utf8.is_valid_utf8(s) {
         fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidUtf8, err_mod.SourcePos.start())
     }
@@ -65,8 +129,14 @@ impl XmlWriter {
         if spaces > MAX_INDENT_SPACES {
             spaces = MAX_INDENT_SPACES
         }
-        for _ in 0usize..spaces {
-            Vec.push(inout w.buf, 0x20u8)
+        var rem = spaces
+        loop {
+            if rem == 0usize {
+                break
+            }
+            let step = if rem >= 64usize { 64usize } else { rem }
+            Vec.extend_from_slice(inout w.buf, Slice.sub(INDENT_CHUNK_64, 0usize, step))
+            rem = rem - step
         }
     }
 
@@ -191,10 +261,9 @@ impl XmlWriter {
         }
         validate_writer_str(content)?
         // Raw CR in CDATA cannot roundtrip through XML 1.0 section 2.11 EOL normalization.
-        for i in 0usize..Slice.len(content) {
-            if content[i] == 0x0Du8 {
-                fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCData, err_mod.SourcePos.start())
-            }
+        match mem.find_byte(content, 0x0Du8) {
+            .Some(_) => fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidCData, err_mod.SourcePos.start()),
+            .None => {}
         }
         XmlWriter.close_open_start_tag(inout w)
         let top_idx = Vec.len(w.stack) - 1usize
@@ -342,6 +411,8 @@ pub fn serialize_document(in doc: dn.XmlDocument, pretty: bool) -> String needs 
     }
 
     var w = XmlWriter.new(pretty)
+    let pool_hint = Vec.len(doc.pool)
+    Vec.reserve(inout w.buf, pool_hint + (pool_hint >> 3usize) + 64usize)
     if doc.has_decl {
         let enc_opt: Option[Str] = if doc.has_decl_encoding {
             .Some(dn.XmlDocument.decl_encoding_str(in doc))
@@ -590,4 +661,39 @@ test "writer builds valid XML validates invariants and serializes DOM documents"
     dn.XmlDocument.add_ns_decl(inout doc, r, "p", "urn:p")
     let ser = serialize_document(in doc, false) catch |_| String.new()
     assert(String.as_str(ser) == "<!--top--><p:root xmlns:p=\"urn:p\"/>")
+}
+
+test "writer indentation spans 64-space static chunk boundary accurately" {
+    var w = XmlWriter.new(true)
+    // Depth 35 -> 70 spaces (> 64-space chunk) on innermost element.
+    for _ in 0usize..36usize {
+        XmlWriter.start_element(inout w, "n") catch |_| {
+            assert(false)
+        }
+    }
+    for _ in 0usize..36usize {
+        XmlWriter.end_element(inout w) catch |_| {
+            assert(false)
+        }
+    }
+    let out = XmlWriter.finish(inout w) catch |_| String.new()
+    let s = String.as_str(out)
+    // Verify the innermost `<n/>` is preceded by "\n" + 70 spaces.
+    var expected_indent = Vec.[u8].with_capacity(80usize)
+    Vec.push(inout expected_indent, 0x0Au8)
+    for _ in 0usize..70usize {
+        Vec.push(inout expected_indent, 0x20u8)
+    }
+    Vec.extend_from_slice(inout expected_indent, "<n/>")
+    let needle = Vec.as_slice(expected_indent)
+    let n = Slice.len(s)
+    let m = Slice.len(needle)
+    var found = false
+    for i in 0usize..(n - m + 1usize) {
+        if Slice.sub(s, i, i + m) == needle {
+            found = true
+            break
+        }
+    }
+    assert(found)
 }

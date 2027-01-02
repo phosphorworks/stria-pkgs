@@ -10,6 +10,7 @@ module core/entities
 
 import core/chars as ch
 import core/error as err_mod
+import std/mem as mem
 import std/text/utf8 as utf8
 
 pub struct EntityDef {
@@ -30,6 +31,20 @@ pub struct EntityTable {
 }
 
 impl EntityTable {
+    pub fn empty() -> EntityTable {
+        EntityTable.{
+            entries: Vec.[EntityDef].new(),
+            max_expansions: 0usize,
+            max_expanded_bytes: 0usize,
+            max_depth: 0usize,
+            max_entities: 0usize,
+            max_def_bytes: 0usize,
+            total_expansions: 0usize,
+            total_expanded_bytes: 0usize,
+            total_def_bytes: 0usize,
+        }
+    }
+
     pub fn new() -> EntityTable needs Alloc {
         EntityTable.with_limits(1024usize, 1024usize * 1024usize, 16usize)
     }
@@ -230,8 +245,8 @@ fn push_utf8(inout out: Vec[u8], cp: u32) needs Alloc {
     var buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     var bm = Slice.as_mut(inout buf)
     let n = utf8.encode_char(cp, inout bm)
-    for i in 0usize..n {
-        Vec.push(inout out, buf[i])
+    if n > 0usize {
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(buf), 0usize, n))
     }
 }
 
@@ -267,6 +282,110 @@ fn charge_expanded_bytes(
     ent_tab.total_expanded_bytes = ent_tab.total_expanded_bytes + count
 }
 
+// Skips clean literal bytes in `decode_impl` using `std/mem.find_byte` or
+// guarded 16B SIMD, returning the index of the next potential stop byte or `n`.
+fn skip_decode_clean(raw: Str, start: usize, n: usize, is_attr: bool, in_entity: bool) -> usize {
+    var p = start
+    let pre = if (n - p) < 8usize { n } else { p +% 8usize }
+    if (!is_attr) and in_entity {
+        loop {
+            if p >= pre {
+                break
+            }
+            if raw[p] == 38u8 {
+                return p
+            }
+            p = p +% 1usize
+        }
+        if p >= n {
+            return n
+        }
+        return match mem.find_byte(Slice.sub(raw, p, n), 38u8) {
+            .Some(rel) => p + rel,
+            .None => n,
+        }
+    }
+    if is_attr {
+        loop {
+            if p >= pre {
+                break
+            }
+            let b = raw[p]
+            if (b == 38u8) or (b < 0x20u8) {
+                return p
+            }
+            p = p +% 1usize
+        }
+    } else {
+        loop {
+            if p >= pre {
+                break
+            }
+            let b = raw[p]
+            if (b == 38u8) or (b == 0x0Du8) {
+                return p
+            }
+            p = p +% 1usize
+        }
+    }
+    if (n - p) >= 16usize {
+        let hi_mask = u8x16.splat(0x80u8)
+        let bias = u8x16.splat(0x7Fu8)
+        let amp_v = u8x16.splat(38u8)
+        if is_attr {
+            let lo_bias = u8x16.splat(0x60u8)
+            loop {
+                if (n - p) < 16usize {
+                    break
+                }
+                let v = u8x16.load(raw, p)
+                let c = (v +| lo_bias) & ((v ^ amp_v) +| bias)
+                if (c & hi_mask) != hi_mask {
+                    break
+                }
+                p = p +% 16usize
+            }
+        } else {
+            let cr_v = u8x16.splat(0x0Du8)
+            loop {
+                if (n - p) < 16usize {
+                    break
+                }
+                let v = u8x16.load(raw, p)
+                let c = ((v ^ amp_v) +| bias) & ((v ^ cr_v) +| bias)
+                if (c & hi_mask) != hi_mask {
+                    break
+                }
+                p = p +% 16usize
+            }
+        }
+    }
+    if is_attr {
+        loop {
+            if p >= n {
+                break
+            }
+            let b = raw[p]
+            if (b == 38u8) or (b < 0x20u8) {
+                break
+            }
+            p = p +% 1usize
+        }
+    } else {
+        loop {
+            if p >= n {
+                break
+            }
+            let b = raw[p]
+            if (b == 38u8) or (b == 0x0Du8) {
+                break
+            }
+            p = p +% 1usize
+        }
+    }
+    p
+}
+
 fn decode_impl(
     raw: Str,
     is_attr: bool,
@@ -280,6 +399,7 @@ fn decode_impl(
     var chunk_start: usize = 0usize
     var i: usize = 0usize
     loop {
+        i = skip_decode_clean(raw, i, n, is_attr, in_entity)
         if i >= n {
             break
         }
@@ -586,4 +706,50 @@ test "core entities predefined char refs section 4.5 cumulative budgets and bomb
         String.new()
     }
     assert(hit_depth)
+}
+
+test "core entities SIMD clean-run skip and push_utf8 cover lengths 0..35 and lane boundaries" {
+    var tab = EntityTable.new()
+    let pos = err_mod.SourcePos.start()
+    EntityTable.define(inout tab, "longent", "0123456789abcdefghijklmnop&amp;qrstuvwxyz", true, pos) catch |_| {
+        assert(false)
+    }
+    for off in 0usize..36usize {
+        // Text decode with entity, 4-byte UTF-8 char ref, and CRLF at every offset 0..35.
+        var tin = Vec.[u8].with_capacity(112usize)
+        var texp = Vec.[u8].with_capacity(112usize)
+        for _ in 0usize..off {
+            Vec.push(inout tin, 97u8)
+            Vec.push(inout texp, 97u8)
+        }
+        Vec.extend_from_slice(inout tin, "&lt;&#x1F600;\r\n0123456789abcdef\r")
+        Vec.extend_from_slice(inout texp, "<😀\n0123456789abcdef\n")
+        let tout = decode_text(Vec.as_slice(tin), inout tab, pos) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(tout) == Vec.as_slice(texp))
+
+        // Attribute decode with tab/LF/CRLF and entity at every offset 0..35.
+        var ain = Vec.[u8].with_capacity(112usize)
+        var aexp = Vec.[u8].with_capacity(112usize)
+        for _ in 0usize..off {
+            Vec.push(inout ain, 98u8)
+            Vec.push(inout aexp, 98u8)
+        }
+        Vec.extend_from_slice(inout ain, "\t\r\n&quot;0123456789abcdef\n")
+        Vec.extend_from_slice(inout aexp, "  \"0123456789abcdef ")
+        let aout = decode_attr_value(Vec.as_slice(ain), inout tab, pos) catch |_| {
+            assert(false)
+            String.new()
+        }
+        assert(String.as_str(aout) == Vec.as_slice(aexp))
+    }
+
+    // in_entity=true path with find_byte clean-run skip.
+    let eout = decode_text("&longent;", inout tab, pos) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(eout) == "0123456789abcdefghijklmnop&qrstuvwxyz")
 }

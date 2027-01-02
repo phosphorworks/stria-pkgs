@@ -48,13 +48,18 @@ struct OpenTag {
     prefix: String,
     local_name: String,
     namespace_uri: String,
+    pushed_ns: bool,
 }
 
-struct RawAttrPair {
-    name: String,
-    value: String,
+@flat
+struct RawAttrSlot {
+    name_span: err_mod.Span,
+    val_span: err_mod.Span,
     offset: usize,
     has_colon: bool,
+    val_is_decoded: bool,
+    is_xmlns_default: bool,
+    is_xmlns_prefix: bool,
 }
 
 // Parses and validates XML 1.0 [23] XMLDecl pseudo-attributes (version, encoding, standalone).
@@ -174,7 +179,10 @@ pub view struct XmlReader {
     entities: ent.EntityTable,
     ns: ns_mod.NamespaceStack,
     open_tags: Vec[OpenTag],
+    raw_attrs: Vec[RawAttrSlot],
+    attr_decode_buf: Vec[u8],
     has_pending_empty_end: bool,
+    pending_empty_end_pushed_ns: bool,
     pending_empty_end: Option[ev.EndElementEvent],
     last_pos: err_mod.SourcePos,
     // 0 = before root, 1 = inside root, 2 = after root
@@ -195,8 +203,11 @@ impl XmlReader {
             opts: opts,
             entities: ent.EntityTable.with_limits(opts.max_entity_expansions, opts.max_entity_bytes, 16usize),
             ns: ns_mod.NamespaceStack.new(),
-            open_tags: Vec.[OpenTag].new(),
+            open_tags: Vec.[OpenTag].with_capacity(16usize),
+            raw_attrs: Vec.[RawAttrSlot].with_capacity(16usize),
+            attr_decode_buf: Vec.[u8].new(),
             has_pending_empty_end: false,
+            pending_empty_end_pushed_ns: false,
             pending_empty_end: .None,
             last_pos: err_mod.SourcePos.{ offset: bom_off, line: 1u32, column: 1u32 },
             root_state: 0u8,
@@ -205,12 +216,17 @@ impl XmlReader {
         }
     }
 
-    fn resolve_pos(inout r: XmlReader, offset: usize) -> err_mod.SourcePos {
+    pub fn resolve_pos(inout r: XmlReader, offset: usize) -> err_mod.SourcePos {
         let p = err_mod.SourcePos.advance(r.scanner.src, r.last_pos, offset)
         if offset >= r.last_pos.offset {
             r.last_pos = p
         }
         p
+    }
+
+    pub fn pos(inout r: XmlReader) -> err_mod.SourcePos {
+        let off = r.scanner.pos
+        XmlReader.resolve_pos(inout r, off)
     }
 
     pub fn depth(in r: XmlReader) -> usize {
@@ -220,7 +236,7 @@ impl XmlReader {
 
     fn finish_start_tag(
         inout r: XmlReader,
-        tag_name_raw: Str,
+        tag_name_span: err_mod.Span,
         tag_offset: usize,
         tag_has_colon: bool,
     ) -> ev.PullEvent needs Alloc fails err_mod.XmlError {
@@ -232,35 +248,69 @@ impl XmlReader {
             fail err_mod.XmlError.new(err_mod.ErrorKind.DepthLimitExceeded, tag_pos)
         }
 
-        // Collect all raw attributes until '>' or '/>'.
-        var raw_attrs = Vec.[RawAttrPair].new()
+        // Reuse scratch buffers across start tags to avoid per-tag Vec/String allocations.
+        Vec.clear(inout r.raw_attrs)
+        Vec.clear(inout r.attr_decode_buf)
         var self_closing = false
+        var has_xmlns_attr = false
+        var any_attr_has_colon = false
         loop {
             let t = sc.Scanner.next_token(inout r.scanner)?
             match t.kind {
                 .Attr => {
-                    if Vec.len(raw_attrs) >= r.opts.max_attrs {
-                        fail err_mod.XmlError.new(err_mod.ErrorKind.AttributeLimitExceeded, sc.Scanner.pos_at(in r.scanner, t.offset))
+                    if Vec.len(r.raw_attrs) >= r.opts.max_attrs {
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.AttributeLimitExceeded, err_mod.SourcePos.at_offset(t.offset))
                     }
-                    let aname = err_mod.Span.slice(in t.name_span, r.scanner.src)
-                    for j in 0usize..Vec.len(raw_attrs) {
-                        if String.as_str(raw_attrs[j].name) == aname {
-                            fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, sc.Scanner.pos_at(in r.scanner, t.offset))
+                    let src = r.scanner.src
+                    let n_len = err_mod.Span.len(in t.name_span)
+                    let aname = err_mod.Span.slice(in t.name_span, src)
+                    let existing = Vec.len(r.raw_attrs)
+                    for j in 0usize..existing {
+                        let prev_sp = r.raw_attrs[j].name_span
+                        if (err_mod.Span.len(in prev_sp) == n_len) and (err_mod.Span.slice(in prev_sp, src) == aname) {
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, err_mod.SourcePos.at_offset(t.offset))
                         }
                     }
-                    let aval_raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
-                    let aval = if t.needs_decode {
-                        let apos = XmlReader.resolve_pos(inout r, t.offset)
-                        let raw_copy = String.from_str(aval_raw)
-                        ent.decode_attr_value(String.as_str(raw_copy), inout r.entities, apos)?
-                    } else {
-                        String.from_str(aval_raw)
+                    var is_xmlns_def = false
+                    var is_xmlns_pfx = false
+                    if r.opts.namespaces {
+                        if (!t.has_colon) and (n_len == 5usize) and (aname[0] == 120u8) and (aname == "xmlns") {
+                            is_xmlns_def = true
+                            has_xmlns_attr = true
+                        } else if t.has_colon and (n_len > 6usize) and (aname[0] == 120u8) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:") {
+                            is_xmlns_pfx = true
+                            has_xmlns_attr = true
+                        } else if t.has_colon {
+                            any_attr_has_colon = true
+                        }
                     }
-                    Vec.push(inout raw_attrs, RawAttrPair.{
-                        name: String.from_str(aname),
-                        value: move aval,
+                    var val_span = t.value_span
+                    var val_is_decoded = false
+                    if t.needs_decode {
+                        var ent_tab = core.replace(inout r.entities, ent.EntityTable.empty())
+                        var dec_buf = core.replace(inout r.attr_decode_buf, Vec.[u8].new())
+                        let d_start = Vec.len(dec_buf)
+                        let aval_raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
+                        let apos = err_mod.SourcePos.at_offset(t.offset)
+                        ent.decode_into_vec(aval_raw, true, inout ent_tab, apos, inout dec_buf) catch |e| {
+                            r.entities = move ent_tab
+                            r.attr_decode_buf = move dec_buf
+                            fail e
+                        }
+                        let d_end = Vec.len(dec_buf)
+                        r.entities = move ent_tab
+                        r.attr_decode_buf = move dec_buf
+                        val_span = err_mod.Span.new(d_start, d_end)
+                        val_is_decoded = true
+                    }
+                    Vec.push(inout r.raw_attrs, RawAttrSlot.{
+                        name_span: t.name_span,
+                        val_span: val_span,
                         offset: t.offset,
                         has_colon: t.has_colon,
+                        val_is_decoded: val_is_decoded,
+                        is_xmlns_default: is_xmlns_def,
+                        is_xmlns_prefix: is_xmlns_pfx,
                     })
                 }
                 .TagClose => {
@@ -271,49 +321,68 @@ impl XmlReader {
                     self_closing = true
                     break
                 }
-                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, sc.Scanner.pos_at(in r.scanner, t.offset)),
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.at_offset(t.offset)),
             }
         }
 
+        let raw_count = Vec.len(r.raw_attrs)
+
         var elem_prefix = String.new()
-        var elem_local = String.from_str(tag_name_raw)
+        var elem_local = String.from_str(err_mod.Span.slice(in tag_name_span, r.scanner.src))
         var elem_ns = String.new()
-        var resolved_attrs = Vec.[ev.Attr].with_capacity(Vec.len(raw_attrs))
+        var resolved_attrs = Vec.[ev.Attr].with_capacity(raw_count)
         var ns_decls = Vec.[ev.NsDecl].new()
+        var pushed_ns = false
 
         if r.opts.namespaces {
-            ns_mod.NamespaceStack.push_scope(inout r.ns)
-            // Pass 1: apply xmlns and xmlns:prefix declarations before resolving element or attributes.
-            for i in 0usize..Vec.len(raw_attrs) {
-                let aname = String.as_str(raw_attrs[i].name)
-                let aval = String.as_str(raw_attrs[i].value)
-                if aname == "xmlns" {
-                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
-                    ns_mod.NamespaceStack.declare(inout r.ns, "", aval, apos) catch |e| {
-                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
-                        fail e
+            if has_xmlns_attr {
+                ns_mod.NamespaceStack.push_scope(inout r.ns)
+                pushed_ns = true
+                // Pass 1: apply xmlns and xmlns:prefix declarations before resolving element or attributes.
+                for i in 0usize..raw_count {
+                    let slot = r.raw_attrs[i]
+                    if slot.is_xmlns_default {
+                        let apos = err_mod.SourcePos.at_offset(slot.offset)
+                        let aval_copy = if slot.val_is_decoded {
+                            String.from_str(err_mod.Span.slice(in slot.val_span, Vec.as_slice(r.attr_decode_buf)))
+                        } else {
+                            String.from_str(err_mod.Span.slice(in slot.val_span, r.scanner.src))
+                        }
+                        ns_mod.NamespaceStack.declare(inout r.ns, "", String.as_str(aval_copy), apos) catch |e| {
+                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            fail e
+                        }
+                        Vec.push(inout ns_decls, ev.NsDecl.{
+                            prefix: String.new(),
+                            uri: move aval_copy,
+                        })
+                    } else if slot.is_xmlns_prefix {
+                        let apos = err_mod.SourcePos.at_offset(slot.offset)
+                        let aname = err_mod.Span.slice(in slot.name_span, r.scanner.src)
+                        let decl_pfx_copy = String.from_str(Slice.sub(aname, 6usize, Slice.len(aname)))
+                        let aval_copy = if slot.val_is_decoded {
+                            String.from_str(err_mod.Span.slice(in slot.val_span, Vec.as_slice(r.attr_decode_buf)))
+                        } else {
+                            String.from_str(err_mod.Span.slice(in slot.val_span, r.scanner.src))
+                        }
+                        ns_mod.NamespaceStack.declare(inout r.ns, String.as_str(decl_pfx_copy), String.as_str(aval_copy), apos) catch |e| {
+                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            fail e
+                        }
+                        Vec.push(inout ns_decls, ev.NsDecl.{
+                            prefix: move decl_pfx_copy,
+                            uri: move aval_copy,
+                        })
                     }
-                    Vec.push(inout ns_decls, ev.NsDecl.{
-                        prefix: String.new(),
-                        uri: String.from_str(aval),
-                    })
-                } else if (Slice.len(aname) > 6usize) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:") {
-                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
-                    let decl_pfx = Slice.sub(aname, 6usize, Slice.len(aname))
-                    ns_mod.NamespaceStack.declare(inout r.ns, decl_pfx, aval, apos) catch |e| {
-                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
-                        fail e
-                    }
-                    Vec.push(inout ns_decls, ev.NsDecl.{
-                        prefix: String.from_str(decl_pfx),
-                        uri: String.from_str(aval),
-                    })
                 }
             }
 
             if tag_has_colon {
+                let tag_name_raw = err_mod.Span.slice(in tag_name_span, r.scanner.src)
                 let eq = ns_mod.split_qname(tag_name_raw, tag_pos) catch |e| {
-                    ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    if pushed_ns {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    }
                     fail e
                 }
                 elem_local = String.from_str(ns_mod.QNameParts.local(in eq, tag_name_raw))
@@ -321,7 +390,9 @@ impl XmlReader {
                 match eq_pfx {
                     .Some(p) => {
                         if p == "xmlns" {
-                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            if pushed_ns {
+                                ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            }
                             fail err_mod.XmlError.new(err_mod.ErrorKind.ReservedNamespacePrefix, tag_pos)
                         }
                         elem_prefix = String.from_str(p)
@@ -329,7 +400,9 @@ impl XmlReader {
                     .None => {}
                 }
                 let res_ns = ns_mod.NamespaceStack.resolve_element(in r.ns, eq_pfx, tag_pos) catch |e| {
-                    ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    if pushed_ns {
+                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                    }
                     fail e
                 }
                 match res_ns {
@@ -348,47 +421,20 @@ impl XmlReader {
             }
 
             // Pass 2: resolve every non-xmlns attribute and reject duplicate expanded (ns, local) names.
-            for i in 0usize..Vec.len(raw_attrs) {
-                let aname = String.as_str(raw_attrs[i].name)
-                let aval = String.as_str(raw_attrs[i].value)
-                if (aname == "xmlns") or ((Slice.len(aname) > 6usize) and (Slice.sub(aname, 0usize, 6usize) == "xmlns:")) {
-                    continue
-                }
-                if raw_attrs[i].has_colon {
-                    let apos = sc.Scanner.pos_at(in r.scanner, raw_attrs[i].offset)
-                    let aq = ns_mod.split_qname(aname, apos) catch |e| {
-                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
-                        fail e
+            let src2 = r.scanner.src
+            let dec_view = Vec.as_slice(r.attr_decode_buf)
+            if !any_attr_has_colon {
+                for i in 0usize..raw_count {
+                    let slot = r.raw_attrs[i]
+                    if slot.is_xmlns_default or slot.is_xmlns_prefix {
+                        continue
                     }
-                    let alocal = ns_mod.QNameParts.local(in aq, aname)
-                    let apfx_opt = ns_mod.QNameParts.prefix(in aq, aname)
-                    let apfx_str = match apfx_opt {
-                        .Some(p) => p,
-                        .None => "",
+                    let aname = err_mod.Span.slice(in slot.name_span, src2)
+                    let aval = if slot.val_is_decoded {
+                        err_mod.Span.slice(in slot.val_span, dec_view)
+                    } else {
+                        err_mod.Span.slice(in slot.val_span, src2)
                     }
-                    let ans_opt = ns_mod.NamespaceStack.resolve_attribute(in r.ns, apfx_opt, apos) catch |e| {
-                        ns_mod.NamespaceStack.pop_scope(inout r.ns)
-                        fail e
-                    }
-                    let ans_str = match ans_opt {
-                        .Some(u) => u,
-                        .None => "",
-                    }
-                    for j in 0usize..Vec.len(resolved_attrs) {
-                        if (String.as_str(resolved_attrs[j].local_name) == alocal) and
-                            (String.as_str(resolved_attrs[j].namespace_uri) == ans_str) {
-                            ns_mod.NamespaceStack.pop_scope(inout r.ns)
-                            fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, apos)
-                        }
-                    }
-                    Vec.push(inout resolved_attrs, ev.Attr.{
-                        name: String.from_str(aname),
-                        prefix: String.from_str(apfx_str),
-                        local_name: String.from_str(alocal),
-                        namespace_uri: String.from_str(ans_str),
-                        value: String.from_str(aval),
-                    })
-                } else {
                     Vec.push(inout resolved_attrs, ev.Attr.{
                         name: String.from_str(aname),
                         prefix: String.new(),
@@ -397,11 +443,80 @@ impl XmlReader {
                         value: String.from_str(aval),
                     })
                 }
+            } else {
+                for i in 0usize..raw_count {
+                    let slot = r.raw_attrs[i]
+                    if slot.is_xmlns_default or slot.is_xmlns_prefix {
+                        continue
+                    }
+                    let aname = err_mod.Span.slice(in slot.name_span, r.scanner.src)
+                    let aval = if slot.val_is_decoded {
+                        err_mod.Span.slice(in slot.val_span, Vec.as_slice(r.attr_decode_buf))
+                    } else {
+                        err_mod.Span.slice(in slot.val_span, r.scanner.src)
+                    }
+                    if slot.has_colon {
+                        let apos = err_mod.SourcePos.at_offset(slot.offset)
+                        let aq = ns_mod.split_qname(aname, apos) catch |e| {
+                            if pushed_ns {
+                                ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            }
+                            fail e
+                        }
+                        let alocal = ns_mod.QNameParts.local(in aq, aname)
+                        let apfx_opt = ns_mod.QNameParts.prefix(in aq, aname)
+                        let apfx_str = match apfx_opt {
+                            .Some(p) => p,
+                            .None => "",
+                        }
+                        let ans_opt = ns_mod.NamespaceStack.resolve_attribute(in r.ns, apfx_opt, apos) catch |e| {
+                            if pushed_ns {
+                                ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                            }
+                            fail e
+                        }
+                        let ans_str = match ans_opt {
+                            .Some(u) => u,
+                            .None => "",
+                        }
+                        for j in 0usize..Vec.len(resolved_attrs) {
+                            if (String.as_str(resolved_attrs[j].local_name) == alocal) and
+                                (String.as_str(resolved_attrs[j].namespace_uri) == ans_str) {
+                                if pushed_ns {
+                                    ns_mod.NamespaceStack.pop_scope(inout r.ns)
+                                }
+                                fail err_mod.XmlError.new(err_mod.ErrorKind.DuplicateAttribute, apos)
+                            }
+                        }
+                        Vec.push(inout resolved_attrs, ev.Attr.{
+                            name: String.from_str(aname),
+                            prefix: String.from_str(apfx_str),
+                            local_name: String.from_str(alocal),
+                            namespace_uri: String.from_str(ans_str),
+                            value: String.from_str(aval),
+                        })
+                    } else {
+                        Vec.push(inout resolved_attrs, ev.Attr.{
+                            name: String.from_str(aname),
+                            prefix: String.new(),
+                            local_name: String.from_str(aname),
+                            namespace_uri: String.new(),
+                            value: String.from_str(aval),
+                        })
+                    }
+                }
             }
         } else {
-            for i in 0usize..Vec.len(raw_attrs) {
-                let aname = String.as_str(raw_attrs[i].name)
-                let aval = String.as_str(raw_attrs[i].value)
+            let src2 = r.scanner.src
+            let dec_view = Vec.as_slice(r.attr_decode_buf)
+            for i in 0usize..raw_count {
+                let slot = r.raw_attrs[i]
+                let aname = err_mod.Span.slice(in slot.name_span, src2)
+                let aval = if slot.val_is_decoded {
+                    err_mod.Span.slice(in slot.val_span, dec_view)
+                } else {
+                    err_mod.Span.slice(in slot.val_span, src2)
+                }
                 Vec.push(inout resolved_attrs, ev.Attr.{
                     name: String.from_str(aname),
                     prefix: String.new(),
@@ -416,10 +531,12 @@ impl XmlReader {
             r.root_state = 1u8
         }
 
+        let tag_name_final = err_mod.Span.slice(in tag_name_span, r.scanner.src)
         if self_closing {
             r.has_pending_empty_end = true
+            r.pending_empty_end_pushed_ns = pushed_ns
             r.pending_empty_end = .Some(ev.EndElementEvent.{
-                name: String.from_str(tag_name_raw),
+                name: String.from_str(tag_name_final),
                 prefix: String.from_str(String.as_str(elem_prefix)),
                 local_name: String.from_str(String.as_str(elem_local)),
                 namespace_uri: String.from_str(String.as_str(elem_ns)),
@@ -427,15 +544,16 @@ impl XmlReader {
             })
         } else {
             Vec.push(inout r.open_tags, OpenTag.{
-                name: String.from_str(tag_name_raw),
+                name: String.from_str(tag_name_final),
                 prefix: String.from_str(String.as_str(elem_prefix)),
                 local_name: String.from_str(String.as_str(elem_local)),
                 namespace_uri: String.from_str(String.as_str(elem_ns)),
+                pushed_ns: pushed_ns,
             })
         }
 
         ev.PullEvent.StartElement(ev.StartElementEvent.{
-            name: String.from_str(tag_name_raw),
+            name: String.from_str(tag_name_final),
             prefix: move elem_prefix,
             local_name: move elem_local,
             namespace_uri: move elem_ns,
@@ -449,11 +567,13 @@ impl XmlReader {
     fn next_event_inner(inout r: XmlReader) -> Option[ev.PullEvent] needs Alloc fails err_mod.XmlError {
         if r.has_pending_empty_end {
             r.has_pending_empty_end = false
+            let popped_ns = r.pending_empty_end_pushed_ns
+            r.pending_empty_end_pushed_ns = false
             let none_end: Option[ev.EndElementEvent] = .None
             let pending = core.replace(inout r.pending_empty_end, move none_end)
             match pending {
                 .Some(end_ev) => {
-                    if r.opts.namespaces {
+                    if popped_ns {
                         ns_mod.NamespaceStack.pop_scope(inout r.ns)
                     }
                     if Vec.len(r.open_tags) == 0usize {
@@ -474,11 +594,11 @@ impl XmlReader {
             match t.kind {
                 .XmlDecl => {
                     let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
-                    let decl = parse_xml_decl(raw, sc.Scanner.pos_at(in r.scanner, t.offset))?
+                    let decl = parse_xml_decl(raw, err_mod.SourcePos.at_offset(t.offset))?
                     return .Some(ev.PullEvent.XmlDecl(move decl))
                 }
                 .DocType => {
-                    let tpos = sc.Scanner.pos_at(in r.scanner, t.offset)
+                    let tpos = XmlReader.resolve_pos(inout r, t.offset)
                     if (r.root_state != 0u8) or r.saw_doctype {
                         fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidDocType, tpos)
                     }
@@ -488,20 +608,20 @@ impl XmlReader {
                         let _ = ns_mod.split_qname(dname, tpos)?
                     }
                     if err_mod.Span.len(in t.value_span) > 0usize {
-                        let subset_base = t.value_span.start
-                        let subset_copy = String.from_str(err_mod.Span.slice(in t.value_span, r.scanner.src))
-                        let sub_str = String.as_str(subset_copy)
                         let ns_mode = r.opts.namespaces
                         let expand_dtd = r.opts.expand_dtd_entities
+                        var ent_tab = core.replace(inout r.entities, ent.EntityTable.empty())
                         sc.parse_dtd_entities(
-                            sub_str,
-                            err_mod.Span.new(0usize, Slice.len(sub_str)),
+                            r.scanner.src,
+                            t.value_span,
                             ns_mode,
                             expand_dtd,
-                            inout r.entities,
+                            inout ent_tab,
                         ) catch |e| {
-                            fail err_mod.XmlError.new(e.kind, err_mod.SourcePos.from_offset(r.scanner.src, subset_base + e.pos.offset))
+                            r.entities = move ent_tab
+                            fail e
                         }
+                        r.entities = move ent_tab
                     }
                     let draw = err_mod.Span.slice(in t.span, r.scanner.src)
                     return .Some(ev.PullEvent.DocType(ev.DocTypeEvent.{
@@ -511,8 +631,7 @@ impl XmlReader {
                     }))
                 }
                 .StartTagOpen => {
-                    let name = err_mod.Span.slice(in t.name_span, r.scanner.src)
-                    let start_ev = XmlReader.finish_start_tag(inout r, name, t.offset, t.has_colon)?
+                    let start_ev = XmlReader.finish_start_tag(inout r, t.name_span, t.offset, t.has_colon)?
                     return .Some(move start_ev)
                 }
                 .EndTag => {
@@ -524,17 +643,18 @@ impl XmlReader {
                             if String.as_str(top.name) != end_name {
                                 fail err_mod.XmlError.new(err_mod.ErrorKind.MismatchedEndTag, tpos)
                             }
-                            if r.opts.namespaces {
+                            if top.pushed_ns {
                                 ns_mod.NamespaceStack.pop_scope(inout r.ns)
                             }
                             if Vec.len(r.open_tags) == 0usize {
                                 r.root_state = 2u8
                             }
+                            var t_top = top
                             let end_ev = ev.EndElementEvent.{
-                                name: String.from_str(String.as_str(top.name)),
-                                prefix: String.from_str(String.as_str(top.prefix)),
-                                local_name: String.from_str(String.as_str(top.local_name)),
-                                namespace_uri: String.from_str(String.as_str(top.namespace_uri)),
+                                name: core.replace(inout t_top.name, String.new()),
+                                prefix: core.replace(inout t_top.prefix, String.new()),
+                                local_name: core.replace(inout t_top.local_name, String.new()),
+                                namespace_uri: core.replace(inout t_top.namespace_uri, String.new()),
                                 pos: tpos,
                             }
                             return .Some(ev.PullEvent.EndElement(move end_ev))
@@ -545,7 +665,7 @@ impl XmlReader {
                     let raw = err_mod.Span.slice(in t.span, r.scanner.src)
                     if r.root_state != 1u8 {
                         if !ch.is_all_xml_ws(raw) {
-                            fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, sc.Scanner.pos_at(in r.scanner, t.offset))
+                            fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, err_mod.SourcePos.at_offset(t.offset))
                         }
                         continue
                     }
@@ -553,9 +673,15 @@ impl XmlReader {
                         continue
                     }
                     let decoded = if t.needs_decode {
-                        let tpos = XmlReader.resolve_pos(inout r, t.offset)
-                        let raw_copy = String.from_str(raw)
-                        ent.decode_text(String.as_str(raw_copy), inout r.entities, tpos)?
+                        let tpos = err_mod.SourcePos.at_offset(t.offset)
+                        var ent_tab = core.replace(inout r.entities, ent.EntityTable.empty())
+                        let raw_s = err_mod.Span.slice(in t.span, r.scanner.src)
+                        let res = ent.decode_text(raw_s, inout ent_tab, tpos) catch |e| {
+                            r.entities = move ent_tab
+                            fail e
+                        }
+                        r.entities = move ent_tab
+                        move res
                     } else {
                         String.from_str(raw)
                     }
@@ -566,7 +692,7 @@ impl XmlReader {
                 }
                 .CData => {
                     if r.root_state != 1u8 {
-                        fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, sc.Scanner.pos_at(in r.scanner, t.offset))
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.TextOutsideRoot, err_mod.SourcePos.at_offset(t.offset))
                     }
                     let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
                     if !t.needs_decode {
@@ -591,9 +717,10 @@ impl XmlReader {
                 .ProcessingInstruction => {
                     // XML Namespaces 1.0 section 6: PI targets must be NCNames even when PIs are filtered.
                     if r.opts.namespaces and t.has_colon {
-                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, sc.Scanner.pos_at(in r.scanner, t.offset))
+                        fail err_mod.XmlError.new(err_mod.ErrorKind.InvalidQName, err_mod.SourcePos.at_offset(t.offset))
                     }
                     if r.opts.include_pis {
+                        let tpos = XmlReader.resolve_pos(inout r, t.offset)
                         let target = err_mod.Span.slice(in t.name_span, r.scanner.src)
                         let raw = err_mod.Span.slice(in t.value_span, r.scanner.src)
                         let data = if !t.needs_decode {
@@ -606,14 +733,14 @@ impl XmlReader {
                         return .Some(ev.PullEvent.ProcessingInstruction(ev.ProcessingInstructionEvent.{
                             target: String.from_str(target),
                             data: move data,
-                            pos: sc.Scanner.pos_at(in r.scanner, t.offset),
+                            pos: tpos,
                         }))
                     }
                     continue
                 }
                 .Eof => {
                     r.done = true
-                    let tpos = sc.Scanner.pos_at(in r.scanner, t.offset)
+                    let tpos = err_mod.SourcePos.at_offset(t.offset)
                     if Vec.len(r.open_tags) > 0usize {
                         fail err_mod.XmlError.new(err_mod.ErrorKind.UnclosedElement, tpos)
                     }
@@ -622,7 +749,7 @@ impl XmlReader {
                     }
                     return .None
                 }
-                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, sc.Scanner.pos_at(in r.scanner, t.offset)),
+                _ => fail err_mod.XmlError.new(err_mod.ErrorKind.UnexpectedToken, err_mod.SourcePos.at_offset(t.offset)),
             }
         }
         .None
@@ -630,8 +757,13 @@ impl XmlReader {
 
     pub fn next_event(inout r: XmlReader) -> Option[ev.PullEvent] needs Alloc fails err_mod.XmlError {
         let res = XmlReader.next_event_inner(inout r) catch |e| {
-            // Fuse reader after any error so subsequent calls return None.
+            // Fuse reader after any error so subsequent calls return None,
+            // and lazily resolve 1-based line/column for error reporting.
             r.done = true
+            if e.pos.line == 0u32 {
+                let resolved = XmlReader.resolve_pos(inout r, e.pos.offset)
+                fail err_mod.XmlError.new(e.kind, resolved)
+            }
             fail e
         }
         move res
@@ -720,4 +852,102 @@ test "parser reader streams events tracks depth fuses on error and validates nam
         .None
     }
     assert(saw_mis)
+}
+
+test "parser reader lazy SourcePos accuracy on syntax errors explicit pos and scratch attr reuse" {
+    // Explicit pos() mid-stream and scratch raw_attrs/attr_decode_buf reuse across multiple tags.
+    let xml = "<root>\n  <a x=\"1&amp;2\" y=\"plain\"/>\r\n  <b z=\"3\"/>\n  <c/>\n</root>"
+    var r = XmlReader.new(xml)
+    let _ = XmlReader.next_event(inout r) catch |_| .None // <root>
+    let _ = XmlReader.next_event(inout r) catch |_| .None // "\n  "
+    match XmlReader.next_event(inout r) catch |_| .None {
+        .Some(.StartElement(se)) => {
+            assert(Vec.len(se.attrs) == 2usize)
+            assert(String.as_str(se.attrs[0].value) == "1&2")
+            assert(String.as_str(se.attrs[1].value) == "plain")
+            assert((se.pos.line == 2u32) and (se.pos.column == 3u32))
+            let cur_pos = XmlReader.pos(inout r)
+            assert(cur_pos.line == 2u32)
+        }
+        _ => assert(false),
+    }
+    match XmlReader.next_event(inout r) catch |_| .None {
+        .Some(.EndElement(ee)) => {
+            assert((ee.pos.line == 2u32) and (ee.pos.column == 3u32))
+        }
+        _ => assert(false),
+    }
+    let _ = XmlReader.next_event(inout r) catch |_| .None // "\r\n  "
+    match XmlReader.next_event(inout r) catch |_| .None {
+        .Some(.StartElement(se)) => {
+            // Scratch buffer must not retain stale attributes from <a>.
+            assert(Vec.len(se.attrs) == 1usize)
+            assert((String.as_str(se.attrs[0].name) == "z") and (String.as_str(se.attrs[0].value) == "3"))
+            assert((se.pos.line == 3u32) and (se.pos.column == 3u32))
+        }
+        _ => assert(false),
+    }
+    let _ = XmlReader.next_event(inout r) catch |_| .None // </b>
+    let _ = XmlReader.next_event(inout r) catch |_| .None // "\n  "
+    match XmlReader.next_event(inout r) catch |_| .None {
+        .Some(.StartElement(se)) => {
+            assert(Vec.len(se.attrs) == 0usize)
+            assert((se.pos.line == 4u32) and (se.pos.column == 3u32))
+        }
+        _ => assert(false),
+    }
+
+    // Syntax error on line 3 after CRLF + UTF-8 must lazily resolve exact 1-based line and column.
+    let bad = "<root>\r\n  αβ<a/>\n  </wrong>"
+    var br = XmlReader.new(bad)
+    var err_line: u32 = 0u32
+    var err_col: u32 = 0u32
+    var saw_err = false
+    loop {
+        let ev_opt = XmlReader.next_event(inout br) catch |e| {
+            match e.kind {
+                .MismatchedEndTag => {
+                    saw_err = true
+                    err_line = e.pos.line
+                    err_col = e.pos.column
+                }
+                _ => {}
+            }
+            .None
+        }
+        match ev_opt {
+            .None => {
+                break
+            }
+            .Some(_) => {}
+        }
+    }
+    assert(saw_err and (err_line == 3u32) and (err_col == 3u32))
+
+    // Unbound prefix error on line 2 after UTF-8 text resolves exact line and column.
+    let bad_ns = "<root>\n  é<p:bad/>\n</root>"
+    var nsr = XmlReader.new(bad_ns)
+    var ns_line: u32 = 0u32
+    var ns_col: u32 = 0u32
+    var saw_ns = false
+    loop {
+        let ev_opt = XmlReader.next_event(inout nsr) catch |e| {
+            match e.kind {
+                .UnboundPrefix => {
+                    saw_ns = true
+                    ns_line = e.pos.line
+                    ns_col = e.pos.column
+                }
+                _ => {}
+            }
+            .None
+        }
+        match ev_opt {
+            .None => {
+                break
+            }
+            .Some(_) => {}
+        }
+    }
+    assert(saw_ns and (ns_line == 2u32) and (ns_col == 4u32))
 }

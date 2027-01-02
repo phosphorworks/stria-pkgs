@@ -34,9 +34,8 @@ pub struct Codebook {
     min_value: f32,
     delta_value: f32,
     lookup_values: u32,
-    // Fast 10-bit LSB-first LUT: fast_len[idx] == 0 means walk binary tree.
-    fast_sym: Vec[u32],
-    fast_len: Vec[u8],
+    // Fast 10-bit LSB-first packed LUT: (sym << 8) | len; len == 0 means walk binary tree.
+    fast_lut: Vec[u32],
     nodes: Vec[HuffNode],
     // Pre-expanded VQ vectors (entries * dimensions floats) when lookup_type is 1 or 2 and small enough.
     vq_flat: Vec[f32],
@@ -218,13 +217,11 @@ impl Codebook {
         }
 
         // Charge persistent fast LUT and root tree node before allocation.
-        charge_budget(in limits, inout mem_used, (u64.from(FAST_SIZE) * 5u64) + 8u64)?
+        charge_budget(in limits, inout mem_used, (u64.from(FAST_SIZE) * 4u64) + 8u64)?
 
-        // Build canonical Vorbis Huffman tree + 10-bit fast LSB LUT.
-        var fast_sym = Vec.[u32].new()
-        Vec.resize(inout fast_sym, FAST_SIZE, 0u32)
-        var fast_len = Vec.[u8].new()
-        Vec.resize(inout fast_len, FAST_SIZE, 0u8)
+        // Build canonical Vorbis Huffman tree + 10-bit packed fast LSB LUT.
+        var fast_lut = Vec.[u32].new()
+        Vec.resize(inout fast_lut, FAST_SIZE, 0u32)
         var nodes = Vec.[HuffNode].new()
         Vec.push(inout nodes, HuffNode.{ left: 0, right: 0 })
 
@@ -247,14 +244,13 @@ impl Codebook {
                 if l <= usize.from(FAST_BITS) {
                     let step = 1usize << l
                     var idx = usize.from(rev)
-                    var fs = Vec.as_mut_slice(inout fast_sym)
-                    var fl = Vec.as_mut_slice(inout fast_len)
+                    let packed = (u32.trunc(i) << 8u32) | u32.trunc(l)
+                    var fl = Vec.as_mut_slice(inout fast_lut)
                     loop {
                         if idx >= FAST_SIZE {
                             break
                         }
-                        fs[idx] = u32.trunc(i)
-                        fl[idx] = u8.trunc(l)
+                        fl[idx] = packed
                         idx = idx + step
                     }
                 } else {
@@ -398,8 +394,7 @@ impl Codebook {
             min_value: min_value,
             delta_value: delta_value,
             lookup_values: lookup_values,
-            fast_sym: move fast_sym,
-            fast_len: move fast_len,
+            fast_lut: move fast_lut,
             nodes: move nodes,
             vq_flat: move vq_flat,
             multiplicands: move multiplicands,
@@ -408,35 +403,53 @@ impl Codebook {
 
     // Decodes one Huffman scalar symbol from br. Returns Option.None on end-of-packet.
     pub fn decode_scalar(in self: Codebook, inout br: bits.BitReaderLsb) -> Option[u32] {
-        if bits.BitReaderLsb.is_eof(in br) {
+        if br.eof_hit {
             return Option.[u32].None
         }
-        let rem = bits.BitReaderLsb.bits_remaining(in br)
-        if rem == 0usize {
-            br.eof_hit = true
-            return Option.[u32].None
+        if br.bit_count < FAST_BITS {
+            bits.BitReaderLsb.refill(inout br)
         }
-        let peek = usize.from(bits.BitReaderLsb.peek_bits_padded(inout br, FAST_BITS))
-        let fl = self.fast_len[peek]
-        if fl > 0u8 {
-            let fl_u = usize.from(fl)
-            if fl_u > rem {
+        if br.bit_count >= FAST_BITS {
+            let packed = self.fast_lut[usize.from(br.bit_buf & 0x3FFu64)]
+            let fl = packed & 0xFFu32
+            if fl != 0u32 {
+                br.bit_buf = br.bit_buf >> u64.from(fl)
+                br.bit_count = br.bit_count -% fl
+                return Option.[u32].Some(packed >> 8u32)
+            }
+        } else {
+            if br.bit_count == 0u32 {
                 br.eof_hit = true
                 return Option.[u32].None
             }
-            bits.BitReaderLsb.consume_bits(inout br, u32.from(fl))
-            return Option.[u32].Some(self.fast_sym[peek])
+            let mask = (1u64 << u64.from(br.bit_count)) - 1u64
+            let packed = self.fast_lut[usize.from(br.bit_buf & mask)]
+            let fl = packed & 0xFFu32
+            if fl != 0u32 {
+                if fl > br.bit_count {
+                    br.eof_hit = true
+                    return Option.[u32].None
+                }
+                br.bit_buf = br.bit_buf >> u64.from(fl)
+                br.bit_count = br.bit_count -% fl
+                return Option.[u32].Some(packed >> 8u32)
+            }
         }
 
         // Walk full binary tree for codewords longer than FAST_BITS.
         var cur: usize = 0usize
         let node_count = Vec.len(self.nodes)
         loop {
-            if bits.BitReaderLsb.bits_remaining(in br) == 0usize {
-                br.eof_hit = true
-                return Option.[u32].None
+            if br.bit_count == 0u32 {
+                bits.BitReaderLsb.refill(inout br)
+                if br.bit_count == 0u32 {
+                    br.eof_hit = true
+                    return Option.[u32].None
+                }
             }
-            let b = bits.BitReaderLsb.read_bits_lenient(inout br, 1u32)
+            let b = u32.trunc(br.bit_buf & 1u64)
+            br.bit_buf = br.bit_buf >> 1u64
+            br.bit_count = br.bit_count -% 1u32
             let nxt = if b == 0u32 { self.nodes[cur].left } else { self.nodes[cur].right }
             if nxt < 0 {
                 return Option.[u32].Some(u32.trunc((-nxt) - 1))
@@ -543,4 +556,44 @@ test "vorbis codebook ordered huffman and vq lattice decode" {
     var vq_s = Vec.as_mut_slice(inout vq)
     Codebook.write_vq_entry(in cb, 1u32, inout vq_s)
     assert((vq[0] == 5.0f32) and (vq[1] == 2.0f32))
+}
+
+test "vorbis codebook packed fast_lut and long-codeword tree parity near eof" {
+    // Build an unordered codebook with both short (<= 10 bit) and long (11-12 bit) codewords.
+    // Lengths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12] -> sum(2^-l) = 1.0 (complete tree).
+    var bw = bits.BitWriterLsb.new()
+    bits.BitWriterLsb.write_bits(inout bw, CODEBOOK_SYNC, 24u32)
+    bits.BitWriterLsb.write_bits(inout bw, 1u32, 16u32)
+    bits.BitWriterLsb.write_bits(inout bw, 13u32, 24u32)
+    bits.BitWriterLsb.write_bits(inout bw, 0u32, 1u32) // unordered
+    bits.BitWriterLsb.write_bits(inout bw, 0u32, 1u32) // dense
+    let lens: [u32; 13] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 12u32]
+    for i in 0usize..13usize {
+        bits.BitWriterLsb.write_bits(inout bw, lens[i] - 1u32, 5u32)
+    }
+    bits.BitWriterLsb.write_bits(inout bw, 0u32, 4u32) // lookup_type = 0
+    let hdr = bits.BitWriterLsb.finish(move bw)
+
+    var br = bits.BitReaderLsb.new(Vec.as_slice(hdr))
+    let cb = Codebook.parse(inout br) catch |_| {
+        assert(false)
+        return
+    }
+    // Canonical codes for [1,2,3,...,11,12,12]:
+    // sym k (k < 12): k ones followed by a 0 -> bit-reversed LSB: (1<<k)-1 in k+1 bits.
+    // sym 12: twelve ones -> 0xFFF in 12 bits.
+    var sw = bits.BitWriterLsb.new()
+    let seq: [u32; 7] = [0u32, 12u32, 11u32, 10u32, 9u32, 4u32, 0u32]
+    for i in 0usize..7usize {
+        let sym = seq[i]
+        let l = lens[usize.from(sym)]
+        let cw: u32 = if sym == 12u32 { 0xFFFu32 } else { (1u32 << sym) - 1u32 }
+        bits.BitWriterLsb.write_bits(inout sw, cw, l)
+    }
+    let stream = bits.BitWriterLsb.finish(move sw)
+    var sbr = bits.BitReaderLsb.new(Vec.as_slice(stream))
+    for i in 0usize..7usize {
+        let got = Codebook.decode_scalar(in cb, inout sbr)
+        assert(match got { .Some(v) => v == seq[i], .None => false })
+    }
 }

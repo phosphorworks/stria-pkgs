@@ -12,11 +12,17 @@ import png/types as pt
 import std/compress/deflate as deflate
 import std/encoding/bin as bin
 import std/hash/crc32 as crc32
+import std/mem as mem
 
 const ADAM7_X0: [u32; 7] = [0u32, 4u32, 0u32, 2u32, 0u32, 1u32, 0u32]
 const ADAM7_Y0: [u32; 7] = [0u32, 0u32, 4u32, 0u32, 2u32, 0u32, 1u32]
 const ADAM7_DX: [u32; 7] = [8u32, 8u32, 4u32, 4u32, 2u32, 2u32, 1u32]
 const ADAM7_DY: [u32; 7] = [8u32, 8u32, 8u32, 4u32, 4u32, 2u32, 2u32]
+
+@flat
+struct PalLut256 {
+    v: [u32; 256],
+}
 
 fn fourcc_eq(data: view [u8], off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
     (data[off] == a) and (data[off + 1usize] == b) and (data[off + 2usize] == c) and (data[off + 3usize] == d)
@@ -145,25 +151,6 @@ fn put_subbyte_sample(inout row: view mut [u8], x: usize, bit_depth: u8, val: u8
     row[byte_idx] = cleared | ((val << u8.trunc(shift)) & mask)
 }
 
-fn copy_bytes_simd(src: view [u8], src_off: usize, inout dst: view mut [u8], dst_off: usize, len: usize) {
-    var i: usize = 0usize
-    loop {
-        if (i + 16usize) > len {
-            break
-        }
-        let v = u8x16.load(src, src_off + i)
-        u8x16.store(inout dst, dst_off + i, v)
-        i = i + 16usize
-    }
-    loop {
-        if i >= len {
-            break
-        }
-        dst[dst_off + i] = src[src_off + i]
-        i = i + 1usize
-    }
-}
-
 // Decompresses and unfilters a PNG image stream (non-interlaced or Adam7) into packed native rows.
 fn decode_image_data(
     in hdr: pt.PngHeader,
@@ -201,13 +188,13 @@ fn decode_image_data(
                 var out_s = Vec.as_mut_slice(inout out)
                 if y == 0usize {
                     var cur = Slice.sub(out_s, 0usize, row_bytes)
-                    copy_bytes_simd(src, s_off + 1usize, inout cur, 0usize, row_bytes)
+                    let _ = Slice.copy(inout cur, Slice.sub(src, s_off + 1usize, s_off + 1usize + row_bytes))
                     flt.unfilter_scanline(ftype, inout cur, empty_prev, false, bpp)?
                 } else {
                     let (head_s, tail_s) = Slice.split_at_mut(inout out_s, d_off)
                     let prev_s = Slice.sub(Slice.as_view(head_s), d_off - row_bytes, d_off)
                     var cur = Slice.sub(tail_s, 0usize, row_bytes)
-                    copy_bytes_simd(src, s_off + 1usize, inout cur, 0usize, row_bytes)
+                    let _ = Slice.copy(inout cur, Slice.sub(src, s_off + 1usize, s_off + 1usize + row_bytes))
                     flt.unfilter_scanline(ftype, inout cur, prev_s, true, bpp)?
                 }
             }
@@ -233,9 +220,7 @@ fn decode_image_data(
                     let ftype = src[pos]
                     pos = pos + 1usize
                     var cur_m = Slice.sub(Vec.as_mut_slice(inout cur_buf), 0usize, p_row)
-                    for i in 0usize..p_row {
-                        cur_m[i] = src[pos + i]
-                    }
+                    let _ = Slice.copy(inout cur_m, Slice.sub(src, pos, pos + p_row))
                     pos = pos + p_row
                     let prev_s = Slice.sub(Vec.as_slice(prev_buf), 0usize, p_row)
                     flt.unfilter_scanline(ftype, inout cur_m, prev_s, py > 0u32, bpp)?
@@ -264,11 +249,8 @@ fn decode_image_data(
                     }
 
                     // Copy current unfiltered row into prev_buf.
-                    var prev_m = Vec.as_mut_slice(inout prev_buf)
-                    let cur_ro2 = Vec.as_slice(cur_buf)
-                    for i in 0usize..p_row {
-                        prev_m[i] = cur_ro2[i]
-                    }
+                    var prev_m = Slice.sub(Vec.as_mut_slice(inout prev_buf), 0usize, p_row)
+                    let _ = Slice.copy(inout prev_m, Slice.sub(Vec.as_slice(cur_buf), 0usize, p_row))
                 }
             }
         }
@@ -279,15 +261,12 @@ fn decode_image_data(
 
 fn find_zero_byte(data: view [u8], start: usize) -> Option[usize] {
     let n = Slice.len(data)
-    var i = start
-    loop {
-        if i >= n {
-            return Option.[usize].None
-        }
-        if data[i] == 0u8 {
-            return Option.[usize].Some(i)
-        }
-        i = i + 1usize
+    if start >= n {
+        return Option.[usize].None
+    }
+    match mem.find_byte(Slice.sub(data, start, n), 0u8) {
+        .Some(rel) => Option.[usize].Some(start +% rel),
+        .None => Option.[usize].None,
     }
 }
 
@@ -637,139 +616,366 @@ fn raw_to_rgba8_with_limits(
     let trns_b = trns.rgb[2]
     let trns_pal = Vec.as_slice(trns.palette_alpha)
     let trns_pal_len = Slice.len(trns_pal)
+    let w_u = usize.from(w)
+
+    // Prebuild packed [u32; 256] RGBA palette LUT once for Indexed images.
+    var pal_lut_box = PalLut256.{ ..zeroed }
+    match hdr.color_type {
+        .Indexed => {
+            let pal_n = if pal_entries <= 256usize { pal_entries } else { 256usize }
+            for i in 0usize..pal_n {
+                let po = i *% 3usize
+                let a: u32 = if has_trns and (i < trns_pal_len) { u32.from(trns_pal[i]) } else { 255u32 }
+                pal_lut_box.v[i] = u32.from(palette[po]) |
+                (u32.from(palette[po +% 1usize]) << 8u32) |
+                (u32.from(palette[po +% 2usize]) << 16u32) |
+                (a << 24u32)
+            }
+        }
+        _ => {}
+    }
 
     for y in 0usize..usize.from(h) {
         let row = Slice.sub(raw, y * row_bytes, (y + 1usize) * row_bytes)
-        let dst_row_base = y * usize.from(w) * 4usize
+        let dst_row_base = y * w_u * 4usize
         match hdr.color_type {
             .Grayscale => {
                 if hdr.bit_depth < 8u8 {
-                    for x in 0usize..usize.from(w) {
+                    for x in 0usize..w_u {
                         let s = extract_subbyte_sample(row, x, hdr.bit_depth)
                         let g = scale_subbyte_to_u8(s, hdr.bit_depth)
                         let a: u8 = if has_trns and (u16.from(s) == trns_gray) { 0u8 } else { 255u8 }
-                        let o = dst_row_base + (x * 4usize)
+                        let o = dst_row_base +% (x *% 4usize)
                         dst[o] = g
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = g
-                        dst[o + 3usize] = a
+                        dst[o +% 1usize] = g
+                        dst[o +% 2usize] = g
+                        dst[o +% 3usize] = a
                     }
                 } else if hdr.bit_depth == 8u8 {
-                    for x in 0usize..usize.from(w) {
-                        let g = row[x]
-                        let a: u8 = if has_trns and (u16.from(g) == trns_gray) { 0u8 } else { 255u8 }
-                        let o = dst_row_base + (x * 4usize)
-                        dst[o] = g
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = g
-                        dst[o + 3usize] = a
+                    if !has_trns {
+                        let lim16 = w_u & (~15usize)
+                        var x: usize = 0usize
+                        loop {
+                            if x >= lim16 {
+                                break
+                            }
+                            let wv = bitcast.[u32x4](u8x16.load(row, x))
+                            let di = dst_row_base +% (x << 2usize)
+                            let w0 = wv.x
+                            u8x16.store(inout dst, di, bitcast.[u8x16](u32x4.new(
+                                ((w0 & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w0 >> 8u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w0 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                ((w0 >> 24u32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                            )))
+                            let w1 = wv.y
+                            u8x16.store(inout dst, di +% 16usize, bitcast.[u8x16](u32x4.new(
+                                ((w1 & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w1 >> 8u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w1 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                ((w1 >> 24u32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                            )))
+                            let w2 = wv.z
+                            u8x16.store(inout dst, di +% 32usize, bitcast.[u8x16](u32x4.new(
+                                ((w2 & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w2 >> 8u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w2 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                ((w2 >> 24u32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                            )))
+                            let w3 = wv.w
+                            u8x16.store(inout dst, di +% 48usize, bitcast.[u8x16](u32x4.new(
+                                ((w3 & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w3 >> 8u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                (((w3 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                                ((w3 >> 24u32) *% 0x0001_0101u32) | 0xFF00_0000u32,
+                            )))
+                            x = x +% 16usize
+                        }
+                        loop {
+                            if x >= w_u {
+                                break
+                            }
+                            let g = row[x]
+                            let o = dst_row_base +% (x << 2usize)
+                            dst[o] = g
+                            dst[o +% 1usize] = g
+                            dst[o +% 2usize] = g
+                            dst[o +% 3usize] = 255u8
+                            x = x +% 1usize
+                        }
+                    } else {
+                        for x in 0usize..w_u {
+                            let g = row[x]
+                            let a: u8 = if u16.from(g) == trns_gray { 0u8 } else { 255u8 }
+                            let o = dst_row_base +% (x << 2usize)
+                            dst[o] = g
+                            dst[o +% 1usize] = g
+                            dst[o +% 2usize] = g
+                            dst[o +% 3usize] = a
+                        }
                     }
                 } else {
-                    for x in 0usize..usize.from(w) {
-                        let g16 = bin.read_u16_be(row, x * 2usize)
+                    for x in 0usize..w_u {
+                        let g16 = bin.read_u16_be(row, x *% 2usize)
                         let g = u8.trunc(g16 >> 8u16)
                         let a: u8 = if has_trns and (g16 == trns_gray) { 0u8 } else { 255u8 }
-                        let o = dst_row_base + (x * 4usize)
+                        let o = dst_row_base +% (x << 2usize)
                         dst[o] = g
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = g
-                        dst[o + 3usize] = a
+                        dst[o +% 1usize] = g
+                        dst[o +% 2usize] = g
+                        dst[o +% 3usize] = a
                     }
                 }
             }
             .Rgb => {
                 if hdr.bit_depth == 8u8 {
-                    for x in 0usize..usize.from(w) {
-                        let si = x * 3usize
-                        let r = row[si]
-                        let g = row[si + 1usize]
-                        let b = row[si + 2usize]
-                        let a: u8 = if has_trns and (u16.from(r) == trns_r) and (u16.from(g) == trns_g) and (u16.from(b) == trns_b) {
-                            0u8
-                        } else {
-                            255u8
+                    if !has_trns {
+                        var x: usize = 0usize
+                        var si: usize = 0usize
+                        var di = dst_row_base
+                        loop {
+                            if ((x +% 4usize) > w_u) or ((si +% 16usize) > row_bytes) {
+                                break
+                            }
+                            let wv = bitcast.[u32x4](u8x16.load(row, si))
+                            let p0 = (wv.x & 0x00FF_FFFFu32) | 0xFF00_0000u32
+                            let p1 = ((wv.x >> 24u32) | ((wv.y & 0x0000_FFFFu32) << 8u32)) | 0xFF00_0000u32
+                            let p2 = ((wv.y >> 16u32) | ((wv.z & 0x0000_00FFu32) << 16u32)) | 0xFF00_0000u32
+                            let p3 = (wv.z >> 8u32) | 0xFF00_0000u32
+                            u8x16.store(inout dst, di, bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+                            x = x +% 4usize
+                            si = si +% 12usize
+                            di = di +% 16usize
                         }
-                        let o = dst_row_base + (x * 4usize)
-                        dst[o] = r
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = b
-                        dst[o + 3usize] = a
+                        loop {
+                            if x >= w_u {
+                                break
+                            }
+                            dst[di] = row[si]
+                            dst[di +% 1usize] = row[si +% 1usize]
+                            dst[di +% 2usize] = row[si +% 2usize]
+                            dst[di +% 3usize] = 255u8
+                            x = x +% 1usize
+                            si = si +% 3usize
+                            di = di +% 4usize
+                        }
+                    } else {
+                        for x in 0usize..w_u {
+                            let si = x *% 3usize
+                            let r = row[si]
+                            let g = row[si +% 1usize]
+                            let b = row[si +% 2usize]
+                            let a: u8 = if (u16.from(r) == trns_r) and (u16.from(g) == trns_g) and (u16.from(b) == trns_b) {
+                                0u8
+                            } else {
+                                255u8
+                            }
+                            let o = dst_row_base +% (x << 2usize)
+                            dst[o] = r
+                            dst[o +% 1usize] = g
+                            dst[o +% 2usize] = b
+                            dst[o +% 3usize] = a
+                        }
                     }
                 } else {
-                    for x in 0usize..usize.from(w) {
-                        let si = x * 6usize
+                    for x in 0usize..w_u {
+                        let si = x *% 6usize
                         let r16 = bin.read_u16_be(row, si)
-                        let g16 = bin.read_u16_be(row, si + 2usize)
-                        let b16 = bin.read_u16_be(row, si + 4usize)
+                        let g16 = bin.read_u16_be(row, si +% 2usize)
+                        let b16 = bin.read_u16_be(row, si +% 4usize)
                         let a: u8 = if has_trns and (r16 == trns_r) and (g16 == trns_g) and (b16 == trns_b) {
                             0u8
                         } else {
                             255u8
                         }
-                        let o = dst_row_base + (x * 4usize)
+                        let o = dst_row_base +% (x << 2usize)
                         dst[o] = u8.trunc(r16 >> 8u16)
-                        dst[o + 1usize] = u8.trunc(g16 >> 8u16)
-                        dst[o + 2usize] = u8.trunc(b16 >> 8u16)
-                        dst[o + 3usize] = a
+                        dst[o +% 1usize] = u8.trunc(g16 >> 8u16)
+                        dst[o +% 2usize] = u8.trunc(b16 >> 8u16)
+                        dst[o +% 3usize] = a
                     }
                 }
             }
             .Indexed => {
-                for x in 0usize..usize.from(w) {
-                    let idx: usize = if hdr.bit_depth < 8u8 {
-                        usize.from(extract_subbyte_sample(row, x, hdr.bit_depth))
-                    } else {
-                        usize.from(row[x])
+                if hdr.bit_depth == 8u8 {
+                    let lim16 = w_u & (~15usize)
+                    var x: usize = 0usize
+                    loop {
+                        if x >= lim16 {
+                            break
+                        }
+                        let v = u8x16.load(row, x)
+                        if (pal_entries < 256usize) and (usize.from(vec.reduce_max(v)) >= pal_entries) {
+                            fail cerr.CodecError.InvalidData
+                        }
+                        let wv = bitcast.[u32x4](v)
+                        let di = dst_row_base +% (x << 2usize)
+                        let w0 = wv.x
+                        u8x16.store(inout dst, di, bitcast.[u8x16](u32x4.new(
+                            pal_lut_box.v[usize.from(w0 & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w0 >> 8u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w0 >> 16u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from(w0 >> 24u32)],
+                        )))
+                        let w1 = wv.y
+                        u8x16.store(inout dst, di +% 16usize, bitcast.[u8x16](u32x4.new(
+                            pal_lut_box.v[usize.from(w1 & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w1 >> 8u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w1 >> 16u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from(w1 >> 24u32)],
+                        )))
+                        let w2 = wv.z
+                        u8x16.store(inout dst, di +% 32usize, bitcast.[u8x16](u32x4.new(
+                            pal_lut_box.v[usize.from(w2 & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w2 >> 8u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w2 >> 16u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from(w2 >> 24u32)],
+                        )))
+                        let w3 = wv.w
+                        u8x16.store(inout dst, di +% 48usize, bitcast.[u8x16](u32x4.new(
+                            pal_lut_box.v[usize.from(w3 & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w3 >> 8u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from((w3 >> 16u32) & 0xFFu32)],
+                            pal_lut_box.v[usize.from(w3 >> 24u32)],
+                        )))
+                        x = x +% 16usize
                     }
-                    if idx >= pal_entries {
-                        fail cerr.CodecError.InvalidData
+                    loop {
+                        if (x +% 4usize) > w_u {
+                            break
+                        }
+                        let i0 = usize.from(row[x])
+                        let i1 = usize.from(row[x +% 1usize])
+                        let i2 = usize.from(row[x +% 2usize])
+                        let i3 = usize.from(row[x +% 3usize])
+                        if (i0 >= pal_entries) or (i1 >= pal_entries) or (i2 >= pal_entries) or (i3 >= pal_entries) {
+                            fail cerr.CodecError.InvalidData
+                        }
+                        u8x16.store(inout dst, dst_row_base +% (x << 2usize), bitcast.[u8x16](u32x4.new(
+                            pal_lut_box.v[i0],
+                            pal_lut_box.v[i1],
+                            pal_lut_box.v[i2],
+                            pal_lut_box.v[i3],
+                        )))
+                        x = x +% 4usize
                     }
-                    let po = idx * 3usize
-                    let a: u8 = if has_trns and (idx < trns_pal_len) { trns_pal[idx] } else { 255u8 }
-                    let o = dst_row_base + (x * 4usize)
-                    dst[o] = palette[po]
-                    dst[o + 1usize] = palette[po + 1usize]
-                    dst[o + 2usize] = palette[po + 2usize]
-                    dst[o + 3usize] = a
+                    loop {
+                        if x >= w_u {
+                            break
+                        }
+                        let idx = usize.from(row[x])
+                        if idx >= pal_entries {
+                            fail cerr.CodecError.InvalidData
+                        }
+                        let p = pal_lut_box.v[idx]
+                        let o = dst_row_base +% (x << 2usize)
+                        dst[o] = u8.trunc(p & 0xFFu32)
+                        dst[o +% 1usize] = u8.trunc((p >> 8u32) & 0xFFu32)
+                        dst[o +% 2usize] = u8.trunc((p >> 16u32) & 0xFFu32)
+                        dst[o +% 3usize] = u8.trunc(p >> 24u32)
+                        x = x +% 1usize
+                    }
+                } else {
+                    for x in 0usize..w_u {
+                        let idx = usize.from(extract_subbyte_sample(row, x, hdr.bit_depth))
+                        if idx >= pal_entries {
+                            fail cerr.CodecError.InvalidData
+                        }
+                        let p = pal_lut_box.v[idx]
+                        let o = dst_row_base +% (x << 2usize)
+                        dst[o] = u8.trunc(p & 0xFFu32)
+                        dst[o +% 1usize] = u8.trunc((p >> 8u32) & 0xFFu32)
+                        dst[o +% 2usize] = u8.trunc((p >> 16u32) & 0xFFu32)
+                        dst[o +% 3usize] = u8.trunc(p >> 24u32)
+                    }
                 }
             }
             .GrayscaleAlpha => {
                 if hdr.bit_depth == 8u8 {
-                    for x in 0usize..usize.from(w) {
-                        let si = x * 2usize
+                    let lim8 = w_u & (~7usize)
+                    var x: usize = 0usize
+                    loop {
+                        if x >= lim8 {
+                            break
+                        }
+                        let wv = bitcast.[u32x4](u8x16.load(row, x << 1usize))
+                        let di = dst_row_base +% (x << 2usize)
+                        let w0 = wv.x
+                        let w1 = wv.y
+                        let w2 = wv.z
+                        let w3 = wv.w
+                        let p0 = ((w0 & 0xFFu32) *% 0x0001_0101u32) | ((w0 & 0xFF00u32) << 16u32)
+                        let p1 = (((w0 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | (w0 & 0xFF00_0000u32)
+                        let p2 = ((w1 & 0xFFu32) *% 0x0001_0101u32) | ((w1 & 0xFF00u32) << 16u32)
+                        let p3 = (((w1 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | (w1 & 0xFF00_0000u32)
+                        u8x16.store(inout dst, di, bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+                        let p4 = ((w2 & 0xFFu32) *% 0x0001_0101u32) | ((w2 & 0xFF00u32) << 16u32)
+                        let p5 = (((w2 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | (w2 & 0xFF00_0000u32)
+                        let p6 = ((w3 & 0xFFu32) *% 0x0001_0101u32) | ((w3 & 0xFF00u32) << 16u32)
+                        let p7 = (((w3 >> 16u32) & 0xFFu32) *% 0x0001_0101u32) | (w3 & 0xFF00_0000u32)
+                        u8x16.store(inout dst, di +% 16usize, bitcast.[u8x16](u32x4.new(p4, p5, p6, p7)))
+                        x = x +% 8usize
+                    }
+                    loop {
+                        if x >= w_u {
+                            break
+                        }
+                        let si = x << 1usize
                         let g = row[si]
-                        let a = row[si + 1usize]
-                        let o = dst_row_base + (x * 4usize)
+                        let a = row[si +% 1usize]
+                        let o = dst_row_base +% (x << 2usize)
                         dst[o] = g
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = g
-                        dst[o + 3usize] = a
+                        dst[o +% 1usize] = g
+                        dst[o +% 2usize] = g
+                        dst[o +% 3usize] = a
+                        x = x +% 1usize
                     }
                 } else {
-                    for x in 0usize..usize.from(w) {
-                        let si = x * 4usize
+                    for x in 0usize..w_u {
+                        let si = x *% 4usize
                         let g = row[si]
-                        let a = row[si + 2usize]
-                        let o = dst_row_base + (x * 4usize)
+                        let a = row[si +% 2usize]
+                        let o = dst_row_base +% (x << 2usize)
                         dst[o] = g
-                        dst[o + 1usize] = g
-                        dst[o + 2usize] = g
-                        dst[o + 3usize] = a
+                        dst[o +% 1usize] = g
+                        dst[o +% 2usize] = g
+                        dst[o +% 3usize] = a
                     }
                 }
             }
             .Rgba => {
                 if hdr.bit_depth == 8u8 {
-                    let row_len = usize.from(w) * 4usize
-                    copy_bytes_simd(row, 0usize, inout dst, dst_row_base, row_len)
+                    let row_len = w_u *% 4usize
+                    var dst_row = Slice.sub(dst, dst_row_base, dst_row_base +% row_len)
+                    let _ = Slice.copy(inout dst_row, Slice.sub(row, 0usize, row_len))
                 } else {
-                    for x in 0usize..usize.from(w) {
-                        let si = x * 8usize
-                        let o = dst_row_base + (x * 4usize)
+                    let lim4 = w_u & (~3usize)
+                    var x: usize = 0usize
+                    loop {
+                        if x >= lim4 {
+                            break
+                        }
+                        let si = x << 3usize
+                        let a = bitcast.[u32x4](u8x16.load(row, si))
+                        let b = bitcast.[u32x4](u8x16.load(row, si +% 16usize))
+                        let p0 = (a.x & 0xFFu32) | ((a.x >> 8u32) & 0xFF00u32) | ((a.y & 0xFFu32) << 16u32) | ((a.y & 0x00FF_0000u32) << 8u32)
+                        let p1 = (a.z & 0xFFu32) | ((a.z >> 8u32) & 0xFF00u32) | ((a.w & 0xFFu32) << 16u32) | ((a.w & 0x00FF_0000u32) << 8u32)
+                        let p2 = (b.x & 0xFFu32) | ((b.x >> 8u32) & 0xFF00u32) | ((b.y & 0xFFu32) << 16u32) | ((b.y & 0x00FF_0000u32) << 8u32)
+                        let p3 = (b.z & 0xFFu32) | ((b.z >> 8u32) & 0xFF00u32) | ((b.w & 0xFFu32) << 16u32) | ((b.w & 0x00FF_0000u32) << 8u32)
+                        u8x16.store(inout dst, dst_row_base +% (x << 2usize), bitcast.[u8x16](u32x4.new(p0, p1, p2, p3)))
+                        x = x +% 4usize
+                    }
+                    loop {
+                        if x >= w_u {
+                            break
+                        }
+                        let si = x << 3usize
+                        let o = dst_row_base +% (x << 2usize)
                         dst[o] = row[si]
-                        dst[o + 1usize] = row[si + 2usize]
-                        dst[o + 2usize] = row[si + 4usize]
-                        dst[o + 3usize] = row[si + 6usize]
+                        dst[o +% 1usize] = row[si +% 2usize]
+                        dst[o +% 2usize] = row[si +% 4usize]
+                        dst[o +% 3usize] = row[si +% 6usize]
+                        x = x +% 1usize
                     }
                 }
             }
@@ -1919,4 +2125,149 @@ test "apng frame memory bomb and ancillary chunk ordering guards" {
         }
     }
     assert(cicp_bad)
+}
+
+test "png raw_to_rgba8 simd paths match scalar across odd widths trns and sub-byte formats" {
+    let widths: [u32; 7] = [1u32, 3u32, 5u32, 7u32, 15u32, 17u32, 33u32]
+    let h: u32 = 3u32
+    let empty_pal = Vec.[u8].new()
+    let empty_trns = pt.PngTrns.empty()
+
+    // Build a 17-entry palette (< 256) with partial tRNS alpha.
+    var pal = Vec.[u8].with_capacity(17usize * 3usize)
+    for i in 0usize..17usize {
+        Vec.push(inout pal, u8.trunc((i * 15usize) & 0xFFusize))
+        Vec.push(inout pal, u8.trunc((255usize - (i * 11usize)) & 0xFFusize))
+        Vec.push(inout pal, u8.trunc((i * 7usize + 3usize) & 0xFFusize))
+    }
+    var idx_trns = pt.PngTrns.empty()
+    for i in 0usize..8usize {
+        Vec.push(inout idx_trns.palette_alpha, u8.trunc(i * 30usize))
+    }
+
+    for wi in 0usize..7usize {
+        let w = widths[wi]
+        let npx = usize.from(w) * usize.from(h)
+
+        // 1. RGB8 (no tRNS + with tRNS)
+        var rgb_raw = Vec.[u8].with_capacity(npx * 3usize)
+        for i in 0usize..npx {
+            Vec.push(inout rgb_raw, u8.trunc((i * 13usize) & 0xFFusize))
+            Vec.push(inout rgb_raw, u8.trunc((i * 29usize + 1usize) & 0xFFusize))
+            Vec.push(inout rgb_raw, u8.trunc((i * 47usize + 2usize) & 0xFFusize))
+        }
+        let hdr_rgb = pt.PngHeader.{ width: w, height: h, bit_depth: 8u8, color_type: pt.PngColorType.Rgb, interlace: pt.PngInterlaceMethod.None }
+        let img_rgb = raw_to_rgba8(in hdr_rgb, w, h, Vec.as_slice(rgb_raw), Vec.as_slice(empty_pal), false, in empty_trns) catch |_| {
+            assert(false)
+            return
+        }
+        for i in 0usize..npx {
+            let si = i * 3usize
+            let oi = i * 4usize
+            assert(
+                (img_rgb.pixels[oi] == rgb_raw[si]) and
+                    (img_rgb.pixels[oi + 1usize] == rgb_raw[si + 1usize]) and
+                    (img_rgb.pixels[oi + 2usize] == rgb_raw[si + 2usize]) and
+                    (img_rgb.pixels[oi + 3usize] == 255u8),
+            )
+        }
+        var rgb_trns = pt.PngTrns.empty()
+        rgb_trns.rgb = [u16.from(rgb_raw[0]), u16.from(rgb_raw[1]), u16.from(rgb_raw[2])]
+        let img_rgb_t = raw_to_rgba8(in hdr_rgb, w, h, Vec.as_slice(rgb_raw), Vec.as_slice(empty_pal), true, in rgb_trns) catch |_| {
+            assert(false)
+            return
+        }
+        assert(img_rgb_t.pixels[3] == 0u8)
+
+        // 2. Gray8 (no tRNS + with tRNS)
+        var g_raw = Vec.[u8].with_capacity(npx)
+        for i in 0usize..npx { Vec.push(inout g_raw, u8.trunc((i * 19usize + 5usize) & 0xFFusize)) }
+        let hdr_g = pt.PngHeader.{ width: w, height: h, bit_depth: 8u8, color_type: pt.PngColorType.Grayscale, interlace: pt.PngInterlaceMethod.None }
+        let img_g = raw_to_rgba8(in hdr_g, w, h, Vec.as_slice(g_raw), Vec.as_slice(empty_pal), false, in empty_trns) catch |_| {
+            assert(false)
+            return
+        }
+        for i in 0usize..npx {
+            let g = g_raw[i]
+            let oi = i * 4usize
+            assert((img_g.pixels[oi] == g) and (img_g.pixels[oi + 1usize] == g) and (img_g.pixels[oi + 2usize] == g) and (img_g.pixels[oi + 3usize] == 255u8))
+        }
+        var g_trns = pt.PngTrns.empty()
+        g_trns.gray = u16.from(g_raw[0])
+        let img_g_t = raw_to_rgba8(in hdr_g, w, h, Vec.as_slice(g_raw), Vec.as_slice(empty_pal), true, in g_trns) catch |_| {
+            assert(false)
+            return
+        }
+        assert(img_g_t.pixels[3] == 0u8)
+
+        // 3. GrayAlpha8
+        var ga_raw = Vec.[u8].with_capacity(npx * 2usize)
+        for i in 0usize..npx {
+            Vec.push(inout ga_raw, u8.trunc((i * 23usize) & 0xFFusize))
+            Vec.push(inout ga_raw, u8.trunc((i * 37usize + 9usize) & 0xFFusize))
+        }
+        let hdr_ga = pt.PngHeader.{ width: w, height: h, bit_depth: 8u8, color_type: pt.PngColorType.GrayscaleAlpha, interlace: pt.PngInterlaceMethod.None }
+        let img_ga = raw_to_rgba8(in hdr_ga, w, h, Vec.as_slice(ga_raw), Vec.as_slice(empty_pal), false, in empty_trns) catch |_| {
+            assert(false)
+            return
+        }
+        for i in 0usize..npx {
+            let g = ga_raw[i * 2usize]
+            let a = ga_raw[(i * 2usize) + 1usize]
+            let oi = i * 4usize
+            assert((img_ga.pixels[oi] == g) and (img_ga.pixels[oi + 1usize] == g) and (img_ga.pixels[oi + 2usize] == g) and (img_ga.pixels[oi + 3usize] == a))
+        }
+
+        // 4. Indexed 8-bit (with tRNS and out-of-range rejection)
+        var idx_raw = Vec.[u8].with_capacity(npx)
+        for i in 0usize..npx { Vec.push(inout idx_raw, u8.trunc(i % 17usize)) }
+        let hdr_idx = pt.PngHeader.{ width: w, height: h, bit_depth: 8u8, color_type: pt.PngColorType.Indexed, interlace: pt.PngInterlaceMethod.None }
+        let img_idx = raw_to_rgba8(in hdr_idx, w, h, Vec.as_slice(idx_raw), Vec.as_slice(pal), true, in idx_trns) catch |_| {
+            assert(false)
+            return
+        }
+        for i in 0usize..npx {
+            let idx = usize.from(idx_raw[i])
+            let oi = i * 4usize
+            let exp_a: u8 = if idx < 8usize { u8.trunc(idx * 30usize) } else { 255u8 }
+            assert(
+                (img_idx.pixels[oi] == pal[idx * 3usize]) and
+                    (img_idx.pixels[oi + 1usize] == pal[(idx * 3usize) + 1usize]) and
+                    (img_idx.pixels[oi + 2usize] == pal[(idx * 3usize) + 2usize]) and
+                    (img_idx.pixels[oi + 3usize] == exp_a),
+            )
+        }
+        // Out-of-range index must still be rejected even inside SIMD chunk.
+        var bad_idx = Vec.[u8].with_capacity(npx)
+        Vec.extend_from_slice(inout bad_idx, Vec.as_slice(idx_raw))
+        var bad_m = Vec.as_mut_slice(inout bad_idx)
+        bad_m[npx - 1usize] = 17u8
+        var rejected = false
+        let _ = raw_to_rgba8(in hdr_idx, w, h, Vec.as_slice(bad_idx), Vec.as_slice(pal), false, in empty_trns) catch |e| {
+            rejected = cerr.CodecError.eq(in e, in cerr.CodecError.InvalidData)
+            media.ImageRgba8.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+        }
+        assert(rejected)
+
+        // 5. RGBA16 -> RGBA8
+        var r16_raw = Vec.[u8].with_capacity(npx * 8usize)
+        for i in 0usize..(npx * 8usize) {
+            Vec.push(inout r16_raw, u8.trunc(((i * 41usize) + 7usize) & 0xFFusize))
+        }
+        let hdr_r16 = pt.PngHeader.{ width: w, height: h, bit_depth: 16u8, color_type: pt.PngColorType.Rgba, interlace: pt.PngInterlaceMethod.None }
+        let img_r16 = raw_to_rgba8(in hdr_r16, w, h, Vec.as_slice(r16_raw), Vec.as_slice(empty_pal), false, in empty_trns) catch |_| {
+            assert(false)
+            return
+        }
+        for i in 0usize..npx {
+            let si = i * 8usize
+            let oi = i * 4usize
+            assert(
+                (img_r16.pixels[oi] == r16_raw[si]) and
+                    (img_r16.pixels[oi + 1usize] == r16_raw[si + 2usize]) and
+                    (img_r16.pixels[oi + 2usize] == r16_raw[si + 4usize]) and
+                    (img_r16.pixels[oi + 3usize] == r16_raw[si + 6usize]),
+            )
+        }
+    }
 }

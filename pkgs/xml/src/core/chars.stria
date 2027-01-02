@@ -6,6 +6,7 @@
 
 module core/chars
 
+import std/mem as mem
 import std/text/utf8 as utf8
 
 // XML 1.0 [3] S ::= (#x20 | #x9 | #xD | #xA)+
@@ -196,6 +197,63 @@ pub fn is_valid_ncname(s: Str) -> bool {
 pub fn validate_xml_chars(s: Str) -> bool {
     let n = Slice.len(s)
     var pos: usize = 0usize
+    if n >= 16usize {
+        let lo_bias = u8x16.splat(0x60u8)
+        let hi_mask = u8x16.splat(0x80u8)
+        let bias = u8x16.splat(0x7Fu8)
+        let lf_v = u8x16.splat(0x0Au8)
+        loop {
+            var hit_stop = false
+            // 32B unrolled printable-ASCII (+ LF) fast path (zero bitmask calls on clean chunks).
+            loop {
+                if (n - pos) < 32usize {
+                    break
+                }
+                let v0 = u8x16.load(s, pos)
+                let c0 = ((v0 +| lo_bias) | (((v0 ^ lf_v) +| bias) ^ hi_mask)) & (v0 ^ hi_mask)
+                let v1 = u8x16.load(s, pos +% 16usize)
+                let c1 = ((v1 +| lo_bias) | (((v1 ^ lf_v) +| bias) ^ hi_mask)) & (v1 ^ hi_mask)
+                if ((c0 & c1) & hi_mask) != hi_mask {
+                    if (c0 & hi_mask) != hi_mask {
+                        let stop0 = (~vec.bitmask(c0)) & 0xFFFFu32
+                        pos = pos +% usize.from(u32.ctz(stop0))
+                    } else {
+                        let stop1 = (~vec.bitmask(c1)) & 0xFFFFu32
+                        pos = pos +% 16usize +% usize.from(u32.ctz(stop1))
+                    }
+                    hit_stop = true
+                    break
+                }
+                pos = pos +% 32usize
+            }
+            if (!hit_stop) and ((n - pos) >= 16usize) {
+                let v = u8x16.load(s, pos)
+                let c = ((v +| lo_bias) | (((v ^ lf_v) +| bias) ^ hi_mask)) & (v ^ hi_mask)
+                if (c & hi_mask) == hi_mask {
+                    pos = pos +% 16usize
+                    continue
+                }
+                let stop = (~vec.bitmask(c)) & 0xFFFFu32
+                pos = pos +% usize.from(u32.ctz(stop))
+            }
+            if pos >= n {
+                return true
+            }
+            let b = s[pos]
+            if b < 0x80u8 {
+                if (b < 0x20u8) and (b != 0x09u8) and (b != 0x0Au8) and (b != 0x0Du8) {
+                    return false
+                }
+                pos = pos +% 1usize
+            } else {
+                let dec = utf8.decode_next(s, pos)
+                if (!dec.ok) or (!is_xml_char(dec.codepoint)) {
+                    return false
+                }
+                pos = pos +% dec.len
+            }
+        }
+    }
     loop {
         if pos >= n {
             break
@@ -230,29 +288,44 @@ pub fn strip_utf8_bom_offset(s: Str) -> usize {
 // (CRLF and lone CR -> LF).
 pub fn append_normalized_eol(inout out: Vec[u8], s: Str) needs Alloc {
     let n = Slice.len(s)
-    var chunk_start: usize = 0usize
-    var i: usize = 0usize
-    loop {
-        if i >= n {
-            break
-        }
-        if s[i] == 0x0Du8 {
-            if i > chunk_start {
-                Vec.extend_from_slice(inout out, Slice.sub(s, chunk_start, i))
-            }
-            Vec.push(inout out, 0x0Au8)
-            if ((i + 1usize) < n) and (s[i + 1usize] == 0x0Au8) {
-                i = i + 2usize
-            } else {
-                i = i + 1usize
-            }
-            chunk_start = i
-        } else {
-            i = i + 1usize
-        }
+    if n == 0usize {
+        return
     }
-    if chunk_start < n {
-        Vec.extend_from_slice(inout out, Slice.sub(s, chunk_start, n))
+    match mem.find_byte(s, 0x0Du8) {
+        .None => {
+            Vec.extend_from_slice(inout out, s)
+            return
+        }
+        .Some(first_cr) => {
+            var i: usize = first_cr
+            var chunk_start: usize = 0usize
+            loop {
+                if i > chunk_start {
+                    Vec.extend_from_slice(inout out, Slice.sub(s, chunk_start, i))
+                }
+                Vec.push(inout out, 0x0Au8)
+                if ((i + 1usize) < n) and (s[i + 1usize] == 0x0Au8) {
+                    i = i + 2usize
+                } else {
+                    i = i + 1usize
+                }
+                chunk_start = i
+                if i >= n {
+                    break
+                }
+                match mem.find_byte(Slice.sub(s, i, n), 0x0Du8) {
+                    .None => {
+                        break
+                    }
+                    .Some(rel) => {
+                        i = i + rel
+                    }
+                }
+            }
+            if chunk_start < n {
+                Vec.extend_from_slice(inout out, Slice.sub(s, chunk_start, n))
+            }
+        }
     }
 }
 
@@ -325,4 +398,60 @@ test "core chars XML 1.0 productions BOM EncName UTF-8 and EOL normalization" {
     append_normalized_eol(inout out, "a\r\nb\rc\n")
     let out_s = String.from_str(Vec.as_slice(out))
     assert(String.as_str(out_s) == "a\nb\nc\n")
+}
+
+test "core chars SIMD validate_xml_chars and append_normalized_eol cover lengths 0..35 and lane boundaries" {
+    for len in 0usize..36usize {
+        var clean = Vec.[u8].with_capacity(48usize)
+        for i in 0usize..len {
+            Vec.push(inout clean, u8.trunc(0x20usize +% (i % 95usize)))
+        }
+        assert(validate_xml_chars(Vec.as_slice(clean)))
+
+        // append_normalized_eol with no CR copies identically in one slice.
+        var eol_clean = Vec.[u8].new()
+        append_normalized_eol(inout eol_clean, Vec.as_slice(clean))
+        assert(Vec.as_slice(eol_clean) == Vec.as_slice(clean))
+
+        // Valid UTF-8 + tab + LF + CR at every offset `len` (including lanes 0, 15, 16, 31).
+        var valid_mix = Vec.[u8].with_capacity(80usize)
+        for _ in 0usize..len {
+            Vec.push(inout valid_mix, 97u8)
+        }
+        Vec.extend_from_slice(inout valid_mix, "\t\r\né€😀0123456789abcdef")
+        assert(validate_xml_chars(Vec.as_slice(valid_mix)))
+
+        // Invalid control byte (0x0B) at every offset `len` must be rejected.
+        var bad_ctrl = Vec.[u8].with_capacity(80usize)
+        for _ in 0usize..len {
+            Vec.push(inout bad_ctrl, 97u8)
+        }
+        Vec.push(inout bad_ctrl, 0x0Bu8)
+        Vec.extend_from_slice(inout bad_ctrl, "0123456789abcdef")
+        assert(!validate_xml_chars(Vec.as_slice(bad_ctrl)))
+
+        // Illegal Unicode XML char U+FFFE (EF BF BE) at every offset `len` must be rejected.
+        var bad_u = Vec.[u8].with_capacity(80usize)
+        for _ in 0usize..len {
+            Vec.push(inout bad_u, 97u8)
+        }
+        Vec.push(inout bad_u, 0xEFu8)
+        Vec.push(inout bad_u, 0xBFu8)
+        Vec.push(inout bad_u, 0xBEu8)
+        Vec.extend_from_slice(inout bad_u, "0123456789abcdef")
+        assert(!validate_xml_chars(Vec.as_slice(bad_u)))
+
+        // CRLF, lone CR, and trailing CR at every offset `len`.
+        var cr_in = Vec.[u8].with_capacity(80usize)
+        var cr_exp = Vec.[u8].with_capacity(80usize)
+        for _ in 0usize..len {
+            Vec.push(inout cr_in, 120u8)
+            Vec.push(inout cr_exp, 120u8)
+        }
+        Vec.extend_from_slice(inout cr_in, "\r\nmid\r0123456789abcdef\r")
+        Vec.extend_from_slice(inout cr_exp, "\nmid\n0123456789abcdef\n")
+        var cr_out = Vec.[u8].new()
+        append_normalized_eol(inout cr_out, Vec.as_slice(cr_in))
+        assert(Vec.as_slice(cr_out) == Vec.as_slice(cr_exp))
+    }
 }

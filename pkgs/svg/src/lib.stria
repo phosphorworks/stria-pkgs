@@ -239,3 +239,264 @@ test "svg vector extraction and zero leaks under TestingAllocator" {
     assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
     assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
 }
+
+test "svg regression dasher dos finite guards and nested layer limits" {
+    // 1. Dasher DoS: huge dash period (3e38 + 3e38 = Inf) falls back cleanly without hanging.
+    let dash_inf = parse_svg("<svg width=\"16\" height=\"16\"><line x1=\"0\" y1=\"8\" x2=\"16\" y2=\"8\" stroke=\"red\" stroke-width=\"2\" stroke-dasharray=\"3e38 3e38\"/></svg>") catch |_| {
+        assert(false)
+        return
+    }
+    let img_inf = render_svg(in dash_inf, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    assert((SvgImage.get_pixel(in img_inf, 8u32, 8u32) catch |_| Rgba8.transparent()).r == 255u8)
+
+    // 2. Dasher DoS: 2e6 segment with 0.05 dash hits LimitExceeded instead of hanging.
+    let dash_many = parse_svg("<svg width=\"16\" height=\"16\"><path d=\"M0 8 L2e6 8\" stroke=\"red\" stroke-width=\"2\" stroke-dasharray=\"0.05 0.05\"/></svg>") catch |_| {
+        assert(false)
+        return
+    }
+    var got_dash_lim = false
+    let _ = render_svg(in dash_many, in RenderOptions.default_options()) catch |e| {
+        got_dash_lim = SvgError.eq(in e, in SvgError.LimitExceeded)
+        SvgImage.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(got_dash_lim)
+
+    // 3. Dasher DoS: zero-length dash entry (0 0.001) terminates cleanly or hits LimitExceeded.
+    let dash_zero = parse_svg("<svg width=\"16\" height=\"16\"><path d=\"M0 8 L1000 8\" stroke=\"red\" stroke-width=\"2\" stroke-dasharray=\"0 0.001\"/></svg>") catch |_| {
+        assert(false)
+        return
+    }
+    var got_zero_lim = false
+    let _ = render_svg(in dash_zero, in RenderOptions.default_options()) catch |e| {
+        got_zero_lim = SvgError.eq(in e, in SvgError.LimitExceeded)
+        SvgImage.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(got_zero_lim)
+
+    // 4. Nested <g opacity="0.5"> memory/depth amplification hits LimitExceeded.
+    var nested_s = String.from_str("<svg width=\"32\" height=\"32\">")
+    for _ in 0usize..36usize {
+        String.push_str(inout nested_s, "<g opacity=\"0.5\">")
+    }
+    String.push_str(inout nested_s, "<rect width=\"32\" height=\"32\" fill=\"red\"/>")
+    for _ in 0usize..36usize {
+        String.push_str(inout nested_s, "</g>")
+    }
+    String.push_str(inout nested_s, "</svg>")
+    let nested_doc = parse_svg(String.as_str(nested_s)) catch |_| {
+        assert(false)
+        return
+    }
+    var got_layer_lim = false
+    let _ = render_svg(in nested_doc, in RenderOptions.default_options()) catch |e| {
+        got_layer_lim = SvgError.eq(in e, in SvgError.LimitExceeded)
+        SvgImage.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(got_layer_lim)
+
+    // 5. Non-finite transforms and path coordinate overflow rejected cleanly.
+    var got_skew = false
+    let _ = style_css.parse_transform("skewX(90)") catch |e| {
+        got_skew = SvgError.eq(in e, in SvgError.InvalidTransform)
+        Affine2D.identity()
+    }
+    assert(got_skew)
+
+    var got_scale_ovf = false
+    let _ = style_css.parse_transform("scale(1e38) scale(1e38)") catch |e| {
+        got_scale_ovf = SvgError.eq(in e, in SvgError.InvalidTransform)
+        Affine2D.identity()
+    }
+    assert(got_scale_ovf)
+
+    var got_path_ovf = false
+    let _ = path_parser.parse_path_d("M 3e38 0 l 3e38 0", 1024usize) catch |e| {
+        got_path_ovf = SvgError.eq(in e, in SvgError.InvalidNumber)
+        PathData.new()
+    }
+    assert(got_path_ovf)
+
+    // 6. 0e400 parses cleanly as 0.0 in both CSS numbers and path coordinates.
+    let zero_css = style_css.parse_number("0e400") catch |_| 99.0f32
+    assert(zero_css == 0.0f32)
+    let zero_path = path_parser.parse_path_d("M 0e400 0e400 L 10 0e400", 64usize) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(zero_path.cmds) == 2usize)
+
+    // 7. Non-finite scale rejected by extract_vectors and render_svg.
+    let simple_doc = parse_svg("<svg width=\"16\" height=\"16\"><rect width=\"8\" height=\"8\" fill=\"red\"/></svg>") catch |_| {
+        assert(false)
+        return
+    }
+    var bad_opts = RenderOptions.default_options()
+    bad_opts.scale = 1.0e38f32 * 1.0e38f32
+    var got_vec_dim = false
+    let _ = extract_vectors(in simple_doc, in bad_opts) catch |e| {
+        got_vec_dim = SvgError.eq(in e, in SvgError.InvalidDimensions)
+        VectorScene.empty(0.0f32, 0.0f32)
+    }
+    assert(got_vec_dim)
+    var got_ras_dim = false
+    let _ = render_svg(in simple_doc, in bad_opts) catch |e| {
+        got_ras_dim = SvgError.eq(in e, in SvgError.InvalidDimensions)
+        SvgImage.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(got_ras_dim)
+}
+
+test "svg regression radial focal stroke winding clipPath units use opacity and post-close" {
+    // 1. Off-center radial gradient: F=(0.25, 0.5), C=(0.5, 0.5), r=0.5 on 40x40 rect.
+    // At P=F (x=10, y=20): t=0 -> red. Halfway to right edge (x=25, y=20): t=0.5 -> purple.
+    let focal_svg = "<svg width=\"40\" height=\"40\"><defs><radialGradient id=\"fr\" cx=\"0.5\" cy=\"0.5\" r=\"0.5\" fx=\"0.25\" fy=\"0.5\"><stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs><rect x=\"0\" y=\"0\" width=\"40\" height=\"40\" fill=\"url(#fr)\"/></svg>"
+    let focal_doc = parse_svg(focal_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let focal_img = render_svg(in focal_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    let pf = SvgImage.get_pixel(in focal_img, 10u32, 20u32) catch |_| Rgba8.transparent()
+    let pm = SvgImage.get_pixel(in focal_img, 25u32, 20u32) catch |_| Rgba8.transparent()
+    assert((pf.r > 235u8) and (pf.b < 20u8))
+    assert((pm.r >= 110u8) and (pm.r <= 145u8) and (pm.b >= 110u8) and (pm.b <= 145u8))
+
+    // 2. Tight corner stroke with round cap and right turn must have no transparent hole.
+    let corner_svg = "<svg width=\"24\" height=\"24\"><path d=\"M 8 8 L 11 8 L 11 18\" fill=\"none\" stroke=\"#ff0000\" stroke-width=\"10\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    let corner_doc = parse_svg(corner_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let corner_img = render_svg(in corner_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    // Check pixels around the overlapping cap + corner region (x=7..13, y=7..11).
+    for y in 7u32..12u32 {
+        for x in 7u32..14u32 {
+            let p = SvgImage.get_pixel(in corner_img, x, y) catch |_| Rgba8.transparent()
+            assert((p.r == 255u8) and (p.a == 255u8))
+        }
+    }
+
+    // 3. Drawing commands immediately after Z/z must render both subpaths.
+    let post_z_svg = "<svg width=\"24\" height=\"24\"><path d=\"M 2 2 L 8 2 L 8 8 Z L 14 2 L 14 14 L 8 14 Z\" fill=\"#00ff00\"/></svg>"
+    let post_z_doc = parse_svg(post_z_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let post_z_img = render_svg(in post_z_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    let p_sub1 = SvgImage.get_pixel(in post_z_img, 6u32, 4u32) catch |_| Rgba8.transparent()
+    let p_sub2 = SvgImage.get_pixel(in post_z_img, 12u32, 10u32) catch |_| Rgba8.transparent()
+    assert((p_sub1.g == 255u8) and (p_sub1.a == 255u8))
+    assert((p_sub2.g == 255u8) and (p_sub2.a == 255u8))
+
+    // 4. <clipPath clipPathUnits="objectBoundingBox" transform="translate(0.5, 0)"> clips right half only.
+    let obb_clip_svg = "<svg width=\"20\" height=\"20\"><defs><clipPath id=\"r\" clipPathUnits=\"objectBoundingBox\" transform=\"translate(0.5, 0)\"><rect x=\"0\" y=\"0\" width=\"0.5\" height=\"1\"/></clipPath></defs><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"blue\" clip-path=\"url(#r)\"/></svg>"
+    let obb_clip_doc = parse_svg(obb_clip_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let obb_clip_img = render_svg(in obb_clip_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    assert((SvgImage.get_pixel(in obb_clip_img, 5u32, 10u32) catch |_| Rgba8.white()).a == 0u8)
+    assert((SvgImage.get_pixel(in obb_clip_img, 15u32, 10u32) catch |_| Rgba8.transparent()).b == 255u8)
+
+    // 5. <use opacity="0.5"> applies opacity compositing.
+    let use_op_svg = "<svg width=\"16\" height=\"16\"><defs><rect id=\"b\" width=\"16\" height=\"16\" fill=\"red\"/></defs><use href=\"#b\" opacity=\"0.5\"/></svg>"
+    let use_op_doc = parse_svg(use_op_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let use_op_img = render_svg(in use_op_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    let pu = SvgImage.get_pixel(in use_op_img, 8u32, 8u32) catch |_| Rgba8.transparent()
+    assert((pu.r == 255u8) and (pu.a >= 120u8) and (pu.a <= 136u8))
+
+    // 6. Unsorted gradient stop offsets clamp monotonically per SVG 1.1 Section 13.2.4.
+    let unsorted_svg = "<svg width=\"20\" height=\"10\"><defs><linearGradient id=\"u\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"><stop offset=\"0.8\" stop-color=\"#ff0000\"/><stop offset=\"0.2\" stop-color=\"#0000ff\"/></linearGradient></defs><rect width=\"20\" height=\"10\" fill=\"url(#u)\"/></svg>"
+    let unsorted_doc = parse_svg(unsorted_svg) catch |_| {
+        assert(false)
+        return
+    }
+    assert(Vec.len(unsorted_doc.stops) == 2usize)
+    assert((unsorted_doc.stops[0].offset == 0.8f32) and (unsorted_doc.stops[1].offset == 0.8f32))
+
+    // 7. <use> DAG under objectBoundingBox clipPath hits LimitExceeded instead of exponential blowup.
+    let dag_svg = "<svg width=\"16\" height=\"16\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><rect width=\"1\" height=\"1\"/></clipPath><g id=\"g0\"><rect width=\"4\" height=\"4\"/></g><g id=\"g1\"><use href=\"#g0\"/><use href=\"#g0\"/><use href=\"#g0\"/><use href=\"#g0\"/></g><g id=\"g2\"><use href=\"#g1\"/><use href=\"#g1\"/><use href=\"#g1\"/><use href=\"#g1\"/></g><g id=\"g3\"><use href=\"#g2\"/><use href=\"#g2\"/><use href=\"#g2\"/><use href=\"#g2\"/></g></defs><use href=\"#g3\" clip-path=\"url(#c)\"/></svg>"
+    let dag_doc = parse_svg(dag_svg) catch |_| {
+        assert(false)
+        return
+    }
+    var dag_opts = RenderOptions.default_options()
+    dag_opts.limits.max_use_expansions = 16u32
+    var got_dag_lim = false
+    let _ = render_svg(in dag_doc, in dag_opts) catch |e| {
+        got_dag_lim = SvgError.eq(in e, in SvgError.LimitExceeded)
+        SvgImage.{ width: 0u32, height: 0u32, pixels: Vec.[u8].new() }
+    }
+    assert(got_dag_lim)
+
+    // 8. Transformed <use> target under objectBoundingBox clipPath includes target transform.
+    let xform_use_svg = "<svg width=\"24\" height=\"12\"><defs><clipPath id=\"rh\" clipPathUnits=\"objectBoundingBox\"><rect x=\"0.5\" y=\"0\" width=\"0.5\" height=\"1\"/></clipPath><rect id=\"t\" x=\"0\" y=\"0\" width=\"10\" height=\"10\" transform=\"translate(10, 0)\" fill=\"red\"/></defs><use href=\"#t\" clip-path=\"url(#rh)\"/></svg>"
+    let xform_use_doc = parse_svg(xform_use_svg) catch |_| {
+        assert(false)
+        return
+    }
+    let xform_use_img = render_svg(in xform_use_doc, in RenderOptions.default_options()) catch |_| {
+        assert(false)
+        return
+    }
+    // Target occupies x=10..20 so right half of its objectBoundingBox is x=15..20.
+    assert((SvgImage.get_pixel(in xform_use_img, 12u32, 5u32) catch |_| Rgba8.white()).a == 0u8)
+    assert((SvgImage.get_pixel(in xform_use_img, 17u32, 5u32) catch |_| Rgba8.transparent()).r == 255u8)
+
+    // 9. Sequential non-nested sibling <g opacity="0.5"> refund memory and pass under tight max_bytes.
+    let sib_svg = "<svg width=\"16\" height=\"16\"><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g><g opacity=\"0.5\"><rect width=\"16\" height=\"16\" fill=\"red\"/></g></svg>"
+    let sib_doc = parse_svg(sib_svg) catch |_| {
+        assert(false)
+        return
+    }
+    var tight_mem_opts = RenderOptions.default_options()
+    // 16x16 RGBA8 = 1024 bytes. Limit of 2560 allows base + 1 active layer but not 6 cumulative layers.
+    tight_mem_opts.limits.max_bytes = 2560usize
+    let sib_img = render_svg(in sib_doc, in tight_mem_opts) catch |_| {
+        assert(false)
+        return
+    }
+    assert((SvgImage.get_pixel(in sib_img, 8u32, 8u32) catch |_| Rgba8.transparent()).r == 255u8)
+
+    // 10. Non-finite coordinates rejected by both parse_svg and extract_vectors.
+    var got_svg_inf = false
+    let _ = parse_svg("<svg width=\"16\" height=\"16\"><path d=\"M 3e38 0 l 3e38 0\"/></svg>") catch |e| {
+        got_svg_inf = SvgError.eq(in e, in SvgError.InvalidNumber)
+        dom_tree.parse_svg_str("<svg width=\"1\" height=\"1\"/>") catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(got_svg_inf)
+
+    let scale_inf_doc = parse_svg("<svg width=\"16\" height=\"16\"><path d=\"M 2e38 0 L 2e38 10\" transform=\"scale(2)\" stroke=\"red\"/></svg>") catch |_| {
+        assert(false)
+        return
+    }
+    var got_ext_inf = false
+    let _ = extract_vectors(in scale_inf_doc, in RenderOptions.default_options()) catch |e| {
+        got_ext_inf = SvgError.eq(in e, in SvgError.InvalidNumber)
+        VectorScene.empty(0.0f32, 0.0f32)
+    }
+    assert(got_ext_inf)
+}
